@@ -519,7 +519,11 @@ class SaladRouteProvider:
         guardian_reader: Any = None,
         manifest_size_reader: Callable[[str], int | None] | None = None,
         route_width: int | None = None,
+        settled_group_cleanup: bool = True,
     ) -> None:
+        # Automatic deletion of settled container groups through the guardian
+        # (``salad_settled_cleanup``); the operator's ``salad_settled_group_cleanup``.
+        self.settled_group_cleanup = settled_group_cleanup is True
         # The executor's ``max_concurrent_paid_routes`` as the operator records it for control
         # (``salad_max_concurrent_routes``). When set, no more Salad grants exist at once than
         # routes can run, so a wide campaign waits before any grant or lease instead of after.
@@ -1795,8 +1799,13 @@ class SaladRouteProvider:
         return None if profile is None else profile.gpu_class
 
     def sweep(self, rt: RunnerServices) -> None:
-        """Confirm bounded-hold settlements of terminal campaigns (events only)."""
+        """Confirm bounded-hold settlements of terminal campaigns (events only), then ask
+        the guardian to delete a bounded number of settled container groups."""
         self.driver(rt).sweep_unconfirmed()
+        if self.settled_group_cleanup and self.guardian_reader is not None:
+            from .salad_settled_cleanup import sweep_settled_groups
+
+            sweep_settled_groups(rt, self.guardian_reader)
 
     # -- receipts ---------------------------------------------------------------------------
 
@@ -1931,10 +1940,15 @@ def register_provider_instance(
     credential_directory: str | None = None,
     guardian_reader: Any = None,
     route_width: int | None = None,
+    settled_group_cleanup: bool = True,
 ) -> ComputeProvider:
     """Register (or replace, when this module registered it before) the ``salad`` provider."""
     candidate = SaladRouteProvider(
-        profiles, credential_directory, guardian_reader, route_width=route_width
+        profiles,
+        credential_directory,
+        guardian_reader,
+        route_width=route_width,
+        settled_group_cleanup=settled_group_cleanup,
     )
     instance = replace_provider(candidate) if _REGISTERED else register_provider(candidate)
     if not _REGISTERED:
@@ -1975,7 +1989,20 @@ def register_from_config(config: dict | None) -> None:
         isinstance(width, bool) or not isinstance(width, int) or not 1 <= width <= 4
     ):
         raise ValueError("salad_max_concurrent_routes must be an integer from 1 to 4")
-    register_provider_instance(profiles, directory, reader, route_width=width)
+    cleanup = _settled_group_cleanup(config)
+    register_provider_instance(
+        profiles, directory, reader, route_width=width, settled_group_cleanup=cleanup
+    )
+
+
+def _settled_group_cleanup(document: dict | None) -> bool:
+    """``salad_settled_group_cleanup``: a boolean, default on (absent or null)."""
+    value = (document or {}).get("salad_settled_group_cleanup")
+    if value is None:
+        return True
+    if type(value) is not bool:
+        raise ValueError("salad_settled_group_cleanup must be a boolean")
+    return value
 
 
 def config_sections() -> tuple[ConfigSection, ...]:
@@ -1989,6 +2016,7 @@ def config_sections() -> tuple[ConfigSection, ...]:
             isinstance(width, bool) or not isinstance(width, int) or not 1 <= width <= 4
         ):
             raise ValueError("salad_max_concurrent_routes must be an integer from 1 to 4")
+        _settled_group_cleanup(document)
 
     def describe(entry: dict) -> dict:
         profile = SaladCampaignProfile.model_validate(entry)

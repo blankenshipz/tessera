@@ -27,6 +27,7 @@ from test_salad_workload_jwt import GROUP, MACHINE, ORG, claims, key_document, s
 from tessera_control.models import ExecutionSpec
 from tessera_control.remote_execution_models import RemoteProposal
 from tessera_control.salad_safety_service import (
+    ALLOCATION_CONFIRM_GAP_SECONDS,
     SafetyHTTPSClient,
     SafetyHTTPServer,
     SaladSafetyService,
@@ -139,6 +140,12 @@ def reservation(
         deadline=now + seconds,
         route_digest=digest,
     )
+
+
+def _confirm(s, clock):
+    """ADR 0226: the confirming read of an allocation change, one later poll on."""
+    clock[0] += ALLOCATION_CONFIRM_GAP_SECONDS
+    s.loop()
 
 
 @pytest.mark.parametrize(
@@ -515,6 +522,8 @@ def test_reallocation_and_unknown_provider_fence_workload(service_case):
     provider.machine = "e" * 32
     clock[0] += 5
     s.loop()
+    # ADR 0226: a change is acted on once a second read confirms it.
+    _confirm(s, clock)
     with pytest.raises(ValueError):
         s.workload("/v1/workload/begin-once", dict(binding=request), token)
     assert s.guardian.status(request["operation"])["allocation_uncertain"]
@@ -629,6 +638,8 @@ def test_reallocation_between_native_bind_and_first_guardian_poll_is_sticky(tmp_
         )
         provider.machine = "e" * 32
         s.loop()
+        # ADR 0226: a change is acted on once a second read confirms it.
+        _confirm(s, clock)
         assert s.guardian.status("a" * 32)["allocation_uncertain"]
         assert s._row(b["reservation"])["machine"] == MACHINE
         provider.machine = MACHINE
@@ -1560,6 +1571,8 @@ def test_operator_reconcile_closes_uncertain_orphan_without_claiming_stop(tmp_pa
         assert s.custody.db.execute("SELECT closed FROM inventories").fetchone()[0] == 0
         provider.machine = "e" * 32  # Salad moved the instance: allocation uncertain.
         s.loop()
+        # ADR 0226: a change is acted on once a second read confirms it.
+        _confirm(s, clock)
         assert s.guardian.status("a" * 32)["allocation_uncertain"]
         # Still running somewhere: the service's own fresh read refuses.
         with pytest.raises(ValueError, match="reconcile_requires_exact_stopped_group"):
@@ -1629,6 +1642,8 @@ def test_provider_confirmed_stop_closes_uncertain_orphan_without_operator(tmp_pa
         provider.machine = "e" * 32  # replacement instance on another node
         clock[0] += 5
         s.loop()
+        # ADR 0226: a change is acted on once a second read confirms it.
+        _confirm(s, clock)
         status = s.admin(dict(operation="status", reservation=b["reservation"]))
         assert status["status"] == "unknown" and status["allocation_uncertain"]
         # Group-level "stopped" while an instance still runs is not exact: keep stopping.
@@ -1704,6 +1719,8 @@ def test_custody_failure_never_leaves_a_reconciled_operation_with_writers_open(
         provider.machine = "e" * 32
         clock[0] += 5
         s.loop()
+        # ADR 0226: a change is acted on once a second read confirms it.
+        _confirm(s, clock)
         provider.state = "stopped"
         real = s.custody.close_writers
         failures = []
@@ -1863,6 +1880,8 @@ def test_pre_start_node_attempts_are_not_reallocation_but_later_moves_are(tmp_pa
         provider.instance_state = "allocating"
         clock[0] += 5
         s.loop()
+        # ADR 0226: a change is acted on once a second read confirms it.
+        _confirm(s, clock)
         assert s.guardian.status("a" * 32)["allocation_uncertain"]
     finally:
         s.close()
@@ -2818,28 +2837,26 @@ def test_lost_create_watch_event_is_written_even_when_the_bind_fails(tmp_path):
 
 
 @pytest.mark.parametrize("mode", ["unknown", "raise"])
-def test_lost_create_watch_unknown_read_voids_until_absence_is_read_again(tmp_path, mode):
+def test_lost_create_watch_failed_read_keeps_the_resolution_and_retries(tmp_path, mode):
+    # ADR 0228: a failed or timed-out watch read learned nothing about the provider, so the
+    # resolution is kept (no void, no re-blocking) and the read retried on its bounded clock.
     s, b, clock, provider = _resolved(tmp_path)
     try:
         provider.absence = mode
         clock[0] += 61
         s.loop()
-        assert s._row(b["reservation"])["lost_create_resolution"] is None
-        assert _kinds(s)[-1] == "lost_create_resolution_voided"
-        assert s._status(s._row(b["reservation"]))["status"] == "reserved"
-        with pytest.raises(ValueError, match="single_operation_orphan_exposure"):
-            s.admin(_next_reservation(s, clock))
-        # Still unknown: stays blocking.
-        clock[0] += 16
-        s.loop()
-        assert s._status(s._row(b["reservation"]))["status"] == "reserved"
-        # A fresh definite absence resolves it again.
+        row = s._row(b["reservation"])
+        assert row["lost_create_resolution"] is not None
+        assert "lost_create_resolution_voided" not in _kinds(s)
+        assert _kinds(s)[-1] == "lost_create_watch_read_failed"
+        assert s._status(row)["lost_create_watch"]["state"] == "retrying"
+        s.admin(_next_reservation(s, clock))  # not counted: creates proceed
         provider.absence = "not_found"
         clock[0] += 16
         s.loop()
-        assert s._status(s._row(b["reservation"]))["status"] == "reconciled"
-        assert _kinds(s)[-1] == "lost_create_absent_reconciled"
-        s.admin(_next_reservation(s, clock))
+        row = s._row(b["reservation"])
+        assert s._status(row)["lost_create_watch"]["state"] == "ok"
+        assert _kinds(s)[-1] == "lost_create_watch_recovered"
     finally:
         s.close()
 
@@ -3192,26 +3209,17 @@ def _fast_released(tmp_path):
 
 
 @pytest.mark.parametrize("mode", ["unknown", "raise"])
-def test_unknown_watch_read_reblocks_but_keeps_the_fast_path(tmp_path, mode):
+def test_unknown_watch_read_keeps_the_fast_release(tmp_path, mode):
+    # ADR 0228: a failed watch read keeps a create-rejected release and its fast path.
     s, b, clock, provider = _fast_released(tmp_path)
     try:
         provider.absence = mode
         clock[0] += 61
         s.loop()
         row = s._row(b["reservation"])
-        assert row["lost_create_resolution"] is None
+        assert row["lost_create_resolution"] is not None
         assert row["create_rejection"] is not None and row["create_rejection_voided"] == 0
-        assert _kinds(s)[-1] == "lost_create_resolution_voided"
-        with pytest.raises(ValueError, match="single_operation_orphan_exposure"):
-            s.admin(_next_reservation(s, clock))
-        # A fresh definite absence resolves it again through the fast path, long
-        # before deadline + margin.
-        provider.absence = "not_found"
-        clock[0] += 16
-        s.loop()
-        status = s._status(s._row(b["reservation"]))
-        assert status["status"] == "reconciled" and status["reason"] == "create_rejected_absent"
-        assert _kinds(s)[-1] == "create_rejected_absent_reconciled"
+        assert _kinds(s)[-1] == "lost_create_watch_read_failed"
     finally:
         s.close()
 

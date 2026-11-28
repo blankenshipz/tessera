@@ -54,6 +54,9 @@ PAGINATION_HINTS = (
 # tens of groups outgrows the 64 KiB read cap: the list read alone gets LIST_LIMIT
 # (room for 100 groups of up to ~40 KiB each), still a bounded, single read.
 LIST_COMPLETE_BELOW = 100
+# The 2xx statuses a container-group DELETE may answer (ADR 0228): documented 202 (accepted),
+# and 200/204 (done, possibly with no body). Each is an acknowledged delete, never parsed.
+DELETE_OK_STATUSES = frozenset({200, 202, 204})
 LIST_LIMIT = 4 * 1024 * 1024
 # One system-events read (``query_log_entries``): bounded page and time range. Salad limits log
 # queries per day (a 429 lasts until 00:00 UTC), so the caller makes at most one per operation.
@@ -572,7 +575,9 @@ class SaladHTTPTransport:
                 if type(data) is not dict:
                     raise _Failure("malformed_response")
                 return status, data
-            if status == 202:
+            if status == 202 or (method == "DELETE" and status in DELETE_OK_STATUSES):
+                # A DELETE's 2xx is acknowledged by status alone: Salad may answer it with no
+                # JSON body (204), so the body is never parsed (ADR 0228).
                 return status, None
             if status not in {200, 201}:
                 raise _Failure(
@@ -1033,6 +1038,50 @@ class SaladHTTPTransport:
         except Exception as error:
             return self._failed(_unexpected(error))
 
+    def list_groups(self, selection, secret):
+        """Server-only: the project's group names from ONE list read, for a guardian pass to share.
+
+        ``list_read`` is "complete" when the list is the whole collection (``_list_groups``:
+        fewer than LIST_COMPLETE_BELOW items, no pagination key) and "partial" for a reached,
+        well-formed list that may be truncated (100+ items, or a pagination key). A failed or
+        malformed read is a failure (status "unknown"), never an empty list. The list API takes
+        no page or cursor parameter (see LIST_COMPLETE_BELOW), so its one page is the whole
+        read: a partial list never proves a name absent. ``names`` holds every listed name."""
+        try:
+            self._check(selection, secret)
+            items, complete, _ = self._list_groups(secret)
+            return self._result(
+                dict(
+                    list_read="complete" if complete else "partial",
+                    names=sorted({g["name"] for g in items}),
+                    count=len(items),
+                )
+            )
+        except _Failure as error:
+            return self._failed(error)
+        except Exception as error:
+            return self._failed(_unexpected(error))
+
+    def read_name(self, selection, secret):
+        """Server-only: one exact read of the reserved group name, with no list read.
+
+        ``group_not_found`` is True only for a fully read ProblemDetails 404 (as in
+        ``read_absence``), False for a 200/202. Anything else is a failure (status "unknown"),
+        never absence. Alone it never proves the project exists: a caller pairs it with a list
+        read (``list_groups``) before treating the 404 as absence."""
+        try:
+            self._check(selection, secret)
+            status, data = self._request("GET", self._group, secret, absent_ok=True)
+            if status != 404:
+                return self._result(dict(group_not_found=False))
+            if not _group_not_found(data):
+                raise _Failure("malformed_response")
+            return self._result(dict(group_not_found=True))
+        except _Failure as error:
+            return self._failed(error)
+        except Exception as error:
+            return self._failed(_unexpected(error))
+
     def _read_events(self, provider_id, secret):
         """One org-scoped ``query_log_entries`` call for this group's ``instance_controller``
         events, reduced to closed tokens (``salad_events``); no body text leaves the call."""
@@ -1217,6 +1266,27 @@ class SaladHTTPTransport:
                 self._require_stopped(group)
             path = self._group if operation == "delete" else f"{self._group}/{operation}"
             method = "DELETE" if operation == "delete" else "POST"
+            if operation == "delete":
+                # ADR 0228: any acknowledged 2xx is a delete; a ProblemDetails 404 right after
+                # the identity read above means the group is already gone (idempotent).
+                status, data = self._request(method, path, secret, absent_ok=True)
+                if status == 404:
+                    if not _group_not_found(data):
+                        raise _Failure("malformed_response")
+                    return self._result(
+                        dict(
+                            provider_id=group["provider_id"],
+                            state="deleted",
+                            response_status=404,
+                            already_gone=True,
+                        )
+                    )
+                if status not in DELETE_OK_STATUSES:
+                    raise _Failure("malformed_response")
+                return self._result(
+                    dict(provider_id=group["provider_id"], state="unknown", response_status=status),
+                    pending=True,
+                )
             status, _ = self._request(method, path, secret)
             if status != 202:
                 raise _Failure("malformed_response")

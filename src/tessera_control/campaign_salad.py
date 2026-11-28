@@ -113,6 +113,28 @@ CREATE_NOT_SENT = "live_check_create_not_sent"
 # close): a wait for capacity, requeued as not started within ADR 0046's repeat bound.
 FRAME_FENCE_BEFORE_CREATE = "guardian_frame_fence_before_create"
 FRAME_FENCE_REFUSAL = "single_operation_orphan_exposure"
+# The guardian did not answer the create's reserve within its bounded wait (a long loop pass):
+# a wait for the guardian, not a failure of the attempt. The closed receipt codes are the
+# guardian's busy refusals plus ``guardian_unavailable`` (``salad_precreate.dispatch_create``).
+GUARDIAN_BUSY_BEFORE_CREATE = "guardian_busy_before_create"
+CREATE_DEFERRALS = {
+    FRAME_FENCE_BEFORE_CREATE: (
+        "the guardian's open-frame limit was full at the reserve; "
+        "nothing was sent to the provider; released at 0"
+    ),
+    GUARDIAN_BUSY_BEFORE_CREATE: (
+        "the guardian did not answer the reserve within its bounded wait; "
+        "nothing was sent to the provider; released at 0 and deferred"
+    ),
+}
+GUARDIAN_BUSY_REFUSALS = frozenset(
+    {
+        "guardian_loop_unready",
+        "service_deadline",
+        "admin_deadline_exceeded",
+        "guardian_unavailable",
+    }
+)
 
 if TYPE_CHECKING:
     from .campaign_runner import CampaignRunner, _Ctx
@@ -2392,11 +2414,11 @@ class SaladStageDriver:
             # read timeout, a refused reserve): nothing was allocated or spent, so it takes
             # the same unclaimed unwind as a run with no receipt, with no person (ADR 0205).
             receipt = json.loads(row["live_receipt_json"] or "{}")
-            if (
-                type(receipt) is dict
-                and receipt.get("create_preflight_refusal") == FRAME_FENCE_REFUSAL
-            ):
+            refusal = receipt.get("create_preflight_refusal") if type(receipt) is dict else None
+            if refusal == FRAME_FENCE_REFUSAL:
                 return self._abandon(ctx, stage, spec_stage, attempt, FRAME_FENCE_BEFORE_CREATE)
+            if refusal in GUARDIAN_BUSY_REFUSALS:
+                return self._abandon(ctx, stage, spec_stage, attempt, GUARDIAN_BUSY_BEFORE_CREATE)
             return self._abandon(ctx, stage, spec_stage, attempt, CREATE_NOT_SENT)
         verdict, detail, evidence = self.verify_outcome(ctx, attempt, row)
         if verdict == "unknown" and detail in (UNCONFIRMED_CODE, UNCONFIRMED_NEW_ALLOCATION_CODE):
@@ -3124,24 +3146,22 @@ class SaladStageDriver:
         done = self.unwind(ctx, key, attempt)
         if done:
             failure_class, detail = "t1_salad_unclaimed", reason
-            if reason == FRAME_FENCE_BEFORE_CREATE:
-                # The guardian's open-frame fence was full when the create's reserve asked: a
-                # wait for capacity, not a failure of the attempt. Free (not started) within the
-                # repeat bound; past it, the ordinary never-sent handling below decides.
+            if reason in CREATE_DEFERRALS:
+                # The guardian could not take the create's reserve (open-frame fence full, or
+                # no answer within its bounded wait): a wait, not a failure of the attempt.
+                # Free (not started) within the repeat bound; past it, the ordinary never-sent
+                # handling below decides.
                 others = [a for a in self.runner._attempts(ctx, key) if a["id"] != attempt["id"]]
                 repeats = repeat_count(others, reason)
                 if repeats < MAX_AUTO_REQUEUES:
                     failure_class = NOT_STARTED
-                    detail = (
-                        f"{reason}: the guardian's open-frame limit was full at the reserve; "
-                        f"nothing was sent to the provider; released at 0 ({reason})"
-                    )
+                    detail = f"{reason}: {CREATE_DEFERRALS[reason]} ({reason})"
                 else:
-                    reason = CREATE_NOT_SENT
                     detail = (
                         f"{CREATE_NOT_SENT}; not requeued as not started: "
-                        f"{FRAME_FENCE_BEFORE_CREATE} repeated {repeats + 1} times"
+                        f"{reason} repeated {repeats + 1} times"
                     )
+                    reason = CREATE_NOT_SENT
             if reason == STAGE_FAILED_STOP:
                 # A sibling's failure stopped the campaign before this route was sent anything:
                 # released at 0 and never launched. Not started, whatever the repeat count.

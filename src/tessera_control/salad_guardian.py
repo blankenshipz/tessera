@@ -253,6 +253,43 @@ class GuardianAssignment:
         return json.dumps(data, sort_keys=True)
 
 
+ALLOCATION_CHANGE_DETAIL_PREFIX = "allocation_change_detail:"
+
+
+def _identity_digest(value):
+    return None if value is None else hashlib.sha256(str(value).encode()).hexdigest()[:12]
+
+
+def _split_digests(allocation):
+    """Digests of an ``instance:machine`` identity's two halves, the same way the safety
+    service digests them on its ``allocation_read`` events, so both records of one read match
+    (review N2). ``unallocated`` or anything without both halves digests as a whole."""
+    text = None if allocation is None else str(allocation)
+    if text is None or ":" not in text:
+        return {"instance": _identity_digest(text), "machine": None}
+    instance, machine = text.split(":", 1)
+    return {"instance": _identity_digest(instance), "machine": _identity_digest(machine)}
+
+
+def _change_detail(o, bound):
+    """The closed detail of an ``allocation_changed`` decision (ADR 0226): digests of the bound
+    and read identities (never raw ids, digested as the safety service does), the read's
+    state, instance count and machine count, and the safety service's basis."""
+    return {
+        "bound": _split_digests(bound),
+        "read": _split_digests(o.allocation_id),
+        "state": o.state if type(o.state) is str else None,
+        "instances": o.instance_count,
+        "machines": None if o.machine_ids is None else len(o.machine_ids),
+        "basis": o.change_basis if o.change_basis in CHANGE_BASES else None,
+    }
+
+
+CHANGE_BASES = frozenset(
+    {"confirmed_two_reads", "allocation_read_degraded", "write_while_unconfirmed"}
+)
+
+
 @dataclass(frozen=True)
 class ProviderObservation:
     organization: str
@@ -273,6 +310,10 @@ class ProviderObservation:
     # keeps only a truncated digest). None: the adapter cannot say, so the start-failure count
     # never advances.
     machine_ids: tuple[str, ...] | None = None
+    # ADR 0226: why the safety service reports a changed identity (``confirmed_two_reads`` or
+    # ``allocation_read_degraded``); None when it reports none. Recorded as the detail of an
+    # ``allocation_changed`` stop, never a different reason.
+    change_basis: str | None = None
 
 
 class SaladGuardian:
@@ -1188,6 +1229,7 @@ class SaladGuardian:
         fail_since = row[9]
         retry_detail = None
         retry_prefix = None
+        change_detail = None
         try:
             o = self.observe(a)
             fail_since = None  # a read answered: the failure window is over
@@ -1243,6 +1285,7 @@ class SaladGuardian:
                     terminal = o.state == "stopped" and not uncertain
                 else:
                     reason, stopping, uncertain = "allocation_changed", True, True
+                    change_detail = _change_detail(o, o.prior_allocation_id)
             elif not exact or not fresh or o.state not in {"running", "stopped", "pending"}:
                 reason, stopping = "provider_unknown", True
             elif allocation == "unallocated" and o.allocation_id != "unallocated":
@@ -1259,6 +1302,7 @@ class SaladGuardian:
                     terminal = o.state == "stopped" and not uncertain
                 else:
                     reason, stopping, uncertain = "allocation_changed", True, True
+                    change_detail = _change_detail(o, allocation)
             else:
                 terminal = o.state == "stopped" and not uncertain
             if reason is None and not stopping and not terminal and exact and fresh:
@@ -1360,6 +1404,18 @@ class SaladGuardian:
                     "INSERT INTO events(operation,at,kind) VALUES(?,?,?)",
                     (operation, now, STOP_CAUSE_PREFIX + reason),
                 )
+                if reason == "allocation_changed" and change_detail is not None:
+                    # ADR 0226: what the read that decided it returned, and on what basis (the
+                    # reason stays ``allocation_changed``; this is its detail).
+                    self.db.execute(
+                        "INSERT INTO events(operation,at,kind) VALUES(?,?,?)",
+                        (
+                            operation,
+                            now,
+                            ALLOCATION_CHANGE_DETAIL_PREFIX
+                            + json.dumps(change_detail, sort_keys=True, separators=(",", ":")),
+                        ),
+                    )
                 if reason == START_FAILURE_REASON and start_failure is not None:
                     self.db.execute(
                         "INSERT INTO events(operation,at,kind) VALUES(?,?,?)",

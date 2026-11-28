@@ -46,6 +46,16 @@ TRANSIENT_RESERVE_REFUSALS = frozenset(
         "single_operation_orphan_exposure",
     }
 )
+# A guardian busy in a long loop pass answers a reserve late (service_deadline,
+# admin_deadline_exceeded, guardian_loop_unready) or not at all (GuardianUnavailable). Its passes
+# are measured in tens of seconds, so waiting a minute from the first busy failure usually
+# outlasts one, yet stays a small slice of the route's launch window; past it the create is
+# deferred with a closed reason instead of being reported as never sent.
+GUARDIAN_BUSY_WAIT_SECONDS = 60
+GUARDIAN_UNAVAILABLE = "guardian_unavailable"
+BUSY_GUARDIAN_REFUSALS = frozenset(
+    {"guardian_loop_unready", "service_deadline", "admin_deadline_exceeded"}
+)
 # The closed reason the trusted server records on an effect whose use-time claim it refused
 # before committing a claim (``TrustedSaladServer.request``).
 UNSENT_PROXY_REASON = "admission_denied"
@@ -164,6 +174,17 @@ def transient_precreate(error: BaseException) -> bool:
     return _is_read_stall(error)
 
 
+def busy_guardian_code(error: BaseException) -> str | None:
+    """The closed receipt code of a guardian that did not answer in time, else ``None``."""
+    from .salad_server import GuardianRefused, GuardianUnavailable
+
+    if isinstance(error, GuardianRefused) and error.code in BUSY_GUARDIAN_REFUSALS:
+        return error.code
+    if isinstance(error, GuardianUnavailable):
+        return GUARDIAN_UNAVAILABLE
+    return None
+
+
 def dispatch_create(dispatch, read_state, *, clock, sleep, deadline, receipt):
     """``dispatch("create")`` with bounded retries of a failed step before the create effect.
 
@@ -172,9 +193,13 @@ def dispatch_create(dispatch, read_state, *, clock, sleep, deadline, receipt):
     may be committed and the create may have been sent. Otherwise nothing was sent: a transient
     failure is retried (at most ``CREATE_PREFLIGHT_ATTEMPTS`` dispatches, never past
     ``deadline``); the last or a deterministic one propagates with the receipt reason
-    ``create_not_attempted``. Retries are counted on the receipt only when one happened, so a
-    receipt without one keeps its digest."""
-    for attempt in range(CREATE_PREFLIGHT_ATTEMPTS):
+    ``create_not_attempted``. A busy guardian (``busy_guardian_code``) keeps being retried past
+    that count, spaced by the last backoff, for ``GUARDIAN_BUSY_WAIT_SECONDS`` from its first
+    busy failure; giving up on it records its closed code and the seconds waited. Retries are
+    counted on the receipt only when one happened, so a receipt without one keeps its digest."""
+    busy_since: float | None = None
+    attempt = 0
+    while True:
         try:
             return dispatch("create")
         except Exception as error:
@@ -184,22 +209,32 @@ def dispatch_create(dispatch, read_state, *, clock, sleep, deadline, receipt):
                 unsent = False
             if not unsent:
                 raise
-            if (
-                attempt == CREATE_PREFLIGHT_ATTEMPTS - 1
-                or not transient_precreate(error)
-                or clock() >= deadline
-            ):
+            busy = busy_guardian_code(error)
+            now = clock()
+            if busy is not None and busy_since is None:
+                busy_since = now
+            if busy is not None:
+                exhausted = now - busy_since >= GUARDIAN_BUSY_WAIT_SECONDS
+            else:
+                exhausted = attempt >= CREATE_PREFLIGHT_ATTEMPTS - 1
+            if exhausted or not transient_precreate(error) or now >= deadline:
                 receipt["reason"] = CREATE_NOT_ATTEMPTED
-                code = getattr(error, "code", None)
-                if code in TRANSIENT_RESERVE_REFUSALS:
+                code = busy or getattr(error, "code", None)
+                if code in TRANSIENT_RESERVE_REFUSALS or busy is not None:
                     # The guardian's own closed refusal code of the last reserve (absent
                     # otherwise, so every other receipt keeps its digest): control requeues a
-                    # full open-frame fence as not started instead of spending a retry.
+                    # full open-frame fence or a guardian that stayed busy as not started
+                    # instead of spending a retry.
                     receipt["create_preflight_refusal"] = code
+                if busy is not None:
+                    receipt["create_preflight_busy_seconds"] = int(now - busy_since)
                 raise
             receipt["create_preflight_retries"] = receipt.get("create_preflight_retries", 0) + 1
             pause = CREATE_PREFLIGHT_BACKOFF_SECONDS[
                 min(attempt, len(CREATE_PREFLIGHT_BACKOFF_SECONDS) - 1)
             ]
-            sleep(min(pause, max(0, deadline - clock())))
-    raise AssertionError("unreachable")  # pragma: no cover
+            limit = deadline - now
+            if busy is not None:
+                limit = min(limit, GUARDIAN_BUSY_WAIT_SECONDS - (now - busy_since))
+            sleep(min(pause, max(0, limit)))
+            attempt += 1

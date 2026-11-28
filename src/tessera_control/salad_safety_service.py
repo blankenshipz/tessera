@@ -169,6 +169,57 @@ def private_file_check(path, cap=16384):
 
 
 STARTED = frozenset({"running", "stopping"})
+
+
+def _read_shape(observation):
+    """What a read returned besides identities (ADR 0226 read record): the single instance's
+    state and version, and how many instances it listed. Closed values only."""
+    instances = observation.get("instances") if type(observation) is dict else None
+    if type(instances) is not list:
+        return {"instances": None}
+    shape = {"instances": len(instances)}
+    if len(instances) == 1 and type(instances[0]) is dict:
+        state = instances[0].get("state")
+        version = instances[0].get("version")
+        shape["state"] = state if type(state) is str and len(state) <= 20 else None
+        shape["version"] = version if type(version) is int else None
+    return shape
+
+
+def _flagged_identity(row):
+    """``(allocation, machine)`` of a change that failed closed (ADR 0226), else None."""
+    if not row.get("allocation_uncertain") or not row.get("allocation_pending"):
+        return None
+    try:
+        pending = json.loads(row["allocation_pending"])
+    except ValueError:
+        return None
+    if type(pending) is not dict or pending.get("flagged") not in CHANGE_BASES:
+        return None
+    allocation = pending.get("allocation") or pending.get("last_allocation")
+    machine = pending.get("machine") or pending.get("last_machine")
+    if type(allocation) is not str or type(machine) is not str:
+        return None
+    return allocation, machine
+
+
+# ADR 0226: a changed instance or machine identity on a custody-started frame is acted on only
+# once confirmed: a second successful fresh read, at least this many seconds after the first,
+# that shows the same changed identity. Until then the bound identity stays (the workload's own
+# Salad-signed token is still checked against the bound machine on every call).
+ALLOCATION_CONFIRM_GAP_SECONDS = 15  # a later guardian poll, never a back-to-back read
+# The longest an unconfirmed change may stay unknown (failed, empty or partial reads keep it
+# unknown): the post-start read window. Past it the existing fail-closed path applies, with the
+# read-degradation basis.
+ALLOCATION_CONFIRM_SECONDS = POSTSTART_READ_WINDOW_SECONDS
+ALLOCATION_READ_KIND = "allocation_read"
+ALLOCATION_CHANGE_KIND = "allocation_change"
+ALLOCATION_BASIS_CONFIRMED = "confirmed_two_reads"
+ALLOCATION_BASIS_DEGRADED = "allocation_read_degraded"
+ALLOCATION_BASIS_WRITE = "write_while_unconfirmed"
+CHANGE_BASES = frozenset(
+    {ALLOCATION_BASIS_CONFIRMED, ALLOCATION_BASIS_DEGRADED, ALLOCATION_BASIS_WRITE}
+)
 PRE_START = frozenset({"allocating", "downloading", "creating"})
 # Most billed time a run can hide between two guardian polls. The loop runs only
 # between requests on the single thread, and serve() handles at most one unix admin
@@ -453,6 +504,28 @@ LOST_CREATE_WATCH_SECONDS = 86400
 # restart) is spread over passes and IPC is answered between them. A read that waits is only
 # later; nothing is released, voided or unblocked by the wait.
 LOST_CREATE_READS_PER_PASS = 1
+# ADR 0228: the project group list is read at most once per pass (per project) and shared by
+# every frame of that pass. A complete list decides a watched frame without its own read; only
+# a partial or failed list leaves the frame its exact-name read, which takes the slot above. So
+# a pass still makes at most one list read plus one exact read for absence, the same two
+# requests the per-frame ``read_absence`` made (the pass bound in EXTRA_FRAME_PASS_REQUESTS).
+# Lost-create absence and watch reads run only while the pass is younger than this, so a slow
+# provider cannot stretch a pass and keep reserve, bind and ticket IPC waiting. A deferred read
+# is only later; nothing is released or voided by the wait.
+ABSENCE_PASS_BUDGET_SECONDS = 6.0
+# A watch read that failed or timed out keeps the resolution (it learned nothing about the
+# provider) and is retried every LOST_CREATE_READ_SECONDS. After this long without a successful
+# read the frame enters the named ``needs_operator`` watch state with an event, and counts as
+# an open frame again (fail closed), until a later read succeeds or an operator reconciles it.
+# 30 min is 120 retries: longer than a provider blip, much shorter than the 24 h watch.
+WATCH_READ_FAILURE_CLOCK_SECONDS = 1800
+assert WATCH_READ_FAILURE_CLOCK_SECONDS < LOST_CREATE_WATCH_SECONDS
+WATCH_STATES = ("ok", "retrying", "needs_operator")
+# ADR 0228: a settled frame's group is deleted no sooner than this after the guardian first
+# recorded the frame terminal. The post-stop events and container-log reads (each bounded by the
+# transport deadline) are long done by then. Control applies the same constant to the frame's
+# settlement, as a pre-filter only; the guardian's own check decides.
+SETTLED_GROUP_MIN_AGE_SECONDS = 3600
 # Per-operation authenticated request budget for the chunked-output endpoints:
 # twice the planned chunks plus this slack (plan calls, retries, final-chunk acks).
 OUTPUT_REQUEST_SLACK = 32
@@ -780,6 +853,9 @@ class SaladSafetyService(ContainerExitWatch):
             "first_running_at": "REAL",
             "last_unseen_at": "REAL",
             "seen_running_at": "REAL",
+            # ADR 0226: an unconfirmed change of instance or machine identity (JSON: the read's
+            # identity and when it was first and last seen); NULL when none is pending.
+            "allocation_pending": "TEXT",
             # first_running_at was set by a group-level ``running`` read over an instance that was
             # not itself running (accrual only): it must not start the running cap.
             "accrual_only": "INTEGER DEFAULT 0",
@@ -807,6 +883,12 @@ class SaladSafetyService(ContainerExitWatch):
             # partition): its container log is never read or stored. Only ever set, never
             # cleared.
             "data_class_sealed": "INTEGER DEFAULT 0",
+            # ADR 0228: first failure of the current run of failed late-group watch reads (None
+            # after a successful one), and the named needs-operator watch state it leads to.
+            "watch_failing_since": "REAL",
+            "watch_needs_operator": "INTEGER DEFAULT 0",
+            # ADR 0228: the receipt (JSON) of this frame's settled-group delete, once sent.
+            "group_deleted": "TEXT",
             # Authenticated staged-input calls refused because this service's own fresh
             # provider read failed or timed out (``_workload``); only ever increases.
             "workload_read_failures": "INTEGER DEFAULT 0",
@@ -868,6 +950,11 @@ class SaladSafetyService(ContainerExitWatch):
         self.next_rate = {}
         self.next_absence = {}
         self._absence_reads_left = LOST_CREATE_READS_PER_PASS
+        # ADR 0228: this pass's shared project group lists, keyed (organization, project), and
+        # when the pass started (absence reads stop at ABSENCE_PASS_BUDGET_SECONDS).
+        self._pass_lists = {}
+        self._pass_started = None
+        self.list_reads = 0  # list reads made by this process (diagnostic, load tests)
         self._pass_count = 0
         # Bound frames whose guardian stopped or reconciled them, already closed by one loop
         # pass of this process: later passes skip them (in memory; a restart re-reads each once).
@@ -1004,6 +1091,10 @@ class SaladSafetyService(ContainerExitWatch):
                 result = transport.gpu_class(proposal.selection, secret)
             elif action == "read_absence":
                 result = transport.read_absence(proposal.selection, secret)
+            elif action == "list_groups":
+                result = transport.list_groups(proposal.selection, secret)
+            elif action == "read_name":
+                result = transport.read_name(proposal.selection, secret)
             else:
                 result = transport.send(action, proposal.selection, provider_id, secret)
         if result.status not in {"observed", "pending"}:
@@ -1443,7 +1534,10 @@ class SaladSafetyService(ContainerExitWatch):
             if account:
                 self._account(self._row(other))
             row = self._row(other)
-            if self._frame_verdict(row) not in {"stopped", "reconciled"}:
+            if self._frame_verdict(row) not in {"stopped", "reconciled"} or (
+                # ADR 0228: a watch that could not read for its whole clock counts again.
+                self._lost_create_closed(row) and row["watch_needs_operator"]
+            ):
                 rows.append(row)
         return rows
 
@@ -1593,6 +1687,12 @@ class SaladSafetyService(ContainerExitWatch):
                 node_writers="unknown",
                 quarantine=True,
                 lost_create=record,
+                # ADR 0228: the late-group watch's named state and its failure clock.
+                lost_create_watch=dict(
+                    state=self._watch_state(row),
+                    failing_since=row["watch_failing_since"],
+                    clock_seconds=WATCH_READ_FAILURE_CLOCK_SECONDS,
+                ),
             )
         else:
             status = dict(status="reserved", quarantine=True)
@@ -1627,6 +1727,8 @@ class SaladSafetyService(ContainerExitWatch):
         # ADR 0160: the exact provider group this verdict is about (None before any bind), so a
         # caller can match a stop to the group control recorded and never to another one.
         status["provider_id"] = row["provider_id"]
+        # ADR 0228: whether this frame's settled group was deleted (the receipt is an event).
+        status["group_deleted"] = bool(row["group_deleted"])
         status.update(
             estimated_exposure_cents=row["accrued_cents"],
             actual_billed_cost_cents=None,
@@ -1747,11 +1849,161 @@ class SaladSafetyService(ContainerExitWatch):
         if type(attestation) is not str or not 1 <= len(attestation) <= 256:
             raise ValueError("attestation_required")
         if not row["provider_id"]:
+            if self._lost_create_closed(row) and row["watch_needs_operator"]:
+                # ADR 0228: the operator ends a needs-operator watch on a fresh absence read.
+                self._clear_watch_needs_operator(row, attestation)
+                return self._status(self._row(row["reservation"]))
             # Never-bound reservation: only the lost-create absence path applies.
             self._resolve_lost_create(row, attestation=attestation)
             return self._status(self._row(row["reservation"]))
         self._close_uncertain_stopped(row, attestation=attestation)
         return self._status(self._row(row["reservation"]))
+
+    def _delete_settled_group(self, row):
+        """ADR 0228: delete one settled frame's Salad container group, on control's request.
+
+        Control asks only for a frame it settled (settlement receipt, nothing held, outputs
+        collected and verified or nothing to collect, no lease, past its minimum age). The
+        guardian then checks its own facts and refuses (a closed code, no side effect) unless ALL
+        hold: the frame is bound; its guardian status is ``stopped`` (self-confirmed, never
+        ``reconciled`` or ``unknown``) and was first recorded terminal at least
+        SETTLED_GROUP_MIN_AGE_SECONDS ago (so the post-stop events and container-log reads are
+        long done); no allocation uncertainty, cost escalation or held input; and a fresh exact
+        read of the bound group shows it stopped, with zero (complete) instance counts, no
+        instance and no pending change. Then one DELETE of the bound UUID is sent; any
+        acknowledged 2xx is receipted (event and frame record, one transaction) and the receipt
+        answers every later request without another provider call.
+
+        A group the exact read (or the DELETE) finds already gone (a definite group-gone 404 on
+        the bound UUID: deleted by hand, or by an earlier delete whose reply was lost) is the
+        same idempotent success, receipted once with ``already_gone``. A failed or unconfirmed
+        DELETE records the attempt and refuses; the group is kept for a later request."""
+        if row["group_deleted"]:
+            receipt = json.loads(row["group_deleted"])
+            return dict(receipt, reservation=row["reservation"], deleted=True, already_deleted=True)
+        provider_id = row["provider_id"]
+        if not provider_id:
+            raise ValueError("group_cleanup_unbound")
+        try:
+            status = self.guardian.status(row["operation"])
+        except ValueError:
+            raise ValueError("group_cleanup_not_stopped") from None
+        if status["status"] != "stopped":
+            raise ValueError("group_cleanup_not_stopped")
+        if (
+            status.get("allocation_uncertain")
+            or row["allocation_uncertain"]
+            or row["escalation"]
+            or (self.inputs is not None and self.inputs.status(row["operation"]).get("ticket_held"))
+        ):
+            raise ValueError("group_cleanup_uncertain")
+        terminal = self.db.execute(
+            "SELECT MIN(at) FROM frame_records WHERE reservation=? AND kind='terminal'",
+            (row["reservation"],),
+        ).fetchone()[0]
+        now = self.clock()
+        if (
+            terminal is None
+            or not 0 <= now - terminal
+            or now - terminal < (SETTLED_GROUP_MIN_AGE_SECONDS)
+        ):
+            raise ValueError("group_cleanup_too_recent")
+        gone = False
+        try:
+            result = self._send(row, "read_instance", provider_id)
+        except ProviderUnknown as error:
+            if error.reason != "group_gone":
+                raise ValueError("group_cleanup_read_failed") from None
+            gone, result = True, None
+        except Exception:
+            raise ValueError("group_cleanup_read_failed") from None
+        if not gone:
+            self._require_stopped_empty(result, provider_id)
+            try:
+                sent = self._send(row, "delete", provider_id)
+                o = sent.observation if type(sent.observation) is dict else {}
+                same = normalized_uuid(o.get("provider_id") or "") == provider_id
+                response = o.get("response_status")
+                if same and response == 404 and o.get("already_gone") is True:
+                    gone = True
+                accepted = gone or (
+                    same and sent.status in {"pending", "observed"} and response in {200, 202, 204}
+                )
+            except Exception:
+                accepted, response = False, None
+            if not accepted:
+                with self.db:
+                    self.db.execute(
+                        "INSERT INTO events(reservation,operation,at,kind,detail) "
+                        "VALUES(?,?,?,?,?)",
+                        (
+                            row["reservation"],
+                            row["operation"],
+                            now,
+                            "settled_group_delete_unconfirmed",
+                            json.dumps(dict(provider_id=provider_id), sort_keys=True),
+                        ),
+                    )
+                raise ValueError("group_cleanup_delete_unconfirmed")
+        group = RemoteProposal.model_validate_json(row["proposal"]).selection.salad.group
+        receipt = dict(
+            provider_id=provider_id,
+            group=group,
+            response_status=404 if gone else response,
+            already_gone=gone,
+            deleted_at=now,
+            read=dict(state="gone")
+            if gone
+            else dict(state="stopped", instances=0, pending_change=False),
+            accrued_cents=row["accrued_cents"],
+        )
+        text = json.dumps(receipt, sort_keys=True)
+        # One transaction: the event, the frame-record row and the stored receipt (with the
+        # event's sequence and digest) commit together or not at all.
+        with self.db:
+            sequence = self.db.execute(
+                "INSERT INTO events(reservation,operation,at,kind,detail) VALUES(?,?,?,?,?)",
+                (row["reservation"], row["operation"], now, "settled_group_deleted", text),
+            ).lastrowid
+            self._frame_note(row["reservation"], "settled_group_deleted", receipt, once=True)
+            receipt.update(
+                event_sequence=sequence,
+                event_digest=hashlib.sha256(text.encode()).hexdigest(),
+            )
+            changed = self.db.execute(
+                "UPDATE reservations SET group_deleted=? WHERE reservation=? "
+                "AND group_deleted IS NULL",
+                (json.dumps(receipt, sort_keys=True), row["reservation"]),
+            ).rowcount
+            if changed != 1:
+                raise ValueError("group_cleanup_uncertain")  # rolls the event back
+        return dict(receipt, reservation=row["reservation"], deleted=True, already_deleted=False)
+
+    @staticmethod
+    def _require_stopped_empty(result, provider_id):
+        """The fresh exact read before a delete: the bound UUID, stopped, complete zero counts,
+        no instance and no pending change; else the closed refusal that says which."""
+        o = result.observation
+        if result.status != "observed" or type(o) is not dict:
+            raise ValueError("group_cleanup_read_failed")
+        try:
+            same = normalized_uuid(o.get("provider_id") or "") == provider_id
+        except Exception:
+            same = False
+        if not same:
+            raise ValueError("group_cleanup_uncertain")
+        counts = o.get("instance_status_counts")
+        if (
+            type(counts) is not dict
+            or set(counts) != _COUNT_KEYS
+            or not all(type(v) is int for v in counts.values())
+            or o.get("instance_counts_complete", True) is not True
+        ):
+            raise ValueError("group_cleanup_uncertain")
+        if o.get("instances") or any(counts.values()):
+            raise ValueError("group_cleanup_has_instances")
+        if o.get("state") != "stopped" or o.get("pending_change") is not False:
+            raise ValueError("group_cleanup_not_stopped")
 
     def _close_uncertain_stopped(self, row, *, attestation=None):
         """Close an uncertain orphan once a fresh exact provider read shows it stopped.
@@ -1988,14 +2240,12 @@ class SaladSafetyService(ContainerExitWatch):
         elif now < row["deadline"] + LOST_CREATE_MARGIN_SECONDS:
             raise ValueError("lost_create_margin_pending")
         try:
-            result = self._send(row, "read_absence")
+            o = self._absence_observation(row)
         except Exception:
             # Transport error, timeout, 5xx or an unusable credential: never absence.
             raise ValueError("lost_create_absence_unconfirmed") from None
-        o = result.observation
         if (
-            result.status != "observed"
-            or type(o) is not dict
+            type(o) is not dict
             or o.get("group_not_found") is not True
             or o.get("list_read") not in {"absent", "absent_partial", "present", "unavailable"}
         ):
@@ -2088,61 +2338,239 @@ class SaladSafetyService(ContainerExitWatch):
         self.custody.close_writers(CustodyBinding(**json.loads(row["binding"])))
 
     def _watch_lost_create(self, row, now):
-        """Late-group watch: re-read absence; anything but a definite absence voids.
+        """Late-group watch (ADR 0228): a group seen under the name voids; a failed read keeps.
 
-        A 200/202 on the exact name, a listed group or an unknown read clears the
-        resolution, so the fence blocks again. The ordinary loop then binds and stops
-        a group found by its reserved name, or re-resolves only after a fresh
-        definite absence (with the same path's preconditions). Only a group actually
-        seen also voids a create-rejected fast release for good; after an unknown
-        read the fast path may resolve it again on a fresh definite absence."""
+        A group listed in the pass's shared project list, or a 200/202 on the exact name, clears
+        the resolution, so the fence blocks again; the ordinary loop then binds and stops it, or
+        re-resolves only after a fresh definite absence (with the same path's preconditions).
+        Only a group actually seen voids a create-rejected fast release for good.
+        A complete shared list without the name decides the frame without its own read; a
+        partial or failed list leaves it the exact-name read (one per pass, the absence slot).
+        A partial list never counts as absence: with a 404 on the exact name the resolution is
+        kept, as before. A read that failed, timed out or was malformed learned nothing about
+        the provider: the resolution is kept and the read is retried every
+        LOST_CREATE_READ_SECONDS on a bounded clock (``_watch_read_failed``), never voided."""
+        reservation = row["reservation"]
         try:
             # The guardian's own credential not being ready (a restart, a rotation) means no
-            # read was made: nothing was learned about the provider, so the resolution stands
-            # and the read is retried shortly. A read that was made and did not prove absence
-            # still voids below.
+            # read was made: the resolution stands and the read is retried shortly.
             self._credential()
         except Exception:
-            self.next_absence[row["reservation"]] = now + LOST_CREATE_READ_SECONDS
+            self.next_absence[reservation] = now + LOST_CREATE_READ_SECONDS
             return
-        try:
-            result = self._send(row, "read_absence")
-            o = result.observation
-            observed = result.status == "observed" and type(o) is dict
-        except Exception:
-            observed, o = False, None
-        if (
-            observed
-            and o.get("group_not_found") is True
-            and o.get("list_read") in {"absent", "absent_partial", "unavailable"}
-        ):
+        outcome = self._watch_read(row)
+        if outcome == "deferred":
+            # Still due: a later pass reads it. A read deferred a whole watch interval past its
+            # due time counts on the failure clock (never voids), so a pass budget that is
+            # always spent cannot leave the frame unread without reaching needs_operator.
+            due = self.next_absence.get(reservation, now)
+            if now - due >= LOST_CREATE_WATCH_INTERVAL_SECONDS:
+                self._watch_read_failed(row, now)
             return
-        present = observed and (
-            o.get("group_not_found") is False or o.get("list_read") == "present"
-        )
-        kind = "lost_create_late_group_observed" if present else "lost_create_resolution_voided"
+        if outcome == "absent":
+            self.next_absence[reservation] = now + LOST_CREATE_WATCH_INTERVAL_SECONDS
+            self._watch_read_ok(row, now)
+            return
+        if outcome == "failed":
+            self.next_absence[reservation] = now + LOST_CREATE_READ_SECONDS
+            self._watch_read_failed(row, now)
+            return
         with self.db:
             self.db.execute(
                 # A group seen under the name voids the create-rejected fast path for
                 # good: only the deadline + margin path can resolve it again.
-                "UPDATE reservations SET lost_create_resolution=NULL"
-                + (",create_rejection=NULL,create_rejection_voided=1" if present else "")
-                + " WHERE reservation=?",
-                (row["reservation"],),
+                "UPDATE reservations SET lost_create_resolution=NULL,watch_failing_since=NULL,"
+                "watch_needs_operator=0,create_rejection=NULL,create_rejection_voided=1"
+                " WHERE reservation=?",
+                (reservation,),
             )
             # Recorded before any bind attempt, so the void is visible even if it fails.
             self.db.execute(
                 "INSERT INTO events(reservation,operation,at,kind,detail) VALUES(?,?,?,?,?)",
-                (row["reservation"], row["operation"], now, kind, row["lost_create_resolution"]),
+                (
+                    reservation,
+                    row["operation"],
+                    now,
+                    "lost_create_late_group_observed",
+                    row["lost_create_resolution"],
+                ),
             )
-        self.next_absence[row["reservation"]] = now + LOST_CREATE_READ_SECONDS
+        self.next_absence[reservation] = now + LOST_CREATE_READ_SECONDS
         try:
             self._provider(row)
-            bound = self._row(row["reservation"])
+            bound = self._row(reservation)
             self.guardian.arm(self._assignment(bound), stop_only=True)
             self._cancel(bound["operation"])
         except Exception:
             pass  # unresolved again: the ordinary recovery loop keeps trying
+
+    def _watch_read(self, row):
+        """One watch observation of ``row``'s reserved name: "absent" (no group seen by a
+        successful read), "present" (a group seen), "failed" (a read was made and proved
+        nothing) or "deferred" (no read this pass: the slot or the pass budget is spent)."""
+        name = RemoteProposal.model_validate_json(row["proposal"]).selection.salad.group
+        if self._shares_list(row):
+            listing = self._shared_list(row)
+            if listing["list_read"] == "deferred":
+                return "deferred"
+            if name in listing["names"]:
+                return "present"
+            if listing["list_read"] == "complete":
+                return "absent"
+            # Partial or failed list: never absence. The exact name decides.
+            if not self._absence_read_slot():
+                return "deferred"
+            try:
+                result = self._send(row, "read_name")
+            except Exception:
+                return "failed"
+            o = result.observation
+            if (
+                result.status != "observed"
+                or type(o) is not dict
+                or type(o.get("group_not_found")) is not bool
+            ):
+                return "failed"
+            return "absent" if o["group_not_found"] else "present"
+        if not self._absence_read_slot():
+            return "deferred"
+        try:
+            result = self._send(row, "read_absence")
+        except Exception:
+            return "failed"
+        o = result.observation
+        if result.status != "observed" or type(o) is not dict:
+            return "failed"
+        if o.get("group_not_found") is False or o.get("list_read") == "present":
+            return "present"
+        if o.get("group_not_found") is True and o.get("list_read") in {
+            "absent",
+            "absent_partial",
+            "unavailable",
+        }:
+            return "absent"
+        return "failed"
+
+    def _watch_state(self, row):
+        """The named watch state of a lost-create-closed frame (WATCH_STATES)."""
+        if row["watch_needs_operator"]:
+            return "needs_operator"
+        return "retrying" if row["watch_failing_since"] is not None else "ok"
+
+    def _watch_read_ok(self, row, now):
+        """A successful watch read ends a run of failed ones (and a needs-operator state)."""
+        if row["watch_failing_since"] is None and not row["watch_needs_operator"]:
+            return
+        detail = json.dumps(
+            dict(
+                failing_since=row["watch_failing_since"],
+                needs_operator=bool(row["watch_needs_operator"]),
+            ),
+            sort_keys=True,
+        )
+        with self.db:
+            self.db.execute(
+                "UPDATE reservations SET watch_failing_since=NULL,watch_needs_operator=0 "
+                "WHERE reservation=?",
+                (row["reservation"],),
+            )
+            self.db.execute(
+                "INSERT INTO events(reservation,operation,at,kind,detail) VALUES(?,?,?,?,?)",
+                (row["reservation"], row["operation"], now, "lost_create_watch_recovered", detail),
+            )
+
+    def _watch_read_failed(self, row, now):
+        """Keep the resolution after a failed watch read and run its bounded clock: the first
+        failure starts it, a deduplicated event records the failures, and once it has run
+        WATCH_READ_FAILURE_CLOCK_SECONDS the frame enters ``needs_operator`` (event and frame
+        record, once): it counts as an open frame again until a read succeeds or an operator
+        reconciles it. Never an unknown state without a clock."""
+        reservation = row["reservation"]
+        since = row["watch_failing_since"]
+        if since is None or not 0 <= now - since:
+            since = now  # a clock that went back restarts the run, never shortens it to zero
+        last = self.db.execute(
+            "SELECT at FROM events WHERE reservation=? AND kind='lost_create_watch_read_failed' "
+            "ORDER BY sequence DESC LIMIT 1",
+            (reservation,),
+        ).fetchone()
+        expired = now - since >= WATCH_READ_FAILURE_CLOCK_SECONDS
+        with self.db:
+            self.db.execute(
+                "UPDATE reservations SET watch_failing_since=? WHERE reservation=?",
+                (since, reservation),
+            )
+            if not (last and 0 <= now - last[0] < WORKLOAD_REFUSAL_DEDUP_SECONDS):
+                self.db.execute(
+                    "INSERT INTO events(reservation,operation,at,kind,detail) VALUES(?,?,?,?,?)",
+                    (
+                        reservation,
+                        row["operation"],
+                        now,
+                        "lost_create_watch_read_failed",
+                        json.dumps(dict(failing_since=since), sort_keys=True),
+                    ),
+                )
+            if expired and not row["watch_needs_operator"]:
+                self.db.execute(
+                    "UPDATE reservations SET watch_needs_operator=1 WHERE reservation=?",
+                    (reservation,),
+                )
+                detail = dict(failing_since=since, clock_seconds=WATCH_READ_FAILURE_CLOCK_SECONDS)
+                self.db.execute(
+                    "INSERT INTO events(reservation,operation,at,kind,detail) VALUES(?,?,?,?,?)",
+                    (
+                        reservation,
+                        row["operation"],
+                        now,
+                        "lost_create_watch_needs_operator",
+                        json.dumps(detail, sort_keys=True),
+                    ),
+                )
+                self._frame_note(reservation, "lost_create_watch_needs_operator", detail)
+
+    def _clear_watch_needs_operator(self, row, attestation):
+        """Operator reconcile of a needs-operator watch: a fresh exact-name 404 and a reached
+        project list without the name (100+ items allowed, as the operator lost-create path)
+        clear the state, recorded with the attestation's digest. Anything else refuses."""
+        try:
+            o = self._absence_observation(row)
+        except Exception:
+            raise ValueError("lost_create_absence_unconfirmed") from None
+        if o.get("group_not_found") is not True or o.get("list_read") not in {
+            "absent",
+            "absent_partial",
+        }:
+            raise ValueError("lost_create_absence_unconfirmed")
+        now = self.clock()
+        detail = json.dumps(
+            dict(
+                attestation="sha256:" + hashlib.sha256(attestation.encode()).hexdigest(),
+                failing_since=row["watch_failing_since"],
+                list_read=o["list_read"],
+            ),
+            sort_keys=True,
+        )
+        with self.db:
+            changed = self.db.execute(
+                "UPDATE reservations SET watch_failing_since=NULL,watch_needs_operator=0 "
+                "WHERE reservation=? AND watch_needs_operator=1 "
+                "AND lost_create_resolution IS NOT NULL AND provider_id IS NULL",
+                (row["reservation"],),
+            ).rowcount
+            if changed != 1:
+                raise ValueError("reconcile_not_applicable")
+            self.db.execute(
+                "INSERT INTO events(reservation,operation,at,kind,detail) VALUES(?,?,?,?,?)",
+                (
+                    row["reservation"],
+                    row["operation"],
+                    now,
+                    "operator_lost_create_watch_cleared",
+                    detail,
+                ),
+            )
+        self.next_absence[row["reservation"]] = now + LOST_CREATE_WATCH_INTERVAL_SECONDS
 
     def _custody_work_started(self, operation):
         """True once custody work proper began: the workload called in, an input was served or
@@ -2174,6 +2602,211 @@ class SaladSafetyService(ContainerExitWatch):
         return bool(self.inputs is not None and self.inputs.served(operation))
 
     def _provider(self, row):
+        row = self._expire_allocation_pending(row)
+        try:
+            result = self._provider_read(row)
+        except Exception as error:
+            if row.get("allocation_pending"):
+                # What the read returned while a change is pending (ADR 0226): its error class.
+                self._allocation_read(row, "error", error_class=type(error).__name__)
+            raise
+        flagged = _flagged_identity(self._row(row["reservation"]))
+        if flagged is not None:
+            # A change failed closed (confirmed, expired or a write while unconfirmed): the
+            # guardian is always told the changed identity, so it stops with
+            # ``allocation_changed`` whatever a later read shows (ADR 0226; review B1).
+            return result[0], result[1], flagged[0], flagged[1]
+        return result
+
+    # -- ADR 0226: an allocation change is acted on only once confirmed ------------------
+    #
+    # ``allocation_pending`` (JSON) while a change is unconfirmed:
+    #   since            first unconfirmed sighting: the bound clock, never restarted by a new
+    #                    candidate or a revert that has not held (review B3)
+    #   allocation/machine  the current candidate, or None after the bound identity read again
+    #   cand_first_at    when the current candidate was first read (the confirmation gap)
+    #   last_allocation/last_machine  the last candidate read (reported once failed closed)
+    #   reverted_at      when the bound identity was read again with no candidate since
+    #   flagged          the basis once failed closed; never cleared by a later read (B1)
+
+    @staticmethod
+    def _identity_digest(value):
+        """A short digest of a provider identity (never stored raw)."""
+        if value is None:
+            return None
+        return hashlib.sha256(str(value).encode()).hexdigest()[:12]
+
+    @staticmethod
+    def _pending(row):
+        try:
+            found = json.loads(row.get("allocation_pending") or "null")
+        except (ValueError, TypeError):
+            return {"since": float("-inf")}  # unreadable: the bound has passed (fail closed)
+        return found if type(found) is dict else None
+
+    def _store_pending(self, row, record, note=None):
+        with self.db:
+            self.db.execute(
+                "UPDATE reservations SET allocation_pending=? WHERE reservation=?",
+                (
+                    None if record is None else json.dumps(record, sort_keys=True),
+                    row["reservation"],
+                ),
+            )
+            if note is not None:
+                self._allocation_change_note(row, note)
+
+    def _allocation_read(
+        self, row, result, *, allocation=None, machine=None, error_class=None, shape=None
+    ):
+        """One event per read made while a change is pending: what the read returned (the
+        bound identity, a differing one as digests, an empty list, or the error class), with
+        the instance's state, version and the instance count when it returned one. A bound
+        read clears an unflagged pending change only once it has held for a confirmation gap
+        (a revert that has not held keeps the bound clock running); it never clears a change
+        that failed closed."""
+        if not row.get("allocation_pending") and result != "differs":
+            return
+        detail = {"result": result, **(shape or {})}
+        if allocation is not None:
+            detail["instance"] = self._identity_digest(allocation.split(":")[0])
+            detail["machine"] = self._identity_digest(machine)
+        if error_class is not None:
+            detail["error_class"] = str(error_class)[:80]
+        with self.db:
+            self.db.execute(
+                "INSERT INTO events(reservation,operation,at,kind,detail) VALUES(?,?,?,?,?)",
+                (
+                    row["reservation"],
+                    row["operation"],
+                    self.clock(),
+                    ALLOCATION_READ_KIND,
+                    json.dumps(detail, sort_keys=True, separators=(",", ":")),
+                ),
+            )
+        if result != "bound" or not row.get("allocation_pending"):
+            return
+        pending = self._pending(row)
+        if pending is None or pending.get("flagged") or row.get("allocation_uncertain"):
+            return  # a failed-closed change is never undone by a later read (review B1)
+        now = self.clock()
+        if pending.get("allocation") is not None:
+            # The bound identity again: the candidate is dropped, the bound clock keeps running.
+            self._store_pending(
+                row, dict(pending, allocation=None, machine=None, reverted_at=now), "reverting"
+            )
+        elif now - float(pending.get("reverted_at", now)) >= ALLOCATION_CONFIRM_GAP_SECONDS:
+            # The bound identity has held for a confirmation gap: not a move.
+            self._store_pending(row, None, "reverted")
+
+    def _allocation_change_note(self, row, outcome):
+        self._frame_note(row["reservation"], ALLOCATION_CHANGE_KIND, {"outcome": outcome})
+
+    def _allocation_change_confirmed(self, row, allocation, machine, shape=None):
+        """True when this read confirms a pending change to exactly this identity (a second
+        successful fresh read, ``ALLOCATION_CONFIRM_GAP_SECONDS`` or more after this candidate
+        was first read); otherwise records this read as the pending change and returns False.
+        The bound clock (``since``) starts at the first unconfirmed sighting and never restarts
+        while a change is pending."""
+        now = self.clock()
+        pending = self._pending(row)
+        self._allocation_read(row, "differs", allocation=allocation, machine=machine, shape=shape)
+        same = (
+            pending is not None
+            and pending.get("allocation") == allocation
+            and pending.get("machine") == machine
+        )
+        if (
+            same
+            and now - float(pending.get("cand_first_at", now)) >= ALLOCATION_CONFIRM_GAP_SECONDS
+        ):
+            return True
+        base = pending if pending is not None else {"since": now}
+        record = dict(
+            base,
+            allocation=allocation,
+            machine=machine,
+            last_allocation=allocation,
+            last_machine=machine,
+            last_at=now,
+            reads=int(base.get("reads", 0)) + 1,
+            cand_first_at=base.get("cand_first_at", now) if same else now,
+            reverted_at=None,
+        )
+        self._store_pending(row, record, None if same else "unconfirmed")
+        return False
+
+    def _change_basis(self, operation):
+        """ADR 0226: the basis of a flagged change, for the guardian's ``allocation_changed``
+        detail; None when the frame reports none."""
+        row = self._row(operation=operation)
+        if not row["allocation_uncertain"]:
+            return None
+        pending = self._pending(row)
+        if pending is not None and pending.get("flagged") in CHANGE_BASES:
+            return pending["flagged"]
+        return ALLOCATION_BASIS_CONFIRMED
+
+    def _flag_allocation_change(self, row, basis, allocation=None, machine=None):
+        """The existing fail-closed path for a changed identity: allocation uncertain, stop-only
+        recovery and custody writers closed, with the basis on the frame record. The changed
+        identity is kept with the basis (``flagged``), so every later read reports it to the
+        guardian, which stops with ``allocation_changed`` (review B1)."""
+        pending = self._pending(row) or {"since": self.clock()}
+        record = dict(
+            pending,
+            flagged=basis,
+            allocation=allocation or pending.get("allocation") or pending.get("last_allocation"),
+            machine=machine or pending.get("machine") or pending.get("last_machine"),
+        )
+        with self.db:
+            self.db.execute(
+                "UPDATE reservations SET allocation_uncertain=1,recovery=1,allocation_pending=? "
+                "WHERE reservation=?",
+                (json.dumps(record, sort_keys=True), row["reservation"]),
+            )
+            self._allocation_change_note(row, basis)
+        self.custody.close_writers(CustodyBinding(**json.loads(row["binding"])))
+
+    def _expire_allocation_pending(self, row):
+        """A change still unconfirmed ``ALLOCATION_CONFIRM_SECONDS`` after its first sighting
+        (failed, empty or partial reads, alternating candidates or a revert that did not hold
+        kept it unknown) ends: the existing fail-closed path applies with the read-degradation
+        basis. Returns the current row."""
+        if not (row.get("allocation_pending") if hasattr(row, "get") else None):
+            return row
+        pending = self._pending(row)
+        if pending is None or pending.get("flagged") or row["allocation_uncertain"]:
+            return row
+        try:
+            since = float(pending["since"])
+        except (KeyError, TypeError, ValueError):
+            since = float("-inf")  # unreadable: fail closed now
+        if self.clock() - since <= ALLOCATION_CONFIRM_SECONDS:
+            return row
+        self._flag_allocation_change(row, ALLOCATION_BASIS_DEGRADED)
+        return self._row(row["reservation"])
+
+    def _write_while_pending(self, row):
+        """A bound frame with an unflagged pending change (ADR 0226 item 6)."""
+        if not row.get("allocation_pending") or row["allocation_uncertain"]:
+            return False
+        if not row["machine"] or not row["provider_id"]:
+            return False
+        pending = self._pending(row)
+        return pending is not None and not pending.get("flagged")
+
+    def _flag_write_while_unconfirmed(self, row):
+        """Review B2: a write (begin-once or output) while a change is unconfirmed fails the
+        change closed at once (basis ``write_while_unconfirmed``), so the frame stops as a
+        moved one (``allocation_changed``, retried as a reallocation) rather than leaving the
+        workload a refused write on a frame that looks healthy."""
+        pending = self._pending(row)
+        if pending is None or pending.get("flagged") or row["allocation_uncertain"]:
+            return
+        self._flag_allocation_change(row, ALLOCATION_BASIS_WRITE)
+
+    def _provider_read(self, row):
         result = self._retrying_read(
             row,
             "provider_read_retries",
@@ -2252,15 +2885,27 @@ class SaladSafetyService(ContainerExitWatch):
                     )
                 return observation, group, allocation, machine
             if row["allocation"] and (allocation != row["allocation"] or machine != row["machine"]):
+                if row["allocation_uncertain"]:
+                    # Already flagged (confirmed, or failed closed): the old path, unchanged.
+                    with self.db:
+                        self.db.execute(
+                            "UPDATE reservations SET allocation_uncertain=1,recovery=1 "
+                            "WHERE reservation=?",
+                            (row["reservation"],),
+                        )
+                    self.custody.close_writers(CustodyBinding(**json.loads(row["binding"])))
+                    return observation, group, allocation, machine
+                if not self._allocation_change_confirmed(
+                    row, allocation, machine, _read_shape(observation)
+                ):
+                    # ADR 0226: one differing read is not a move. Keep the bound identity (the
+                    # guardian sees no change and the workload's calls are still verified
+                    # against the bound machine); the change waits for a confirming read.
+                    return observation, group, row["allocation"], row["machine"]
                 # Return changed identity to guardian, never adopt replacement.
-                with self.db:
-                    self.db.execute(
-                        "UPDATE reservations SET allocation_uncertain=1,recovery=1 "
-                        "WHERE reservation=?",
-                        (row["reservation"],),
-                    )
-                self.custody.close_writers(CustodyBinding(**json.loads(row["binding"])))
+                self._flag_allocation_change(row, ALLOCATION_BASIS_CONFIRMED, allocation, machine)
                 return observation, group, allocation, machine
+            self._allocation_read(row, "bound", shape=_read_shape(observation))
             with self.db:
                 self.db.execute(
                     "UPDATE reservations SET allocation=?,machine=? WHERE reservation=?",
@@ -2274,6 +2919,9 @@ class SaladSafetyService(ContainerExitWatch):
                         "UPDATE reservations SET seen_running=1 WHERE reservation=?",
                         (row["reservation"],),
                     )
+        if not instances:
+            # Recorded only while a change is pending.
+            self._allocation_read(row, "empty", shape=_read_shape(observation))
         return observation, group, allocation, machine
 
     def _assignment(self, row):
@@ -2376,6 +3024,7 @@ class SaladSafetyService(ContainerExitWatch):
             instance_count=_instance_count(observation),
             group_started=_group_started(observation),
             machine_ids=_machine_ids(observation),
+            change_basis=self._change_basis(assignment.binding.operation),
         )
 
     def _stop(self, assignment):
@@ -2846,7 +3495,7 @@ class SaladSafetyService(ContainerExitWatch):
             return self.custody.read_chunk(binding, body["name"], body["seq"])
         elif action == "reconcile":
             return self._reconcile(row, body["attestation"])
-        elif action not in {"reserve", "bind"}:
+        elif action not in {"reserve", "bind", "delete_settled_group"}:
             raise ValueError("unsupported_operation")
         finished = self.clock()
         if (
@@ -2860,6 +3509,9 @@ class SaladSafetyService(ContainerExitWatch):
         if finished - accepted > ADMIN_ACCEPT_WINDOW_SECONDS:
             # Normally unreachable: the request alarm fires first.
             raise ValueError("admin_deadline_exceeded")
+        if action == "delete_settled_group":
+            # A provider effect: only on a fresh loop (checked above), never on the verifier.
+            return self._delete_settled_group(row)
         if self.jwt.refreshed is None or not 0 <= self.clock() - self.jwt.refreshed <= 3600:
             raise ValueError("workload_verifier_unready")
         # Verify durable custody closure and readable manifest state, not config flags.
@@ -2899,13 +3551,106 @@ class SaladSafetyService(ContainerExitWatch):
             self._loop_pass()
         finally:
             self.retry_windows = None
+            # Outside a pass nothing is shared: an admin read (an operator reconcile) reads fresh.
+            self._pass_lists = None
+            self._pass_started = None
+
+    def _absence_pass_open(self):
+        """True while this pass may still start an absence or watch read (ADR 0228): always
+        outside a pass, else until ABSENCE_PASS_BUDGET_SECONDS after the pass began."""
+        started = self._pass_started
+        return started is None or 0 <= self.clock() - started < ABSENCE_PASS_BUDGET_SECONDS
 
     def _absence_read_slot(self):
         """True (and spent) while this pass may still make a lost-create absence read."""
-        if self._absence_reads_left <= 0:
+        if self._absence_reads_left <= 0 or not self._absence_pass_open():
             return False
         self._absence_reads_left -= 1
         return True
+
+    def _shares_list(self, row):
+        """True when the transport offers the pass-shared list read and the exact-name read
+        (ADR 0228). A transport without them keeps the per-frame ``read_absence``."""
+        transport = self.transport_factory(
+            RemoteProposal.model_validate_json(row["proposal"]).selection
+        )
+        return callable(getattr(transport, "list_groups", None)) and callable(
+            getattr(transport, "read_name", None)
+        )
+
+    def _shared_list(self, row):
+        """The project's group list for ``row``: one read per pass and project, shared by every
+        frame of the pass (ADR 0228). Returns ``{"list_read", "names"}`` where ``list_read`` is
+        "complete" (proves a name absent), "partial" (100+ groups or a pagination key: never
+        absence), "unavailable" (the read failed: never absence, never presence) or "deferred"
+        (the pass's absence budget is spent: no read was made). Outside a pass it reads fresh."""
+        p = RemoteProposal.model_validate_json(row["proposal"]).selection.salad
+        key = (p.organization, p.project)
+        cache = self._pass_lists
+        if cache is not None and key in cache:
+            return cache[key]
+        if not self._absence_pass_open():
+            return dict(list_read="deferred", names=frozenset())
+        listing = dict(list_read="unavailable", names=frozenset())
+        self.list_reads += 1
+        try:
+            result = self._send(row, "list_groups")
+            o = result.observation
+            if (
+                result.status == "observed"
+                and type(o) is dict
+                and o.get("list_read") in {"complete", "partial"}
+                and type(o.get("names")) is list
+                and all(type(n) is str for n in o["names"])
+            ):
+                listing = dict(list_read=o["list_read"], names=frozenset(o["names"]))
+        except Exception:
+            pass  # unavailable: proves neither absence nor presence
+        if cache is not None:
+            cache[key] = listing
+        return listing
+
+    def _listed_absent(self, row):
+        """True only when this pass already holds a complete shared list for ``row``'s project
+        without its reserved name (no new read is made here)."""
+        cache = self._pass_lists
+        if not cache:
+            return False
+        p = RemoteProposal.model_validate_json(row["proposal"]).selection.salad
+        listing = cache.get((p.organization, p.project))
+        return (
+            bool(listing) and listing["list_read"] == "complete" and p.group not in listing["names"]
+        )
+
+    def _absence_observation(self, row):
+        """The exact-name and project-list evidence for ``row``'s reserved name, in the shape
+        ``read_absence`` returns (``group_not_found``, ``list_read`` in absent, absent_partial,
+        present or unavailable). The exact read is this frame's own; the list read is the pass's
+        shared one (ADR 0228). Any failure of the exact read raises; nothing here is absence."""
+        if not self._shares_list(row):
+            result = self._send(row, "read_absence")
+            if result.status != "observed" or type(result.observation) is not dict:
+                raise ValueError("lost_create_absence_unconfirmed")
+            return result.observation
+        result = self._send(row, "read_name")
+        o = result.observation
+        if (
+            result.status != "observed"
+            or type(o) is not dict
+            or type(o.get("group_not_found")) is not bool
+        ):
+            raise ValueError("lost_create_absence_unconfirmed")
+        if not o["group_not_found"]:
+            return dict(group_not_found=False, list_read="present")
+        listing = self._shared_list(row)
+        name = RemoteProposal.model_validate_json(row["proposal"]).selection.salad.group
+        if name in listing["names"]:
+            list_read = "present"
+        else:
+            list_read = {"complete": "absent", "partial": "absent_partial"}.get(
+                listing["list_read"], "unavailable"
+            )
+        return dict(group_not_found=True, list_read=list_read)
 
     def _watch_due(self, reservation, now):
         """When this frame's next late-group watch read is due. A frame first seen by this
@@ -2921,6 +3666,8 @@ class SaladSafetyService(ContainerExitWatch):
 
     def _loop_pass(self):
         self._absence_reads_left = LOST_CREATE_READS_PER_PASS
+        self._pass_lists = {}
+        self._pass_started = self.clock()
         self._drain_start_events()
         self._drain_container_logs()
         now = self.clock()
@@ -3028,13 +3775,13 @@ class SaladSafetyService(ContainerExitWatch):
                 close_error = close_error or error
             try:
                 resolved_at = json.loads(row["lost_create_resolution"])["resolved_at"]
-                watching = now - resolved_at < LOST_CREATE_WATCH_SECONDS
-                if (
-                    watching
-                    and now >= self._watch_due(reservation, now)
-                    and self._absence_read_slot()
-                ):
-                    self.next_absence[reservation] = now + LOST_CREATE_WATCH_INTERVAL_SECONDS
+                # A needs-operator frame keeps being read past the 24 h window, so a provider
+                # that answers again ends the state without hands (ADR 0228).
+                watching = (
+                    now - resolved_at < LOST_CREATE_WATCH_SECONDS or row["watch_needs_operator"]
+                )
+                if watching and now >= self._watch_due(reservation, now):
+                    # Reads and slots are taken inside (a complete shared list needs none).
                     self._watch_lost_create(row, now)
             except Exception as error:
                 close_error = close_error or error
@@ -3093,6 +3840,10 @@ class SaladSafetyService(ContainerExitWatch):
             if row["recovery"]:
                 # Lost-create recovery is read by immutable reserved name only.
                 try:
+                    if self._listed_absent(row):
+                        # ADR 0228: this pass's complete shared list has no such name, so the
+                        # exact read could only fail; skip it and take the unbound path below.
+                        raise ValueError("provider_unknown")
                     self._provider(row)
                     row = self._row(reservation)
                     self.guardian.arm(self._assignment(row), stop_only=True)
@@ -3345,6 +4096,22 @@ class SaladSafetyService(ContainerExitWatch):
             self._charge_output_request(row, proposal, token)
         if path == INPUT_PATH:
             self._charge_input_request(row, proposal, token)
+        if path not in {INPUT_PATH, FAILED_PATH} and self._write_while_pending(row):
+            # ADR 0226 item 6 (review R1): a write while a change is unconfirmed fails the change
+            # closed once its token is checked against the bound machine and group, before this
+            # call's own provider read, so a read that errors or comes back empty cannot leave
+            # the write refused on a frame that still looks healthy.
+            self.jwt.verify(
+                token,
+                organization_id=self.organization_ids[proposal.selection.salad.organization],
+                organization_name=proposal.selection.salad.organization,
+                project_name=proposal.selection.salad.project,
+                group_id=row["provider_id"],
+                group_name=proposal.selection.salad.group,
+                machine_id=row["machine"],
+            )
+            self._flag_write_while_unconfirmed(row)
+            raise ValueError("workload_rejected")
         # A container may call right after start, before the next loop tick binds
         # its allocation; this fresh read binds a running instance first.
         try:
@@ -3413,6 +4180,13 @@ class SaladSafetyService(ContainerExitWatch):
         ):
             raise ValueError("workload_rejected")
         if self.clock() >= self._stop_deadline(row) or self.clock() - row["heartbeat"] >= 30:
+            raise ValueError("workload_rejected")
+        if row.get("allocation_pending") and path not in {INPUT_PATH, FAILED_PATH}:
+            # ADR 0226 (review B2): while a change of identity is unconfirmed only the read-only
+            # input path (and the workload's own failure report) is served. A write fails the
+            # change closed at once, so the frame stops as a moved one (``allocation_changed``)
+            # and the run is retried as a reallocation, never left with a lone refused write.
+            self._flag_write_while_unconfirmed(row)
             raise ValueError("workload_rejected")
         if path == "/v1/workload/input":
             return self._input(row, body)

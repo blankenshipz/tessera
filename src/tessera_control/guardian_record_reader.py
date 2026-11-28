@@ -23,6 +23,15 @@ FRAME_RECORD_KEYS = frozenset({"reservation", "verdict", "sequence", "record_dig
 CONFIG_SCHEMA = "tessera.salad.guardian-read.v1"
 _CONFIG_KEYS = frozenset({"schema", "host", "port", "token_file", "ca_file", "certificate_sha256"})
 _HEX = frozenset("0123456789abcdef")
+DELETE_REPLY_KEYS = frozenset(
+    {"reservation", "deleted", "already_deleted", "provider_id", "event_sequence", "event_digest"}
+)
+# The guardian's receipt fields that ride along on the reply (ADR 0228). Allowed, each with its
+# closed shape; any key outside both sets refuses the reply.
+DELETE_RECEIPT_KEYS = frozenset(
+    {"group", "response_status", "already_gone", "deleted_at", "read", "accrued_cents"}
+)
+DELETE_RESPONSE_STATUSES = frozenset({200, 202, 204, 404})
 
 
 class GuardianRecordReader(Protocol):
@@ -47,6 +56,43 @@ def validate_frame_record(value: object, reservation: str) -> dict[str, Any] | N
     return dict(value)
 
 
+def _hex(value: object, length: int) -> bool:
+    return type(value) is str and len(value) == length and not set(value) - _HEX
+
+
+def _receipt_fields_ok(value: dict[str, Any]) -> bool:
+    """The optional receipt fields of a delete reply, each in its closed shape when present."""
+    checks = {
+        "group": lambda v: type(v) is str and 0 < len(v) <= 200,
+        "response_status": lambda v: type(v) is int and v in DELETE_RESPONSE_STATUSES,
+        "already_gone": lambda v: type(v) is bool,
+        "deleted_at": lambda v: type(v) in {int, float} and v >= 0,
+        "read": lambda v: type(v) is dict and v.get("state") in {"stopped", "gone"},
+        "accrued_cents": lambda v: type(v) is str and len(v) <= 40,
+    }
+    return all(checks[key](value[key]) for key in DELETE_RECEIPT_KEYS if key in value)
+
+
+def validate_delete_reply(value: object, reservation: str) -> dict[str, Any] | None:
+    """The closed ``delete_settled_group`` success shape for exactly this reservation, else
+    None. Only ``deleted: true`` is a deletion; nothing is inferred from any other answer."""
+    if (
+        not _hex(reservation, 64)
+        or type(value) is not dict
+        or not DELETE_REPLY_KEYS <= set(value) <= DELETE_REPLY_KEYS | DELETE_RECEIPT_KEYS
+        or not _receipt_fields_ok(value)
+        or value["reservation"] != reservation
+        or value["deleted"] is not True
+        or type(value["already_deleted"]) is not bool
+        or not _hex(value["provider_id"], 32)
+        or type(value["event_sequence"]) is not int
+        or value["event_sequence"] < 0
+        or not _hex(value["event_digest"], 64)
+    ):
+        return None
+    return dict(value)
+
+
 class HttpsGuardianRecordReader:
     """Reads ``frame_record`` from the guardian's status reply over a pinned TLS client."""
 
@@ -61,6 +107,21 @@ class HttpsGuardianRecordReader:
         if type(reply) is not dict:
             return None
         return validate_frame_record(reply.get("frame_record"), reservation)
+
+    def delete_settled_group(self, reservation: str) -> dict[str, Any] | None:
+        """Ask the guardian to delete the settled container group of ``reservation`` over the
+        admin channel. The validated success reply, or None on any refusal, error or
+        malformed answer (the group is then kept). Never raises; the guardian re-checks its
+        own facts before it deletes anything."""
+        if not _hex(reservation, 64):
+            return None
+        try:
+            reply = self._client._call(
+                {"operation": "delete_settled_group", "reservation": reservation}
+            )
+        except Exception:
+            return None
+        return validate_delete_reply(reply, reservation)
 
     def read_final(self, reservation: str) -> dict[str, Any] | None:
         """ADR 0212: the guardian's final status for ``reservation``, projected exactly as the
