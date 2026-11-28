@@ -112,11 +112,20 @@ def bare_adapter(preflight, provider_id="prov-1"):
     return adapter
 
 
-def test_intent_refusal_is_none_without_a_preflight_or_for_other_actions():
+def test_intent_refusal_is_none_without_a_preflight():
     assert bare_adapter(None).intent_refusal("create") is None
+    assert bare_adapter(None).intent_refusal("stop") is None
+
+
+def test_a_stale_stop_or_observe_preflight_is_screened_before_the_intent():
+    # q-2768: the claim's age bound applies to every action, so a stop with a stale preflight
+    # is refused before any intent; capacity and group are not checked for it.
     stale = bare_adapter(fresh_preflight(available=False, observed_at=stamp(60)))
-    for action in ("observe", "stop"):
-        assert stale.intent_refusal(action) is None
+    for action in ("observe", "stop", "delete"):
+        assert stale.intent_refusal(action) == "preflight_stale"
+    fresh = bare_adapter(fresh_preflight(available=False, group_absent=False))
+    for action in ("observe", "stop", "delete"):
+        assert fresh.intent_refusal(action) is None
 
 
 def test_intent_refusal_applies_the_shared_check_with_the_intent_margin():

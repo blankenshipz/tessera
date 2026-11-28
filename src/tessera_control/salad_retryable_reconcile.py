@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from pydantic import ValidationError
@@ -23,7 +24,7 @@ from .campaign_infra_retry import RETRYABLE_RECONCILE_EVENT
 from .execution import ExecutionStore, reconcile_grant_row
 from .execution_models import ExecutionRequest, Revision
 from .guardian_record_reader import validate_frame_record
-from .salad_guardian_bound import guardian_bound_refusal, output_kept
+from .salad_guardian_bound import _final, guardian_bound_refusal, output_kept
 from .store import Conflict, StoreError, _connect, canonical_digest, utc_now
 
 PATH = "/execution-grants/{grant_id}/reconcile-retryable-salad"
@@ -52,11 +53,16 @@ REFUSALS = {
     "its close with the provider.",
     "guardian_unreadable": "Control could not read the guardian's own record of this frame; "
     "nothing was reconciled.",
+    "absent_accrual_unproven": "The guardian reads the frame absent but its final shows accrued "
+    "cost, an orphan or a pending escalation; nothing was reconciled.",
     "guardian_frame_open": "Control's own read of the guardian record shows the frame still "
     "open; nothing was reconciled.",
 }
 # Guardian record verdicts that mean the frame is closed (control's own read, ADR 0041 s7.1).
 _CLOSED_VERDICTS = frozenset({"stopped", "reconciled"})
+# q-2768/q-2767: the guardian's own "absent" verdict (a frame it never reserved: no create was
+# ever acknowledged) is also closed, and settles at 0 only with no output and no accrued cost.
+_ABSENT_VERDICT = "absent"
 
 
 def _guardian_reader() -> Any:
@@ -81,7 +87,7 @@ def guardian_read(reader: Any, reservation: str) -> tuple[str | None, dict[str, 
         record = None
     if record is None:
         return "guardian_unreadable", None
-    if record["verdict"] not in _CLOSED_VERDICTS:
+    if record["verdict"] not in _CLOSED_VERDICTS | {_ABSENT_VERDICT}:
         return "guardian_frame_open", None
     return None, record
 
@@ -93,10 +99,11 @@ class ReconcileRetryableSalad(ExecutionRequest):
 
 
 def retryable_refusal(
-    connection: sqlite3.Connection, grant_id: str
+    connection: sqlite3.Connection, grant_id: str, *, absent: bool = False
 ) -> tuple[str | None, dict[str, Any] | None, int]:
     """``(refusal, attempt, bound)``: ``refusal`` is None when the grant may be reconciled as
-    retryable infrastructure at ``bound`` cents. A pure read."""
+    retryable infrastructure at ``bound`` cents (0 for an ``absent`` guardian verdict). A pure
+    read."""
     found = connection.execute(
         """SELECT a.*, sa.guardian_final_json, sa.live_receipt_json,
         sa.manifest_id AS salad_manifest_id FROM campaign_stage_attempts a
@@ -113,10 +120,43 @@ def retryable_refusal(
         "manifest_id": attempt["salad_manifest_id"],
     }
     # A person's route: an operator-attested guardian reconcile closes the frame too.
+    if absent:
+        return absent_refusal(connection, attempt, row), attempt, 0
     refusal = guardian_bound_refusal(attempt, row, attested=True) or output_kept(
         connection, attempt, row
     )
     return refusal, attempt, int(attempt.get("hold_cents") or 0)
+
+
+def absent_refusal(
+    connection: sqlite3.Connection, attempt: dict[str, Any], row: dict[str, Any]
+) -> str | None:
+    """None when an ``absent`` guardian verdict may settle the attempt at 0: no output was kept
+    or collected, and the recorded guardian final (if any) shows no accrued cost, orphan or
+    pending escalation and is not an open frame. Fail closed otherwise."""
+    kept = output_kept(connection, attempt, row)
+    if kept is not None:
+        return kept
+    if row.get("guardian_final_json") is None:
+        return None
+    final, code = _final(row)
+    if final is None:
+        return code
+    try:
+        accrued = final.estimated_exposure_cents is not None and Decimal(
+            final.estimated_exposure_cents
+        ) != 0
+    except InvalidOperation:
+        return "absent_accrual_unproven"
+    if (
+        accrued
+        or final.actual_billed_cost_cents not in (None, 0)
+        or final.orphan
+        or final.escalation_pending
+        or final.status in ("armed", "unknown")
+    ):
+        return "absent_accrual_unproven"
+    return None
 
 
 class SaladRetryableReconcileStore(ExecutionStore):
@@ -152,7 +192,8 @@ class SaladRetryableReconcileStore(ExecutionStore):
                 raise Conflict("Execution grant revision is no longer current.")
             if grant["status"] not in ("active", "cancel_requested"):
                 raise Conflict("Only an unresolved grant can be reconciled.")
-            refusal, attempt, bound = retryable_refusal(connection, grant_id)
+            absent = record is not None and record["verdict"] == _ABSENT_VERDICT
+            refusal, attempt, bound = retryable_refusal(connection, grant_id, absent=absent)
             if refusal is None and bound > int(grant["max_exposure_cents"]):
                 refusal = "hold_above_grant"
             if refusal is None and (
@@ -170,7 +211,7 @@ class SaladRetryableReconcileStore(ExecutionStore):
                 is None
             ):
                 raise Conflict("Execution reservation ledger is inconsistent; authority held.")
-            final = json.loads(attempt["guardian_final_json"])
+            final = json.loads(attempt["guardian_final_json"] or "{}")
             next_revision = grant["revision"] + 1
             updated = dict(grant)
             updated.update(
@@ -195,7 +236,7 @@ class SaladRetryableReconcileStore(ExecutionStore):
                     "attempt": attempt["attempt"],
                     "attempt_id": attempt["id"],
                     "settlement_cents": bound,
-                    "settlement_basis": "guardian_bound",
+                    "settlement_basis": "guardian_absent_zero" if absent else "guardian_bound",
                     "settlement_supplied_by_caller": False,
                     "currency": limits["currency"],
                     "termination_evidence": {

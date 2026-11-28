@@ -8,9 +8,11 @@ socket guardian/custody service. An absent/unready service fences new work.
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import socket
+import sqlite3
 import stat
 import struct
 import time
@@ -29,6 +31,11 @@ from .salad_workload_contract import capability_network_matches
 from .salad_workload_jwt import strict_json
 from .store import Conflict, Forbidden, NotFound, _connect, _parse_utc, canonical_digest, utc_now
 
+_LOG = logging.getLogger(__name__)
+# Closed classes of an exception the first (pre-claim) ``claim_proxy`` refused with; never text.
+PRECLAIM_REFUSAL_DETAILS = frozenset(
+    {"claim_conflict", "claim_forbidden", "claim_busy", "claim_invalid", "claim_error"}
+)
 IPC_TIMEOUT_SECONDS = 12
 # The guardian's create-rejected settle bound counts this IPC wait (see there).
 assert IPC_TIMEOUT_SECONDS <= DISPATCH_IPC_SECONDS
@@ -535,10 +542,11 @@ class TrustedSaladExecutionStore(RemoteExecutionStore):
             server.policy.target.selection.model_dump(mode="json"),
         )
 
-    def _provider_receipt_allowed(self, db, worker, state, effect_id):
-        allowed = (
-            self._bound(state)
-            and db.execute(
+    def _provider_receipt_allowed(self, db, worker, state, effect_id, body=None):
+        if not self._bound(state):
+            return False
+        claimed = (
+            db.execute(
                 "SELECT 1 FROM events WHERE org_id=? AND event_type='salad_proxy.claim' "
                 "AND json_extract(payload_json,'$.nonce')=? "
                 "AND json_extract(payload_json,'$.route_id')=?",
@@ -546,6 +554,10 @@ class TrustedSaladExecutionStore(RemoteExecutionStore):
             ).fetchone()
             is not None
         )
+        # q-2768: the trusted server's own pre-claim refusal writes no claim. Its bare receipt is
+        # accepted only with no claim for the nonce (``claim_proxy`` refuses any effect that
+        # already has a receipt, so no provider call can follow it) and no sign of an exchange.
+        allowed = claimed or _bare_preclaim_refusal(body)
         if allowed:
             state.update(
                 provider_enabled=True,
@@ -764,6 +776,40 @@ def _reraise_read_timeout(error, request):
         raise error
 
 
+def _bare_preclaim_refusal(body):
+    """True for exactly the receipt of a refused first claim: unknown, ``admission_denied``,
+    no resource id, no exchange field, no evidence, no termination, and at most the closed
+    pre-claim detail token."""
+    from .salad_precreate import EXCHANGE_FIELDS
+
+    if type(body) is not dict:
+        return False
+    if body.get("proxy_detail") not in PRECLAIM_REFUSAL_DETAILS | {None}:
+        return False
+    return (
+        body.get("provenance") == "provider"
+        and body.get("state") == "unknown"
+        and body.get("proxy_reason") == "admission_denied"
+        and body.get("provider_id") is None
+        and body.get("allocation_id") is None
+        and not body.get("evidence")
+        and body.get("termination_confirmed") is not True
+        and all(body.get(n) is None for n in EXCHANGE_FIELDS if n != "proxy_detail")
+    )
+
+
+def _preclaim_detail(error):
+    if isinstance(error, Forbidden):
+        return "claim_forbidden"
+    if isinstance(error, Conflict):
+        return "claim_conflict"
+    if isinstance(error, sqlite3.Error):
+        return "claim_busy"
+    if isinstance(error, ValueError):
+        return "claim_invalid"
+    return "claim_error"
+
+
 class TrustedSaladServer:
     def __init__(self, *, state_dir, worker, policy, resolver, safety, inputs=None):
         if type(resolver) is not PrivateFileSecretResolver or type(safety) not in {
@@ -872,7 +918,11 @@ class TrustedSaladServer:
             )
         except Exception as error:
             _reraise_read_timeout(error, request)
-            return ProxyResult(status="blocked", reason="admission_denied")
+            detail = _preclaim_detail(error)
+            _LOG.warning(
+                "salad pre-claim refusal: operation=%s class=%s", request.operation, detail
+            )
+            return ProxyResult(status="blocked", reason="admission_denied", detail=detail)
         failure_reason = "credential_unavailable"
         # True only while a use-time recheck of the committed claim runs; both rechecks precede
         # the one provider call, so a failure while it is set made no provider call.
