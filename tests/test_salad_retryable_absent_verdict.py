@@ -14,19 +14,23 @@ from test_salad_limbo_exits import (
 )
 
 from tessera_control.campaign_infra_retry import RETRYABLE_RECONCILE_EVENT
+from tessera_control.salad_control_evidence import CREATE_ACKNOWLEDGED
+from tessera_control.salad_retryable_reconcile import REFUSALS
 from tessera_control.store import Conflict
 
 NEVER = dict(STOPPED, estimated_exposure_cents="0", actual_billed_cost_cents=0)
 
 
-def test_an_absent_verdict_with_no_accrual_settles_at_zero_and_retries(tmp_path):
+def test_an_absent_verdict_is_refused_when_control_holds_a_provider_id(tmp_path):
+    # ADR 0233: this world's outcome records ``provider-group-1``; control's own record of a
+    # provider group contradicts the guardian's absent verdict, so nothing is reconciled. The
+    # accepted 0 settlement is covered by tests/test_absent_reconcile_control_evidence.py.
     world = _held_unknown(tmp_path, NEVER)
     world.guardian.verdict = "absent"
-    status, grant = _reconcile_retryable(world)
-    assert status == 200 and grant["settlement_cents"] == 0
-    (event,) = world.events(RETRYABLE_RECONCILE_EVENT)
-    assert event["settlement_basis"] == "guardian_absent_zero"
-    assert event["guardian_read"]["verdict"] == "absent"
+    with pytest.raises(Conflict) as refused:
+        _reconcile_retryable(world)
+    assert str(refused.value) == REFUSALS[CREATE_ACKNOWLEDGED]
+    assert world.events(RETRYABLE_RECONCILE_EVENT) == []
 
 
 @pytest.mark.parametrize(

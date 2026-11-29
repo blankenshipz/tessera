@@ -29,9 +29,10 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from . import campaign_bookkeeping_hold as bookkeeping
 from . import campaign_class_fallback as class_fallback
 from . import campaign_heavy_guard as heavy_guard
-from . import campaign_hold, provider_trust
+from . import campaign_hold, campaign_reconciled_unknown, provider_trust
 from . import campaign_holdout as holdout
 from . import campaign_image_pull as image_pull
 from . import campaign_placement as placement
@@ -165,6 +166,7 @@ from .campaign_steps import (
     DelegationLapsed,
     StepExecutor,
     StepFailed,
+    StepHeld,
     StepResult,
     StepTransient,
 )
@@ -253,6 +255,8 @@ _REPAIR_TARGET = {
     "refused_budget": "refused_budget",
     "cancelled": "skipped",
 }
+# Past the exit: the statuses in which a passed attempt is verified (ADR 0237).
+VERIFIED_ATTEMPT = frozenset({"exited", "collected", "resolved", "measured", "reconciled"})
 ACTIVE_ATTEMPT = frozenset(
     {
         "reserved",
@@ -421,6 +425,8 @@ class CampaignRunner:
         self._settlement_blocked: dict[str, str | None] = {}
         # Where the next expired-grant release scan carries on (ADR 0048).
         self._release_cursor: tuple[str, str] | None = None
+        # ADR 0233: the reconciled-unknown sweep's cursor and per-attempt backoff.
+        self._reconciled_unknown = campaign_reconciled_unknown.SweepState()
         # Where the next idle-holder reconcile sweep carries on (ADR 0153).
         self._idle_cursor: str | None = None
         # Which open output uploads are still gaining bytes (ADR 0064).
@@ -507,6 +513,10 @@ class CampaignRunner:
         try:
             self._release_expired_grants()
             self._free_idle_releases()
+            # ADR 0233: a reconciled unknown attempt settles in a campaign of any status.
+            self._actions.extend(
+                campaign_reconciled_unknown.sweep(self, self._reconciled_unknown)
+            )
         except _LeaseLost:
             self._actions.append("lease_lost")
             return TickReport(tuple(self._actions), len(ids))
@@ -1313,6 +1323,7 @@ class CampaignRunner:
         ordinal: int,
         build: Callable[[], tuple[dict[str, str], dict[str, Any]]],
         route_policy: TargetPolicy | None = None,
+        hold: Callable[[], bool] | None = None,
     ) -> StepResult:
         assert ctx.approval is not None
         self._renew_lease()
@@ -1339,6 +1350,7 @@ class CampaignRunner:
             route_policy=route_policy,
             before_call=self._renew_lease,
             provider_id=provider_id,
+            hold=hold,
         )
         if result.executed:
             self._budget -= 1
@@ -2623,11 +2635,104 @@ class CampaignRunner:
             return self._place_and_reserve(ctx, key)
         try:
             return self._advance_attempt(ctx, stage, spec_stage, latest)
+        except StepHeld as held:
+            # ADR 0237: a verified run's refused bookkeeping step holds the attempt; the stage
+            # stays running and the other stages go on.
+            self._bookkeeping_held(ctx, key, latest, held)
+            return False
         except StepFailed as error:
             self._attempt_failed(ctx, key, latest, error.error_class, error.detail)
             return True
         except _Waiting:
             return False
+
+    def _verified_hold(
+        self, ctx: _Ctx, key: str, spec_stage: NormalStage, number: int
+    ) -> Callable[[], bool]:
+        """ADR 0237: whether attempt ``number`` is verified (past its exit, and the provider's
+        observation is ``succeeded``), read fresh when a bookkeeping step is refused. Only a
+        definite answer counts: a temporary fault while reading (a locked or busy database, a
+        timeout, a brief I/O error) defers the step as a ``StepTransient`` and a host fault
+        pauses the runner, so neither fails a verified run. Any other error reading it is a
+        definite "not verified", and the refusal fails the attempt as before."""
+
+        def verified() -> bool:
+            try:
+                row = self._one(
+                    "SELECT * FROM campaign_stage_attempts WHERE campaign_id=? AND stage_key=? "
+                    "AND attempt=?",
+                    (ctx.campaign["id"], key, number),
+                )
+                if row is None or row["status"] not in VERIFIED_ATTEMPT:
+                    return False
+                if not self._attempt_passed(spec_stage, dict(row)):
+                    return False
+                return not self._cancel_overrides_success(row)
+            except (StepTransient, faults.HostFault, _LeaseLost, _Waiting):
+                raise
+            except Exception as error:  # noqa: BLE001 - classified below
+                kind = faults.classify(error, self.state_dir)
+                if kind == faults.ENVIRONMENT:
+                    raise faults.HostFault(faults.fault_kind(error), type(error).__name__) from None
+                if kind in faults.REPLAYABLE:
+                    raise StepTransient(
+                        f"verified check deferred: {type(error).__name__}", kind=kind
+                    ) from None
+                return False
+
+        return verified
+
+    def _cancel_overrides_success(self, attempt: Mapping[str, Any]) -> bool:
+        """The resolution store's own outcome rule (ADR 0075 amendment): an operation whose
+        cancel was requested, other than the live check's own stop of a verified pass, can never
+        resolve as a success, so its run is not verified and a refusal fails it as before. No
+        ``operation_id`` or no ``external_operations`` row counts as no cancel (a hold where the
+        store would refuse, never a failure or a settlement: ADR 0237)."""
+        if attempt["operation_id"] is None:
+            return False
+        from .campaign_completion_cancel import completion_evidence
+
+        with self.store.runner_connection() as connection:
+            operation = connection.execute(
+                "SELECT desired_state FROM external_operations WHERE operation_id=?",
+                (attempt["operation_id"],),
+            ).fetchone()
+            if operation is None or operation["desired_state"] == "admitted":
+                return False
+            evidence, _refusal = completion_evidence(connection, attempt["operation_id"])
+        return evidence is None
+
+    def _bookkeeping_held(
+        self, ctx: _Ctx, key: str, attempt: Mapping[str, Any], held: StepHeld
+    ) -> None:
+        """One event per held try, and one ``needs operator`` event past the bound."""
+        match = {
+            "attempt_id": attempt["id"],
+            "step": held.step,
+            "held_tries": held.tries,
+        }
+        body = {
+            "stage_key": key,
+            "attempt": attempt["attempt"],
+            "held_class": held.held_class,
+            "limit": bookkeeping.HELD_REPLAY_LIMIT,
+        }
+        with self.store.runner_connection() as connection:
+            self._hold_lease(connection)
+            self._emit_once_in(connection, ctx, bookkeeping.HELD_EVENT, match, body)
+            if held.needs_operator:
+                self._emit_once_in(
+                    connection,
+                    ctx,
+                    bookkeeping.NEEDS_OPERATOR_EVENT,
+                    match,
+                    {
+                        **body,
+                        "needs_operator": bookkeeping.needs_operator(held.step, held.held_class),
+                    },
+                )
+        state = "needs_operator" if held.needs_operator else "held"
+        self._actions.append(f"{state}:{key}:{attempt['attempt']}:{held.step}:{held.tries}")
 
     def _timeout_move_count(self, ctx: _Ctx, key: str) -> int:
         """Allocation-timeout profile moves of the stage (they share
@@ -5277,7 +5382,12 @@ class CampaignRunner:
         manifest_id = attempt["manifest_id"]
         if manifest_id is not None:
             self._release_manifest(
-                ctx, key, attempt["attempt"], manifest_id, attempt["manifest_digest"]
+                ctx,
+                key,
+                attempt["attempt"],
+                manifest_id,
+                attempt["manifest_digest"],
+                hold=self._verified_hold(ctx, key, spec_stage, attempt["attempt"]),
             )
         self._set_attempt(attempt["id"], status="collected")
         return True
@@ -5289,9 +5399,11 @@ class CampaignRunner:
         attempt_number: int,
         manifest_id: str,
         manifest_digest: str | None = None,
+        hold: Callable[[], bool] | None = None,
     ) -> None:
         """Record the pre-approved ``retain_quarantined`` disposition and release the manifest's
-        custody (the two steps that make its files composable as an input)."""
+        custody (the two steps that make its files composable as an input). ``hold``: a verified
+        run's refusal is held (ADR 0237)."""
         if manifest_digest is None:
             manifest_digest = self._manifest_digest(manifest_id)
         rationale = (
@@ -5316,6 +5428,7 @@ class CampaignRunner:
                         "rationale": rationale,
                     },
                 ),
+                hold=hold,
             )
 
     def _latest_revision(self, table: str, manifest_id: str) -> int:
@@ -5375,6 +5488,7 @@ class CampaignRunner:
                     "reason": None if succeeded else self._failure_reason(spec_stage, attempt),
                 },
             ),
+            hold=self._verified_hold(ctx, stage["stage_key"], spec_stage, attempt["attempt"]),
         )
         self._set_attempt(attempt["id"], status="resolved")
         return True
@@ -5405,6 +5519,7 @@ class CampaignRunner:
                         "artifact_ids": sorted({item["id"] for item in artifacts}),
                     },
                 ),
+                hold=self._verified_hold(ctx, key, spec_stage, attempt["attempt"]),
             )
             self._record_provider_fetch(ctx, key, spec_stage, attempt, by_path)
         measurements: list[dict[str, Any]] = []
@@ -5574,7 +5689,13 @@ class CampaignRunner:
             }
 
         result = self._step(
-            ctx, stage["stage_key"], attempt["attempt"], "reconcile_grant", 0, build
+            ctx,
+            stage["stage_key"],
+            attempt["attempt"],
+            "reconcile_grant",
+            0,
+            build,
+            hold=self._verified_hold(ctx, stage["stage_key"], spec_stage, attempt["attempt"]),
         )
         settled = int(result.response.get("settlement_cents") or 0)
         if settled != settlement:
@@ -6043,6 +6164,7 @@ class CampaignRunner:
         ordinal = 0
         node_ids: dict[str, str] = {}
         plan: list[tuple[str, dict[str, Any]]] = []
+        hold = self._verified_hold(ctx, key, spec_stage, attempt["attempt"])
         for label, sha, _artifact, kind in inputs:
             plan.append(
                 (
@@ -6081,6 +6203,7 @@ class CampaignRunner:
                     "register_lineage_node",
                     ordinal,
                     lambda b=body: ({"project_id": project}, b),
+                    hold=hold,
                 )
                 existing = result.response["id"]
             node_ids[sha] = existing
@@ -6113,6 +6236,7 @@ class CampaignRunner:
                             f"attempt {attempt['attempt']}",
                         },
                     ),
+                    hold=hold,
                 )
                 edge_ordinal += 1
         # Success and the output index rows commit together.

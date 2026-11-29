@@ -38,3 +38,10 @@ no claim; the unclaimed proof read it as a sent effect (`route_effect`), the att
 ## Limits
 
 Control relies on the guardian's own `absent` verdict; it does not re-read the provider list.
+
+## Amended by ADR 0233
+
+[ADR 0233](0233-cancelled-unknown-settlement.md) makes the `absent` reconcile refuse
+(`create_acknowledged`) whenever control itself records a provider, allocation or machine id for
+the attempt, and lets the campaign settle at 0 on either recorded basis (`guardian_absent_zero`,
+`guardian_absence`) under the same condition.

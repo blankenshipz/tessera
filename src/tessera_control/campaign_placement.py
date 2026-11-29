@@ -405,7 +405,12 @@ def _check(
     if slots is not None:
         pending = placed_not_granted(rt, pid)
         if slots - pending <= 0:
-            return Skip(pid, "no_free_slot", f"{slots} free, {pending} placed awaiting a grant")
+            detail = f"{slots} free, {pending} placed awaiting a grant"
+            # ADR 0233: name why the slots are held, when the provider can say so.
+            why = getattr(provider, "slot_hold_summary", None)
+            if why is not None:
+                detail += f"; held: {why(rt)}"
+            return Skip(pid, "no_free_slot", detail[:300])
     return None
 
 

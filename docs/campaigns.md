@@ -477,12 +477,41 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
   names, and the stage retries within `retry.infra_retries` (`infra_reconciled_retryable`);
   with none left only that stage fails. Anything short of those conditions is refused with a
   reason; the ordinary `POST /execution-grants/{id}/reconcile` stays for those.
+  The guardian's `absent` verdict is accepted under either recorded basis
+  (`guardian_absent_zero`, `guardian_absence`) and settles at 0, but only when control's own
+  records name no provider resource for the attempt: any provider, allocation or machine id on its
+  Salad row, a live receipt, a recorded route state or an external operation with a provider id
+  refuses with `create_acknowledged` (an unreadable record refuses too), even with no guardian
+  final stored. After the reconcile the next runner pass settles the attempt in any campaign
+  status, including `cancelled` (ADR 0233). A reconciled unknown in a cancelled campaign is
+  settled on the next tick; no DB edit. What the sweep cannot settle is named once after 4 h as
+  `campaign.unknown_needs_operator` ("needs operator: ...") and shows as an `attempt_outcome_unknown`
+  stuck finding; its slot and hold stay held until a person reconciles it. An unsettled attempt
+  already `failed_permanent` (or another terminal status) whose claimed route end goes
+  unconfirmed keeps its status but is held in the `unknown` phase
+  (`campaign.terminal_attempt_held_unknown`): it keeps its route slot, settles at its grant's
+  reconcile with its status kept, and is named the same way after 4 h while unreconciled.
 - **Charge deadline and cancel at the hold (ADR 0216).** A Salad attempt still waiting for its
   compute charge an hour after a person was asked settles at its hold (provisional
   `guardian_bounded_hold`) when the guardian's own record shows the frame closed; otherwise the
   campaign blocks once (`charge_overdue`) until the charge is recorded, which resumes it. A
   cancel finishes past an `unknown` attempt: its route is cancelled and its grant revoked, and
   its hold stays held, unsettled, for a person's reconcile (`campaign.cancel_held_unknown`).
+- **Held bookkeeping after verification (ADR 0237).** Once an attempt is verified (its
+  provider's observation is `succeeded` and no cancel overrides it), a refused disposition,
+  custody release, resolution, artifact link, grant reconcile or lineage step never makes it
+  `failed_permanent`. A first `Conflict` is rebuilt from fresh state and replayed at once; a
+  refusal after that holds the attempt at its status (the stage stays `running`, the outputs
+  and the hold untouched) and is replayed with backoff for 5 tries
+  (`campaign.bookkeeping_held`). Past that the runner stops, records
+  `campaign.bookkeeping_needs_operator` (`needs operator: bookkeeping <step> refused <class>`)
+  and the stuck detector reports a `no_progress` finding with `bookkeeping_held` in evidence.
+  After fixing the cause, the owner asks for one more try with
+  `tessera campaign replay-bookkeeping --campaign-id ID --stage-key KEY --attempt N --reason
+  TEXT --owner-header FILE` (`POST /campaigns/{id}/replay-bookkeeping` with
+  `{"stage_key", "attempt", "reason"}` and an `Idempotency-Key`); it is refused while the runner
+  is still replaying. The reduce-only alternative is the stage cancel, which unwinds the grant
+  and keeps the retained artifacts in custody (not as stage outputs).
 - **Owner-requested unclaimed recovery (ADR 0205 amendment).** An attempt that is `unknown`
   past that limit, or one left `unknown` by an earlier build, keeps its campaign `blocked`.
   The owner recovers it with

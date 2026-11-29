@@ -261,10 +261,24 @@ def route_slot_params() -> tuple[str, ...]:
 # route: the route may still be running on Salad. So an ``unknown`` Salad attempt that holds a
 # grant and has a route keeps its slot until control's own route record confirms the route
 # ended (``route_end_confirmed``), fail closed (ADR 0208 addendum). A reconcile that moves the
-# attempt out of ``unknown`` frees it as any terminal status does.
-UNKNOWN_ROUTE_SQL = """SELECT sa.route_id FROM campaign_stage_attempts a
+# attempt out of ``unknown`` frees it as any terminal status does. ADR 0233: the slot rule reads
+# the grant, in a campaign of any status: once the grant is ``reconciled`` (a person, or the
+# retryable route on control's own guardian read, closed it) the attempt holds no slot, even
+# before the runner's next pass settles it (``campaign_reconciled_unknown``). Any other grant
+# status, or a missing grant row, keeps the slot. An unsettled attempt whose terminal status was
+# kept (H-21) but whose phase is ``unknown`` (a claimed route end unconfirmed) holds it the same
+# way.
+UNKNOWN_ROUTE_SQL = """SELECT sa.route_id, a.id AS attempt_id, a.campaign_id
+    FROM campaign_stage_attempts a
     JOIN campaign_salad_attempts sa ON sa.attempt_id=a.id
-    WHERE a.grant_id IS NOT NULL AND a.status='unknown' AND sa.route_id IS NOT NULL"""
+    LEFT JOIN execution_grants g ON g.id=a.grant_id
+    WHERE a.grant_id IS NOT NULL AND sa.route_id IS NOT NULL
+    AND (a.status='unknown' OR (sa.phase='unknown' AND a.settled_cents IS NULL))
+    AND COALESCE(g.status, '') <> 'reconciled'"""
+# Why a slot is held (``slot_holders``): a live route, or an unknown attempt whose grant is
+# unreconciled and whose route end control has not confirmed.
+SLOT_HELD_ROUTE = "route_active"
+SLOT_HELD_UNKNOWN = "unknown_unreconciled_route_unconfirmed"
 
 
 def route_end_confirmed(state: Mapping[str, Any] | None) -> bool:
@@ -287,9 +301,10 @@ def route_end_confirmed(state: Mapping[str, Any] | None) -> bool:
     )
 
 
-def unknown_route_holders(rt: RunnerServices) -> int:
-    """``unknown`` Salad attempts whose route end control has not confirmed (they hold a slot)."""
-    held = 0
+def unknown_route_slot_holders(rt: RunnerServices) -> list[dict[str, Any]]:
+    """``unknown`` Salad attempts that hold a slot: grant not reconciled and route end not
+    confirmed by control. One ``{attempt_id, campaign_id, reason}`` per holder."""
+    held: list[dict[str, Any]] = []
     for row in rt.rows(UNKNOWN_ROUTE_SQL):
         state = rt.one(
             """SELECT payload_json FROM events WHERE event_type='remote_execution.state'
@@ -301,8 +316,20 @@ def unknown_route_holders(rt: RunnerServices) -> int:
         except (TypeError, ValueError):
             parsed = None
         if not route_end_confirmed(parsed):
-            held += 1
+            held.append(
+                {
+                    "attempt_id": row["attempt_id"],
+                    "campaign_id": row["campaign_id"],
+                    "reason": SLOT_HELD_UNKNOWN,
+                }
+            )
     return held
+
+
+def unknown_route_holders(rt: RunnerServices) -> int:
+    """``unknown`` Salad attempts whose grant is unreconciled and whose route end control has
+    not confirmed (they hold a slot)."""
+    return len(unknown_route_slot_holders(rt))
 
 
 RUNTIME = SALAD_RUNTIME
@@ -1466,17 +1493,38 @@ class SaladRouteProvider:
         as before). Counts every Salad attempt, of any campaign, that occupies a route slot
         (``ROUTE_SLOT_SQL``): it holds a grant, its status is not terminal, and its phase is
         between the grant and the end of its route; plus every ``unknown`` attempt whose route
-        end is not confirmed (``unknown_route_holders``)."""
+        end is not confirmed and whose grant is not reconciled (``unknown_route_holders``)."""
         if self.route_width is None:
             return None
-        row = rt.one(
-            f"""SELECT count(*) AS n FROM campaign_stage_attempts a
-            LEFT JOIN campaign_salad_attempts sa ON sa.attempt_id=a.id
-            WHERE {ROUTE_SLOT_SQL}""",
-            route_slot_params(),
-        )
-        held = (int(row["n"]) if row else 0) + unknown_route_holders(rt)
-        return max(self.route_width - held, 0)
+        return max(self.route_width - len(self.slot_holders(rt)), 0)
+
+    def slot_holders(self, rt: RunnerServices) -> list[dict[str, Any]]:
+        """Every attempt holding a Salad route slot and why (ADR 0233): ``route_active`` (with
+        its phase) for a live route, ``unknown_unreconciled_route_unconfirmed`` for an unknown
+        attempt whose grant is unreconciled and whose route end is unconfirmed."""
+        live = [
+            {
+                "attempt_id": row["id"],
+                "campaign_id": row["campaign_id"],
+                "reason": SLOT_HELD_ROUTE,
+                "phase": row["phase"],
+            }
+            for row in rt.rows(
+                f"""SELECT a.id, a.campaign_id, COALESCE(sa.phase,'awaiting_lease') AS phase
+                FROM campaign_stage_attempts a
+                LEFT JOIN campaign_salad_attempts sa ON sa.attempt_id=a.id
+                WHERE {ROUTE_SLOT_SQL} ORDER BY a.id""",
+                route_slot_params(),
+            )
+        ]
+        return live + unknown_route_slot_holders(rt)
+
+    def slot_hold_summary(self, rt: RunnerServices) -> str:
+        """Why the slots are held, as counts per reason (for a placement's wait detail)."""
+        counts: dict[str, int] = {}
+        for holder in self.slot_holders(rt):
+            counts[holder["reason"]] = counts.get(holder["reason"], 0) + 1
+        return ", ".join(f"{n} {reason}" for reason, n in sorted(counts.items())) or "none"
 
     def slot_free(self, rt: RunnerServices, ctx: Any, stage: Any) -> bool:
         slots = self.free_slots(rt, ctx, stage)

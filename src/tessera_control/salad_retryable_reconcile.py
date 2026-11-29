@@ -24,6 +24,7 @@ from .campaign_infra_retry import RETRYABLE_RECONCILE_EVENT
 from .execution import ExecutionStore, reconcile_grant_row
 from .execution_models import ExecutionRequest, Revision
 from .guardian_record_reader import validate_frame_record
+from .salad_control_evidence import CREATE_ACKNOWLEDGED, acknowledged_create
 from .salad_guardian_bound import _final, guardian_bound_refusal, output_kept
 from .store import Conflict, StoreError, _connect, canonical_digest, utc_now
 
@@ -57,6 +58,10 @@ REFUSALS = {
     "cost, an orphan or a pending escalation; nothing was reconciled.",
     "guardian_frame_open": "Control's own read of the guardian record shows the frame still "
     "open; nothing was reconciled.",
+    # ADR 0233: the guardian reads the frame absent, but control's own records name a provider
+    # group, allocation or machine for the attempt, its operations or its routes.
+    CREATE_ACKNOWLEDGED: "The guardian reads the frame absent, but control's own records show a "
+    "provider resource for this attempt; nothing was reconciled.",
 }
 # Guardian record verdicts that mean the frame is closed (control's own read, ADR 0041 s7.1).
 _CLOSED_VERDICTS = frozenset({"stopped", "reconciled"})
@@ -133,10 +138,15 @@ def absent_refusal(
 ) -> str | None:
     """None when an ``absent`` guardian verdict may settle the attempt at 0: no output was kept
     or collected, and the recorded guardian final (if any) shows no accrued cost, orphan or
-    pending escalation and is not an open frame. Fail closed otherwise."""
+    pending escalation and is not an open frame, and control's own records name no provider
+    group, allocation or machine for the attempt, its operations or its routes (ADR 0233,
+    ``salad_control_evidence``), whether or not a final is stored. Fail closed otherwise."""
     kept = output_kept(connection, attempt, row)
     if kept is not None:
         return kept
+    acknowledged = acknowledged_create(connection, attempt["id"])
+    if acknowledged is not None:
+        return acknowledged
     if row.get("guardian_final_json") is None:
         return None
     final, code = _final(row)

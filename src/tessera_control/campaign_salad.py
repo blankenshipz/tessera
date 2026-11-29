@@ -925,6 +925,16 @@ class SaladStageDriver:
             return total, "human_charge"
         if recorded is not None and int(recorded) > 0:
             return int(recorded), "human_reconcile"
+        if (
+            recorded is not None
+            and int(recorded) == 0
+            and self._absent_reconciled(campaign, grant["id"], attempt["id"])
+        ):
+            # ADR 0233: a person reconciled it as retryable on the guardian's absent verdict
+            # (recorded basis ``guardian_absent_zero``, or the earlier ``guardian_absence``),
+            # and control's own records still name no provider resource for it: the recorded 0
+            # is the settlement. An acknowledged create keeps the wait below.
+            return 0, "human_reconcile"
         bounded = self.bounded_hold(attempt, row)
         if bounded is not None and self._read_verdict(attempt, row):
             return bounded, "guardian_bounded_hold"
@@ -938,6 +948,17 @@ class SaladStageDriver:
             return default
         self._await_charge(attempt)
         return None
+
+    def _absent_reconciled(self, campaign: dict[str, Any], grant_id: str, attempt_id: str) -> bool:
+        """The grant was reconciled at 0 through the retryable route on the guardian's absent
+        verdict (the basis read from control's recorded reconcile event, never a caller field),
+        and control's own records name no provider group, allocation or machine for the attempt
+        (``salad_control_evidence``, ADR 0233). A pure read."""
+        from .salad_control_evidence import absent_reconcile_basis, acknowledged_create
+
+        with self.runner.store.runner_connection() as connection:
+            basis = absent_reconcile_basis(connection, campaign["project_id"], grant_id, attempt_id)
+            return basis is not None and acknowledged_create(connection, attempt_id) is None
 
     def _operator_config_problem(self, spec_stage: StageSpec) -> str | None:
         """Refusal code when the operator's files no longer match this process, else None."""
@@ -2391,13 +2412,69 @@ class SaladStageDriver:
         return not self.claimed(ctx, row["operation_id"])
 
     def _unknown(self, attempt: dict[str, Any], detail: str) -> None:
+        """Mark the attempt ``unknown``. ADR 0233 (H-21): never over a terminal status: the
+        status write is conditional on the stored status. A settled attempt keeps its status,
+        phase and settlement. An unsettled terminal attempt (a ``failed_permanent`` one whose
+        claimed route end is unconfirmed) keeps its status, but its phase becomes ``unknown``,
+        once, with one ``campaign.terminal_attempt_held_unknown`` event: that phase keeps its
+        route slot (``UNKNOWN_ROUTE_SQL``) and gives it the sweep's exit
+        (``campaign_reconciled_unknown``) until its route end is confirmed or its grant is
+        reconciled."""
+        from .campaign_reconciled_unknown import KEPT_STATUSES, TERMINAL_HELD_EVENT
+
+        kept = KEPT_STATUSES
+        with self.runner.store.runner_connection() as connection:
+            self.runner._hold_lease(connection)
+            current = connection.execute(
+                "SELECT * FROM campaign_stage_attempts WHERE id=?", (attempt["id"],)
+            ).fetchone()
+            if current is None:
+                return
+            if current["status"] in kept:
+                if current["settled_cents"] is not None:
+                    return
+                before = connection.total_changes
+                self.runner._touch(
+                    connection,
+                    "campaign_salad_attempts",
+                    "attempt_id=? AND phase<>'unknown'",
+                    (attempt["id"],),
+                    phase="unknown",
+                    waiting_reason=detail[:300],
+                )
+                if connection.total_changes == before:
+                    return  # already held unknown: one transition, one event
+                campaign = connection.execute(
+                    "SELECT * FROM campaigns WHERE id=?", (current["campaign_id"],)
+                ).fetchone()
+                self.runner.store.record_runner_event(
+                    connection,
+                    dict(campaign),
+                    TERMINAL_HELD_EVENT,
+                    {
+                        "campaign_id": current["campaign_id"],
+                        "stage_key": current["stage_key"],
+                        "attempt": current["attempt"],
+                        "attempt_id": current["id"],
+                        "grant_id": current["grant_id"],
+                        "status": current["status"],
+                        "phase": "unknown",
+                        "detail": detail[:300],
+                        "slot_held": True,
+                        "hold_cents": int(current["hold_cents"] or 0),
+                    },
+                )
+                return
+            self.runner._touch(
+                connection,
+                "campaign_stage_attempts",
+                "id=? AND status NOT IN ({})".format(",".join("?" for _ in kept)),
+                (attempt["id"], *kept),
+                status="unknown",
+                failure_class="observed_unknown",
+                failure_detail=detail[:500],
+            )
         self._move(attempt["id"], phase="unknown", waiting_reason=detail[:300])
-        self.runner._set_attempt(
-            attempt["id"],
-            status="unknown",
-            failure_class="observed_unknown",
-            failure_detail=detail[:500],
-        )
 
     # verification ---------------------------------------------------------------------
 
