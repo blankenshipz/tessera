@@ -112,13 +112,14 @@ def test_an_unready_credential_skips_the_watch_read_without_voiding(tmp_path, mo
 
 
 @pytest.mark.parametrize("mode", ["unknown", "raise"])
-def test_a_read_that_was_made_and_did_not_prove_absence_still_voids(tmp_path, mode):
+def test_a_read_that_was_made_and_did_not_prove_absence_keeps_and_retries(tmp_path, mode):
+    # ADR 0228: a failed read never voids; it keeps the resolution on a bounded clock.
     s, b, clock, provider = _resolved(tmp_path)
     try:
         provider.absence = mode
         clock[0] += LOST_CREATE_WATCH_INTERVAL_SECONDS + 1
         s.loop()
-        assert s._row(b["reservation"])["lost_create_resolution"] is None
-        assert _kinds(s)[-1] == "lost_create_resolution_voided"
+        assert s._row(b["reservation"])["lost_create_resolution"] is not None
+        assert _kinds(s)[-1] == "lost_create_watch_read_failed"
     finally:
         s.close()

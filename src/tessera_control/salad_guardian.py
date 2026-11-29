@@ -57,6 +57,11 @@ WORKLOAD_EXIT_PREFIX = "workload_exit:"
 # instant): the group is cancelled through the ordinary stop path and the record below is kept.
 ALLOCATION_TIMEOUT_REASON = "allocation_timeout"
 ALLOCATION_TIMEOUT_PREFIX = "allocation_timeout:"
+# The first stop causes (None: the provider ended the group, no stop of the guardian's own) under
+# which a closed frame that never showed a machine is reported ``never_allocated`` (ADR 0225).
+# Never ``allocation_changed``: the provider reported an allocation, so the reallocation rules
+# (ADR 0179, ADR 0221) decide, not a never-placed group.
+NEVER_ALLOCATED_CAUSES = frozenset({None, "deadline"})
 MIN_ALLOCATION_SECONDS, MAX_ALLOCATION_SECONDS = 60, 3600
 DEFAULT_ALLOCATION_SECONDS = 600
 # Provisioning bound, counted from arming (the guardian arms the exact group before its start):
@@ -248,6 +253,43 @@ class GuardianAssignment:
         return json.dumps(data, sort_keys=True)
 
 
+ALLOCATION_CHANGE_DETAIL_PREFIX = "allocation_change_detail:"
+
+
+def _identity_digest(value):
+    return None if value is None else hashlib.sha256(str(value).encode()).hexdigest()[:12]
+
+
+def _split_digests(allocation):
+    """Digests of an ``instance:machine`` identity's two halves, the same way the safety
+    service digests them on its ``allocation_read`` events, so both records of one read match
+    (review N2). ``unallocated`` or anything without both halves digests as a whole."""
+    text = None if allocation is None else str(allocation)
+    if text is None or ":" not in text:
+        return {"instance": _identity_digest(text), "machine": None}
+    instance, machine = text.split(":", 1)
+    return {"instance": _identity_digest(instance), "machine": _identity_digest(machine)}
+
+
+def _change_detail(o, bound):
+    """The closed detail of an ``allocation_changed`` decision (ADR 0226): digests of the bound
+    and read identities (never raw ids, digested as the safety service does), the read's
+    state, instance count and machine count, and the safety service's basis."""
+    return {
+        "bound": _split_digests(bound),
+        "read": _split_digests(o.allocation_id),
+        "state": o.state if type(o.state) is str else None,
+        "instances": o.instance_count,
+        "machines": None if o.machine_ids is None else len(o.machine_ids),
+        "basis": o.change_basis if o.change_basis in CHANGE_BASES else None,
+    }
+
+
+CHANGE_BASES = frozenset(
+    {"confirmed_two_reads", "allocation_read_degraded", "write_while_unconfirmed"}
+)
+
+
 @dataclass(frozen=True)
 class ProviderObservation:
     organization: str
@@ -268,6 +310,10 @@ class ProviderObservation:
     # keeps only a truncated digest). None: the adapter cannot say, so the start-failure count
     # never advances.
     machine_ids: tuple[str, ...] | None = None
+    # ADR 0226: why the safety service reports a changed identity (``confirmed_two_reads`` or
+    # ``allocation_read_degraded``); None when it reports none. Recorded as the detail of an
+    # ``allocation_changed`` stop, never a different reason.
+    change_basis: str | None = None
 
 
 class SaladGuardian:
@@ -371,6 +417,11 @@ class SaladGuardian:
             # Set once, permanently, when any instance appeared in the group (even one still
             # pulling its image) or ran: the allocation deadline can never fire afterwards.
             self.db.execute("ALTER TABLE assignments ADD COLUMN instance_seen INTEGER DEFAULT 0")
+        if "count_reads" not in columns:
+            # ADR 0225: reads that gave a definite instance count / reads that did not. The
+            # never-allocated marker needs the first and none of the second.
+            self.db.execute("ALTER TABLE assignments ADD COLUMN count_reads INTEGER DEFAULT 0")
+            self.db.execute("ALTER TABLE assignments ADD COLUMN count_unknown INTEGER DEFAULT 0")
         if "read_fail_since" not in columns:
             self.db.execute("ALTER TABLE assignments ADD COLUMN read_fail_since REAL")
         if "armed_at" not in columns:
@@ -619,6 +670,19 @@ class SaladGuardian:
         if timeout is not None:
             # Additive: present only for a group cancelled because nothing was ever allocated.
             result["allocation_timeout"] = timeout
+        if (
+            timeout is None
+            and deadline_run is None
+            and row[0] in {"stopped", "reconciled"}
+            and result["stop_cause"] in NEVER_ALLOCATED_CAUSES
+            and self._never_ran(operation) is not None
+            and self._counts_definite(operation)
+        ):
+            # Additive (ADR 0225): the frame is closed, ended at the route limit or by the provider
+            # (no stop cause of the guardian's own), and its own database says no machine was
+            # ever placed, none seen running and no custody of any kind began. Database state and
+            # the adapter's positive ``custody_started is False`` only: an unknown says nothing.
+            result["never_allocated"] = True
         rebinds = self._prestart_rebinds(operation)
         if rebinds:
             # Additive: absent unless an allocation was re-bound before anything started.
@@ -914,6 +978,28 @@ class SaladGuardian:
             return None
         return max(0.0, now - found[1])
 
+    def _note_count(self, operation: str, o) -> None:
+        """Record whether a read gave a definite instance count (ADR 0225). A read with no count
+        (no instance list and incomplete group counts) says nothing about whether a machine was
+        placed, so it permanently disqualifies the never-allocated marker. Never raises."""
+        if not isinstance(o, ProviderObservation):
+            return
+        try:
+            column = "count_unknown" if o.instance_count is None else "count_reads"
+            with self.db:
+                self.db.execute(
+                    f"UPDATE assignments SET {column}=1 WHERE operation=?", (operation,)
+                )
+        except Exception:
+            pass
+
+    def _counts_definite(self, operation: str) -> bool:
+        """At least one read gave a definite instance count and none lacked one."""
+        found = self.db.execute(
+            "SELECT count_reads,count_unknown FROM assignments WHERE operation=?", (operation,)
+        ).fetchone()
+        return found is not None and bool(found[0]) and not found[1]
+
     def _never_ran(self, operation: str) -> tuple[float, float] | None:
         """``(clock start, armed_at)`` when the operation never showed a placed machine (no
         instance latch), never bound an allocation, was never seen running and the adapter says
@@ -1143,9 +1229,11 @@ class SaladGuardian:
         fail_since = row[9]
         retry_detail = None
         retry_prefix = None
+        change_detail = None
         try:
             o = self.observe(a)
             fail_since = None  # a read answered: the failure window is over
+            self._note_count(operation, o)
             # Real callbacks finish after poll entry. Compare their receipt to
             # the completion clock, not the earlier frozen poll-start time.
             now = self.clock()
@@ -1197,6 +1285,7 @@ class SaladGuardian:
                     terminal = o.state == "stopped" and not uncertain
                 else:
                     reason, stopping, uncertain = "allocation_changed", True, True
+                    change_detail = _change_detail(o, o.prior_allocation_id)
             elif not exact or not fresh or o.state not in {"running", "stopped", "pending"}:
                 reason, stopping = "provider_unknown", True
             elif allocation == "unallocated" and o.allocation_id != "unallocated":
@@ -1213,6 +1302,7 @@ class SaladGuardian:
                     terminal = o.state == "stopped" and not uncertain
                 else:
                     reason, stopping, uncertain = "allocation_changed", True, True
+                    change_detail = _change_detail(o, allocation)
             else:
                 terminal = o.state == "stopped" and not uncertain
             if reason is None and not stopping and not terminal and exact and fresh:
@@ -1314,6 +1404,18 @@ class SaladGuardian:
                     "INSERT INTO events(operation,at,kind) VALUES(?,?,?)",
                     (operation, now, STOP_CAUSE_PREFIX + reason),
                 )
+                if reason == "allocation_changed" and change_detail is not None:
+                    # ADR 0226: what the read that decided it returned, and on what basis (the
+                    # reason stays ``allocation_changed``; this is its detail).
+                    self.db.execute(
+                        "INSERT INTO events(operation,at,kind) VALUES(?,?,?)",
+                        (
+                            operation,
+                            now,
+                            ALLOCATION_CHANGE_DETAIL_PREFIX
+                            + json.dumps(change_detail, sort_keys=True, separators=(",", ":")),
+                        ),
+                    )
                 if reason == START_FAILURE_REASON and start_failure is not None:
                     self.db.execute(
                         "INSERT INTO events(operation,at,kind) VALUES(?,?,?)",

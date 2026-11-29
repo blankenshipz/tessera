@@ -412,6 +412,12 @@ class OperatorObservabilityStore(Store):
                 alerts.append({"code": "credential_expired", "severity": "critical"})
             elif credentials["warning_count"]:
                 alerts.append({"code": "credential_expiring", "severity": "warning"})
+            from . import worker_enrollment_health
+
+            worker_enrollments = worker_enrollment_health.summarize(
+                worker_enrollment_health.enrollments(connection, actor["org_id"], now)
+            )
+            alerts.extend(worker_enrollment_health.alerts(worker_enrollments))
             from . import db_compaction_health
 
             database = db_compaction_health.recommendation(connection)
@@ -426,6 +432,7 @@ class OperatorObservabilityStore(Store):
                 "projection_at": utc_now(),
                 "alerts": alerts,
                 "credentials": credentials,
+                "worker_enrollments": worker_enrollments,
                 "database": database,
                 "workers": {
                     "stale_count": stale,

@@ -10,6 +10,9 @@ existing routes; acknowledging a finding only says it has been seen.
 Reason codes and suggested actions:
 
 * ``campaign_blocked``: the campaign is ``blocked`` (evidence names the stop reason).
+* ``blocked_past_bound``: a campaign blocked because every stage that is left waits on an unknown
+  outcome (ADR 0234: its ``campaign.blocked`` event names ``needs_operator``) has stayed blocked
+  past that event's ``bound_seconds``; evidence names the holding stage and the bound.
 * ``delegation_lapsed``: ``paused_delegation_lapsed``.
 * ``attempt_outcome_unknown``: an attempt is ``unknown`` or a stage is ``blocked_unknown``. A
   Salad stage held because it may not move to another profile (ADR 0169) adds
@@ -20,7 +23,10 @@ Reason codes and suggested actions:
 * ``runner_lease_stale``: the runner lease expired more than the grace ago while campaigns are
   active (one finding per affected campaign).
 * ``no_progress``: an active campaign and all its stages and attempts unchanged for
-  ``unchanged_seconds`` and not already explained by a code above.
+  ``unchanged_seconds`` and not already explained by a code above. A verified run's bookkeeping
+  step held past its automatic replays (ADR 0237) is reported at once under the same code (the
+  findings code check is fixed), one finding per held step, with ``bookkeeping_held`` and the
+  ``needs operator`` sentence in evidence and its own suggested action.
 
 Evidence is ids, statuses and ages in seconds only; no spec, input, output or log content.
 """
@@ -41,6 +47,9 @@ from .store import Store, _parse_utc, _utc_string
 
 CODES = {
     "campaign_blocked": "inspect_stop_reason_then_resume_or_cancel",
+    # ADR 0234: a person reconciles the named stage's unknown attempt, or cancels the campaign
+    # (a held stage is finished for the stage-cancel route, and a blocked campaign refuses it).
+    "blocked_past_bound": "reconcile_the_named_unknown_attempt_or_cancel_the_campaign",
     "delegation_lapsed": "renew_delegation_by_reapproval",
     "attempt_outcome_unknown": "resolve_unknown_attempt",
     "stale_execution_lease": "reconcile_or_cancel_the_grant",
@@ -213,6 +222,35 @@ def heavy_local_audit(
     return out
 
 
+def _needs_operator_past_bound(
+    connection: sqlite3.Connection, project_id: str, campaign_id: str, now: datetime
+) -> dict[str, Any] | None:
+    """The latest ``campaign.blocked`` event of a blocked campaign, when it names a
+    needs-operator reason (ADR 0234) and its bound has passed; evidence only."""
+    row = connection.execute(
+        """SELECT payload_json, created_at FROM events WHERE project_id=?
+        AND event_type='campaign.blocked' AND json_extract(payload_json,'$.campaign_id')=?
+        ORDER BY cursor DESC LIMIT 1""",
+        (project_id, campaign_id),
+    ).fetchone()
+    if row is None:
+        return None
+    payload = json.loads(row["payload_json"])
+    reason = payload.get("needs_operator")
+    bound = payload.get("bound_seconds")
+    if not isinstance(reason, str) or not isinstance(bound, int):
+        return None
+    age = _age(now, row["created_at"])
+    if age < bound:
+        return None
+    return {
+        "needs_operator": reason[:120],
+        "stage_key": str(payload.get("stage_key") or "")[:80] or None,
+        "bound_seconds": bound,
+        "blocked_seconds": age,
+    }
+
+
 def detect(
     connection: sqlite3.Connection,
     org_id: str,
@@ -243,6 +281,9 @@ def detect(
                     },
                 )
             )
+            past = _needs_operator_past_bound(connection, project_id, c["id"], now)
+            if past is not None:
+                found.append(_finding(c["id"], "blocked_past_bound", "", past["stage_key"], past))
         elif c["status"] == "paused_delegation_lapsed":
             found.append(
                 _finding(
@@ -305,6 +346,63 @@ def detect(
                     },
                 )
             )
+    # ADR 0237: a verified run's bookkeeping step held past its automatic replays.
+    from .campaign_bookkeeping_hold import SUGGESTED_ACTION, finding_evidence, held_intents
+
+    for cid in open_ids:
+        for entry in held_intents(connection, cid):
+            if not entry["needs_operator"]:
+                continue
+            explained.add(cid)
+            finding = _finding(
+                cid,
+                "no_progress",
+                f"{entry['attempt_id']}:{entry['step']}:{entry['slot']}",
+                entry["stage_key"],
+                finding_evidence(entry, _age(now, entry["updated_at"])),
+            )
+            finding["suggested_action"] = SUGGESTED_ACTION
+            found.append(finding)
+    # ADR 0233: the runner named an unknown attempt as needing an operator. In a campaign of any
+    # status (a cancelled or failed one too) it is an ``attempt_outcome_unknown`` finding whose
+    # evidence carries the closed ``needs_operator`` code, while it is still unknown and unsettled
+    # (or, its terminal status kept, still held in the ``unknown`` phase and unsettled).
+    from .campaign_reconciled_unknown import NEEDS_OPERATOR_EVENT
+
+    by_attempt = {
+        f["subject"]: f for f in found if f["code"] == "attempt_outcome_unknown" and f["subject"]
+    }
+    for n in connection.execute(
+        """SELECT DISTINCT a.id, a.campaign_id, a.stage_key, a.attempt, a.updated_at, a.status,
+        json_extract(e.payload_json,'$.code') AS code
+        FROM events e JOIN campaign_stage_attempts a
+        ON a.id=json_extract(e.payload_json,'$.attempt_id')
+        JOIN campaigns c ON c.id=a.campaign_id AND c.org_id=? AND c.project_id=?
+        WHERE e.project_id=? AND e.event_type=? AND a.settled_cents IS NULL
+        AND (a.status='unknown' OR EXISTS (SELECT 1 FROM campaign_salad_attempts sa
+            WHERE sa.attempt_id=a.id AND sa.phase='unknown'))""",
+        (org_id, project_id, project_id, NEEDS_OPERATOR_EVENT),
+    ):
+        code = str(n["code"] or "")[:80]
+        if n["id"] in by_attempt:
+            by_attempt[n["id"]]["evidence"]["needs_operator"] = code
+            continue
+        explained.add(n["campaign_id"])
+        found.append(
+            _finding(
+                n["campaign_id"],
+                "attempt_outcome_unknown",
+                n["id"],
+                n["stage_key"],
+                {
+                    "attempt_id": n["id"],
+                    "attempt": n["attempt"],
+                    "attempt_status": n["status"],
+                    "needs_operator": code,
+                    "age_seconds": _age(now, n["updated_at"]),
+                },
+            )
+        )
     grace = settings["lease_grace_seconds"]
     # A live grant whose newest lease expired well past its time.
     for cid in open_ids:

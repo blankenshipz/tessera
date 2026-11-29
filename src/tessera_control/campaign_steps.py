@@ -19,6 +19,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from . import campaign_bookkeeping_hold as bookkeeping
 from . import runner_faults as faults
 from .artifact_custody import ArtifactCustodyReleaseRequest, ArtifactCustodyStore
 from .artifact_dispositions import ArtifactDispositionRequest, ArtifactDispositionStore
@@ -151,6 +152,19 @@ class StepTransient(Exception):
         self.deterministic = deterministic
         self.error_class = error_class
         self.kind = kind or (faults.DETERMINISTIC if deterministic else faults.CONTENTION)
+
+
+class StepHeld(StepTransient):
+    """A verified attempt's bookkeeping step was refused (ADR 0237): the intent stays pending
+    with its held count, the attempt keeps its status, and nothing is failed, freed or settled.
+    ``needs_operator`` once the automatic replays are spent and no owner replay is asked."""
+
+    def __init__(self, step: str, error_class: str, tries: int, *, needs_operator: bool) -> None:
+        super().__init__(f"{step}: held after {error_class}", error_class=error_class)
+        self.step = step
+        self.held_class = error_class
+        self.tries = tries
+        self.needs_operator = needs_operator
 
 
 class DelegationLapsed(Exception):
@@ -504,8 +518,14 @@ class StepExecutor:
         route_policy: TargetPolicy | None = None,
         before_call: Callable[[], None] | None = None,
         provider_id: str | None = None,
+        hold: Callable[[], bool] | None = None,
+        _rebuilt: bool = False,
     ) -> StepResult:
-        """Run one slot. A completed slot is returned without calling the store."""
+        """Run one slot. A completed slot is returned without calling the store.
+
+        ``hold`` (a post-verification step of a verified attempt, ADR 0237) says whether a
+        refusal holds the step instead of failing it; it is evaluated only on a refusal or on a
+        held intent whose rebuilt request differs."""
         with self.store.runner_connection() as connection:
             done = self.completed(connection, campaign["id"], stage_key, attempt, step, ordinal)
             if done is not None:
@@ -517,45 +537,96 @@ class StepExecutor:
                 raise DelegationLapsed
         ids, body = build()
         prepared = prepare(self.stores, step, ids, body, route_policy)
-        key = intent_key(
-            campaign["id"], stage_key, attempt, step, ordinal + GENERATION_WIDTH * generation
+        base = ordinal + GENERATION_WIDTH * generation
+        resources = (
+            prepared.resources
+            if provider_id is None
+            else {**prepared.resources, "provider_id": provider_id}
         )
+        held_key = f"held|{campaign['id']}|{stage_key}|{attempt}|{step}|{ordinal}"
+
+        def record(connection: sqlite3.Connection, at: int) -> dict[str, Any]:
+            return write_intent(
+                connection,
+                campaign=campaign,
+                approval=approval,
+                stage_key=stage_key,
+                attempt=attempt,
+                step=step,
+                ordinal=at,
+                method=STEP_TABLE[step][0],
+                path=prepared.path,
+                request_digest=prepared.digest,
+                idempotency_key=intent_key(campaign["id"], stage_key, attempt, step, at),
+                resources=resources,
+            )
+
+        mismatch = False
         with self.store.runner_connection() as connection:
+            # A held step rebuilt into a fresh slot (ADR 0237) continues at that slot.
+            current, carried = self._current_ordinal(
+                connection, campaign, approval, stage_key, attempt, step, base
+            )
             try:
-                intent = write_intent(
-                    connection,
-                    campaign=campaign,
-                    approval=approval,
-                    stage_key=stage_key,
-                    attempt=attempt,
-                    step=step,
-                    ordinal=ordinal + GENERATION_WIDTH * generation,
-                    method=STEP_TABLE[step][0],
-                    path=prepared.path,
-                    request_digest=prepared.digest,
-                    idempotency_key=key,
-                    resources=(
-                        prepared.resources
-                        if provider_id is None
-                        else {**prepared.resources, "provider_id": provider_id}
-                    ),
-                )
+                intent = record(connection, current)
+                if carried and not intent.get("error_class"):
+                    intent["error_class"] = carried
+                    self._set_marker(connection, intent["id"], carried)
             except Conflict:
-                # The recorded intent for this slot no longer matches the rebuilt request.
-                self._mark_failed(
-                    connection,
-                    campaign,
-                    approval,
-                    stage_key,
-                    attempt,
-                    step,
-                    ordinal + GENERATION_WIDTH * generation,
-                    "step_refused",
+                intent, mismatch = None, True
+        if mismatch:
+            # ``hold`` reads in its own transactions, so it is asked outside this slot's one.
+            rebuild = step in bookkeeping.POST_VERIFICATION_STEPS and hold is not None and hold()
+            with self.store.runner_connection() as connection:
+                current, _carried = self._current_ordinal(
+                    connection, campaign, approval, stage_key, attempt, step, base
                 )
-                intent = None
+                pending = self._pending_at(
+                    connection, campaign, approval, stage_key, attempt, step, current
+                )
+                if rebuild and pending is not None:
+                    # The held request is stale (a revision moved): it committed nothing (an
+                    # intent completes in its effect's transaction), so it is abandoned and the
+                    # fresh request takes the next slot, keeping the held count.
+                    self._abandon(connection, pending["id"])
+                    intent = record(connection, current + bookkeeping.REBUILD_STRIDE)
+                    if pending["error_class"]:
+                        intent["error_class"] = pending["error_class"]
+                        self._set_marker(connection, intent["id"], pending["error_class"])
+                elif rebuild:
+                    # A verified step whose slot has no pending intent left: a runner that lost
+                    # its lease completed (or abandoned) it after this run's ``completed()``
+                    # check. Failing here would fail a verified run, so the step defers and the
+                    # next pass finds the completed intent through ``completed()``.
+                    raise StepTransient(f"{step}: held intent settled concurrently")
+                else:
+                    # The recorded intent for this slot no longer matches the rebuilt request.
+                    self._mark_failed(
+                        connection,
+                        campaign,
+                        approval,
+                        stage_key,
+                        attempt,
+                        step,
+                        current,
+                        "step_refused",
+                    )
+                    intent = None
         if intent is None:
             raise StepFailed(step, "step_refused", "intent no longer matches request")
         replays = faults.replay_count(intent.get("error_class"))
+        tries = bookkeeping.held_count(intent.get("error_class"))
+        if tries:
+            held_class = bookkeeping.held_class(intent.get("error_class")) or "refused"
+            with self.store.runner_connection() as connection:
+                asked = bookkeeping.replay_requested(
+                    connection, campaign, stage_key, attempt, step, ordinal, tries
+                )
+            if tries >= bookkeeping.HELD_REPLAY_LIMIT and not asked:
+                # Past its automatic replays the held step waits for the owner (ADR 0237).
+                raise StepHeld(step, held_class, tries, needs_operator=True)
+            if not asked and self.monotonic() < self._replay_not_before.get(held_key, 0.0):
+                raise StepHeld(step, held_class, tries, needs_operator=False)
         if self.monotonic() < self._replay_not_before.get(intent["id"], 0.0):
             # A replay that keeps failing transiently backs off (ADR 0210 addendum).
             raise StepTransient(f"{step}: replay backing off", kind=faults.TRANSIENT)
@@ -563,8 +634,10 @@ class StepExecutor:
         if before_call is not None:
             before_call()  # the runner lease is re-checked right before the write
         try:
-            prepared.call(principal, key)
+            prepared.call(principal, intent["idempotency_key"])
         except (Conflict, Forbidden, StoreError) as error:
+            # ADR 0237: asked before the transaction (``hold`` reads in its own).
+            held = step in bookkeeping.POST_VERIFICATION_STEPS and hold is not None and hold()
             with self.store.runner_connection() as connection:
                 if isinstance(error, Forbidden):
                     if not approver_is_live(connection, approval):
@@ -582,7 +655,47 @@ class StepExecutor:
                         # intent stays pending and the attempt keeps its reservation and hold
                         # until a later pass may continue (ADR 0038 addendum, v0.104.0).
                         raise StepTransient(f"{step}: campaign not running") from None
-                self._fail_intent(connection, campaign, intent["id"], type(error).__name__, step)
+                if held and isinstance(error, Conflict) and not tries and not _rebuilt:
+                    # ADR 0237: a Conflict (most often a revision another writer moved) is
+                    # rebuilt from fresh state and replayed once, at once, before it is held.
+                    self._abandon(connection, intent["id"])
+                elif held:
+                    tries += 1
+                    self._set_marker(
+                        connection,
+                        intent["id"],
+                        bookkeeping.held_marker(tries, type(error).__name__),
+                    )
+                else:
+                    self._fail_intent(
+                        connection, campaign, intent["id"], type(error).__name__, step
+                    )
+            if held and isinstance(error, Conflict) and not tries and not _rebuilt:
+                return self.run(
+                    campaign=campaign,
+                    approval=approval,
+                    generation=generation,
+                    stage_key=stage_key,
+                    attempt=attempt,
+                    step=step,
+                    ordinal=ordinal,
+                    build=build,
+                    approver_is_live=approver_is_live,
+                    route_policy=route_policy,
+                    before_call=before_call,
+                    provider_id=provider_id,
+                    hold=hold,
+                    _rebuilt=True,
+                )
+            if held:
+                delay = bookkeeping.held_backoff_seconds(tries)
+                self._replay_not_before[held_key] = self.monotonic() + delay
+                raise StepHeld(
+                    step,
+                    type(error).__name__,
+                    tries,
+                    needs_operator=tries >= bookkeeping.HELD_REPLAY_LIMIT,
+                ) from None
             raise StepFailed(step, type(error).__name__, str(error)[:300]) from None
         except Exception as error:
             kind = faults.classify(error, self.state_dir)
@@ -637,6 +750,7 @@ class StepExecutor:
                 "transient replay bound reached" if bounded else "store call raised",
             ) from None
         self._replay_not_before.pop(intent["id"], None)
+        self._replay_not_before.pop(held_key, None)
         with self.store.runner_connection() as connection:
             row = connection.execute(
                 "SELECT * FROM campaign_step_intents WHERE id=?", (intent["id"],)
@@ -644,6 +758,71 @@ class StepExecutor:
         if row is None or row["status"] != "done":
             raise StepTransient(f"{step}: intent not completed")
         return StepResult(row["response_status"], json.loads(row["response_json"]), row["id"], True)
+
+    @staticmethod
+    def _current_ordinal(
+        connection: sqlite3.Connection,
+        campaign: Mapping,
+        approval: Mapping,
+        stage_key: str | None,
+        attempt: int | None,
+        step: str,
+        base: int,
+    ) -> tuple[int, str | None]:
+        """The ordinal this approval's slot continues at, and a held marker to carry: past an
+        intent a rebuild abandoned (ADR 0237) the next stride; otherwise ``base``."""
+        row = connection.execute(
+            """SELECT ordinal, status, error_class FROM campaign_step_intents
+            WHERE campaign_id=? AND approval_id=? AND stage_key IS ? AND attempt IS ? AND step=?
+            AND (ordinal % ?) = ? ORDER BY ordinal DESC LIMIT 1""",
+            (
+                campaign["id"],
+                approval["id"],
+                stage_key,
+                attempt,
+                step,
+                bookkeeping.REBUILD_STRIDE,
+                base,
+            ),
+        ).fetchone()
+        if row is None or row["status"] != "abandoned":
+            return (base if row is None else int(row["ordinal"])), None
+        marker = row["error_class"]
+        carried = marker if bookkeeping.held_count(marker) else None
+        return int(row["ordinal"]) + bookkeeping.REBUILD_STRIDE, carried
+
+    @staticmethod
+    def _pending_at(
+        connection: sqlite3.Connection,
+        campaign: Mapping,
+        approval: Mapping,
+        stage_key: str | None,
+        attempt: int | None,
+        step: str,
+        at: int,
+    ) -> sqlite3.Row | None:
+        return connection.execute(
+            """SELECT id, error_class FROM campaign_step_intents WHERE campaign_id=?
+            AND approval_id=? AND stage_key IS ? AND attempt IS ? AND step=? AND ordinal=?
+            AND status='pending'""",
+            (campaign["id"], approval["id"], stage_key, attempt, step, at),
+        ).fetchone()
+
+    @staticmethod
+    def _abandon(connection: sqlite3.Connection, intent_id: str) -> None:
+        """A pending intent whose call committed nothing gives its slot to a rebuilt request."""
+        connection.execute(
+            """UPDATE campaign_step_intents SET status='abandoned', completed_at=?
+            WHERE id=? AND status='pending'""",
+            (utc_now(), intent_id),
+        )
+
+    @staticmethod
+    def _set_marker(connection: sqlite3.Connection, intent_id: str, marker: str) -> None:
+        connection.execute(
+            "UPDATE campaign_step_intents SET error_class=? WHERE id=? AND status='pending'",
+            (marker, intent_id),
+        )
 
     def _record_replay(self, intent_id: str, count: int, error_class: str) -> None:
         """Persist a pending intent's transient replay count and set its backoff. Best effort:

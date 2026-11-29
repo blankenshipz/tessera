@@ -29,14 +29,16 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from . import campaign_bookkeeping_hold as bookkeeping
 from . import campaign_class_fallback as class_fallback
 from . import campaign_heavy_guard as heavy_guard
-from . import campaign_hold, provider_trust
+from . import campaign_hold, campaign_reconciled_unknown, provider_trust
 from . import campaign_holdout as holdout
 from . import campaign_image_pull as image_pull
 from . import campaign_placement as placement
 from . import campaign_salad_fallback as salad_fallback
 from . import campaign_salad_lease_cap as lease_cap
+from . import campaign_stage_isolation as isolation
 from . import execution_frames as frames
 from . import late_bound_inputs as late_bound
 from . import runner_faults as faults
@@ -165,6 +167,7 @@ from .campaign_steps import (
     DelegationLapsed,
     StepExecutor,
     StepFailed,
+    StepHeld,
     StepResult,
     StepTransient,
 )
@@ -253,6 +256,8 @@ _REPAIR_TARGET = {
     "refused_budget": "refused_budget",
     "cancelled": "skipped",
 }
+# Past the exit: the statuses in which a passed attempt is verified (ADR 0237).
+VERIFIED_ATTEMPT = frozenset({"exited", "collected", "resolved", "measured", "reconciled"})
 ACTIVE_ATTEMPT = frozenset(
     {
         "reserved",
@@ -421,6 +426,8 @@ class CampaignRunner:
         self._settlement_blocked: dict[str, str | None] = {}
         # Where the next expired-grant release scan carries on (ADR 0048).
         self._release_cursor: tuple[str, str] | None = None
+        # ADR 0233: the reconciled-unknown sweep's cursor and per-attempt backoff.
+        self._reconciled_unknown = campaign_reconciled_unknown.SweepState()
         # Where the next idle-holder reconcile sweep carries on (ADR 0153).
         self._idle_cursor: str | None = None
         # Which open output uploads are still gaining bytes (ADR 0064).
@@ -434,6 +441,8 @@ class CampaignRunner:
         # (not before, current delay, (status, revision) when it was set). Any change to the
         # campaign row (a person's re-approval or cancel) lifts it.
         self._stuck_backoff: dict[str, tuple[datetime, float, tuple[Any, Any]]] = {}
+        # ADR 0234: campaign -> stages whose reservation waited on an unknown outcome this pass.
+        self._reserve_waiting: dict[str, set[str]] = {}
         # The host-fault pause (``runner_faults``): no campaign is driven before it ends.
         self._host_paused_until: datetime | None = None
         self._host_pause_seconds = faults.HOST_PAUSE_SECONDS
@@ -507,6 +516,10 @@ class CampaignRunner:
         try:
             self._release_expired_grants()
             self._free_idle_releases()
+            # ADR 0233: a reconciled unknown attempt settles in a campaign of any status.
+            self._actions.extend(
+                campaign_reconciled_unknown.sweep(self, self._reconciled_unknown)
+            )
         except _LeaseLost:
             self._actions.append("lease_lost")
             return TickReport(tuple(self._actions), len(ids))
@@ -936,13 +949,7 @@ class CampaignRunner:
                     status=target,
                 )
                 if permanent:
-                    connection.execute(
-                        "UPDATE campaigns SET stop_reason=? WHERE id=? AND stop_reason IS NULL",
-                        (
-                            f"stage_failed:{key}:{latest['failure_class']}"[:300],
-                            ctx.campaign["id"],
-                        ),
-                    )
+                    self._record_stage_failure(connection, ctx, key, str(latest["failure_class"]))
                 self.store.record_runner_event(
                     connection,
                     ctx.campaign,
@@ -1313,6 +1320,7 @@ class CampaignRunner:
         ordinal: int,
         build: Callable[[], tuple[dict[str, str], dict[str, Any]]],
         route_policy: TargetPolicy | None = None,
+        hold: Callable[[], bool] | None = None,
     ) -> StepResult:
         assert ctx.approval is not None
         self._renew_lease()
@@ -1339,6 +1347,7 @@ class CampaignRunner:
             route_policy=route_policy,
             before_call=self._renew_lease,
             provider_id=provider_id,
+            hold=hold,
         )
         if result.executed:
             self._budget -= 1
@@ -2026,6 +2035,8 @@ class CampaignRunner:
         # Evidence first (v0.104.0): a run recorded during a block, or late-imported, is
         # verified before any stage's silent-executor clock is read.
         self._evidence_pass(ctx, providers)
+        self._reserve_waiting[ctx.campaign["id"]] = set()
+        self._drive_held_unknowns(ctx)
         order = self._rows(
             "SELECT stage_key FROM campaign_stages WHERE campaign_id=? ORDER BY topo_index",
             (ctx.campaign["id"],),
@@ -2077,7 +2088,29 @@ class CampaignRunner:
                     )
             except Exception as error:  # noqa: BLE001 - one stage must not starve the others
                 self._stage_runner_error(ctx, key, type(error).__name__)
+        self._block_if_only_held(ctx)
         self._maybe_complete(ctx)
+
+    def _drive_held_unknowns(self, ctx: _Ctx) -> None:
+        """ADR 0234: a running campaign's stage held alone on an unknown attempt gets the same
+        evidence paths a blocked campaign's does (not-started evidence, a person's reconcile),
+        so it is released, retried or failed without blocking the stages beside it."""
+        rows = self._rows(
+            """SELECT a.* FROM campaign_stage_attempts a JOIN campaign_stages s
+            ON s.campaign_id = a.campaign_id AND s.stage_key = a.stage_key
+            WHERE a.campaign_id=? AND a.status='unknown' AND s.status='blocked_unknown'
+            ORDER BY a.stage_key, a.attempt""",
+            (ctx.campaign["id"],),
+        )
+        for attempt in rows:
+            key = attempt["stage_key"]
+            if not isolation.isolates(ctx.spec, key) or not self._still_forward_legal(ctx):
+                continue
+            if self._auto_reconcile(ctx, key, attempt):
+                continue
+            if not self._still_forward_legal(ctx):
+                return
+            self._observe_reconciled_unknown(ctx, attempt, blocked=False)
 
     def _classify(self, error: BaseException) -> str:
         """``runner_faults.classify`` against this runner's state directory."""
@@ -2243,8 +2276,10 @@ class CampaignRunner:
 
     def _trip_breaker(self, campaign_id: str, error_class: str, count: int) -> None:
         """Block a running campaign that keeps raising one error class, through the ordinary
-        block path: reduce-only, every attempt, grant and hold left as they are for a person
-        to reconcile; nothing settled and no stage failed. It stays blocked until a person
+        block path: reduce-only, no stage failed and no running attempt, lease or leased grant
+        touched, left as they are for a person to reconcile. The block itself settles nothing; a
+        later pass of the blocked campaign gives back each never-leased Salad grant, settled at
+        zero (``_release_unleased_grants``, ADR 0208 addendum). It stays blocked until a person
         re-approves it (``_drive_blocked``) or cancels it.
 
         A campaign the breaker cannot block (already blocked, paused, cancelling) gets one
@@ -2523,7 +2558,12 @@ class CampaignRunner:
         if status == "pending":
             sources = [s.stage for s in spec_stage.inputs if s.kind == "stage"]
             states = [self._stage_row(ctx, name)["status"] for name in sources]
-            if stopping or any(state in DEAD_STAGE for state in states):
+            # ADR 0234: a dead input skips the stage (it never runs on a missing input); an input
+            # whose outcome is unknown holds it (it never runs on an unproven one) until the
+            # input is reconciled. A fail-fast stop still skips every stage not yet admitted.
+            if stopping or any(
+                state in DEAD_STAGE and state != "blocked_unknown" for state in states
+            ):
                 self._set_stage(ctx, key, status="skipped")
                 return True
             if any(state != "succeeded" for state in states):
@@ -2621,11 +2661,104 @@ class CampaignRunner:
             return self._place_and_reserve(ctx, key)
         try:
             return self._advance_attempt(ctx, stage, spec_stage, latest)
+        except StepHeld as held:
+            # ADR 0237: a verified run's refused bookkeeping step holds the attempt; the stage
+            # stays running and the other stages go on.
+            self._bookkeeping_held(ctx, key, latest, held)
+            return False
         except StepFailed as error:
             self._attempt_failed(ctx, key, latest, error.error_class, error.detail)
             return True
         except _Waiting:
             return False
+
+    def _verified_hold(
+        self, ctx: _Ctx, key: str, spec_stage: NormalStage, number: int
+    ) -> Callable[[], bool]:
+        """ADR 0237: whether attempt ``number`` is verified (past its exit, and the provider's
+        observation is ``succeeded``), read fresh when a bookkeeping step is refused. Only a
+        definite answer counts: a temporary fault while reading (a locked or busy database, a
+        timeout, a brief I/O error) defers the step as a ``StepTransient`` and a host fault
+        pauses the runner, so neither fails a verified run. Any other error reading it is a
+        definite "not verified", and the refusal fails the attempt as before."""
+
+        def verified() -> bool:
+            try:
+                row = self._one(
+                    "SELECT * FROM campaign_stage_attempts WHERE campaign_id=? AND stage_key=? "
+                    "AND attempt=?",
+                    (ctx.campaign["id"], key, number),
+                )
+                if row is None or row["status"] not in VERIFIED_ATTEMPT:
+                    return False
+                if not self._attempt_passed(spec_stage, dict(row)):
+                    return False
+                return not self._cancel_overrides_success(row)
+            except (StepTransient, faults.HostFault, _LeaseLost, _Waiting):
+                raise
+            except Exception as error:  # noqa: BLE001 - classified below
+                kind = faults.classify(error, self.state_dir)
+                if kind == faults.ENVIRONMENT:
+                    raise faults.HostFault(faults.fault_kind(error), type(error).__name__) from None
+                if kind in faults.REPLAYABLE:
+                    raise StepTransient(
+                        f"verified check deferred: {type(error).__name__}", kind=kind
+                    ) from None
+                return False
+
+        return verified
+
+    def _cancel_overrides_success(self, attempt: Mapping[str, Any]) -> bool:
+        """The resolution store's own outcome rule (ADR 0075 amendment): an operation whose
+        cancel was requested, other than the live check's own stop of a verified pass, can never
+        resolve as a success, so its run is not verified and a refusal fails it as before. No
+        ``operation_id`` or no ``external_operations`` row counts as no cancel (a hold where the
+        store would refuse, never a failure or a settlement: ADR 0237)."""
+        if attempt["operation_id"] is None:
+            return False
+        from .campaign_completion_cancel import completion_evidence
+
+        with self.store.runner_connection() as connection:
+            operation = connection.execute(
+                "SELECT desired_state FROM external_operations WHERE operation_id=?",
+                (attempt["operation_id"],),
+            ).fetchone()
+            if operation is None or operation["desired_state"] == "admitted":
+                return False
+            evidence, _refusal = completion_evidence(connection, attempt["operation_id"])
+        return evidence is None
+
+    def _bookkeeping_held(
+        self, ctx: _Ctx, key: str, attempt: Mapping[str, Any], held: StepHeld
+    ) -> None:
+        """One event per held try, and one ``needs operator`` event past the bound."""
+        match = {
+            "attempt_id": attempt["id"],
+            "step": held.step,
+            "held_tries": held.tries,
+        }
+        body = {
+            "stage_key": key,
+            "attempt": attempt["attempt"],
+            "held_class": held.held_class,
+            "limit": bookkeeping.HELD_REPLAY_LIMIT,
+        }
+        with self.store.runner_connection() as connection:
+            self._hold_lease(connection)
+            self._emit_once_in(connection, ctx, bookkeeping.HELD_EVENT, match, body)
+            if held.needs_operator:
+                self._emit_once_in(
+                    connection,
+                    ctx,
+                    bookkeeping.NEEDS_OPERATOR_EVENT,
+                    match,
+                    {
+                        **body,
+                        "needs_operator": bookkeeping.needs_operator(held.step, held.held_class),
+                    },
+                )
+        state = "needs_operator" if held.needs_operator else "held"
+        self._actions.append(f"{state}:{key}:{attempt['attempt']}:{held.step}:{held.tries}")
 
     def _timeout_move_count(self, ctx: _Ctx, key: str) -> int:
         """Allocation-timeout profile moves of the stage (they share
@@ -3054,8 +3187,10 @@ class CampaignRunner:
         if limit is not None:
             marks = ",".join("?" for _ in ACTIVE_ATTEMPT)
             busy = self._one(
+                # ADR 0234: a held stage's unknown attempt may still be running on its
+                # provider, so it counts as busy until it settles.
                 f"""SELECT count(DISTINCT stage_key) AS n FROM campaign_stage_attempts
-                WHERE campaign_id=? AND stage_key<>? AND status IN ({marks})""",
+                WHERE campaign_id=? AND stage_key<>? AND status IN ({marks}, 'unknown')""",
                 (ctx.campaign["id"], key, *sorted(ACTIVE_ATTEMPT)),
             )
             if busy["n"] >= limit:
@@ -3180,7 +3315,10 @@ class CampaignRunner:
                 ctx, key, hold, spec_stage.provider, self._free_retry(ctx, key)
             )
         except _ExposureBlocked:
-            # An attempt with unresolved provider exposure blocks new positive holds.
+            # An attempt with unresolved provider exposure blocks new positive holds. The stage
+            # waits; ADR 0234 counts it as waiting, so a campaign whose other stages are held on
+            # an unknown outcome blocks (with its clock) instead of idling as running.
+            self._reserve_waiting.setdefault(ctx.campaign["id"], set()).add(key)
             self.emit_once(
                 ctx,
                 "campaign.stage_waiting_exposure",
@@ -3297,17 +3435,31 @@ class CampaignRunner:
             ):
                 raise _ExposureBlocked
             number = stage["attempts_used"] + 1
-            unknown = connection.execute(
-                "SELECT 1 FROM campaign_stage_attempts WHERE campaign_id=? AND status='unknown'",
-                (campaign["id"],),
-            ).fetchone() or self._experiment_exposure_unknown(connection, campaign, stage)
             over = (
                 campaign["held_cents"] + campaign["settled_cents"] + hold
                 > campaign["budget_cap_cents"]
             )
+            # ADR 0234 (H-22): an unknown outcome is not a budget refusal. The reservation
+            # waits (no attempt, nothing terminal) while it could matter: an unknown attempt
+            # not yet held alone with its hold intact, unknown experiment exposure, or any
+            # unknown attempt when the cap would be over (its settlement may free the room).
+            # ``refused_budget`` stays for a real overrun, with every outcome known.
+            waiting_on = self._reservation_unknown(connection, ctx, campaign, stage, over)
+            if waiting_on is not None:
+                self._reserve_waiting.setdefault(campaign["id"], set()).add(key)
+                self._emit_once_in(
+                    connection,
+                    ctx,
+                    isolation.RESERVATION_WAITING_EVENT,
+                    {"stage_key": key, "attempt": number, "reason": waiting_on},
+                    {"hold_cents": hold},
+                )
+                self._actions.append(f"reserve_waiting:{key}:{waiting_on}")
+                return False
             now = _iso(self.now())
             attempt_id = "campaign_attempt_" + uuid.uuid4().hex
-            refused = bool(unknown) or over
+            unknown = False
+            refused = over
             connection.execute(
                 """INSERT INTO campaign_stage_attempts (id, campaign_id, stage_key, attempt,
                 status, hold_cents, settled_cents, failure_class, revision, created_at, updated_at,
@@ -3360,6 +3512,42 @@ class CampaignRunner:
                 self._open_frame(connection, attempt_id)
         self._actions.append(f"{'refused' if refused_event else 'reserved'}:{key}:{number}")
         return not refused_event
+
+    def _reservation_unknown(
+        self,
+        connection: sqlite3.Connection,
+        ctx: _Ctx,
+        campaign: Mapping[str, Any],
+        stage: Mapping[str, Any],
+        over: bool,
+    ) -> str | None:
+        """Why a new reservation must wait on an unknown outcome (ADR 0234), or None.
+
+        An unknown attempt keeps its hold inside ``held_cents``, so the campaign cap still bounds
+        a new reservation beside it. Only a stage already held alone under ``continue`` (stage
+        ``blocked_unknown``, attempt unsettled) is passed over; any other unknown attempt waits,
+        fail closed."""
+        if self._experiment_exposure_unknown(connection, campaign, stage):
+            return "exposure_unknown"
+        rows = connection.execute(
+            """SELECT a.stage_key, a.settled_cents, s.status AS stage_status
+            FROM campaign_stage_attempts a JOIN campaign_stages s
+            ON s.campaign_id = a.campaign_id AND s.stage_key = a.stage_key
+            WHERE a.campaign_id=? AND a.status='unknown'""",
+            (campaign["id"],),
+        ).fetchall()
+        if not rows:
+            return None
+        if over:
+            return "unknown_attempt_cap"
+        for row in rows:
+            if not (
+                row["stage_status"] == "blocked_unknown"
+                and row["settled_cents"] is None
+                and isolation.isolates(ctx.spec, row["stage_key"])
+            ):
+                return "unknown_attempt"
+        return None
 
     @staticmethod
     def _experiment_exposure_unknown(
@@ -3458,9 +3646,39 @@ class CampaignRunner:
             (ctx.campaign["id"], key),
             status="failed",
         )
-        connection.execute(
-            "UPDATE campaigns SET stop_reason=? WHERE id=? AND stop_reason IS NULL",
-            (f"stage_failed:{key}:{reason}"[:300], ctx.campaign["id"]),
+        self._record_stage_failure(connection, ctx, key, reason)
+
+    def _record_stage_failure(
+        self, connection: sqlite3.Connection, ctx: _Ctx, key: str, reason: str
+    ) -> None:
+        """What a stage's failure does to the rest of the campaign (ADR 0234), in the caller's
+        transaction. ``stop``: the fail-fast stop reason of ADR 0038. ``continue``: one
+        ``campaign.stage_failed`` event naming the dependants; they are skipped by their own
+        dead input, and every other stage keeps running."""
+        if not isolation.isolates(ctx.spec, key):
+            connection.execute(
+                "UPDATE campaigns SET stop_reason=? WHERE id=? AND stop_reason IS NULL",
+                (f"stage_failed:{key}:{reason}"[:300], ctx.campaign["id"]),
+            )
+            return
+        seen = connection.execute(
+            """SELECT 1 FROM events WHERE project_id=? AND event_type=?
+            AND json_extract(payload_json,'$.campaign_id')=?
+            AND json_extract(payload_json,'$.stage_key')=?""",
+            (ctx.campaign["project_id"], isolation.STAGE_FAILED_EVENT, ctx.campaign["id"], key),
+        ).fetchone()
+        if seen is not None:
+            return
+        self.store.record_runner_event(
+            connection,
+            ctx.campaign,
+            isolation.STAGE_FAILED_EVENT,
+            {
+                "stage_key": key,
+                "reason": reason[:300],
+                "on_stage_failure": isolation.CONTINUE,
+                "dependants": isolation.dependants(ctx.spec, key)[:64],
+            },
         )
 
     def _stage_unknown(self, ctx: _Ctx, key: str, reason: str | None = None) -> bool:
@@ -3472,7 +3690,15 @@ class CampaignRunner:
     def _mark_stage_unknown(
         self, connection: sqlite3.Connection, ctx: _Ctx, key: str, reason: str | None
     ) -> None:
-        """The stage ``blocked_unknown`` and the campaign blocked, in the caller's transaction."""
+        """The stage ``blocked_unknown`` and the campaign blocked, in the caller's transaction.
+
+        ADR 0234: under ``continue`` only the stage (and, by their unproven input, its
+        dependants) is held while another stage can still move; the campaign blocks once
+        nothing else can (here, or after a later pass in ``_block_if_only_held``)."""
+        was = connection.execute(
+            "SELECT status FROM campaign_stages WHERE campaign_id=? AND stage_key=?",
+            (ctx.campaign["id"], key),
+        ).fetchone()
         self._touch(
             connection,
             "campaign_stages",
@@ -3480,6 +3706,43 @@ class CampaignRunner:
             (ctx.campaign["id"], key),
             status="blocked_unknown",
         )
+        isolated = isolation.isolates(ctx.spec, key)
+        if isolated:
+            current = connection.execute(
+                "SELECT status FROM campaigns WHERE id=?", (ctx.campaign["id"],)
+            ).fetchone()
+            statuses = self._stage_statuses(connection, ctx)
+            waiting = self._reserve_waiting.get(ctx.campaign["id"], set())
+            if current["status"] in FORWARD_LEGAL_STATUSES and isolation.progress_possible(
+                ctx.spec, statuses, waiting
+            ):
+                if was is None or was["status"] != "blocked_unknown":
+                    self.store.record_runner_event(
+                        connection,
+                        ctx.campaign,
+                        isolation.STAGE_HELD_EVENT,
+                        {
+                            "stage_key": key,
+                            "on_stage_failure": isolation.CONTINUE,
+                            "dependants": isolation.dependants(ctx.spec, key)[:64],
+                            **({"reason": reason[:300]} if reason else {}),
+                        },
+                    )
+                return
+        self._block_on_unknown(connection, ctx, key, reason, needs_operator=isolated)
+
+    def _block_on_unknown(
+        self,
+        connection: sqlite3.Connection,
+        ctx: _Ctx,
+        key: str,
+        reason: str | None,
+        *,
+        needs_operator: bool,
+    ) -> None:
+        """Block the campaign on ``key``'s unknown outcome, once, with one event. Under
+        ``continue`` the event names the needs-operator reason and the bound the stuck
+        detector reports it after (ADR 0234)."""
         # ADR 0216: a cancelling campaign is never blocked; its cancel finishes at the hold.
         updated = connection.execute(
             """UPDATE campaigns SET status='blocked', updated_at=?
@@ -3487,13 +3750,55 @@ class CampaignRunner:
             (_iso(self.now()), ctx.campaign["id"]),
         )
         if updated.rowcount:
+            extra: dict[str, Any] = {}
+            if needs_operator:
+                extra = {
+                    "needs_operator": isolation.UNKNOWN_HOLDS_REST_PREFIX + key,
+                    "held_stages": sorted(
+                        isolation.held(ctx.spec, self._stage_statuses(connection, ctx))
+                    )[:64],
+                    "bound_seconds": isolation.BLOCKED_BOUND_SECONDS,
+                }
             self.store.record_runner_event(
                 connection,
                 ctx.campaign,
                 "campaign.blocked",
-                {"stage_key": key, **({"reason": reason} if reason else {})},
+                {"stage_key": key, **({"reason": reason} if reason else {}), **extra},
             )
             self._free_campaign_releases(connection, ctx.campaign["id"], "campaign_blocked")
+
+    def _stage_statuses(self, connection: sqlite3.Connection, ctx: _Ctx) -> dict[str, str]:
+        return {
+            row["stage_key"]: row["status"]
+            for row in connection.execute(
+                "SELECT stage_key, status FROM campaign_stages WHERE campaign_id=?",
+                (ctx.campaign["id"],),
+            )
+        }
+
+    def _block_if_only_held(self, ctx: _Ctx) -> None:
+        """ADR 0234: after a pass, a campaign whose stages that are left all wait on an
+        unknown outcome (held, or a reservation waiting on one) blocks as before."""
+        with self.store.runner_connection() as connection:
+            current = connection.execute(
+                "SELECT status FROM campaigns WHERE id=?", (ctx.campaign["id"],)
+            ).fetchone()
+            if current is None or current["status"] not in FORWARD_LEGAL_STATUSES:
+                return
+            statuses = self._stage_statuses(connection, ctx)
+            holders = sorted(k for k, v in statuses.items() if v == "blocked_unknown")
+            waiting = self._reserve_waiting.get(ctx.campaign["id"], set())
+            if not holders and not waiting:
+                return
+            if isolation.progress_possible(ctx.spec, statuses, waiting):
+                return
+            if not holders:
+                # Every stage that is left waits on an unknown attempt not yet held (its stage
+                # is still being driven); the next pass holds it, so nothing blocks yet.
+                return
+            self._hold_lease(connection)
+            self._block_on_unknown(connection, ctx, holders[0], None, needs_operator=True)
+        self._actions.append(f"blocked:{holders[0]}")
 
     def _attempt_failed(
         self, ctx: _Ctx, key: str, attempt: dict[str, Any], failure_class: str, detail: str
@@ -5275,7 +5580,12 @@ class CampaignRunner:
         manifest_id = attempt["manifest_id"]
         if manifest_id is not None:
             self._release_manifest(
-                ctx, key, attempt["attempt"], manifest_id, attempt["manifest_digest"]
+                ctx,
+                key,
+                attempt["attempt"],
+                manifest_id,
+                attempt["manifest_digest"],
+                hold=self._verified_hold(ctx, key, spec_stage, attempt["attempt"]),
             )
         self._set_attempt(attempt["id"], status="collected")
         return True
@@ -5287,9 +5597,11 @@ class CampaignRunner:
         attempt_number: int,
         manifest_id: str,
         manifest_digest: str | None = None,
+        hold: Callable[[], bool] | None = None,
     ) -> None:
         """Record the pre-approved ``retain_quarantined`` disposition and release the manifest's
-        custody (the two steps that make its files composable as an input)."""
+        custody (the two steps that make its files composable as an input). ``hold``: a verified
+        run's refusal is held (ADR 0237)."""
         if manifest_digest is None:
             manifest_digest = self._manifest_digest(manifest_id)
         rationale = (
@@ -5314,6 +5626,7 @@ class CampaignRunner:
                         "rationale": rationale,
                     },
                 ),
+                hold=hold,
             )
 
     def _latest_revision(self, table: str, manifest_id: str) -> int:
@@ -5373,6 +5686,7 @@ class CampaignRunner:
                     "reason": None if succeeded else self._failure_reason(spec_stage, attempt),
                 },
             ),
+            hold=self._verified_hold(ctx, stage["stage_key"], spec_stage, attempt["attempt"]),
         )
         self._set_attempt(attempt["id"], status="resolved")
         return True
@@ -5403,6 +5717,7 @@ class CampaignRunner:
                         "artifact_ids": sorted({item["id"] for item in artifacts}),
                     },
                 ),
+                hold=self._verified_hold(ctx, key, spec_stage, attempt["attempt"]),
             )
             self._record_provider_fetch(ctx, key, spec_stage, attempt, by_path)
         measurements: list[dict[str, Any]] = []
@@ -5572,7 +5887,13 @@ class CampaignRunner:
             }
 
         result = self._step(
-            ctx, stage["stage_key"], attempt["attempt"], "reconcile_grant", 0, build
+            ctx,
+            stage["stage_key"],
+            attempt["attempt"],
+            "reconcile_grant",
+            0,
+            build,
+            hold=self._verified_hold(ctx, stage["stage_key"], spec_stage, attempt["attempt"]),
         )
         settled = int(result.response.get("settlement_cents") or 0)
         if settled != settlement:
@@ -6041,6 +6362,7 @@ class CampaignRunner:
         ordinal = 0
         node_ids: dict[str, str] = {}
         plan: list[tuple[str, dict[str, Any]]] = []
+        hold = self._verified_hold(ctx, key, spec_stage, attempt["attempt"])
         for label, sha, _artifact, kind in inputs:
             plan.append(
                 (
@@ -6079,6 +6401,7 @@ class CampaignRunner:
                     "register_lineage_node",
                     ordinal,
                     lambda b=body: ({"project_id": project}, b),
+                    hold=hold,
                 )
                 existing = result.response["id"]
             node_ids[sha] = existing
@@ -6111,6 +6434,7 @@ class CampaignRunner:
                             f"attempt {attempt['attempt']}",
                         },
                     ),
+                    hold=hold,
                 )
                 edge_ordinal += 1
         # Success and the output index rows commit together.
@@ -7002,6 +7326,70 @@ class CampaignRunner:
 
     # -- blocked --------------------------------------------------------------------
 
+    def _observe_reconciled_unknown(
+        self, ctx: _Ctx, attempt: dict[str, Any], *, blocked: bool
+    ) -> None:
+        """A person reconciled one unknown attempt's grant through the evidence routes: settle
+        it and move its stage on. Runs for a blocked campaign, and (ADR 0234) for a running one
+        whose stage is held alone under ``continue``."""
+        # Not-started evidence (ADR 0046) already ran this tick (``_reconcile_stuck``).
+        grant = self._one("SELECT * FROM execution_grants WHERE id=?", (attempt["grant_id"],))
+        if grant is not None and grant["status"] == "reconciled":
+            try:
+                cents, basis = self._settlement_for(
+                    self._spec_stage(ctx, attempt["stage_key"]), attempt
+                )
+            except _Waiting:
+                return  # claimed and no recorded charge yet: wait, never zero
+            key = attempt["stage_key"]
+            if self._reconciled_retryable(ctx, grant["id"]):
+                # ADR 0216: a person reconciled it as retryable infrastructure.
+                self._settle_retryable(ctx, key, attempt, cents, basis)
+                return
+            current = self._spec_stage(ctx, key)
+            with self.store.runner_connection() as connection:
+                # ADR 0060 addendum: a reconciled attempt that provably never started,
+                # settled at zero, moves the stage to its next candidate instead.
+                moved = self._class_fallback(
+                    ctx,
+                    key,
+                    current,
+                    attempt,
+                    "reconciled_unknown",
+                    connection,
+                    settled=cents,
+                )
+                if not moved:
+                    self._touch(
+                        connection,
+                        "campaign_stage_attempts",
+                        "id=?",
+                        (attempt["id"],),
+                        status="failed_permanent",
+                    )
+                self._settle(connection, attempt["id"], cents, basis)
+                if moved:
+                    self._touch(
+                        connection,
+                        "campaign_stages",
+                        "campaign_id=? AND stage_key=? AND status='blocked_unknown'",
+                        (ctx.campaign["id"], key),
+                        status="preparing",
+                    )
+                elif blocked:
+                    # Only a blocked campaign frees its releases here: a running one has other
+                    # stages still reading theirs (ADR 0234).
+                    self._free_campaign_releases(
+                        connection, ctx.campaign["id"], "attempt_settled_while_blocked"
+                    )
+            if moved:
+                return
+            self._set_stage(ctx, attempt["stage_key"], status="failed")
+            with self.store.runner_connection() as connection:
+                self._record_stage_failure(
+                    connection, ctx, attempt["stage_key"], "observed_unknown"
+                )
+
     def _drive_blocked(self, ctx: _Ctx) -> None:
         """A human reconciles an unknown grant through the evidence routes; observe it."""
         if (self._campaign(ctx.campaign["id"])["stop_reason"] or "").startswith("budget_overrun"):
@@ -7011,65 +7399,7 @@ class CampaignRunner:
             (ctx.campaign["id"],),
         )
         for attempt in rows:
-            # Not-started evidence (ADR 0046) already ran this tick (``_reconcile_stuck``).
-            grant = self._one("SELECT * FROM execution_grants WHERE id=?", (attempt["grant_id"],))
-            if grant is not None and grant["status"] == "reconciled":
-                try:
-                    cents, basis = self._settlement_for(
-                        self._spec_stage(ctx, attempt["stage_key"]), attempt
-                    )
-                except _Waiting:
-                    continue  # claimed and no recorded charge yet: wait, never zero
-                key = attempt["stage_key"]
-                if self._reconciled_retryable(ctx, grant["id"]):
-                    # ADR 0216: a person reconciled it as retryable infrastructure.
-                    self._settle_retryable(ctx, key, attempt, cents, basis)
-                    continue
-                current = self._spec_stage(ctx, key)
-                with self.store.runner_connection() as connection:
-                    # ADR 0060 addendum: a reconciled attempt that provably never started,
-                    # settled at zero, moves the stage to its next candidate instead.
-                    moved = self._class_fallback(
-                        ctx,
-                        key,
-                        current,
-                        attempt,
-                        "reconciled_unknown",
-                        connection,
-                        settled=cents,
-                    )
-                    if not moved:
-                        self._touch(
-                            connection,
-                            "campaign_stage_attempts",
-                            "id=?",
-                            (attempt["id"],),
-                            status="failed_permanent",
-                        )
-                    self._settle(connection, attempt["id"], cents, basis)
-                    if moved:
-                        self._touch(
-                            connection,
-                            "campaign_stages",
-                            "campaign_id=? AND stage_key=? AND status='blocked_unknown'",
-                            (ctx.campaign["id"], key),
-                            status="preparing",
-                        )
-                    else:
-                        self._free_campaign_releases(
-                            connection, ctx.campaign["id"], "attempt_settled_while_blocked"
-                        )
-                if moved:
-                    continue
-                self._set_stage(ctx, attempt["stage_key"], status="failed")
-                with self.store.runner_connection() as connection:
-                    connection.execute(
-                        "UPDATE campaigns SET stop_reason=? WHERE id=? AND stop_reason IS NULL",
-                        (
-                            f"stage_failed:{attempt['stage_key']}:observed_unknown",
-                            ctx.campaign["id"],
-                        ),
-                    )
+            self._observe_reconciled_unknown(ctx, attempt, blocked=True)
         remaining = self._one(
             "SELECT 1 FROM campaign_stage_attempts WHERE campaign_id=? AND status='unknown'",
             (ctx.campaign["id"],),
@@ -7184,13 +7514,18 @@ class CampaignRunner:
                     (ctx.campaign["id"], key),
                     status="failed",
                 )
-                connection.execute(
-                    "UPDATE campaigns SET stop_reason=? WHERE id=? AND stop_reason IS NULL",
-                    (f"stage_failed:{key}:{INFRA_RECONCILED_RETRYABLE}", ctx.campaign["id"]),
-                )
-                self._free_campaign_releases(
-                    connection, ctx.campaign["id"], "attempt_settled_while_blocked"
-                )
+                # ADR 0234: ``stop`` keeps the fail-fast stop reason; ``continue`` fails only
+                # this stage (its dependants skip, siblings keep running and their retries).
+                self._record_stage_failure(connection, ctx, key, INFRA_RECONCILED_RETRYABLE)
+                status = connection.execute(
+                    "SELECT status FROM campaigns WHERE id=?", (ctx.campaign["id"],)
+                ).fetchone()["status"]
+                if not isolation.isolates(ctx.spec, key) or status == "blocked":
+                    # Only a blocked (or fail-fast) campaign frees its releases here: a running
+                    # one has other stages still reading theirs.
+                    self._free_campaign_releases(
+                        connection, ctx.campaign["id"], "attempt_settled_while_blocked"
+                    )
             self.store.record_runner_event(
                 connection,
                 ctx.campaign,
@@ -7253,7 +7588,23 @@ class CampaignRunner:
             final, reason = "stopped", "stage_cancelled"
         else:
             final = "failed"
+        if final == "failed" and not reason:
+            # ADR 0234: a campaign that continued past a stage failure ends with that first
+            # failure as its reason, as the fail-fast stop would have named it.
+            reason = self._first_stage_failure(ctx)
         self._finish(campaign, final, reason=reason or None)
+
+    def _first_stage_failure(self, ctx: _Ctx) -> str:
+        row = self._one(
+            """SELECT json_extract(payload_json,'$.stage_key') AS stage_key,
+            json_extract(payload_json,'$.reason') AS reason FROM events
+            WHERE project_id=? AND event_type=? AND json_extract(payload_json,'$.campaign_id')=?
+            ORDER BY cursor LIMIT 1""",
+            (ctx.campaign["project_id"], isolation.STAGE_FAILED_EVENT, ctx.campaign["id"]),
+        )
+        if row is None or row["stage_key"] is None:
+            return ""
+        return f"stage_failed:{row['stage_key']}:{row['reason'] or ''}"[:300]
 
     def _finish(self, campaign: dict[str, Any], status: str, *, reason: str | None = None) -> None:
         """Terminal status, immutable receipt and completion event in one transaction."""

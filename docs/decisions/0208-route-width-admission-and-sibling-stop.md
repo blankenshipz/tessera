@@ -130,3 +130,6 @@ reconciled, which can narrow admission. This is the fail-closed choice: control 
 more routes than the executor may be running. Nothing loosens a claim, admission, spend,
 cancel or sealing guard. Every new path only gives back authority nobody used, or counts more.
 
+
+**Amended by [ADR 0233](0233-cancelled-unknown-settlement.md).** An `unknown` attempt whose grant
+is `reconciled` no longer holds a route slot; any other grant status, or a missing grant, still does.

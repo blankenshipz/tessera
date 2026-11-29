@@ -27,7 +27,9 @@ def main(argv):
         print(f"unhealthy: unreadable health file ({type(error).__name__})")
         return 1
     if schema != "tessera.service-health.v1" or state != "running" or not -max_age <= age <= max_age:
-        print(f"unhealthy: state={state} age_seconds={age:.0f}")
+        reason = doc.get("degraded_reason")
+        detail = f" reason={reason}" if isinstance(reason, str) and reason.isprintable() else ""
+        print(f"unhealthy: state={state}{detail} age_seconds={age:.0f}")
         return 1
     print(f"healthy: age_seconds={age:.0f} loops={doc.get('loops')}")
     return 0

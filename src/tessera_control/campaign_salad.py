@@ -113,6 +113,28 @@ CREATE_NOT_SENT = "live_check_create_not_sent"
 # close): a wait for capacity, requeued as not started within ADR 0046's repeat bound.
 FRAME_FENCE_BEFORE_CREATE = "guardian_frame_fence_before_create"
 FRAME_FENCE_REFUSAL = "single_operation_orphan_exposure"
+# The guardian did not answer the create's reserve within its bounded wait (a long loop pass):
+# a wait for the guardian, not a failure of the attempt. The closed receipt codes are the
+# guardian's busy refusals plus ``guardian_unavailable`` (``salad_precreate.dispatch_create``).
+GUARDIAN_BUSY_BEFORE_CREATE = "guardian_busy_before_create"
+CREATE_DEFERRALS = {
+    FRAME_FENCE_BEFORE_CREATE: (
+        "the guardian's open-frame limit was full at the reserve; "
+        "nothing was sent to the provider; released at 0"
+    ),
+    GUARDIAN_BUSY_BEFORE_CREATE: (
+        "the guardian did not answer the reserve within its bounded wait; "
+        "nothing was sent to the provider; released at 0 and deferred"
+    ),
+}
+GUARDIAN_BUSY_REFUSALS = frozenset(
+    {
+        "guardian_loop_unready",
+        "service_deadline",
+        "admin_deadline_exceeded",
+        "guardian_unavailable",
+    }
+)
 
 if TYPE_CHECKING:
     from .campaign_runner import CampaignRunner, _Ctx
@@ -461,6 +483,16 @@ def _never_allocated(row: dict[str, Any]) -> bool:
         found = json.loads(row.get("guardian_final_json") or "null")
     except ValueError:
         return False
+    if (
+        type(found) is dict
+        and found.get("never_allocated") is True
+        and found.get("route_deadline") is None
+        and found.get("allocation_timeout") is None
+        and found.get("start_events") is None
+        and found.get("start_failure") is None
+        and found.get("status") in ("stopped", "reconciled")
+    ):
+        return True  # ADR 0225: the guardian's own closed-frame word
     if type(found) is dict and provisioning_overrun(found.get("route_deadline")):
         return found.get("allocation_timeout") is None
     timeout = found.get("allocation_timeout") if type(found) is dict else None
@@ -469,6 +501,24 @@ def _never_allocated(row: dict[str, Any]) -> bool:
         and type(timeout.get("elapsed_seconds")) is int
         and type(timeout.get("deadline_seconds")) is int
         and found.get("route_deadline") is None
+    )
+
+
+def _never_marked(row: dict[str, Any]) -> bool:
+    """The recorded final carries the ADR 0225 marker itself (not merely an allocation-timeout or
+    provisioning-overrun record), closed and uncontradicted. Only this widens settlement."""
+    try:
+        found = json.loads(row.get("guardian_final_json") or "null")
+    except ValueError:
+        return False
+    return (
+        type(found) is dict
+        and found.get("never_allocated") is True
+        and found.get("status") in ("stopped", "reconciled")
+        and found.get("route_deadline") is None
+        and found.get("allocation_timeout") is None
+        and found.get("start_events") is None
+        and found.get("start_failure") is None
     )
 
 
@@ -875,6 +925,16 @@ class SaladStageDriver:
             return total, "human_charge"
         if recorded is not None and int(recorded) > 0:
             return int(recorded), "human_reconcile"
+        if (
+            recorded is not None
+            and int(recorded) == 0
+            and self._absent_reconciled(campaign, grant["id"], attempt["id"])
+        ):
+            # ADR 0233: a person reconciled it as retryable on the guardian's absent verdict
+            # (recorded basis ``guardian_absent_zero``, or the earlier ``guardian_absence``),
+            # and control's own records still name no provider resource for it: the recorded 0
+            # is the settlement. An acknowledged create keeps the wait below.
+            return 0, "human_reconcile"
         bounded = self.bounded_hold(attempt, row)
         if bounded is not None and self._read_verdict(attempt, row):
             return bounded, "guardian_bounded_hold"
@@ -888,6 +948,17 @@ class SaladStageDriver:
             return default
         self._await_charge(attempt)
         return None
+
+    def _absent_reconciled(self, campaign: dict[str, Any], grant_id: str, attempt_id: str) -> bool:
+        """The grant was reconciled at 0 through the retryable route on the guardian's absent
+        verdict (the basis read from control's recorded reconcile event, never a caller field),
+        and control's own records name no provider group, allocation or machine for the attempt
+        (``salad_control_evidence``, ADR 0233). A pure read."""
+        from .salad_control_evidence import absent_reconcile_basis, acknowledged_create
+
+        with self.runner.store.runner_connection() as connection:
+            basis = absent_reconcile_basis(connection, campaign["project_id"], grant_id, attempt_id)
+            return basis is not None and acknowledged_create(connection, attempt_id) is None
 
     def _operator_config_problem(self, spec_stage: StageSpec) -> str | None:
         """Refusal code when the operator's files no longer match this process, else None."""
@@ -922,9 +993,7 @@ class SaladStageDriver:
             stage, spec_stage, checkpoint_bytes=self._checkpoint_bytes(ctx, stage)
         )
 
-    def retry_input_refusal(
-        self, ctx: _Ctx, stage: dict[str, Any], spec_stage: Any
-    ) -> str | None:
+    def retry_input_refusal(self, ctx: _Ctx, stage: dict[str, Any], spec_stage: Any) -> str | None:
         """A closed reason when a checkpoint retry's raised input cap no longer fits the operator
         profile (``max_input_bytes`` of the stage adapter, and the declared fetch plus input bytes
         within ``disk_mb``), else None. Checked right after the retry composes, before any lease
@@ -2343,13 +2412,69 @@ class SaladStageDriver:
         return not self.claimed(ctx, row["operation_id"])
 
     def _unknown(self, attempt: dict[str, Any], detail: str) -> None:
+        """Mark the attempt ``unknown``. ADR 0233 (H-21): never over a terminal status: the
+        status write is conditional on the stored status. A settled attempt keeps its status,
+        phase and settlement. An unsettled terminal attempt (a ``failed_permanent`` one whose
+        claimed route end is unconfirmed) keeps its status, but its phase becomes ``unknown``,
+        once, with one ``campaign.terminal_attempt_held_unknown`` event: that phase keeps its
+        route slot (``UNKNOWN_ROUTE_SQL``) and gives it the sweep's exit
+        (``campaign_reconciled_unknown``) until its route end is confirmed or its grant is
+        reconciled."""
+        from .campaign_reconciled_unknown import KEPT_STATUSES, TERMINAL_HELD_EVENT
+
+        kept = KEPT_STATUSES
+        with self.runner.store.runner_connection() as connection:
+            self.runner._hold_lease(connection)
+            current = connection.execute(
+                "SELECT * FROM campaign_stage_attempts WHERE id=?", (attempt["id"],)
+            ).fetchone()
+            if current is None:
+                return
+            if current["status"] in kept:
+                if current["settled_cents"] is not None:
+                    return
+                before = connection.total_changes
+                self.runner._touch(
+                    connection,
+                    "campaign_salad_attempts",
+                    "attempt_id=? AND phase<>'unknown'",
+                    (attempt["id"],),
+                    phase="unknown",
+                    waiting_reason=detail[:300],
+                )
+                if connection.total_changes == before:
+                    return  # already held unknown: one transition, one event
+                campaign = connection.execute(
+                    "SELECT * FROM campaigns WHERE id=?", (current["campaign_id"],)
+                ).fetchone()
+                self.runner.store.record_runner_event(
+                    connection,
+                    dict(campaign),
+                    TERMINAL_HELD_EVENT,
+                    {
+                        "campaign_id": current["campaign_id"],
+                        "stage_key": current["stage_key"],
+                        "attempt": current["attempt"],
+                        "attempt_id": current["id"],
+                        "grant_id": current["grant_id"],
+                        "status": current["status"],
+                        "phase": "unknown",
+                        "detail": detail[:300],
+                        "slot_held": True,
+                        "hold_cents": int(current["hold_cents"] or 0),
+                    },
+                )
+                return
+            self.runner._touch(
+                connection,
+                "campaign_stage_attempts",
+                "id=? AND status NOT IN ({})".format(",".join("?" for _ in kept)),
+                (attempt["id"], *kept),
+                status="unknown",
+                failure_class="observed_unknown",
+                failure_detail=detail[:500],
+            )
         self._move(attempt["id"], phase="unknown", waiting_reason=detail[:300])
-        self.runner._set_attempt(
-            attempt["id"],
-            status="unknown",
-            failure_class="observed_unknown",
-            failure_detail=detail[:500],
-        )
 
     # verification ---------------------------------------------------------------------
 
@@ -2366,11 +2491,11 @@ class SaladStageDriver:
             # read timeout, a refused reserve): nothing was allocated or spent, so it takes
             # the same unclaimed unwind as a run with no receipt, with no person (ADR 0205).
             receipt = json.loads(row["live_receipt_json"] or "{}")
-            if (
-                type(receipt) is dict
-                and receipt.get("create_preflight_refusal") == FRAME_FENCE_REFUSAL
-            ):
+            refusal = receipt.get("create_preflight_refusal") if type(receipt) is dict else None
+            if refusal == FRAME_FENCE_REFUSAL:
                 return self._abandon(ctx, stage, spec_stage, attempt, FRAME_FENCE_BEFORE_CREATE)
+            if refusal in GUARDIAN_BUSY_REFUSALS:
+                return self._abandon(ctx, stage, spec_stage, attempt, GUARDIAN_BUSY_BEFORE_CREATE)
             return self._abandon(ctx, stage, spec_stage, attempt, CREATE_NOT_SENT)
         verdict, detail, evidence = self.verify_outcome(ctx, attempt, row)
         if verdict == "unknown" and detail in (UNCONFIRMED_CODE, UNCONFIRMED_NEW_ALLOCATION_CODE):
@@ -3098,24 +3223,22 @@ class SaladStageDriver:
         done = self.unwind(ctx, key, attempt)
         if done:
             failure_class, detail = "t1_salad_unclaimed", reason
-            if reason == FRAME_FENCE_BEFORE_CREATE:
-                # The guardian's open-frame fence was full when the create's reserve asked: a
-                # wait for capacity, not a failure of the attempt. Free (not started) within the
-                # repeat bound; past it, the ordinary never-sent handling below decides.
+            if reason in CREATE_DEFERRALS:
+                # The guardian could not take the create's reserve (open-frame fence full, or
+                # no answer within its bounded wait): a wait, not a failure of the attempt.
+                # Free (not started) within the repeat bound; past it, the ordinary never-sent
+                # handling below decides.
                 others = [a for a in self.runner._attempts(ctx, key) if a["id"] != attempt["id"]]
                 repeats = repeat_count(others, reason)
                 if repeats < MAX_AUTO_REQUEUES:
                     failure_class = NOT_STARTED
-                    detail = (
-                        f"{reason}: the guardian's open-frame limit was full at the reserve; "
-                        f"nothing was sent to the provider; released at 0 ({reason})"
-                    )
+                    detail = f"{reason}: {CREATE_DEFERRALS[reason]} ({reason})"
                 else:
-                    reason = CREATE_NOT_SENT
                     detail = (
                         f"{CREATE_NOT_SENT}; not requeued as not started: "
-                        f"{FRAME_FENCE_BEFORE_CREATE} repeated {repeats + 1} times"
+                        f"{reason} repeated {repeats + 1} times"
                     )
+                    reason = CREATE_NOT_SENT
             if reason == STAGE_FAILED_STOP:
                 # A sibling's failure stopped the campaign before this route was sent anything:
                 # released at 0 and never launched. Not started, whatever the repeat count.
@@ -3458,7 +3581,7 @@ class SaladStageDriver:
             # so the hold is not spent. Settle the guardian's own accrued estimate (zero when it
             # saw nothing run; a backdated poll gap rounds up), still provisional like any
             # bounded hold: a recorded charge raises or confirms it later.
-            estimate = self._clean_guardian(attempt, row)
+            estimate = self._clean_guardian(attempt, row, provider_close=_never_marked(row))
             if estimate is None or hold < 1 or math.ceil(estimate) > hold:
                 return None
             return math.ceil(estimate)
@@ -3548,6 +3671,7 @@ class SaladStageDriver:
                     or _provider_moved(attempt)
                     or _retained_before_move(row)
                     or _provider_closed(row)
+                    or _never_marked(row)
                     or _safety_stopped(row)
                     or provider_closed
                     else {"stopped"}

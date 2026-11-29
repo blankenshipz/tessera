@@ -48,6 +48,9 @@ def _failed_readback(error, trusted):
         proxy_detail=getattr(error, "detail", None),
         proxy_field=getattr(error, "field", None),
         proxy_request_kind=getattr(error, "request_kind", None),
+        proxy_address_family=getattr(error, "address_family", None),
+        proxy_presend=getattr(error, "presend", None),
+        proxy_error_type=getattr(error, "error_type", None),
     )
     try:
         return ProviderReadback(

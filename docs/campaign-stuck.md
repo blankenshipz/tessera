@@ -9,6 +9,7 @@ or retry. A person, or what existing policy and the standing agent loop already 
 | code | meaning | suggested next action |
 |---|---|---|
 | `campaign_blocked` | the campaign is `blocked` | `inspect_stop_reason_then_resume_or_cancel` |
+| `blocked_past_bound` | blocked on an unknown outcome (ADR 0234 `needs_operator`) for longer than the event's `bound_seconds` | `reconcile_the_named_unknown_attempt_or_cancel_the_campaign` |
 | `delegation_lapsed` | paused because its delegation lapsed | `renew_delegation_by_reapproval` |
 | `attempt_outcome_unknown` | an attempt (or its stage) has an unknown outcome; a Salad stage held because it may not move to another profile (ADR 0169) adds `salad_profile_decision` (`outcome` `post_start_switch_refused` or `profile_not_approved`, `attempt`, `started`) to the evidence: a retry decision for a person (the stage then ends `failed` on the next pass, ADR 0218, and a `failed_stages` rerun is that decision) | `resolve_unknown_attempt` |
 | `stale_execution_lease` | an execution lease past its expiry plus the grace, for a live attempt | `reconcile_or_cancel_the_grant` |
@@ -41,6 +42,25 @@ how many times it has occurred, and evidence (ids, statuses, ages in seconds). T
 frozen when an occurrence is detected, so its ages are as of detection; `last_seen_at` shows that
 a scan still sees it, and a recurrence is a new occurrence with new evidence. It never carries
 outputs, prompts or credentials.
+
+## Failed or unknown stages and independent stages (ADR 0234)
+
+Under `on_stage_failure: continue` (the default of a v2 spec) an independent stage no longer
+needs the failing stage cancelled: a failed stage skips only its dependants, and an unknown
+attempt holds only its stage and its dependants while another stage can still move. The
+campaign then stays `running`, and `attempt_outcome_unknown` is still reported for the held
+attempt at once. Reconcile that attempt when you can; the rest of the campaign is not waiting.
+
+When every remaining stage is held or waiting on an unknown, the campaign blocks and
+`campaign_blocked` fires. The `campaign.blocked` event then names
+`needs_operator: needs_operator:unknown_holds_rest:<stage_key>`, `held_stages` and
+`bound_seconds` (1800). Past that bound the detector also reports `blocked_past_bound`. To clear
+it, reconcile the unknown attempt (the campaign resumes once the stage is settled), or cancel
+the campaign. Stage cancel does not apply: a `blocked_unknown` stage counts as finished for it, and
+a `blocked` campaign refuses it. A reservation waiting on an unknown records
+`campaign.reservation_waiting` and clears when the unknown is settled. A reservation waiting on
+unknown experiment exposure while no stage is held leaves the campaign `running` with no
+needs-operator reason or bound; only `no_progress` reports it, after an hour.
 
 ## States
 

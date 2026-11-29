@@ -442,6 +442,17 @@ class ProviderReadback(Frozen):
         ]
         | None
     ) = None
+    # Which address family the provider connection behind this readback used (ADR 0229);
+    # a connection fact, set on any state, never evidence about the provider resource.
+    proxy_address_family: Literal["ipv4", "ipv6"] | None = None
+    # ADR 0235: the closed pre-send class of a call that was never sent, and the exception's
+    # type name (never its text). Only ever set on an unknown readback.
+    proxy_presend: Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,31}$")] | None = (
+        None
+    )
+    proxy_error_type: (
+        Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")] | None
+    ) = None
     usage_status: Literal["unknown"] = "unknown"
     # Why a create was refused (operator diagnostics only, never absence evidence).
     provider_rejection: ProviderRejection | None = None
@@ -455,6 +466,8 @@ class ProviderReadback(Frozen):
             self.proxy_detail is not None
             or self.proxy_field is not None
             or self.proxy_request_kind is not None
+            or self.proxy_presend is not None
+            or self.proxy_error_type is not None
         ):
             raise ValueError("read-failure diagnostics are only set on an unknown readback")
         if self.state != "unknown" and self.provider_id is None:

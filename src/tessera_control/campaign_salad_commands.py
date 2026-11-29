@@ -179,9 +179,18 @@ class _GuardianFinal(BaseModel):
         ]
         | None
     ) = None
+    # Present (True) only when the guardian says the frame closed without a machine ever placed,
+    # seen running or served by custody (ADR 0225).
+    never_allocated: Literal[True] | None = None
     # Present only after a non-zero container exit: the one bounded, sanitized, untrusted-marked
     # container-log tail (``salad_container_log``), re-checked here.
     container_log: dict | None = None
+    # Present only when the guardian refused at least one bound-workload call because its own
+    # fresh provider read failed or timed out (``workload_read_failures``).
+    workload_read_failures: Annotated[int, Field(strict=True, ge=1, le=1_000_000)] | None = None
+    # Present (True) only when the last bound-workload call the guardian refused was such an
+    # input read failure (a later refusal for any other reason clears it).
+    last_refusal_read_failure: Literal[True] | None = None
 
     @field_validator("container_log")
     @classmethod
@@ -220,7 +229,10 @@ def _stored_final(final: _GuardianFinal) -> str:
                 "start_events",
                 "safety_stop_cause",
                 "retained_before_move",
+                "never_allocated",
                 "container_log",
+                "workload_read_failures",
+                "last_refusal_read_failure",
             )
             or value is not None
         },
@@ -744,7 +756,8 @@ class SaladWorkerCommands:
                 a.campaign_id, a.stage_key, a.grant_id, a.admitted_attempt_id,
                 ss.profile, c.status AS campaign_status,
                 EXISTS (SELECT 1 FROM campaign_steering st WHERE st.campaign_id = a.campaign_id
-                  AND st.paused = 1) AS steering_paused
+                  AND st.paused = 1) AS steering_paused,
+                a.status = 'unknown' AS attempt_held_unknown
                 FROM campaign_salad_attempts sa
                 JOIN campaign_stage_attempts a ON a.id = sa.attempt_id
                 JOIN campaigns c ON c.id = a.campaign_id
@@ -755,7 +768,8 @@ class SaladWorkerCommands:
                 AND (
                   (sa.phase IN ('awaiting_lease','leased','awaiting_review','reviewed',
                     'capability_ready','route_proposed','route_started','executing')
-                   AND c.status IN ('running','stopping','cancel_requested'))
+                   AND c.status IN ('running','stopping','cancel_requested')
+                   AND NOT (sa.phase = 'awaiting_lease' AND a.status = 'unknown'))
                   OR (sa.phase IN ('leased','awaiting_review','reviewed','capability_ready',
                     'route_proposed','route_started','executing')
                    AND c.status IN ('blocked','paused_delegation_lapsed'))
@@ -770,6 +784,16 @@ class SaladWorkerCommands:
             ).fetchall()
             work = [dict(row) for row in rows]
             for item in work:
+                # ADR 0234: an attempt whose outcome is unknown, in a campaign that keeps
+                # running beside it, is listed as its blocked campaign's would be (keepalive and
+                # observation only, never a lease or a launch).
+                if (
+                    item.pop("attempt_held_unknown")
+                    and item["phase"] != "unknown"
+                    and item["campaign_status"] in ("running", "stopping")
+                ):
+                    item["campaign_status"] = "blocked"
+                    continue
                 # A route a sibling's failure stopped before it started is listed as held:
                 # the executor keeps it alive for the runner's release and never launches it.
                 if item["phase"] == "route_started" and attempt_held(

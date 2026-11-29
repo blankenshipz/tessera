@@ -1,13 +1,16 @@
 """Fixed-origin management wire transport; authority remains the caller's responsibility.
 
 Schema: https://docs.salad.com/api-specs/salad-cloud.yaml (0.9.0-alpha.17).
-No retry, redirect, environment proxy, logging, or endpoint override. Observations
+No retry, redirect, environment proxy, or endpoint override. The only logging is one
+WARNING line per request that failed before it was sent, with closed tokens and an
+exception type name (ADR 0235), never a value. Observations
 are provider claims, never independent termination/no-writers evidence. The caller
 owns SecretBuffer lifetime. Python/http.client necessarily copy the header value.
 """
 
 import http.client
 import json
+import logging
 import re
 import socket
 import threading
@@ -16,6 +19,8 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
+from . import salad_presend
+from .address_family import connect_within
 from .remote_execution_models import ExecutionSelection
 from .salad_container_log import summarize_container_log
 from .salad_events import summarize_events
@@ -23,6 +28,8 @@ from .salad_proxy_contract import ProxyResult
 from .salad_resources import check_salad_resources
 from .salad_secrets import SecretBuffer
 from .store import canonical_digest, utc_now
+
+_LOG = logging.getLogger(__name__)
 
 HOST = "api.salad.com"
 PREFIX = "/api/public"
@@ -54,6 +61,9 @@ PAGINATION_HINTS = (
 # tens of groups outgrows the 64 KiB read cap: the list read alone gets LIST_LIMIT
 # (room for 100 groups of up to ~40 KiB each), still a bounded, single read.
 LIST_COMPLETE_BELOW = 100
+# The 2xx statuses a container-group DELETE may answer (ADR 0228): documented 202 (accepted),
+# and 200/204 (done, possibly with no body). Each is an acknowledged delete, never parsed.
+DELETE_OK_STATUSES = frozenset({200, 202, 204})
 LIST_LIMIT = 4 * 1024 * 1024
 # One system-events read (``query_log_entries``): bounded page and time range. Salad limits log
 # queries per day (a 429 lasts until 00:00 UTC), so the caller makes at most one per operation.
@@ -151,24 +161,6 @@ def _problem_rejection(data, status):
     )
 
 
-def _resolve(host, port, timeout):
-    """getaddrinfo bounded by ``timeout`` (a stuck resolver thread is abandoned)."""
-    found = {}
-
-    def resolve():
-        try:
-            found["addresses"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        except Exception:
-            found["addresses"] = None
-
-    thread = threading.Thread(target=resolve, daemon=True)
-    thread.start()
-    thread.join(timeout)
-    if not found.get("addresses"):
-        raise TimeoutError("resolve_deadline")
-    return found["addresses"][0][4][:2]
-
-
 def _shutdown(sock):
     try:
         sock.shutdown(socket.SHUT_RDWR)
@@ -179,16 +171,19 @@ def _shutdown(sock):
 class BoundedHTTPSConnection(http.client.HTTPSConnection):
     """HTTPS with a real total deadline: ``timeout`` seconds from construction.
 
-    DNS runs in a bounded thread and connect gets only the remaining time; after
-    connect a watchdog shuts the socket down at the deadline, so TLS, send and
-    every response read end by then too. Certificate and hostname checks are the
-    default HTTPS context's, unchanged.
+    DNS runs in a bounded thread and connect gets only the remaining time, racing
+    the address families (``address_family.connect_within``, ADR 0229) so a hung
+    family cannot spend the deadline; ``address_family`` names the family that
+    connected. After connect a watchdog shuts the socket down at the deadline, so
+    TLS, send and every response read end by then too. Certificate and hostname
+    checks are the default HTTPS context's, unchanged.
     """
 
-    def __init__(self, host, *, port, timeout):
+    def __init__(self, host, *, port=443, timeout):
         super().__init__(host, port=port, timeout=timeout)
         self._deadline = time.monotonic() + timeout
         self._watchdog = None
+        self.address_family = None
 
     def _left(self):
         left = self._deadline - time.monotonic()
@@ -197,17 +192,29 @@ class BoundedHTTPSConnection(http.client.HTTPSConnection):
         return left
 
     def connect(self):
-        address = _resolve(self.host, self.port, self._left())
-        sock = socket.create_connection(address, self._left())
+        self._left()
+        if self._watchdog is not None:  # a keep-alive reconnect: the old socket is gone
+            self._watchdog.cancel()
+        sock, self.address_family = connect_within(self.host, self.port, self._deadline)
         try:
             self._watchdog = threading.Timer(self._left(), _shutdown, (sock,))
             self._watchdog.daemon = True
-            self._watchdog.start()
+            salad_presend.start_thread(self._watchdog)
             sock.settimeout(self._left())
-            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
         except BaseException:
             sock.close()
             raise
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException as error:
+            sock.close()
+            # The watchdog shuts the socket at the deadline: a handshake it cut is a timeout.
+            if time.monotonic() >= self._deadline:
+                try:
+                    error.deadline_passed = True
+                except AttributeError:
+                    pass
+            raise salad_presend.mark(error, "tls")
 
     def close(self):
         if self._watchdog is not None:
@@ -218,6 +225,13 @@ class BoundedHTTPSConnection(http.client.HTTPSConnection):
 # Per-request deadline the guardian's provider-read retry budget is sized against
 # (every read; a create gets CREATE_DEADLINE_SECONDS).
 REQUEST_TIMEOUT_SECONDS = READ_DEADLINE_SECONDS
+# ADR 0235: the preflight's reads share ONE connection (one DNS lookup, connect race and TLS
+# handshake) and ONE total deadline, so the whole preflight fits the use-time freshness bounds
+# it is judged against (``remote_execution_salad.PREFLIGHT_INTENT_MAX_AGE_SECONDS``; the budget
+# table is asserted in ``salad_server``). Each read still has its own READ_DEADLINE_SECONDS.
+PREFLIGHT_READ_TOTAL_SECONDS = READ_DEADLINE_SECONDS
+# The current thread's preflight connection, if any (never shared across threads).
+_SESSIONS = threading.local()
 
 
 FIELD_NAME = re.compile(r"[a-z][a-z_.\-]{0,47}")  # no digits: never a UUID or other value
@@ -252,6 +266,9 @@ class _Failure(Exception):
         self.field = _field_name(field)
         # Non-secret diagnostics (state, pending change, instance-count keys), never a body.
         self.observation = observation
+        # ADR 0235: set only when the request failed before any bytes were sent.
+        self.presend = None
+        self.error_type = None
 
 
 class _Rejected(_Failure):
@@ -275,8 +292,23 @@ NOT_SENT_SUMMARY = dict(
 )
 
 
-def _not_sent():
-    return _Rejected(dict(NOT_SENT_SUMMARY), reason="request_not_sent")
+def not_sent_summary(detail=None):
+    """The status-0 summary, carrying the closed pre-send ``detail`` (ADR 0235) when known.
+
+    The guardian stores it with the report; the token says which producer saw what (the
+    transport's DNS/connect/TLS/local class, or the trusted server's own refusal), never a
+    value."""
+    return dict(
+        NOT_SENT_SUMMARY, detail=detail if detail in salad_presend.PRESEND_DETAILS else None
+    )
+
+
+def _not_sent(presend=None, error_type=None):
+    error = _Rejected(not_sent_summary(presend), reason="request_not_sent")
+    error.presend = presend if presend in salad_presend.PRESEND_DETAILS else None
+    error.detail = error.presend
+    error.error_type = error_type
+    return error
 
 
 def _uuid(value):
@@ -497,12 +529,27 @@ class SaladHTTPTransport:
 
         ``limit`` bounds the body; only the project group-list read passes LIST_LIMIT."""
         connection = None
+        session = getattr(_SESSIONS, "current", None)  # a preflight's one connection (ADR 0235)
+        if session is not None and session["owner"] is not self:
+            session = None
         self._request_kind = self._classify_request(method, path)
+        self._address_family = None  # set only once this request's connect succeeded
+        self._presend = None  # (token, type name) only for a request that was never sent
+        phase = "local"  # local -> connect -> sent
         try:
             # One deadline across request/headers/body. No inherited HTTP proxy.
             # ``total`` is READ_DEADLINE_SECONDS, or CREATE_DEADLINE_SECONDS for create.
             deadline = time.monotonic() + total
-            connection = self._factory(HOST, port=443, timeout=total)
+            if session is not None:
+                # Preflight reads share one connection, and one total deadline.
+                deadline = min(deadline, session["deadline"])
+                if session["connection"] is None:
+                    session["connection"] = self._factory(
+                        HOST, port=443, timeout=PREFLIGHT_READ_TOTAL_SECONDS
+                    )
+                connection = session["connection"]
+            else:
+                connection = self._factory(HOST, port=443, timeout=total)
             headers = {
                 "Salad-Api-Key": secret._buffer.decode("ascii"),
                 "Accept": "application/json",
@@ -513,9 +560,15 @@ class SaladHTTPTransport:
                 if secret.contains_in(payload):
                     raise _Failure("credential_unavailable")
             # Connect first: a DNS or connect failure means no request bytes were sent.
+            phase = "connect"
             connect = getattr(connection, "connect", None)
-            if callable(connect):
+            if callable(connect) and (session is None or session["connected"] is not connection):
                 connect()
+                if session is not None:
+                    session["connected"] = connection
+            family = getattr(connection, "address_family", None)
+            self._address_family = family if family in ("ipv4", "ipv6") else None
+            phase = "sent"
             if method == "POST":
                 self._post_sent = True
             connection.request(method, path, body=payload, headers=headers)
@@ -572,7 +625,9 @@ class SaladHTTPTransport:
                 if type(data) is not dict:
                     raise _Failure("malformed_response")
                 return status, data
-            if status == 202:
+            if status == 202 or (method == "DELETE" and status in DELETE_OK_STATUSES):
+                # A DELETE's 2xx is acknowledged by status alone: Salad may answer it with no
+                # JSON body (204), so the body is never parsed (ADR 0228).
                 return status, None
             if status not in {200, 201}:
                 raise _Failure(
@@ -593,22 +648,52 @@ class SaladHTTPTransport:
             if type(data) is not dict:
                 raise _Failure("malformed_response")
             return status, data
-        except _Failure:
+        except _Failure as error:
+            if phase != "sent":
+                self._note_presend(error, salad_presend.LOCAL_FAULT, error.reason)
             raise
-        except (ValueError, UnicodeError):
-            raise _Failure("malformed_response", field="body") from None
-        except TimeoutError:
-            raise _Failure("provider_unavailable", detail="timeout") from None
-        except (OSError, http.client.HTTPException):
-            raise _Failure("provider_unavailable", detail="reset") from None
-        except Exception:
-            raise _Failure("provider_unavailable") from None
+        except (ValueError, UnicodeError) as error:
+            failure = _Failure("malformed_response", field="body")
+            if phase != "sent":
+                self._note_presend(failure, salad_presend.classify(error, stage=phase), error)
+            raise failure from None
+        except TimeoutError as error:
+            failure = _Failure("provider_unavailable", detail="timeout")
+            if phase != "sent":
+                self._note_presend(failure, salad_presend.classify(error, stage=phase), error)
+            raise failure from None
+        except (OSError, http.client.HTTPException) as error:
+            failure = _Failure("provider_unavailable", detail="reset")
+            if phase != "sent":
+                self._note_presend(failure, salad_presend.classify(error, stage=phase), error)
+            raise failure from None
+        except Exception as error:
+            failure = _Failure("provider_unavailable")
+            if phase != "sent":
+                self._note_presend(failure, salad_presend.classify(error, stage=phase), error)
+            raise failure from None
         finally:
-            if connection is not None:
+            if connection is not None and (session is None or phase != "sent"):
+                if session is not None:
+                    session["connection"] = session["connected"] = None
                 try:
                     connection.close()
                 except Exception:
                     pass
+
+    def _note_presend(self, failure, token, error):
+        """Record (and log once) why this request was never sent: a closed token and a type name.
+
+        ``error`` is the exception, or for the transport's own closed refusal its reason."""
+        name = error if type(error) is str else salad_presend.error_type(error)
+        failure.presend, failure.error_type = token, name
+        self._presend = (token, name)
+        _LOG.warning(
+            "salad provider request not sent: kind=%s detail=%s error_type=%s",
+            self._request_kind,
+            token,
+            name,
+        )
 
     def _classify_request(self, method, path):
         """Closed kind of the provider request (never the path itself)."""
@@ -731,6 +816,7 @@ class SaladHTTPTransport:
         return ProxyResult(
             status="pending" if pending else "observed",
             reason="accepted_pending" if pending else "observed",
+            address_family=getattr(self, "_address_family", None),
             observation=dict(
                 observation, selection_digest=self._digest, observed_at=observed_at or utc_now()
             ),
@@ -740,9 +826,15 @@ class SaladHTTPTransport:
         if isinstance(error, _Rejected):
             # Still "unknown": a rejection is the provider's claim. Only the guardian's
             # own exact-name and project-list reads may release the reservation.
+            # ADR 0235: a create not sent names its closed class and the exception type.
             return ProxyResult(
                 status="unknown",
                 reason=error.reason,
+                detail=error.detail,
+                request_kind="create",
+                presend=error.presend,
+                error_type=error.error_type,
+                address_family=getattr(self, "_address_family", None),
                 observation=dict(
                     provider_rejection=error.summary,
                     selection_digest=self._digest,
@@ -755,6 +847,9 @@ class SaladHTTPTransport:
             detail=error.detail,
             field=error.field,
             request_kind=getattr(self, "_request_kind", None),
+            presend=getattr(error, "presend", None),
+            error_type=getattr(error, "error_type", None),
+            address_family=getattr(self, "_address_family", None),
             observation=None
             if error.observation is None
             else dict(error.observation, selection_digest=self._digest, observed_at=utc_now()),
@@ -922,12 +1017,30 @@ class SaladHTTPTransport:
         return self._group_observation(data, None)
 
     def preflight(self, selection, secret):
-        """Four requests (five when the group list cannot prove absence), each with a
-        two-second timeout, not a two-second total.
+        """Four requests (five when the group list cannot prove absence) over ONE connection,
+        with a PREFLIGHT_READ_TOTAL_SECONDS total (ADR 0235); each read keeps its own deadline.
 
         Stamp the earliest read. The caller must enforce admission's five-second
         freshness window; a slow preflight can legitimately expire before admission.
         """
+        outer = getattr(_SESSIONS, "current", None)
+        session = _SESSIONS.current = dict(
+            owner=self,
+            connection=None,
+            connected=None,
+            deadline=time.monotonic() + PREFLIGHT_READ_TOTAL_SECONDS,
+        )
+        try:
+            return self._preflight(selection, secret)
+        finally:
+            _SESSIONS.current = outer
+            if session["connection"] is not None:
+                try:
+                    session["connection"].close()
+                except Exception:
+                    pass
+
+    def _preflight(self, selection, secret):
         try:
             self._check(selection, secret)
             observed_at = utc_now()
@@ -1033,6 +1146,50 @@ class SaladHTTPTransport:
         except Exception as error:
             return self._failed(_unexpected(error))
 
+    def list_groups(self, selection, secret):
+        """Server-only: the project's group names from ONE list read, for a guardian pass to share.
+
+        ``list_read`` is "complete" when the list is the whole collection (``_list_groups``:
+        fewer than LIST_COMPLETE_BELOW items, no pagination key) and "partial" for a reached,
+        well-formed list that may be truncated (100+ items, or a pagination key). A failed or
+        malformed read is a failure (status "unknown"), never an empty list. The list API takes
+        no page or cursor parameter (see LIST_COMPLETE_BELOW), so its one page is the whole
+        read: a partial list never proves a name absent. ``names`` holds every listed name."""
+        try:
+            self._check(selection, secret)
+            items, complete, _ = self._list_groups(secret)
+            return self._result(
+                dict(
+                    list_read="complete" if complete else "partial",
+                    names=sorted({g["name"] for g in items}),
+                    count=len(items),
+                )
+            )
+        except _Failure as error:
+            return self._failed(error)
+        except Exception as error:
+            return self._failed(_unexpected(error))
+
+    def read_name(self, selection, secret):
+        """Server-only: one exact read of the reserved group name, with no list read.
+
+        ``group_not_found`` is True only for a fully read ProblemDetails 404 (as in
+        ``read_absence``), False for a 200/202. Anything else is a failure (status "unknown"),
+        never absence. Alone it never proves the project exists: a caller pairs it with a list
+        read (``list_groups``) before treating the 404 as absence."""
+        try:
+            self._check(selection, secret)
+            status, data = self._request("GET", self._group, secret, absent_ok=True)
+            if status != 404:
+                return self._result(dict(group_not_found=False))
+            if not _group_not_found(data):
+                raise _Failure("malformed_response")
+            return self._result(dict(group_not_found=True))
+        except _Failure as error:
+            return self._failed(error)
+        except Exception as error:
+            return self._failed(_unexpected(error))
+
     def _read_events(self, provider_id, secret):
         """One org-scoped ``query_log_entries`` call for this group's ``instance_controller``
         events, reduced to closed tokens (``salad_events``); no body text leaves the call."""
@@ -1093,8 +1250,9 @@ class SaladHTTPTransport:
         )
 
     def send(self, operation, selection, provider_id, secret):
-        self._post_sent = None
-        self._reading_logs = False  # None: no create POST attempted in this call
+        self._post_sent = None  # None: no create POST attempted in this call
+        self._presend = None
+        self._reading_logs = False
         try:
             self._check(selection, secret)
             if provider_id is not None and not re.fullmatch(r"[a-f0-9]{32}", provider_id):
@@ -1217,6 +1375,27 @@ class SaladHTTPTransport:
                 self._require_stopped(group)
             path = self._group if operation == "delete" else f"{self._group}/{operation}"
             method = "DELETE" if operation == "delete" else "POST"
+            if operation == "delete":
+                # ADR 0228: any acknowledged 2xx is a delete; a ProblemDetails 404 right after
+                # the identity read above means the group is already gone (idempotent).
+                status, data = self._request(method, path, secret, absent_ok=True)
+                if status == 404:
+                    if not _group_not_found(data):
+                        raise _Failure("malformed_response")
+                    return self._result(
+                        dict(
+                            provider_id=group["provider_id"],
+                            state="deleted",
+                            response_status=404,
+                            already_gone=True,
+                        )
+                    )
+                if status not in DELETE_OK_STATUSES:
+                    raise _Failure("malformed_response")
+                return self._result(
+                    dict(provider_id=group["provider_id"], state="unknown", response_status=status),
+                    pending=True,
+                )
             status, _ = self._request(method, path, secret)
             if status != 202:
                 raise _Failure("malformed_response")
@@ -1226,11 +1405,23 @@ class SaladHTTPTransport:
             )
         except _Failure as error:
             if self._post_sent is False and not isinstance(error, _Rejected):
-                return self._failed(_not_sent())  # nothing reached the provider
+                # Nothing reached the provider: keep why (ADR 0235), a closed token and a type.
+                token, name = self._presend or (salad_presend.LOCAL_FAULT, error.reason)
+                return self._failed(_not_sent(token, name))
             return self._failed(error)
         except Exception as error:
             if self._post_sent is False:
-                return self._failed(_not_sent())
+                token, name = self._presend or (
+                    salad_presend.classify(error, stage="local"),
+                    salad_presend.error_type(error),
+                )
+                if self._presend is None:
+                    _LOG.warning(
+                        "salad provider request not sent: kind=create detail=%s error_type=%s",
+                        token,
+                        name,
+                    )
+                return self._failed(_not_sent(token, name))
             if isinstance(error, TimeoutError) and operation in READ_OPERATIONS:
                 # A caller's own bound ran out (the live check's wall bound) inside an exact
                 # read: re-raise it so the caller's stall path sees a timeout, never a recorded

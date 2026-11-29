@@ -21,6 +21,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from .salad_events import closed_record
+from .salad_presend import PLATFORM_FAULT_REASON, SERVER_PRESEND, platform_fault
 from .salad_exit_watch import container_exit_receipt
 from .salad_guardian import START_FAILURE_REASON
 from .salad_running_latch import RunningLatch
@@ -66,6 +67,9 @@ DELIVERY_RETRY_BACKOFF_SECONDS = (2, 4, 8)
 DELIVERY_RETRY_SECONDS = 20
 
 PRESTART_STEPS = (
+    # ADR 0235 (H-26): when the create was handed to the trusted server, apart from ``create``,
+    # stamped only once the create receipt shows a provider call (not a refusal or not-sent).
+    "create_dispatched",
     "create",
     "bound",
     "settle",
@@ -1904,6 +1908,10 @@ def _drive(
         "output_data_class": "private_derived",
         # The provider's bounded summary when it cleanly rejected the create (400/422).
         "create_rejection": None,
+        # ADR 0235: the server's closed reason for refusing the claimed create before its
+        # provider call, and the platform-fault class of a create not sent (or None).
+        "create_refused_before_call": None,
+        "platform_fault": None,
         # Closed guardian refusal code (and cause) when a refusal ended the run.
         "guardian_refusal": None,
         "guardian_transient_refusals": 0,
@@ -2605,7 +2613,7 @@ def _drive(
                 deadline=deadline,
                 receipt=receipt,
             )
-            stamp("create")  # stamped even if the create is rejected just below
+            stamp("create_dispatched")
             receipts = created.get("receipts") if isinstance(created, dict) else None
             created = receipts[-1] if isinstance(receipts, list) and receipts else {}
             rejected = isinstance(created, dict) and (
@@ -2617,6 +2625,16 @@ def _drive(
                 # guardian releases the reservation only on its own absence reads.
                 receipt["create_rejection"] = created.get("provider_rejection")
                 raise ValueError("create rejected")
+            if (
+                isinstance(created, dict)
+                and created.get("proxy_reason") == "admission_denied"
+                and created.get("proxy_presend") in SERVER_PRESEND
+            ):
+                # The trusted server refused the claimed create before its provider call
+                # (ADR 0235): no group was asked for, so none is polled for.
+                receipt["create_refused_before_call"] = created.get("proxy_presend")
+                raise ValueError("create refused before the provider call")
+            stamp("create")
             # A new group settles from pending to stopped after create (observed live), and
             # can read stopped while a change is still in flight; poll the exact group within
             # the same bounds until it reads stopped AND settled (no change in flight, no
@@ -3092,11 +3110,19 @@ def _drive(
     except Exception:
         if receipt["create_rejection"] is not None:
             # Status 0: no HTTP exchange happened, the create was never sent.
+            not_sent = receipt["create_rejection"].get("status") == 0
+            # ADR 0235: a certificate failure or our own fault before connecting is a named
+            # platform fault, never retryable infrastructure.
+            fault = receipt["create_rejection"].get("detail") if not_sent else None
             receipt["reason"] = (
-                "create_not_sent"
-                if receipt["create_rejection"].get("status") == 0
+                PLATFORM_FAULT_REASON
+                if platform_fault(fault)
+                else "create_not_sent"
+                if not_sent
                 else "provider_rejected_request"
             )
+            if platform_fault(fault):
+                receipt["platform_fault"] = fault
         elif _final_reason(receipt["reason"]) or receipt["reason"] in {
             PRECUSTODY_REALLOCATION,
             CANCEL_UNRECORDED_REASON,

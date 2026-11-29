@@ -105,3 +105,7 @@ A cancel could not finish while any attempt was `unknown`.
   that kept an output; and a confirmed stop with no guardian final or only an operator's attested
   reconcile, which blocks once at the charge deadline until a charge is recorded. An executor that
   died mid-route still ends `unknown` (no guardian final is recorded); that is a separate change.
+
+**Amended by [ADR 0233](0233-cancelled-unknown-settlement.md).** A reconciled unknown attempt in a
+cancelled (or any other) campaign is now settled by the runner tick and its hold released; the
+hold stays held only while its grant is unreconciled or its settlement cannot be computed.

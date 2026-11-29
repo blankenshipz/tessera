@@ -300,6 +300,16 @@ def _add_campaign_commands(subcommands: argparse._SubParsersAction) -> None:
     retryable.add_argument("--grant-id", required=True)
     retryable.add_argument("--expected-revision", type=int, required=True)
     common(retryable, mutating=True)
+    replay = actions.add_parser(
+        "replay-bookkeeping",
+        help="ADR 0237: one more try of a verified run's held bookkeeping step past its "
+        "automatic replays; audited, grants nothing new, settles and frees nothing",
+    )
+    replay.add_argument("--campaign-id", required=True)
+    replay.add_argument("--stage-key", required=True)
+    replay.add_argument("--attempt", type=int, required=True)
+    replay.add_argument("--reason", required=True)
+    common(replay, mutating=True)
     _add_standing_commands(actions, common)
 
 
@@ -563,6 +573,13 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
             grant = quote(arguments.grant_id, safe="")
             body = {"expected_revision": arguments.expected_revision}
             call = ("POST", f"/execution-grants/{grant}/reconcile-retryable-salad", body, key)
+        elif action == "replay-bookkeeping":
+            body = {
+                "stage_key": arguments.stage_key,
+                "attempt": arguments.attempt,
+                "reason": arguments.reason,
+            }
+            call = ("POST", f"/campaigns/{campaign}/replay-bookkeeping", body, key)
         elif action == "cancel":
             body = CancelCampaign(
                 expected_revision=arguments.expected_revision, reason=arguments.reason

@@ -30,6 +30,7 @@ from . import (
     smoke_credentials,
 )
 from .approval_trust import decision_provenance, require_decision_actor
+from .campaign_bookkeeping_hold import BookkeepingReplay
 from .campaign_comparison import ComparisonRefused, compare_arms
 from .campaign_completion_cancel import CompletionCancelRecovery
 from .campaign_gates import (
@@ -228,6 +229,7 @@ def _verified_spec_stages(spec_json: str, stored_digest: str) -> list | None:
 class CampaignStore(
     CompletionCancelRecovery,
     UnclaimedRecovery,
+    BookkeepingReplay,
     CampaignGateCommands,
     CampaignSteeringCommands,
     StandingApprovalCommands,

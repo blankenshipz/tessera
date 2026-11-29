@@ -1026,6 +1026,37 @@ recorded. A later `stopped` read still settles them, but that frame's verdict di
 from the `record_digest` on the receipt's `guardian_record`; the receipt still names the read that
 was made. New frames take the read's digest as their verdict digest.
 
+### Settled container group cleanup
+
+Salad does not delete container groups by itself, and a project's group list that grows past one
+page breaks the guardian's proof that a group is absent. On each runner sweep control picks settled
+Salad attempts from its own records and asks the guardian (admin operation
+`delete_settled_group`, keyed by the attempt's reservation) to delete the group. The guardian holds
+the credential and checks its own facts again before it deletes anything. An attempt is eligible
+only when all of these hold:
+
+- its Salad phase is `settled` with a bound provider id, route id and proposal digest;
+- nothing is held: the attempt is settled on a basis other than the provisional
+  `guardian_bounded_hold` (a bounded hold is kept, confirmed or not), the recorded compute charges
+  do not exceed what the settlement covers, and its execution frame is closed with a settlement
+  and a receipt;
+- its outputs were collected and verified (`succeeded`, verdict `ok` with Salad evidence, its
+  manifest recorded and indexed as stage outputs), or it is terminal with nothing to collect (a
+  Salad verdict with evidence, no manifest for its grant and a plan that declares no outputs);
+- no authority can still act on the group: the grant is reconciled, every lease of the grant has
+  expired, and control's route record shows the route's end confirmed by the provider;
+- the guardian's own status read says `stopped` with no orphan, allocation-uncertain or pending
+  escalation flag;
+- no `campaign.salad_group_deleted` receipt exists for the attempt.
+
+Each deletion records one `campaign.salad_group_deleted` event with the attempt, campaign, stage,
+provider id, reservation and the guardian's event sequence and digest. A refusal or an
+unreachable guardian deletes nothing and records nothing; that attempt is asked again only after
+15 minutes, and at most 4 attempts are asked about per sweep. Anything control cannot prove keeps
+the group. `"salad_settled_group_cleanup": false` in the `--campaign-providers` file turns this
+off; it is on by default (also when the key is absent), and a value that is not a boolean refuses
+the file.
+
 ## Optional hook: image pull size
 
 A provider may implement `image_pull_size_bytes(stage) -> int | None`, the total compressed layer size

@@ -1446,7 +1446,7 @@ class ExecutionStore(Store):
             if connection.execute(
                 """SELECT 1 FROM campaign_stage_attempts a JOIN campaigns c
                 ON c.id = a.campaign_id WHERE a.grant_id = ? AND (c.status <> 'running'
-                OR EXISTS (SELECT 1 FROM campaign_salad_attempts sa
+                OR a.status = 'unknown' OR EXISTS (SELECT 1 FROM campaign_salad_attempts sa
                            WHERE sa.attempt_id = a.id AND sa.phase <> 'awaiting_lease'))""",
                 (grant_id,),
             ).fetchone():

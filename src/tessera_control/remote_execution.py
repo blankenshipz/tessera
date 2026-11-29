@@ -592,7 +592,7 @@ class RemoteExecutionStore(CapabilityStore):
                 raise Conflict("Late/out-of-order receipt cannot overwrite current evidence.")
             effect = state["effects"][-1]
             if body["provenance"] != "synthetic" and not self._provider_receipt_allowed(
-                db, live, state, effect_id
+                db, live, state, effect_id, body
             ):
                 raise Forbidden("Live provider evidence intake is not activated.")
             observed = _parse_utc(body["observed_at"])
@@ -724,7 +724,7 @@ class RemoteExecutionStore(CapabilityStore):
             audience="worker",
         )[1]
 
-    def _provider_receipt_allowed(self, db, worker, state, effect_id):
+    def _provider_receipt_allowed(self, db, worker, state, effect_id, body=None):
         # Only a separately server-composed store can accept provider evidence.
         # Neither a public payload nor adapter injection activates this boundary.
         return False

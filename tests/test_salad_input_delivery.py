@@ -329,6 +329,9 @@ def test_wrong_machine_is_refused(case, kind):
         case.provider.machine = "e" * 32  # provider now reports a different machine
         case.clock[0] += 5
         case.service.loop()
+        # ADR 0226: a change is acted on once a second read confirms it.
+        case.clock[0] += tss_service.ALLOCATION_CONFIRM_GAP_SECONDS
+        case.service.loop()
         with pytest.raises(ValueError):
             ask(case)
     assert case.control.requests == []

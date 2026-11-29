@@ -11,6 +11,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from .api import idempotency_key
+from .campaign_bookkeeping_hold import ReplayBookkeeping
 from .campaign_completion_cancel import ReconcileCompletionCancels
 from .campaign_gate_models import RecordGateDecision
 from .campaign_models import ApproveCampaign, CancelCampaign, SubmitCampaign, approve_payload
@@ -128,6 +129,18 @@ def reconcile_unclaimed_attempts(
         store.reconcile_unclaimed_attempts(
             actor, campaign_id, key, canonical_digest(payload), payload
         )
+    )
+
+
+@router.post("/campaigns/{campaign_id}/replay-bookkeeping")
+def replay_bookkeeping(
+    campaign_id: str, body: ReplayBookkeeping, actor: Actor, key: Key, store: Campaigns
+) -> JSONResponse:
+    """ADR 0237: one more try of a verified run's held bookkeeping step past its automatic
+    replays; audited, grants nothing new, settles and frees nothing."""
+    payload = body.model_dump(mode="json")
+    return result(
+        store.replay_bookkeeping(actor, campaign_id, key, canonical_digest(payload), payload)
     )
 
 

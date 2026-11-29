@@ -23,6 +23,8 @@ from .campaign_infra_retry import (
     GUARDIAN_UNAVAILABLE_PRESTART_CLASSES,
     INFRA_SALAD_EXECUTOR_LOST,
     INFRA_SALAD_GUARDIAN_UNAVAILABLE,
+    INFRA_SALAD_NEVER_ALLOCATED,
+    INFRA_SALAD_PROVIDER_READ_FAILED,
     INFRA_SALAD_PROVISIONING_OVERRUN,
     INFRA_SALAD_REALLOCATED,
     INFRA_SALAD_RECONCILED_NO_OUTPUT,
@@ -177,6 +179,79 @@ def _runtime_exit_on_moved_frame(final: Any, receipt: Any) -> str | None:
     )[:500]
 
 
+# Runtime reasons a refused input read or custody call ends with (ADR 0227 safety stops).
+RUNTIME_READ_REFUSAL_REASONS = frozenset({"input_fetch", "input_unavailable", "custody"})
+# Runtime reasons of the input read itself: the only calls whose read failures the guardian
+# records (``workload_read_failures``), so the only ones a read failure can explain.
+RUNTIME_INPUT_READ_REASONS = frozenset({"input_fetch", "input_unavailable"})
+READ_FAILURE_SIGNAL = "workload_read_failed"
+
+
+def _runtime_exit_on_read_failures(final: Any) -> str | None:
+    """``infra_salad_provider_read_failed`` detail for a recorded non-zero exit on a frame the
+    provider did not move, when the guardian refused the run's calls on its own failed provider
+    reads; else None (the exit stays permanent).
+
+    Needs the guardian's own final to record at least one authenticated input read it refused
+    because its fresh provider read failed or timed out (``workload_read_failures``) and that the
+    last call it refused was such a read (``last_refusal_read_failure``: no refusal for another
+    reason since), and the runtime's last failed status line in the log tail to name the input
+    read (``RUNTIME_INPUT_READ_REASONS``) with no status line naming ``entry``/``entry_timeout``.
+    A ``custody`` exit (claim, output plan, upload, failure report, or a runtime-local deadline)
+    is never explained by it and stays permanent.
+    The tail is untrusted, so it only narrows the guardian's record. No status line (unavailable,
+    unread, sealed or cut) is an unknown cause and stays permanent; exit codes are never read."""
+    from .salad_container_log import runtime_status_lines
+
+    if type(final) is not dict:
+        return None
+    count = final.get("workload_read_failures")
+    if type(count) is not int or count < 1 or final.get("last_refusal_read_failure") is not True:
+        return None
+    lines = runtime_status_lines(final.get("container_log"))
+    if any(line.get("reason") in RUNTIME_ENTRY_REASONS for line in lines):
+        return None
+    failed = [line for line in lines if line.get("status") == "failed"]
+    if not failed or failed[-1].get("reason") not in RUNTIME_INPUT_READ_REASONS:
+        return None
+    last = failed[-1]
+    if last.get("step") not in (None, "manifest", "chunk"):
+        return None
+    step = f", step {last['step']}" if "step" in last else ""
+    return (
+        f"{INFRA_SALAD_PROVIDER_READ_FAILED}: signal={READ_FAILURE_SIGNAL}; the container exited "
+        f"non-zero after the guardian refused {count} workload call(s) on failed provider reads "
+        f"(the runtime reported {last['reason']}{step}); the stage's own code did not fail"
+    )[:500]
+
+
+def _runtime_exit_after_safety_stop(final: Any) -> str | None:
+    """``infra_salad_safety_stop`` detail for a recorded non-zero exit that followed the safety
+    plane's own stop (ADR 0227 item 3), else None (the exit stays permanent).
+
+    The guardian's first stop cause on the recorded final is a safety-plane cause
+    (``SAFETY_STOP_CAUSES``, e.g. ``provider_unavailable`` after its post-start read window), and
+    the runtime's last failed status line names an input or custody refusal: once the frame is
+    stopping every workload call is refused, and the runtime exits 1 before the platform's kill
+    (start events ``[1, 143]``). No status line naming ``entry``/``entry_timeout`` anywhere; no
+    status line at all is an unknown cause and stays permanent."""
+    from .salad_container_log import runtime_status_lines
+
+    if type(final) is not dict or final.get("safety_stop_cause") not in SAFETY_STOP_CAUSES:
+        return None
+    lines = runtime_status_lines(final.get("container_log"))
+    if any(line.get("reason") in RUNTIME_ENTRY_REASONS for line in lines):
+        return None
+    failed = [line for line in lines if line.get("status") == "failed"]
+    if not failed or failed[-1].get("reason") not in RUNTIME_READ_REFUSAL_REASONS:
+        return None
+    return (
+        f"{INFRA_SALAD_SAFETY_STOP}: the Salad safety plane stopped the route "
+        f"({final['safety_stop_cause']}); the container then exited non-zero on a refused "
+        f"{failed[-1]['reason']} call; not evidence about the stage"
+    )[:500]
+
+
 def route_slot_params() -> tuple[str, ...]:
     """Bind values for ``ROUTE_SLOT_SQL``, in order."""
     return (*_TERMINAL, PROVIDER_ID, *ROUTE_SLOT_PHASES)
@@ -186,10 +261,24 @@ def route_slot_params() -> tuple[str, ...]:
 # route: the route may still be running on Salad. So an ``unknown`` Salad attempt that holds a
 # grant and has a route keeps its slot until control's own route record confirms the route
 # ended (``route_end_confirmed``), fail closed (ADR 0208 addendum). A reconcile that moves the
-# attempt out of ``unknown`` frees it as any terminal status does.
-UNKNOWN_ROUTE_SQL = """SELECT sa.route_id FROM campaign_stage_attempts a
+# attempt out of ``unknown`` frees it as any terminal status does. ADR 0233: the slot rule reads
+# the grant, in a campaign of any status: once the grant is ``reconciled`` (a person, or the
+# retryable route on control's own guardian read, closed it) the attempt holds no slot, even
+# before the runner's next pass settles it (``campaign_reconciled_unknown``). Any other grant
+# status, or a missing grant row, keeps the slot. An unsettled attempt whose terminal status was
+# kept (H-21) but whose phase is ``unknown`` (a claimed route end unconfirmed) holds it the same
+# way.
+UNKNOWN_ROUTE_SQL = """SELECT sa.route_id, a.id AS attempt_id, a.campaign_id
+    FROM campaign_stage_attempts a
     JOIN campaign_salad_attempts sa ON sa.attempt_id=a.id
-    WHERE a.grant_id IS NOT NULL AND a.status='unknown' AND sa.route_id IS NOT NULL"""
+    LEFT JOIN execution_grants g ON g.id=a.grant_id
+    WHERE a.grant_id IS NOT NULL AND sa.route_id IS NOT NULL
+    AND (a.status='unknown' OR (sa.phase='unknown' AND a.settled_cents IS NULL))
+    AND COALESCE(g.status, '') <> 'reconciled'"""
+# Why a slot is held (``slot_holders``): a live route, or an unknown attempt whose grant is
+# unreconciled and whose route end control has not confirmed.
+SLOT_HELD_ROUTE = "route_active"
+SLOT_HELD_UNKNOWN = "unknown_unreconciled_route_unconfirmed"
 
 
 def route_end_confirmed(state: Mapping[str, Any] | None) -> bool:
@@ -212,9 +301,10 @@ def route_end_confirmed(state: Mapping[str, Any] | None) -> bool:
     )
 
 
-def unknown_route_holders(rt: RunnerServices) -> int:
-    """``unknown`` Salad attempts whose route end control has not confirmed (they hold a slot)."""
-    held = 0
+def unknown_route_slot_holders(rt: RunnerServices) -> list[dict[str, Any]]:
+    """``unknown`` Salad attempts that hold a slot: grant not reconciled and route end not
+    confirmed by control. One ``{attempt_id, campaign_id, reason}`` per holder."""
+    held: list[dict[str, Any]] = []
     for row in rt.rows(UNKNOWN_ROUTE_SQL):
         state = rt.one(
             """SELECT payload_json FROM events WHERE event_type='remote_execution.state'
@@ -226,8 +316,20 @@ def unknown_route_holders(rt: RunnerServices) -> int:
         except (TypeError, ValueError):
             parsed = None
         if not route_end_confirmed(parsed):
-            held += 1
+            held.append(
+                {
+                    "attempt_id": row["attempt_id"],
+                    "campaign_id": row["campaign_id"],
+                    "reason": SLOT_HELD_UNKNOWN,
+                }
+            )
     return held
+
+
+def unknown_route_holders(rt: RunnerServices) -> int:
+    """``unknown`` Salad attempts whose grant is unreconciled and whose route end control has
+    not confirmed (they hold a slot)."""
+    return len(unknown_route_slot_holders(rt))
 
 
 RUNTIME = SALAD_RUNTIME
@@ -351,7 +453,9 @@ def admitted_nonpublic_input(connection: sqlite3.Connection, stage: Any) -> bool
     ``public_artifact`` is fetched by digest on the provider (ADR 0097) and is never private.
     Every other kind (a stage output, an ``artifact`` or ``artifact_folder`` pin, a chained
     receipt reference) and any unknown kind counts as non-public, as does a ``send_classes``
-    naming a class other than ``public``: unknown fails closed."""
+    naming a class other than ``public``: unknown fails closed. Spec validation already refuses a
+    non-snapshot input that declares hosts; this check mainly covers ``check_stage`` paths that
+    skip re-validation and snapshots whose recorded state differs from the spec."""
     for source in getattr(stage, "inputs", ()):
         kind = getattr(source, "kind", None)
         if kind == "public_artifact":
@@ -442,7 +546,11 @@ class SaladRouteProvider:
         guardian_reader: Any = None,
         manifest_size_reader: Callable[[str], int | None] | None = None,
         route_width: int | None = None,
+        settled_group_cleanup: bool = True,
     ) -> None:
+        # Automatic deletion of settled container groups through the guardian
+        # (``salad_settled_cleanup``); the operator's ``salad_settled_group_cleanup``.
+        self.settled_group_cleanup = settled_group_cleanup is True
         # The executor's ``max_concurrent_paid_routes`` as the operator records it for control
         # (``salad_max_concurrent_routes``). When set, no more Salad grants exist at once than
         # routes can run, so a wide campaign waits before any grant or lease instead of after.
@@ -969,8 +1077,25 @@ class SaladRouteProvider:
                 evidence_digest=evidence,
                 manifest_id=attempt.get("manifest_id"),
             )
+        if self._guardian_never_allocated(rt, attempt):
+            # ADR 0225: the guardian's closed frame says no machine was ever placed, seen running
+            # or served by custody, and the route ended at its limit or by the provider's own
+            # stop. Nothing ran: provider capacity, retried within ``retry.infra_retries``.
+            return Observation(
+                "failed_transient",
+                failure_class=INFRA_SALAD_NEVER_ALLOCATED,
+                detail=(
+                    f"{INFRA_SALAD_NEVER_ALLOCATED}: the route ended before any machine was "
+                    "allocated or seen running; nothing ran"
+                )[:500],
+                evidence_kind="salad_live_receipt",
+                evidence_digest=evidence,
+                manifest_id=attempt.get("manifest_id"),
+            )
         exited = exit_failure_detail(self._guardian_record(rt, attempt, "start_events"))
-        moved = None if exited is None else self._moved_runtime_exit(rt, attempt)
+        # One read of the recorded final and receipt serves every exit rule below.
+        final, receipt = (None, None) if exited is None else self._final_and_receipt(rt, attempt)
+        moved = None if exited is None else _runtime_exit_on_moved_frame(final, receipt)
         if moved is not None:
             # A provider move broke the run's custody calls, not the stage's own code: the
             # guardian's own final shows the move, and either the run never began custody or
@@ -981,6 +1106,33 @@ class SaladRouteProvider:
                 "failed_transient",
                 failure_class=INFRA_SALAD_REALLOCATED,
                 detail=moved,
+                evidence_kind="salad_live_receipt",
+                evidence_digest=evidence,
+                manifest_id=attempt.get("manifest_id"),
+            )
+        read_failed = None if exited is None else _runtime_exit_on_read_failures(final)
+        stopped_first = None if exited is None else _runtime_exit_after_safety_stop(final)
+        if stopped_first is not None:
+            # ADR 0227 item 3: the safety plane stopped the run for its own health first; the
+            # runtime's refused custody call after that stop is not the stage's failure. Same
+            # class, retry bound and settlement (the whole hold) as any safety stop.
+            return Observation(
+                "failed_transient",
+                failure_class=INFRA_SALAD_SAFETY_STOP,
+                detail=stopped_first,
+                evidence_kind="salad_live_receipt",
+                evidence_digest=evidence,
+                manifest_id=attempt.get("manifest_id"),
+            )
+        if read_failed is not None:
+            # ADR 0227: no move, but the guardian refused the run's input or custody calls on
+            # its own failed provider reads, and the runtime failed at exactly such a call (never
+            # ``entry``). Infrastructure, retried within ``retry.infra_retries``; settlement is
+            # unchanged (the whole bounded hold on a clean final).
+            return Observation(
+                "failed_transient",
+                failure_class=INFRA_SALAD_PROVIDER_READ_FAILED,
+                detail=read_failed,
                 evidence_kind="salad_live_receipt",
                 evidence_digest=evidence,
                 manifest_id=attempt.get("manifest_id"),
@@ -1237,8 +1389,9 @@ class SaladRouteProvider:
             return found  # a declared-run cap overrun is the workload's, not the route's
         return None
 
-    def _moved_runtime_exit(self, rt: RunnerServices, attempt: Mapping[str, Any]) -> str | None:
-        """The retryable detail for a non-zero exit on a provider-moved frame, else None."""
+    def _final_and_receipt(self, rt: RunnerServices, attempt: Mapping[str, Any]) -> tuple[Any, Any]:
+        """The executor's recorded guardian final and live receipt for this attempt (dicts), or
+        None for each that is missing or unreadable; one row read."""
         row = None
         if rt is not None and attempt.get("id") is not None:
             row = rt._one(
@@ -1247,7 +1400,7 @@ class SaladRouteProvider:
                 (attempt["id"],),
             )
         if row is None:
-            return None
+            return None, None
 
         def parsed(name: str) -> Any:
             try:
@@ -1256,9 +1409,7 @@ class SaladRouteProvider:
             except (IndexError, KeyError, TypeError, ValueError):
                 return None
 
-        return _runtime_exit_on_moved_frame(
-            parsed("guardian_final_json"), parsed("live_receipt_json")
-        )
+        return parsed("guardian_final_json"), parsed("live_receipt_json")
 
     @staticmethod
     def _guardian_record(rt: RunnerServices, attempt: Mapping[str, Any], key: str) -> Any:
@@ -1275,6 +1426,21 @@ class SaladRouteProvider:
             return json.loads(row["guardian_final_json"]).get(key)
         except (ValueError, AttributeError):
             return None
+
+    @classmethod
+    def _guardian_never_allocated(cls, rt: RunnerServices, attempt: Mapping[str, Any]) -> bool:
+        """The recorded guardian final carries ``never_allocated`` and nothing contradicts it: no
+        recorded exit, route-deadline record or allocation timeout (each has its own class), and
+        the final is closed. Missing or unknown evidence is False (today's behaviour)."""
+        if cls._guardian_record(rt, attempt, "never_allocated") is not True:
+            return False
+        return (
+            cls._guardian_record(rt, attempt, "status") in {"stopped", "reconciled"}
+            and cls._guardian_record(rt, attempt, "route_deadline") is None
+            and cls._guardian_record(rt, attempt, "allocation_timeout") is None
+            and cls._guardian_record(rt, attempt, "start_events") is None
+            and cls._guardian_record(rt, attempt, "start_failure") is None
+        )
 
     @staticmethod
     def _allocation_timeout(
@@ -1327,17 +1493,38 @@ class SaladRouteProvider:
         as before). Counts every Salad attempt, of any campaign, that occupies a route slot
         (``ROUTE_SLOT_SQL``): it holds a grant, its status is not terminal, and its phase is
         between the grant and the end of its route; plus every ``unknown`` attempt whose route
-        end is not confirmed (``unknown_route_holders``)."""
+        end is not confirmed and whose grant is not reconciled (``unknown_route_holders``)."""
         if self.route_width is None:
             return None
-        row = rt.one(
-            f"""SELECT count(*) AS n FROM campaign_stage_attempts a
-            LEFT JOIN campaign_salad_attempts sa ON sa.attempt_id=a.id
-            WHERE {ROUTE_SLOT_SQL}""",
-            route_slot_params(),
-        )
-        held = (int(row["n"]) if row else 0) + unknown_route_holders(rt)
-        return max(self.route_width - held, 0)
+        return max(self.route_width - len(self.slot_holders(rt)), 0)
+
+    def slot_holders(self, rt: RunnerServices) -> list[dict[str, Any]]:
+        """Every attempt holding a Salad route slot and why (ADR 0233): ``route_active`` (with
+        its phase) for a live route, ``unknown_unreconciled_route_unconfirmed`` for an unknown
+        attempt whose grant is unreconciled and whose route end is unconfirmed."""
+        live = [
+            {
+                "attempt_id": row["id"],
+                "campaign_id": row["campaign_id"],
+                "reason": SLOT_HELD_ROUTE,
+                "phase": row["phase"],
+            }
+            for row in rt.rows(
+                f"""SELECT a.id, a.campaign_id, COALESCE(sa.phase,'awaiting_lease') AS phase
+                FROM campaign_stage_attempts a
+                LEFT JOIN campaign_salad_attempts sa ON sa.attempt_id=a.id
+                WHERE {ROUTE_SLOT_SQL} ORDER BY a.id""",
+                route_slot_params(),
+            )
+        ]
+        return live + unknown_route_slot_holders(rt)
+
+    def slot_hold_summary(self, rt: RunnerServices) -> str:
+        """Why the slots are held, as counts per reason (for a placement's wait detail)."""
+        counts: dict[str, int] = {}
+        for holder in self.slot_holders(rt):
+            counts[holder["reason"]] = counts.get(holder["reason"], 0) + 1
+        return ", ".join(f"{n} {reason}" for reason, n in sorted(counts.items())) or "none"
 
     def slot_free(self, rt: RunnerServices, ctx: Any, stage: Any) -> bool:
         slots = self.free_slots(rt, ctx, stage)
@@ -1484,6 +1671,10 @@ class SaladRouteProvider:
             lambda sql, params: connection.execute(sql, params).fetchone(), attempt
         )
         if receipt is None:
+            return None
+        if receipt.get("platform_fault") is not None:
+            # ADR 0235: a certificate failure or our own fault before connecting fails the same
+            # way on every class and candidate: never a fallback trigger.
             return None
         if receipt.get("create_rejection") is not None:
             return "create_rejected"
@@ -1660,8 +1851,13 @@ class SaladRouteProvider:
         return None if profile is None else profile.gpu_class
 
     def sweep(self, rt: RunnerServices) -> None:
-        """Confirm bounded-hold settlements of terminal campaigns (events only)."""
+        """Confirm bounded-hold settlements of terminal campaigns (events only), then ask
+        the guardian to delete a bounded number of settled container groups."""
         self.driver(rt).sweep_unconfirmed()
+        if self.settled_group_cleanup and self.guardian_reader is not None:
+            from .salad_settled_cleanup import sweep_settled_groups
+
+            sweep_settled_groups(rt, self.guardian_reader)
 
     # -- receipts ---------------------------------------------------------------------------
 
@@ -1796,10 +1992,15 @@ def register_provider_instance(
     credential_directory: str | None = None,
     guardian_reader: Any = None,
     route_width: int | None = None,
+    settled_group_cleanup: bool = True,
 ) -> ComputeProvider:
     """Register (or replace, when this module registered it before) the ``salad`` provider."""
     candidate = SaladRouteProvider(
-        profiles, credential_directory, guardian_reader, route_width=route_width
+        profiles,
+        credential_directory,
+        guardian_reader,
+        route_width=route_width,
+        settled_group_cleanup=settled_group_cleanup,
     )
     instance = replace_provider(candidate) if _REGISTERED else register_provider(candidate)
     if not _REGISTERED:
@@ -1840,7 +2041,20 @@ def register_from_config(config: dict | None) -> None:
         isinstance(width, bool) or not isinstance(width, int) or not 1 <= width <= 4
     ):
         raise ValueError("salad_max_concurrent_routes must be an integer from 1 to 4")
-    register_provider_instance(profiles, directory, reader, route_width=width)
+    cleanup = _settled_group_cleanup(config)
+    register_provider_instance(
+        profiles, directory, reader, route_width=width, settled_group_cleanup=cleanup
+    )
+
+
+def _settled_group_cleanup(document: dict | None) -> bool:
+    """``salad_settled_group_cleanup``: a boolean, default on (absent or null)."""
+    value = (document or {}).get("salad_settled_group_cleanup")
+    if value is None:
+        return True
+    if type(value) is not bool:
+        raise ValueError("salad_settled_group_cleanup must be a boolean")
+    return value
 
 
 def config_sections() -> tuple[ConfigSection, ...]:
@@ -1854,6 +2068,7 @@ def config_sections() -> tuple[ConfigSection, ...]:
             isinstance(width, bool) or not isinstance(width, int) or not 1 <= width <= 4
         ):
             raise ValueError("salad_max_concurrent_routes must be an integer from 1 to 4")
+        _settled_group_cleanup(document)
 
     def describe(entry: dict) -> dict:
         profile = SaladCampaignProfile.model_validate(entry)

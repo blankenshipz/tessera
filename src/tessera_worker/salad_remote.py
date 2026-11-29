@@ -180,14 +180,15 @@ class SaladTrustedAdapter:
         """The use-time claim's own refusal of the last preflight, read before any intent.
 
         A closed reason (``remote_execution_salad.preflight_refusal``, with a margin under the
-        claim's age bound for the intent write in between), or None. Only create and start
-        are claimed; every other action is admitted here as before."""
+        claim's age bound for the intent write in between), or None. Every action is
+        screened (the claim's age bound applies to stop, observe and delete too, q-2768); only
+        create and start also check capacity and the group."""
         from tessera_control.remote_execution_salad import (
             PREFLIGHT_INTENT_MAX_AGE_SECONDS,
             preflight_refusal,
         )
 
-        if action not in {"create", "start"} or self._preflight is None:
+        if self._preflight is None:
             return None
         provider_id = None
         if action == "start":

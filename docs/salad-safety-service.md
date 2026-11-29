@@ -580,7 +580,7 @@ raises). A `route_deadline` stop with that word and at most 60 s running is a pl
 that never got going (a slow image pull or start), not the workload: control records the
 transient `infra_salad_provisioning_overrun`, retried within `retry.infra_retries` (then the
 class/profile fallback decides), and settles it at the guardian's accrued estimate like a
-never-placed group ([ADR 0206](decisions/0206-salad-provisioning-not-run-time.md)). The lease of
+never-placed group ([ADR 0206](decisions/0206-salad-provisioning-not-run-time.md)). A closed frame the provider ended itself (or that reached the route limit) with no machine ever placed, seen running or served by custody carries `never_allocated: true`; control records `infra_salad_never_allocated`, retried within `retry.infra_retries` and settled at the estimate ([ADR 0225](decisions/0225-salad-never-allocated-retryable.md)). The lease of
 a Salad campaign attempt also covers the provisioning allowance (lease issue plus the task's
 `max_duration_seconds` plus 1500 s, still bounded by grant and credential expiry), so
 provisioning no longer spends the stage's run time; the run itself stays bounded from first
@@ -681,6 +681,40 @@ read: it returns `open_billable_frames` (counted as the reserve counts them) and
 defers the launch while the limit is full or the answer is unreadable
 ([ADR 0207](decisions/0207-salad-runtime-retry-and-lease-window.md)).
 
+## Read budget, late-group watch clock and settled-group delete
+
+From [ADR 0228](decisions/0228-guardian-read-budget-settled-cleanup.md):
+
+- **One list read per pass.** A pass reads each project's group list at most once and shares
+  it with every frame.
+  - A complete list (fewer than 100 groups) settles every watched frame without a read of its
+    own.
+  - A partial list (100+ groups) never counts as absence. The frame keeps its prior
+    resolution, and only its exact-name read (one per pass) adds anything.
+  - Absence and watch reads start only in the first 6 s of a pass, so reserve, bind and ticket
+    requests are answered between passes.
+- **Failed watch reads.** A watch read that fails or times out keeps the resolution. It is
+  retried every 15 s, and the status shows `lost_create_watch.state: retrying`.
+  - After 30 minutes without a successful read the state becomes `needs_operator`, with the
+    event `lost_create_watch_needs_operator`. The frame then counts as an open frame again.
+  - The next successful read clears it (`lost_create_watch_recovered`), or an operator
+    `reconcile` with an attestation clears it after a fresh absence read.
+- **Settled-group delete.** `{"operation": "delete_settled_group", "reservation": ...}` asks the
+  guardian to delete a settled frame's group. Control sends it only for an attempt that meets
+  all of these:
+  - it is settled, with no held cents;
+  - its outputs were verified, or there was nothing to collect;
+  - it has no live lease.
+  The guardian deletes only a bound frame whose own status is `stopped` and whose fresh exact
+  read shows a stopped group with no instance, zero counts and no pending change. It records
+  the event `settled_group_deleted` and answers with its sequence and digest. Every other case
+  is refused with a closed `group_cleanup_*` code and the group is kept.
+  - Neither side deletes until 1 h has passed: the guardian counts from its first `terminal`
+    record, control from the frame's settlement.
+  - Any DELETE 2xx (200, 202 or 204) counts as deleted.
+  - A group already gone (a 404, for example one deleted by hand) is the same success, recorded
+    once with `already_gone` and never read again.
+
 ## Container exited non-zero
 
 A one-shot container whose process exits with a non-zero code is restarted by Salad and later
@@ -698,7 +732,7 @@ writers and stops the exact group through the ordinary stop-only path; the provi
 still confirms the stop. A kill that came first (`[137, 1]`) keeps today's handling. Once the
 watch recorded the events, the post-stop events read is not sent again. Control classifies the
 attempt `failed_permanent` / `salad_container_exited_nonzero` with the exit code in its detail,
-whatever stop cause the guardian recorded, so it never spends `retry.infra_retries`. The one exception is an exit on a frame the provider moved whose runtime status line names a custody or input refusal (or, with no status line, custody never began): that is `failed_transient` / `infra_salad_reallocated` and spends one (ADR 0224). A group
+whatever stop cause the guardian recorded, so it never spends `retry.infra_retries`. The one exception is an exit on a frame the provider moved whose runtime status line names a custody or input refusal (or, with no status line, custody never began): that is `failed_transient` / `infra_salad_reallocated` and spends one (ADR 0224). Two more exits are retried as infrastructure (ADR 0227): one where the service's own status records `workload_read_failures` of at least 1 (authenticated input reads refused because its fresh provider read failed or timed out), the last call it refused was such a read (`last_refusal_read_failure`), and the runtime's last failed status line names `input_fetch` or `input_unavailable` (`infra_salad_provider_read_failed`; a `custody` or upload exit stays permanent), and one after a safety-plane stop such as `provider_unavailable` whose status line names `input_fetch`, `input_unavailable` or `custody` (`infra_salad_safety_stop`); an `entry` line, any other reason or no status line stays permanent. A group
 whose guardian already stopped (a reported workload failure included) is not watched.
 
 After a recorded non-zero exit (from the watch or the post-stop read) the service sends one

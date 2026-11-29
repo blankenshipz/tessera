@@ -19,7 +19,16 @@ expired one, and has a supported way to rotate one.
 
 - `GET /credential-health` (a human, or an agent with `provider_trust:read`): every credential, its
   state, version, expiry and seconds remaining.
-- `GET /operator/health`: the same summary among the other health checks.
+- `GET /credential-health` also lists `worker_enrollments`: each registered worker credential
+  (an executor enrollment, a development poller) with its renewable expiry, its seven-day bound
+  (`not_after`) and a severity: `warning` at 24 h or less to the bound, `critical` at 6 h or less
+  (or when renewals stopped and the expiry is 6 h away), `expired` once control refuses it
+  ([ADR 0240](decisions/0240-worker-enrollment-rotation.md)). Ids and times only.
+- `GET /operator/health`: the same summaries among the other health checks, with the alerts
+  `worker_enrollment_expiring`, `worker_enrollment_expiring_critical` and
+  `worker_enrollment_expired`.
+- `GET /operator/audit`: one `worker_enrollment.expiring` event per enrollment and crossing,
+  recorded by a scan inside `tessera serve` every five minutes.
 - MCP: the read-only tool `tessera_credential_health`.
 
 The control service needs read access to the private credential directory, set with
