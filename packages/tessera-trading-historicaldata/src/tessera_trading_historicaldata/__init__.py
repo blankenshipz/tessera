@@ -1,6 +1,6 @@
 """HistoricalData.net wrappers for the Tessera **Trading** platform only.
 
-Two connectors on Tessera's connector kit (ADR 0199-pending) and dated-row contract, for
+Two connectors on Tessera's connector kit (ADR 0199) and dated-row contract, for
 HistoricalData.net's published U.S. stock layout (``hdnet.py``; README verified Nov 27, 2026):
 
 * :class:`HistoricalDataArchiveConnector` (``trading.historicaldata.archive``): ingest a

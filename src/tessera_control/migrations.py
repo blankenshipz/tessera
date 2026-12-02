@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 CAMPAIGN_SUBMISSIONS_SCHEMA_VERSION = 76
-# Literal: must equal the highest registered constant (RESEARCH_MODULES_SCHEMA_VERSION, below).
-LATEST_SCHEMA_VERSION = 94
+# Literal: must equal the highest registered constant (PLATFORM_STORAGE_SCHEMA_VERSION, below).
+LATEST_SCHEMA_VERSION = 95
 LOCAL_ORG_ID = "org_local"
 
 
@@ -2181,3 +2181,31 @@ def claim_schema_version(key: int, migration) -> None:
 
 
 claim_schema_version(RESEARCH_MODULES_SCHEMA_VERSION - 1, migrate_research_modules_schema)
+
+# Platform storage references (backup by reference, upload records, licence policies;
+# platform storage ADR 0245). Additive and idempotent: three new tables (tenant and
+# project scoped) and their indexes, no existing CHECK rebuilt. Takes the next free version
+# after research modules (94); 93 is reserved for the retry-budget change. Renumber if
+# another change owns 95: raise
+# PLATFORM_STORAGE_SCHEMA_VERSION, LATEST_SCHEMA_VERSION and the fresh-database INSERT in
+# store.py, and append (never edit) the fingerprint in tests/test_schema_fingerprint.py.
+PLATFORM_STORAGE_SCHEMA_VERSION = 95
+
+
+def migrate_platform_storage_schema(connection: sqlite3.Connection) -> None:
+    from .storage_refs import create_platform_storage_schema
+
+    create_platform_storage_schema(connection)
+    connection.execute(
+        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
+        WHERE singleton=1 AND EXISTS (
+            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
+        )"""
+    )
+    connection.execute(
+        "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
+        (PLATFORM_STORAGE_SCHEMA_VERSION,),
+    )
+
+
+claim_schema_version(PLATFORM_STORAGE_SCHEMA_VERSION - 1, migrate_platform_storage_schema)

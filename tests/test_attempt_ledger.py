@@ -257,7 +257,7 @@ def test_schema_93_migrates_to_attempt_ledger_tables(tmp_path):
         connection.commit()
     finally:
         connection.close()
-    assert RESEARCH_MODULES_SCHEMA_VERSION == 94 == LATEST_SCHEMA_VERSION
+    assert RESEARCH_MODULES_SCHEMA_VERSION == 94 <= LATEST_SCHEMA_VERSION
     assert migrate_state(state) == LATEST_SCHEMA_VERSION
     connection = _connect(database)
     try:

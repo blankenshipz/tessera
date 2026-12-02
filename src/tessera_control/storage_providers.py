@@ -1,4 +1,4 @@
-"""Pluggable storage providers for research data (ADR 0199-pending).
+"""Pluggable storage providers for research data (ADR 0199).
 
 The data API keeps dated-row logs, raw custody and cuts behind ``DatedDataStorage``
 (``dated_data_store``). This module is the narrow plugin seam in front of it: a provider is
@@ -28,6 +28,7 @@ returned, logged or put into an error.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -138,6 +139,15 @@ class LocalStorageProvider:
 BUILTIN_STORAGE_PROVIDERS: dict[str, type] = {DEFAULT_STORAGE_PROVIDER: LocalStorageProvider}
 
 
+def _register_platform_artifacts() -> None:
+    # Built in: platform storage behind the same seam. Registered lazily, on first discovery,
+    # never at import time: the provider module imports this module's names, so importing it
+    # here at module end would be circular whichever module is imported first.
+    from .platform_artifacts_storage import PROVIDER_ID, PlatformArtifactsStorageProvider
+
+    BUILTIN_STORAGE_PROVIDERS.setdefault(PROVIDER_ID, PlatformArtifactsStorageProvider)
+
+
 @dataclass(frozen=True)
 class DiscoveredStorageProvider:
     provider_id: str
@@ -161,6 +171,7 @@ def _check_provider(loaded: Any) -> type:
 def discover_storage_providers() -> tuple[DiscoveredStorageProvider, ...]:
     """Built-in and installed providers, by id. A broken entry point is listed with the
     error's type name only; it never breaks discovery and never shadows a built-in."""
+    _register_platform_artifacts()
     found: dict[str, DiscoveredStorageProvider] = {
         pid: DiscoveredStorageProvider(pid, cls) for pid, cls in BUILTIN_STORAGE_PROVIDERS.items()
     }
@@ -224,13 +235,23 @@ def resolve_storage(state_dir: Path, config) -> DatedDataStorage:
         secrets = resolve_secrets(Path(state_dir), block.secrets, cls.manifest.secret_names)
     except DataConfigError as error:
         raise StorageUnavailable(f"storage secret unavailable ({error})") from None
+    options: dict[str, Any] = {}
+    if _accepts_state_dir(cls.open):
+        options["state_dir"] = Path(state_dir)  # e.g. platform.artifacts
     try:
-        return cls.open(data_root=data_root, settings=settings, secrets=secrets)
+        return cls.open(data_root=data_root, settings=settings, secrets=secrets, **options)
     except StorageUnavailable as error:
         raise StorageUnavailable(_redact(str(error).split(": ", 1)[-1], secrets)) from None
     except (ValueError, TypeError, OSError) as error:
         text = _redact(f"{type(error).__name__}: {error}", secrets)[:300]
         raise StorageUnavailable(f"storage provider {block.provider!r} refused: {text}") from None
+
+
+def _accepts_state_dir(open_method) -> bool:
+    try:
+        return "state_dir" in inspect.signature(open_method).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def storage_root(state_dir: Path, config) -> Path | None:

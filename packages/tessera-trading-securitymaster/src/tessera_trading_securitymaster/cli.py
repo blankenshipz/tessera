@@ -2,8 +2,9 @@
 policy).
 
 ``add_parser(subcommands)`` adds ``secmaster`` to a ``trading`` sub-command group; it is
-exposed through the ``tessera.trading.cli`` entry point for core's CLI to mount. Until core
-mounts it, ``python -m tessera_trading_securitymaster.cli secmaster ...`` runs the same tree.
+exposed through the ``tessera.trading.cli`` entry point, which core mounts under
+``tessera trading`` (``tessera_control.trading_plugins``). ``python -m
+tessera_trading_securitymaster.cli secmaster ...`` runs the same tree.
 
 The CLI runs on the control host against ``--state-dir`` (the operator's state directory:
 ``research-data.json`` names the data root and connector settings). Reading that directory
@@ -33,7 +34,7 @@ def _value(text: str) -> Any:
 
 
 def add_parser(subcommands) -> argparse.ArgumentParser:
-    command = subcommands.add_parser("secmaster", help="dated security master (trading only)")
+    command = subcommands.add_parser("secmaster", help="EXPERIMENTAL security master (trading)")
     command.add_argument("--state-dir", type=Path, default=None)
     actions = command.add_subparsers(dest="secmaster_action", required=True)
     build = actions.add_parser("build", help="owner: ingest sources and rebuild the master")
@@ -85,10 +86,9 @@ def add_parser(subcommands) -> argparse.ArgumentParser:
 def _service(state_dir: Path):
     from tessera_control.dated_data_store import LocalDatedDataStorage
     from tessera_control.research_data_config import load_data_config
-    from tessera_control.research_modules import configure_modules
-    from tessera_control.store import _database_path
+    from tessera_control.trading_plugins import configure_for_state
 
-    configure_modules(database_path=_database_path(state_dir))
+    configure_for_state(state_dir)
     problem = trading_scope_problem()
     if problem is not None:
         raise SystemExit(f"trading_module_disabled: {problem}")

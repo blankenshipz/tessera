@@ -1,5 +1,9 @@
 # tessera-trading-securitymaster
 
+> **EXPERIMENTAL.** Not fit for research use yet: vendor ticker mixing, a single pattern for
+> merger terms and company-level (not security-level) identity are open. It stays behind the
+> Trading module gate; do not rely on its universe or final returns for any result.
+
 A dated, cited **security master** for the **Trading** platform of Tessera: listings,
 ticker intervals, CIK links, exchange moves, mergers (cash, stock, mixed), spinoffs,
 bankruptcies, delistings with a reason class, deregistrations, and a final return for each

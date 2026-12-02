@@ -284,6 +284,11 @@ def create_app(
 
     app.state.research_data = ResearchDataStore(state_dir)
     app.include_router(research_data_router)
+    from .trading_plugins import mount_trading_routers
+
+    # Installed Trading plugin routers (tessera.trading.routers); each refuses with
+    # trading_module_disabled until the module is enabled.
+    mount_trading_routers(app)
     from .license_labels_api import router as license_labels_router
 
     app.include_router(license_labels_router)

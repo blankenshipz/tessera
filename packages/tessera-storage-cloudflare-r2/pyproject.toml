@@ -13,7 +13,7 @@ authors = [{name = "Zach Blankenship"}]
 # SigV4 is a small pure-Python signer over httpx.
 dependencies = ["tessera-control", "httpx>=0.27,<1"]
 
-#  (ADR 0199-pending): installing this distribution makes the provider discoverable.
+# ADR 0199: installing this distribution makes the provider discoverable.
 # Nothing uses it until research-data.json names it under "storage"; it ships no account,
 # bucket or key (the operator config names credential refs).
 [project.entry-points."tessera.storage_providers"]

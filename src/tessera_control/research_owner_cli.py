@@ -35,6 +35,8 @@ _READS = {
     ("data", "verify"),
     ("data", "export"),
     ("data", "availability"),
+    ("data", "licence-policies"),
+    ("data", "licence-policy"),
 }
 
 
@@ -149,6 +151,20 @@ def _add_data_commands(subcommands: argparse._SubParsersAction) -> None:
         decide.add_argument("request_id")
         decide.add_argument("--expected-request-digest", required=True)
         _common(decide, decision=True)
+    # Licence policies for licensed-data placement: read them, and revoke an approved one
+    # (owner only) when a licence ends; licensed placements under the label stop at once.
+    policies = verbs.add_parser("licence-policies", help="licence policies, every version")
+    policies.add_argument("--licence-label")
+    _common(policies)
+    policy = verbs.add_parser("licence-policy", help="one licence policy and its digest")
+    policy.add_argument("policy_id")
+    _common(policy)
+    revoke = verbs.add_parser(
+        "revoke-licence-policy", help="owner: revoke an approved licence policy"
+    )
+    revoke.add_argument("policy_id")
+    revoke.add_argument("--expected-policy-digest", required=True)
+    _common(revoke, decision=True)
 
 
 def _data_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bool]:
@@ -169,6 +185,22 @@ def _data_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bo
         "export": ("/data/cuts/{}/export", "request_id"),
         "availability": ("/data/cuts/{}/availability", "request_id"),
     }
+    if action == "licence-policies":
+        query = f"?licence_label={quote(arguments.licence_label, safe='')}"
+        return (
+            "GET",
+            "/data/licence-policies" + (query if arguments.licence_label else ""),
+            None,
+            False,
+        )
+    if action == "licence-policy":
+        return "GET", "/data/licence-policies/" + quote(arguments.policy_id, safe=""), None, False
+    if action == "revoke-licence-policy":
+        body = {"expected_policy_digest": arguments.expected_policy_digest}
+        if arguments.rationale:
+            body["rationale"] = arguments.rationale
+        path = f"/data/licence-policies/{quote(arguments.policy_id, safe='')}/revoke"
+        return "POST", path, body, True
     if action in reads:
         template, target = reads[action]
         return "GET", template.format(quote(getattr(arguments, target), safe="")), None, False

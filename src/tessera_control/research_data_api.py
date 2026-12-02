@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 from .execution_api import Key
 from .external_agent_api import Actor
+from .licensed_admission import POLICY_CONFLICT_CODES, LicencePolicy
 from .research_api_errors import CodedErrorRoute, RefusalOut
 from .research_data_commands import ResearchDataStore
 from .research_read_cursor import CURSOR_MOVED, CURSOR_UNSTABLE, AsOfCursor, pinned_read
@@ -57,6 +58,7 @@ DATA_CONFLICT_CODES: dict[str, str] = {
     "data_request_kind_mismatch": "the request is not of the kind this action takes",
     "storage_unavailable": "the configured storage provider is missing, misconfigured or "
     "failed (fails closed; never falls back to local files)",
+    **POLICY_CONFLICT_CODES,  # licence policies
     CURSOR_MOVED: "the data state changed since as_of_cursor; read again without it",
     CURSOR_UNSTABLE: "the data state kept changing during the read; retry",
 }
@@ -493,3 +495,137 @@ def withdraw_request(
 ) -> JSONResponse:
     """The proposer (or the owner) closes a proposed request (``approval_class=withdrawn``)."""
     return _result(store.withdraw(actor, key, request_id, body.model_dump(mode="json")))
+
+
+# -- licence policies for licensed-input admission --------------------------------
+
+PolicyId = Annotated[str, StringConstraints(pattern=r"^lpol_[0-9a-f]{32}$")]
+
+
+class LicencePolicyOut(_Out):
+    policy_id: str
+    licence_label: str
+    version: int
+    policy: dict[str, Any]
+    policy_digest: str
+    status: Literal["proposed", "approved", "rejected", "withdrawn", "superseded", "revoked"]
+    project_id: str | None = None
+    created_at: str
+    created_by: str
+    decided_at: str | None = None
+    decided_by: str | None = None
+    approval_class: str | None = None
+    rationale: str | None = None
+    revoked_at: str | None = None
+    revoked_by: str | None = None
+    # set on a revoke's response: what the reconcile job does with existing objects
+    on_cancel: Literal["keep", "delete"] | None = None
+
+
+class LicencePolicyListOut(_Out):
+    policies: list[LicencePolicyOut]
+
+
+class DecideLicencePolicy(_In):
+    """Name the exact policy digest you decide (read it with GET /data/licence-policies)."""
+
+    expected_policy_digest: Digest
+    rationale: Rationale | None = None
+
+
+_POLICY_DECIDE = _conflicts("licence_policy_not_pending", "licence_policy_digest_stale")
+
+
+@router.get(
+    "/data/licence-policies", response_model=LicencePolicyListOut, responses=_PINNED_CONFLICTS
+)
+def list_licence_policies(
+    actor: Actor,
+    store: Data,
+    licence_label: str | None = Query(default=None, max_length=32),
+    as_of_cursor: AsOfCursor = None,
+) -> dict[str, Any]:
+    """Licence policies for licensed-input admission, every version and status. Only an
+    ``approved`` policy admits a ``dated_licensed`` placement."""
+    return _pinned(
+        store, lambda: store.list_licence_policies(actor, licence_label=licence_label), as_of_cursor
+    )
+
+
+@router.get(
+    "/data/licence-policies/{policy_id}",
+    response_model=LicencePolicyOut,
+    responses=_PINNED_CONFLICTS,
+)
+def get_licence_policy(
+    policy_id: PolicyId, actor: Actor, store: Data, as_of_cursor: AsOfCursor = None
+) -> dict[str, Any]:
+    return _pinned(store, lambda: store.get_licence_policy(actor, policy_id), as_of_cursor)
+
+
+@router.post(
+    "/data/licence-policies",
+    status_code=201,
+    response_model=LicencePolicyOut,
+    responses=_conflicts("licence_policy_label_reserved"),
+)
+def propose_licence_policy(
+    body: LicencePolicy, actor: Actor, key: Key, store: Data
+) -> JSONResponse:
+    """Propose a policy (a new version for its label). Nothing is admitted until the
+    instance owner approves it."""
+    return _result(store.propose_licence_policy(actor, key, body.model_dump(mode="json")))
+
+
+@router.post(
+    "/data/licence-policies/{policy_id}/approve",
+    response_model=LicencePolicyOut,
+    responses=_POLICY_DECIDE,
+)
+def approve_licence_policy(
+    policy_id: PolicyId, body: DecideLicencePolicy, actor: Actor, key: Key, store: Data
+) -> JSONResponse:
+    """Owner only. Approves the policy and supersedes the label's previous approved one."""
+    payload = body.model_dump(mode="json")
+    return _result(store.decide_licence_policy(actor, key, policy_id, "approve", payload))
+
+
+@router.post(
+    "/data/licence-policies/{policy_id}/reject",
+    response_model=LicencePolicyOut,
+    responses=_POLICY_DECIDE,
+)
+def reject_licence_policy(
+    policy_id: PolicyId, body: DecideLicencePolicy, actor: Actor, key: Key, store: Data
+) -> JSONResponse:
+    """Owner only: close a proposed policy without approving it."""
+    payload = body.model_dump(mode="json")
+    return _result(store.decide_licence_policy(actor, key, policy_id, "reject", payload))
+
+
+@router.post(
+    "/data/licence-policies/{policy_id}/withdraw",
+    response_model=LicencePolicyOut,
+    responses=_POLICY_DECIDE,
+)
+def withdraw_licence_policy(
+    policy_id: PolicyId, body: DecideLicencePolicy, actor: Actor, key: Key, store: Data
+) -> JSONResponse:
+    """The proposer (or the owner) closes a proposed policy."""
+    payload = body.model_dump(mode="json")
+    return _result(store.decide_licence_policy(actor, key, policy_id, "withdraw", payload))
+
+
+@router.post(
+    "/data/licence-policies/{policy_id}/revoke",
+    response_model=LicencePolicyOut,
+    responses=_conflicts("licence_policy_not_active", "licence_policy_digest_stale"),
+)
+def revoke_licence_policy(
+    policy_id: PolicyId, body: DecideLicencePolicy, actor: Actor, key: Key, store: Data
+) -> JSONResponse:
+    """Owner only: revoke an approved policy (the licence ended). Every licensed placement
+    under its label is refused from now on; ``on_cancel`` in the reply says whether the
+    reconcile job keeps or deletes the existing objects."""
+    payload = body.model_dump(mode="json")
+    return _result(store.revoke_licence_policy(actor, key, policy_id, payload))

@@ -201,7 +201,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
             schema_version INTEGER NOT NULL
         );
-        INSERT INTO schema_meta (singleton, schema_version) VALUES (1, 94);
+        INSERT INTO schema_meta (singleton, schema_version) VALUES (1, 95);
 
         CREATE TABLE organizations (
             id TEXT PRIMARY KEY,
@@ -487,6 +487,9 @@ def _create_schema(connection: sqlite3.Connection) -> None:
     from .output_lookup_indexes import create_output_lookup_indexes
 
     create_output_lookup_indexes(connection)
+    from .storage_refs import create_platform_storage_schema
+
+    create_platform_storage_schema(connection)
 
 
 def _lock_wait_ran_out(error: sqlite3.Error) -> bool:

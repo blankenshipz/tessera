@@ -1,0 +1,157 @@
+"""Public plugin hooks for the Trading research module (ADR 0192).
+
+Trading code ships as separate distributions (``tessera-trading``, the vendor-data
+wrappers, the security master) and registers under four entry-point groups that core reads
+only here:
+
+* ``tessera.trading.connectors``: connector classes for the data API (ADR 0199);
+* ``tessera.trading.routers``: a zero-argument callable returning a FastAPI ``APIRouter``;
+* ``tessera.trading.mcp_tools``: ``register(server, client, actions) -> list[str]``;
+* ``tessera.trading.cli``: ``add_parser(subcommands)``, adding one command under
+  ``tessera trading`` whose parser sets a ``handler`` default.
+
+Connectors are listed only while the ``trading`` research module is registered on the
+instance (the registry is read from the instance's own database on every call), so installing
+a distribution never makes a connector runnable by itself. Routers, MCP tools and commands are
+mounted when installed, because a server cannot add them after enabling a module without a
+restart; each one refuses at use with ``trading_module_disabled`` until the module is enabled
+(the plugins do this themselves, and the tests here pin it). A plugin that fails to load is
+skipped and listed in :func:`trading_plugin_report`, never fatal. Plugins use only public
+interfaces: ``ResearchDataStore.authorize`` and ``ResearchDataStore.data_config`` on the
+control side, ``ControlClient.research_get`` and ``research_post`` on the MCP side.
+"""
+
+from __future__ import annotations
+
+import importlib.metadata
+from dataclasses import dataclass
+from typing import Any
+
+TRADING_MODULE_ID = "trading"
+CONNECTORS_GROUP = "tessera.trading.connectors"
+ROUTERS_GROUP = "tessera.trading.routers"
+MCP_TOOLS_GROUP = "tessera.trading.mcp_tools"
+CLI_GROUP = "tessera.trading.cli"
+GROUPS = (CONNECTORS_GROUP, ROUTERS_GROUP, MCP_TOOLS_GROUP, CLI_GROUP)
+
+
+@dataclass(frozen=True)
+class LoadedPlugin:
+    group: str
+    name: str
+    value: str
+    plugin: Any | None
+    error: str | None = None
+
+
+def trading_enabled() -> bool:
+    """True when the trading module is registered on this instance."""
+    try:
+        from .research_modules import module_ids
+    except Exception:  # noqa: BLE001 - a broken registry means out of scope
+        return False
+    return TRADING_MODULE_ID in module_ids()
+
+
+def _entry_points(group: str) -> Any:
+    """Installed entry points of one group (a seam tests patch)."""
+    return importlib.metadata.entry_points(group=group)
+
+
+def load_plugins(group: str) -> tuple[LoadedPlugin, ...]:
+    """The loaded plugins of one trading group. Connectors need the module enabled."""
+    if group not in GROUPS:
+        raise ValueError(f"not a trading plugin group: {group!r}")
+    if group == CONNECTORS_GROUP and not trading_enabled():
+        return ()
+    found: list[LoadedPlugin] = []
+    for entry in sorted(_entry_points(group), key=lambda item: item.name):
+        try:
+            found.append(LoadedPlugin(group, entry.name, entry.value, entry.load()))
+        except Exception as failure:  # noqa: BLE001 - a broken plugin must not break the host
+            found.append(LoadedPlugin(group, entry.name, entry.value, None, type(failure).__name__))
+    return tuple(found)
+
+
+def trading_plugin_report() -> list[dict[str, Any]]:
+    """Name, group and load error of every trading plugin (secret-free; for status reads)."""
+    return [
+        {"group": item.group, "name": item.name, "error": item.error}
+        for group in GROUPS
+        for item in load_plugins(group)
+    ]
+
+
+def trading_connectors() -> list[tuple[str, type | None, str | None]]:
+    """(id, class or None, error) for trading connectors, like ``available_connectors``."""
+    from .connector_kit import Connector
+
+    found: list[tuple[str, type | None, str | None]] = []
+    for item in load_plugins(CONNECTORS_GROUP):
+        loaded = item.plugin
+        if loaded is None:
+            found.append((item.name, None, item.error))
+        elif isinstance(loaded, type) and issubclass(loaded, Connector):
+            found.append((getattr(loaded, "connector_id", item.name), loaded, None))
+        else:
+            found.append((item.name, None, "TypeError"))
+    return found
+
+
+def mount_trading_routers(app: Any) -> list[str]:
+    """Include each installed trading router on ``app``; returns the names mounted."""
+    mounted: list[str] = []
+    for item in load_plugins(ROUTERS_GROUP):
+        if item.plugin is None:
+            continue
+        try:
+            router = item.plugin()
+            app.include_router(router)
+        except Exception:  # noqa: BLE001 - one bad plugin must not stop the server
+            continue
+        mounted.append(item.name)
+    return mounted
+
+
+def register_trading_mcp_tools(server: Any, client: Any, actions: frozenset[str]) -> list[str]:
+    """Register each installed trading tool set for the scopes the credential holds."""
+    names: list[str] = []
+    for item in load_plugins(MCP_TOOLS_GROUP):
+        if item.plugin is None:
+            continue
+        try:
+            names.extend(item.plugin(server, client, actions) or [])
+        except Exception:  # noqa: BLE001
+            continue
+    return names
+
+
+def add_trading_cli(subcommands: Any) -> None:
+    """Add ``tessera trading`` with one sub-command per installed plugin (none installed,
+    no command)."""
+    plugins = [item for item in load_plugins(CLI_GROUP) if item.plugin is not None]
+    if not plugins:
+        return
+    trading = subcommands.add_parser("trading", help="Trading module tools (owner)")
+    areas = trading.add_subparsers(dest="trading_area", required=True)
+    for item in plugins:
+        try:
+            item.plugin(areas)
+        except Exception:  # noqa: BLE001
+            continue
+
+
+def run_trading_cli(arguments: Any) -> int:
+    handler = getattr(arguments, "handler", None)
+    if handler is None:
+        return 2
+    return int(handler(arguments))
+
+
+def configure_for_state(state_dir: Any) -> None:
+    """Load the instance's enabled modules from its state directory (for plugin CLIs that run
+    on the control host without ``tessera serve``)."""
+    from .research_modules import configure_modules
+    from .store import _database_path
+
+    configure_modules(database_path=_database_path(state_dir))

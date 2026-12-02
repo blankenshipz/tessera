@@ -116,7 +116,10 @@ Prices come from `trading.historicaldata.archive` (`close`, dimension `1d`), rea
   proposal. The CLI's `--state-dir` acts as the local owner.
 * Everything refuses with `trading_module_disabled` when Trading is off.
 
-## Not in this package
+## Core hooks
 
-Core mount hooks for the `tessera.trading.routers`, `tessera.trading.mcp_tools` and
-`tessera.trading.cli` entry-point groups; tests mount the router on `create_app` by hand.
+Core mounts the `tessera.trading.routers`, `tessera.trading.mcp_tools` and `tessera.trading.cli`
+entry-point groups, and lists `tessera.trading.connectors` while the module is enabled, through
+`tessera_control.trading_plugins`. This package uses only public interfaces:
+`ResearchDataStore.authorize` and `data_config`, `ControlClient.research_get` and
+`research_post`, and `trading_plugins.configure_for_state`.

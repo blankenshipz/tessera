@@ -353,6 +353,16 @@ def _fold_train_end(connection, stage: Any) -> tuple[datetime, str] | None:
     if row is None:
         return None
     partitions = json.loads(row[0])
+    if not isinstance(partitions, Mapping):
+        # The platform stores a summary list in ``partitions_json``; the member keys live in
+        # ``gate_split_lock_members`` (one row per partition and key).
+        grouped: dict[str, list[str]] = {}
+        for partition, member_key in connection.execute(
+            "SELECT partition, member_key FROM gate_split_lock_members WHERE lock_id=?",
+            (evidence.split_lock_id,),
+        ):
+            grouped.setdefault(partition, []).append(member_key)
+        partitions = grouped
     policy = _partition_keys(partitions.get("policy"))
     record = dict(entry.partition("=")[::2] for entry in policy)
     if record.get("kind") != "purged_walk_forward":

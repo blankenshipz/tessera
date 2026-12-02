@@ -119,6 +119,13 @@ OPERATIONS: dict[tuple[str, str], Permission] = {
     ("POST", "/data/ingests/{request_id}/run"): OWN,
     ("POST", "/data/cuts/{request_id}/execute"): OWN,
     ("POST", "/data/requests/{request_id}/reject"): OWN,
+    ("GET", "/data/licence-policies"): R,
+    ("GET", "/data/licence-policies/{policy_id}"): R,
+    ("POST", "/data/licence-policies"): P,
+    ("POST", "/data/licence-policies/{policy_id}/withdraw"): P,
+    ("POST", "/data/licence-policies/{policy_id}/approve"): OWN,
+    ("POST", "/data/licence-policies/{policy_id}/reject"): OWN,
+    ("POST", "/data/licence-policies/{policy_id}/revoke"): OWN,
 }
 # The MCP tool that reaches each operation. Owner operations have none by design.
 TOOL_ROUTES: dict[str, tuple[str, str]] = {
@@ -174,6 +181,13 @@ TOOL_ROUTES: dict[str, tuple[str, str]] = {
     "tessera_attempt_score_propose": ("POST", "/attempt-programs/{program_id}/scores"),
     "tessera_data_connectors": ("GET", "/data/connectors"),
     "tessera_data_storage": ("GET", "/data/storage"),
+    "tessera_data_licence_policies": ("GET", "/data/licence-policies"),
+    "tessera_data_licence_policy": ("GET", "/data/licence-policies/{policy_id}"),
+    "tessera_data_propose_licence_policy": ("POST", "/data/licence-policies"),
+    "tessera_data_withdraw_licence_policy": (
+        "POST",
+        "/data/licence-policies/{policy_id}/withdraw",
+    ),
     "tessera_data_requests": ("GET", "/data/requests"),
     "tessera_data_request": ("GET", "/data/requests/{request_id}"),
     "tessera_data_journal": ("GET", "/data/journal/{connector_id}"),

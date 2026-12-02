@@ -38,6 +38,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import cached_property
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -79,8 +80,12 @@ class RawPayload:
     retrieved_at: str
     media_type: str = "application/octet-stream"
 
-    @property
+    @cached_property
     def sha256(self) -> str:
+        # computed once per payload. ``_stamp`` reads it for every observation the
+        # payload yields, so a property re-hashed the whole payload per row (quadratic in
+        # rows x payload size). ``content`` is immutable bytes on a frozen dataclass, so the
+        # cached digest can never go stale.
         return hashlib.sha256(self.content).hexdigest()
 
 

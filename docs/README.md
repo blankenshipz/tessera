@@ -41,6 +41,8 @@ references, not claims of a supported production deployment.
   [backup/recovery](recovery.md): custody, retention and permanently held restores.
 - [Research data storage providers](storage-providers.md): where dated rows, raw custody
   and cuts live (built-in local files, optional Cloudflare R2 plugin).
+- [Platform storage](platform-storage.md): remote objects by reference, S3-compatible bucket
+  profiles, backup by reference and licensed-input admission.
 - [Worker deployment](worker-deployment.md): run the development worker unattended
   under a supervisor, systemd or launchd.
 - [Runtime setup](runtime-setup.md) and [governed agents](remote-agent-platform-install.md):

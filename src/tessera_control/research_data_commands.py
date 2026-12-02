@@ -57,6 +57,7 @@ from .dated_rows import (
     write_log_export,
 )
 from .external_agents import ExternalAgentStore
+from .licensed_admission import LicencePolicyCommands
 from .research_data_config import (
     CONFIG_FILE,
     DataConfigError,
@@ -125,6 +126,10 @@ def available_connectors() -> list[tuple[str, type[Connector] | None, str | None
             found.setdefault(item.name, (None, item.error))
             continue
         found.setdefault(getattr(item.connector, "connector_id", item.name), (item.connector, None))
+    from .trading_plugins import trading_connectors
+
+    for cid, cls, error in trading_connectors():  # only while the trading module is enabled
+        found.setdefault(cid, (cls, error))
     return [(cid, cls, error) for cid, (cls, error) in sorted(found.items())]
 
 
@@ -140,7 +145,7 @@ def _days(window: dict[str, str]) -> int:
     return (date.fromisoformat(window["end"]) - date.fromisoformat(window["start"])).days + 1
 
 
-class ResearchDataStore(ExternalAgentStore):
+class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
     def __init__(self, state_dir: Path, *, storage: DatedDataStorage | None = None):
         super().__init__(state_dir)
         self.state_dir = Path(state_dir)
@@ -197,6 +202,28 @@ class ResearchDataStore(ExternalAgentStore):
         except DataConfigError as error:
             raise Conflict(f"data_config_invalid: {error}") from None
 
+    def authorize(self, actor, level: str) -> str:
+        """Public gate for plugin routes: ``read`` (data:read), ``propose`` (data:propose) or
+        ``owner`` (the instance owner only). Returns the acting principal's id; raises
+        Forbidden/Unauthorized exactly as the data API's own routes do."""
+        if level not in {"read", "propose", "owner"}:
+            raise ValueError("level is read, propose or owner")
+        connection = self._connect()
+        try:
+            live = self._actor(connection, actor)
+            if level == "owner":
+                self._require_owner(connection, live)
+            else:
+                self._require(connection, live, READ_SCOPE if level == "read" else PROPOSE_SCOPE)
+            return str(live.get("principal_id") or live.get("id") or live.get("credential_id"))
+        finally:
+            connection.close()
+
+    def data_config(self):
+        """The operator's research-data config (Conflict ``data_not_configured`` or
+        ``data_config_invalid``). Public for plugins; never returns secret values."""
+        return self._require_config()
+
     def _require_config(self):
         config = self._config()
         if config is None:
@@ -247,7 +274,7 @@ class ResearchDataStore(ExternalAgentStore):
     # -- reads -------------------------------------------------------------------------------
 
     def read_revision(self) -> str:
-        """The data reads' revision ( ``as_of_cursor``): the data tables, the operator
+        """The data reads' revision (``as_of_cursor``): the data tables, the operator
         config, the installed connectors and every file under the data root."""
         path = self.state_dir / CONFIG_FILE
         config_bytes = path.read_bytes() if path.is_file() else b"-"

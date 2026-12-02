@@ -1,5 +1,8 @@
 # Trading security master
 
+> **EXPERIMENTAL.** Not fit for research use yet (vendor ticker mixing, a single pattern for
+> merger terms, company-level identity). It stays behind the Trading module gate.
+
 The `tessera-trading-securitymaster` package (Trading platform only) keeps a dated, cited
 security master: listings, ticker intervals, CIK links, mergers, spinoffs, bankruptcies,
 delistings with a reason class, deregistrations, and a final return per delisting. It is

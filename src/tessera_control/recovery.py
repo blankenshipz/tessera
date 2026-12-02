@@ -18,6 +18,11 @@ from pathlib import Path
 from typing import Any
 
 from .migrations import LATEST_SCHEMA_VERSION
+from .storage_refs import (
+    hold_references_after_restore,
+    remote_ref_aggregates,
+    validate_aggregate_declaration,
+)
 from .store import (
     DATABASE_NAME,
     OWNER_HEADER_NAME,
@@ -44,6 +49,11 @@ MAX_BACKUP_OBJECTS = 1024
 MAX_PROJECT_OBJECT_BYTES = 16 * 1024 * 1024
 LEGACY_BACKUP_FORMAT_VERSION = 1
 BACKUP_FORMAT_VERSION = 2
+# A bundle whose snapshot holds storage reference rows records them by
+# reference: one aggregate per backend kind (count, total size, refs_sha256), never the
+# bytes and never per-object entries. Bundles without references keep format 1 or 2.
+BACKUP_REFS_FORMAT_VERSION = 3
+_OBJECT_FORMATS = frozenset({BACKUP_FORMAT_VERSION, BACKUP_REFS_FORMAT_VERSION})
 _LOG = logging.getLogger(__name__)
 
 
@@ -545,6 +555,27 @@ def _validate_bundle_declaration(
     entries, legacy = _bundle_entries(snapshot, start, immutable=immutable)
     if manifest.get("objects", []) != entries or manifest.get("legacy_artifact_ids", []) != legacy:
         raise StoreError("Backup project artifact declaration does not match its control snapshot.")
+    _validate_remote_refs(snapshot, manifest, start, immutable=immutable)
+
+
+def _remote_refs(database: Path, start: float, *, immutable: bool = False) -> dict[str, Any]:
+    """Per-kind reference aggregates from a copied snapshot (SQLite only, no network)."""
+    connection = sqlite3.connect(_read_only_uri(database, immutable), uri=True, timeout=1)
+    try:
+        _defensive(connection, start)
+        return remote_ref_aggregates(connection, deadline=lambda: _deadline(start))
+    except sqlite3.Error as error:
+        raise StoreError("Backup storage reference metadata validation failed.") from error
+    finally:
+        connection.close()
+
+
+def _validate_remote_refs(
+    snapshot: Path, manifest: dict[str, Any], start: float, *, immutable: bool = False
+) -> None:
+    """The snapshot's reference aggregates must equal the manifest's (absent means none)."""
+    if _remote_refs(snapshot, start, immutable=immutable) != manifest.get("remote_refs", {}):
+        raise StoreError("Backup storage references do not match their declaration.")
 
 
 def _record_backup_health(
@@ -690,6 +721,7 @@ def _backup_state(state_dir: Path, output: Path) -> dict[str, Any]:
         raise _size_error()
     schema, watermark = _validate_snapshot(snapshot, start)
     entries, legacy = _bundle_entries(snapshot, start)
+    remote_refs = _remote_refs(snapshot, start)
     object_bytes = sum(entry["size"] for entry in entries if entry["availability"] == "present")
     if snapshot.stat().st_size + object_bytes > _limit():
         raise _size_error("Backup exceeds its total size limit")
@@ -707,14 +739,22 @@ def _backup_state(state_dir: Path, output: Path) -> dict[str, Any]:
         "backup_id": uuid.uuid4().hex,
         "created_at": utc_now(),
         "event_watermark": watermark,
-        "format_version": BACKUP_FORMAT_VERSION if entries else LEGACY_BACKUP_FORMAT_VERSION,
+        "format_version": (
+            BACKUP_REFS_FORMAT_VERSION
+            if remote_refs
+            else BACKUP_FORMAT_VERSION
+            if entries
+            else LEGACY_BACKUP_FORMAT_VERSION
+        ),
         "schema_version": schema,
         "sha256": _sha256(snapshot, start),
         "size": snapshot.stat().st_size,
     }
-    if entries:
+    if entries or remote_refs:
         manifest["objects"] = entries
         manifest["legacy_artifact_ids"] = legacy
+    if remote_refs:
+        manifest["remote_refs"] = remote_refs
     _fsync_directory(output)
     _write_exclusive(
         output / BACKUP_MANIFEST,
@@ -755,16 +795,23 @@ def _read_manifest(backup: Path) -> dict[str, Any]:
     if not isinstance(manifest, dict) or manifest.get("format_version") not in {
         LEGACY_BACKUP_FORMAT_VERSION,
         BACKUP_FORMAT_VERSION,
+        BACKUP_REFS_FORMAT_VERSION,
     }:
         raise StoreError("Backup manifest is invalid.")
     required = legacy_required
     if manifest["format_version"] == BACKUP_FORMAT_VERSION:
         required = legacy_required | {"objects", "legacy_artifact_ids"}
+    if manifest["format_version"] == BACKUP_REFS_FORMAT_VERSION:
+        required = legacy_required | {"objects", "legacy_artifact_ids", "remote_refs"}
     if set(manifest) != required:
         raise StoreError("Backup manifest is invalid.")
+    if manifest["format_version"] == BACKUP_REFS_FORMAT_VERSION and not (
+        validate_aggregate_declaration(manifest["remote_refs"])
+    ):
+        raise StoreError("Backup storage reference declaration is invalid.")
     expected_names = {BACKUP_DATABASE, BACKUP_MANIFEST}
     if (
-        manifest["format_version"] == BACKUP_FORMAT_VERSION
+        manifest["format_version"] in _OBJECT_FORMATS
         and isinstance(manifest["objects"], list)
         and any(
             isinstance(entry, dict) and entry.get("availability") == "present"
@@ -791,7 +838,7 @@ def _read_manifest(backup: Path) -> dict[str, Any]:
         or any(c not in "0123456789abcdef" for c in manifest["sha256"] + manifest["backup_id"])
     ):
         raise StoreError("Backup checksum or metadata is invalid.")
-    if manifest["format_version"] == BACKUP_FORMAT_VERSION:
+    if manifest["format_version"] in _OBJECT_FORMATS:
         if (
             not isinstance(manifest["objects"], list)
             or len(manifest["objects"]) > MAX_BACKUP_OBJECTS
@@ -880,6 +927,7 @@ def _stage_verified(backup: Path, state_dir: Path, manifest: dict[str, Any], sta
     if manifest["format_version"] == LEGACY_BACKUP_FORMAT_VERSION:
         if snapshot_entries:
             raise StoreError("Legacy backup cannot restore project artifact placements.")
+        _validate_remote_refs(staged, manifest, start)
     else:
         _validate_bundle_declaration(staged, manifest, start)
         source_objects = backup / BACKUP_OBJECTS_DIRECTORY
@@ -920,6 +968,9 @@ def _restore_state(backup: Path, state_dir: Path) -> tuple[Path, Path]:
         connection.execute("UPDATE project_storage_bindings SET retention_class='held'")
         connection.execute("UPDATE project_artifact_placements SET retention_class='held'")
         connection.execute("UPDATE project_artifact_retention SET retention_class='held'")
+        # references stay where they are, held and unverified until a hashed read
+        # (``tessera storage verify-refs``) passes. No network I/O inside restore.
+        hold_references_after_restore(connection)
         principal_id, credential_id = (
             "principal_" + uuid.uuid4().hex,
             "credential_" + uuid.uuid4().hex,
@@ -1018,6 +1069,7 @@ def _verify_in_place(backup: Path, manifest: dict[str, Any], start: float) -> No
     if manifest["format_version"] == LEGACY_BACKUP_FORMAT_VERSION:
         if snapshot_entries:
             raise StoreError("Legacy backup cannot restore project artifact placements.")
+        _validate_remote_refs(database, manifest, start, immutable=True)
         return
     _validate_bundle_declaration(database, manifest, start, immutable=True)
     source_objects = backup / BACKUP_OBJECTS_DIRECTORY

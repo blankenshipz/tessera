@@ -32,8 +32,8 @@ from . import (
     smoke_credentials,
 )
 from .approval_trust import decision_provenance, require_decision_actor
-from .campaign_bookkeeping_hold import BookkeepingReplay
 from .availability import check_spec_availability
+from .campaign_bookkeeping_hold import BookkeepingReplay
 from .campaign_comparison import ComparisonRefused, compare_arms
 from .campaign_completion_cancel import CompletionCancelRecovery
 from .campaign_gates import (
@@ -415,6 +415,11 @@ class CampaignStore(
         when the runner reserves the stage. Returns the effective licence labels checked
         (None when the provider is unrestricted).
         """
+        from .licensed_inputs import require_stage_allowed
+
+        # First: licensed inputs never reach third-party or shared compute (Salad), through
+        # lineage too; a permanent ``license_label`` refusal for that provider.
+        require_stage_allowed(connection, stage, spec, scope)
         worker = CampaignStore.stage_worker(provider, stage)
         narrowed = frozenset(stage.send_classes) if stage.send_classes else None
         who = f"provider {stage.provider!r} with worker principal {worker!r}"

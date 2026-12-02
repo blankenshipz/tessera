@@ -1,6 +1,6 @@
 """Agent tool manifest entries (v2 style) for the security master routes.
 
-The platform's generator (``tessera_mcp.tool_manifest``) is not on this branch, so the
+The platform's generator (``tessera_mcp.tool_manifest``) is not a dependency of this package, so the
 package ships a static ``manifest.json`` built by :func:`build_manifest`; a test keeps the
 two identical and checks every route and MCP tool is listed with its permission.
 """

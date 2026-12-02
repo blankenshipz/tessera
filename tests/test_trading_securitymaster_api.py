@@ -1,8 +1,8 @@
 """Security master on the control API, MCP and CLI: agents read and propose; the owner decides.
 
-The router is mounted on a real control app (``create_app``) the way the trading module's
-mount hook would, with real owner and agent credentials. EDGAR is mocked; nothing touches
-the network.
+The router is mounted on a real control app (``create_app``) the way core's
+``trading_plugins`` hook does, with real owner and agent credentials. EDGAR is mocked;
+nothing touches the network.
 """
 
 from __future__ import annotations
@@ -239,12 +239,12 @@ class _Client:
     def __init__(self):
         self.calls = []
 
-    async def _data_get(self, path, as_of_cursor, query):
+    async def research_get(self, path, as_of_cursor=None, query=None):
         self.calls.append(("GET", path, as_of_cursor, query))
         return {"ok": True}
 
-    async def _request(self, method, path, *, body=None, key=None):
-        self.calls.append((method, path, body, key))
+    async def research_post(self, path, body, key):
+        self.calls.append(("POST", path, body, key))
         return {"ok": True}
 
 

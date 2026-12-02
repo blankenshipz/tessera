@@ -11,7 +11,7 @@ Tessera core never imports it; uninstalling it leaves the built-in `local` provi
   pushed append-only (the remote must be a byte prefix of the local file, replaced with
   `If-Match`). Every read is checked against the sha256 recorded at write time.
 - `supports_object_lock` and `immutable_custody` are **false**: this plugin does not set or
-  verify R2 bucket locks. The platform's `s3-compatible-v1` backend  owns that.
+  verify R2 bucket locks. The platform's `s3-compatible-v1` backend owns that.
 
 ## Operator config (`<state>/research-data.json`, mode 0600)
 

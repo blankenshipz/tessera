@@ -345,6 +345,7 @@ def _stage_union(
     path: frozenset[tuple[Any, str]],
     spec_id: Any,
     memo: dict[tuple[Any, str], dict[str, frozenset[str]]],
+    labeller: Any = None,
 ) -> dict[str, frozenset[str]]:
     """Input name -> effective labels for one stage of ``spec``.
 
@@ -364,7 +365,7 @@ def _stage_union(
             continue
         inner = path | {marker}
         if item.kind == "snapshot":
-            result[item.name] = snapshot_labels(connection, item.snapshot_id)
+            result[item.name] = (labeller or snapshot_labels)(connection, item.snapshot_id)
         elif item.kind == "public_artifact":
             # Pinned public files are fetched by the provider (ADR 0097) and carry no operator
             # label: the implicit ``unlabelled``, never an unresolved lineage.
@@ -374,12 +375,21 @@ def _stage_union(
                 result[item.name] = _UNRESOLVED
             else:
                 upstream = _stage_union(
-                    connection, spec, item.stage, org_id, project_id, depth, inner, spec_id, memo
+                    connection,
+                    spec,
+                    item.stage,
+                    org_id,
+                    project_id,
+                    depth,
+                    inner,
+                    spec_id,
+                    memo,
+                    labeller,
                 )
                 result[item.name] = _flatten(upstream)
         elif item.kind in ("artifact", "artifact_folder"):  # another campaign's output(s)
             result[item.name] = _artifact_labels(
-                connection, item, org_id, project_id, depth, inner, memo
+                connection, item, org_id, project_id, depth, inner, memo, labeller
             )
         else:  # an input kind this guard does not know: fail closed
             result[item.name] = _UNRESOLVED
@@ -403,6 +413,7 @@ def _artifact_labels(
     depth: int,
     path: frozenset[tuple[Any, str]],
     memo: dict[tuple[Any, str], dict[str, frozenset[str]]],
+    labeller: Any = None,
 ) -> frozenset[str]:
     """The labels of an earlier campaign's output: recomputed from its stored spec, united with
     the labels recorded when the output was indexed. Where recomputation cannot finish (the
@@ -437,6 +448,7 @@ def _artifact_labels(
             path,
             marker_id,
             memo,
+            labeller,
         )
     except (ValueError, TypeError, KeyError):
         return _UNRESOLVED if recorded is None else recorded
@@ -448,11 +460,30 @@ def _artifact_labels(
 
 
 def effective_labels(
-    connection: sqlite3.Connection, spec: Any, stage_key: str, *, org_id: str, project_id: str
+    connection: sqlite3.Connection,
+    spec: Any,
+    stage_key: str,
+    *,
+    org_id: str,
+    project_id: str,
+    snapshot_labeller: Any = None,
 ) -> dict[str, frozenset[str]]:
-    """Input name -> the labels that input carries, through lineage (``spec`` is a NormalSpec)."""
+    """Input name -> the labels that input carries, through lineage (``spec`` is a NormalSpec).
+
+    ``snapshot_labeller(connection, snapshot_id)`` replaces ``snapshot_labels`` for snapshot
+    inputs (the licensed-input gate adds connector-declared labels this way); the default is
+    unchanged."""
     return _stage_union(
-        connection, spec, stage_key, org_id, project_id, 0, frozenset(), id(spec), {}
+        connection,
+        spec,
+        stage_key,
+        org_id,
+        project_id,
+        0,
+        frozenset(),
+        id(spec),
+        {},
+        snapshot_labeller,
     )
 
 

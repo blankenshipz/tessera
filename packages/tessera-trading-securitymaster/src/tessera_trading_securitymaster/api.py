@@ -1,8 +1,8 @@
 """Control API routes for the security master, under the trading data area.
 
 ``build_router()`` returns an ``APIRouter`` for ``/trading/data/secmaster``. It is exposed
-through the ``tessera.trading.routers`` entry point; core does not mount it by itself (the
-mount hook is a platform change, see the design doc). Every route refuses with 409
+through the ``tessera.trading.routers`` entry point, which core mounts through
+``tessera_control.trading_plugins``. Every route refuses with 409
 ``trading_module_disabled`` unless the trading module is enabled.
 
 Permissions reuse the data API's: ``data:read`` agents read, ``data:propose`` agents
@@ -161,26 +161,13 @@ def _gate() -> None:
         raise Conflict(f"trading_module_disabled: {problem}")
 
 
-def _who(live: dict[str, Any]) -> str:
-    return str(live.get("principal_id") or live.get("id") or live.get("credential_id"))
-
-
 def _authorize(store, actor, level: str) -> str:
     _gate()
-    connection = store._connect()
-    try:
-        live = store._actor(connection, actor)
-        if level == "owner":
-            store._require_owner(connection, live)
-        else:
-            store._require(connection, live, READ_SCOPE if level == "read" else PROPOSE_SCOPE)
-        return _who(live)
-    finally:
-        connection.close()
+    return store.authorize(actor, level)
 
 
 def _service(store) -> SecmasterService:
-    config = store._require_config()
+    config = store.data_config()
 
     def settings(connector_id: str):
         entry = config.connectors.get(connector_id)
@@ -222,7 +209,9 @@ _DECIDE = (
 
 
 def build_router() -> APIRouter:
-    router = APIRouter(prefix=PREFIX, route_class=CodedErrorRoute, tags=["trading-secmaster"])
+    router = APIRouter(
+        prefix=PREFIX, route_class=CodedErrorRoute, tags=["trading-secmaster", "experimental"]
+    )
 
     @router.get("/status", response_model=ReadOut, responses=_READS)
     def status(actor: Actor, store: Store, as_of_cursor: AsOfCursor = None):

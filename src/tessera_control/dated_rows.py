@@ -42,6 +42,7 @@ import re
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -81,12 +82,21 @@ def parse_utc(value: str, *, name: str = "time") -> datetime:
     """Parse a UTC ``...Z`` time with optional microseconds; refuse anything else."""
     if not isinstance(value, str) or not _UTC_TIME_RE.match(value):
         raise DatedRowError(f"{name} must be a UTC time like 2026-12-01T09:00:00Z")
-    text = value[:-1]
-    fmt = "%Y-%m-%dT%H:%M:%S.%f" if "." in text else "%Y-%m-%dT%H:%M:%S"
     try:
-        return datetime.strptime(text, fmt).replace(tzinfo=UTC)
+        return _parse_utc_text(value)
     except ValueError:
         raise DatedRowError(f"{name} must be a real UTC time") from None
+
+
+@lru_cache(maxsize=1 << 16)
+def _parse_utc_text(value: str) -> datetime:
+    # bulk appends parse the same few timestamps (event, known, recorded) hundreds of
+    # thousands of times; strptime dominated. The result is an immutable aware datetime, so a
+    # bounded cache is safe. Only already format-checked text reaches here; a ValueError (an
+    # impossible date) is not cached and re-raises every time.
+    text = value[:-1]
+    fmt = "%Y-%m-%dT%H:%M:%S.%f" if "." in text else "%Y-%m-%dT%H:%M:%S"
+    return datetime.strptime(text, fmt).replace(tzinfo=UTC)
 
 
 def format_utc(instant: datetime) -> str:
@@ -314,6 +324,8 @@ class DatedRowLog:
         self._by_key: dict[Key, list[DatedRow]] = {}
         self._head = GENESIS
         self._digests: list[str] = []
+        self._max_recorded: datetime | None = None  # kept by _index, not rescanned
+        self._encoded: tuple[Any, ...] | None = None  # the last encode, see encode()
         self._lock_depth = 0
         if self.path.exists():
             self._load()
@@ -346,6 +358,7 @@ class DatedRowLog:
     def reload(self) -> None:
         """Re-read and re-verify the file (another process may have appended)."""
         self._rows, self._by_key, self._head, self._digests = [], {}, GENESIS, []
+        self._max_recorded = None
         if self.path.exists():
             self._load()
 
@@ -377,6 +390,9 @@ class DatedRowLog:
     def _index(self, row: DatedRow) -> None:
         self._rows.append(row)
         self._by_key.setdefault(row.key, []).append(row)
+        recorded = row.recorded
+        if self._max_recorded is None or recorded > self._max_recorded:
+            self._max_recorded = recorded
 
     @property
     def head_digest(self) -> str:
@@ -515,7 +531,7 @@ class DatedRowLog:
         restamp = parse_utc(restamp_text, name="revision_known_at")
         if restamp > recorded:
             raise DatedRowError("revision_known_at cannot be later than recorded_at")
-        if self._rows and recorded < max(row.recorded for row in self._rows):
+        if self._max_recorded is not None and recorded < self._max_recorded:
             raise DatedRowError("recorded_at is earlier than a recorded row; the clock went back")
         if late_arrival not in ("restamp", "keep_source"):
             raise DatedRowError("late_arrival must be restamp or keep_source")
@@ -597,9 +613,22 @@ class DatedRowLog:
                 self._index(row)
             self._digests.extend(digests)
             self._head = head
+            self._encoded = None
 
     def encode(self, result: AppendResult) -> tuple[list[str], str]:
         """The log lines a plan would append and the head after them (nothing written)."""
+        # ingest encodes once to journal the head-after, then ``write`` encodes the
+        # same plan again. Reuse the lines when nothing moved: same plan object, same head,
+        # same row count and same batch length (the encoding is a pure function of these).
+        state = (self._head, len(self._rows), len(result.appended))
+        cached = self._encoded
+        if cached is not None and cached[0] is result and cached[1] == state:
+            return list(cached[2]), cached[3]
+        lines, prev = self._encode(result)
+        self._encoded = (result, state, tuple(lines), prev)
+        return lines, prev
+
+    def _encode(self, result: AppendResult) -> tuple[list[str], str]:
         lines: list[str] = []
         prev = self._head
         seq = len(self._rows)

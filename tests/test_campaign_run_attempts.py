@@ -1,5 +1,5 @@
 """A completed campaign counts once on the attempt ledger, after its receipt verifies
-(platform patch 3; ADR 0XXX placeholder). Synthetic fixtures only."""
+(platform patch 3; ADR 0201). Synthetic fixtures only."""
 
 from __future__ import annotations
 

@@ -1,7 +1,7 @@
 # Trading-scoped HistoricalData.net wrappers
 
-Status: part of the Trading module v1. Rides on ADR 0199-pending (connector kit). No core file
-changed.
+Status: part of the Trading module v1 (research and paper only; no order placement).
+Rides on ADR 0199 (connector kit). No core file changed.
 
 The vendor is **HistoricalData.net** (`.net`). An earlier pass looked at `historicaldata.com`,
 which does not resolve to a working site, and parsed HistData.com formats as a stand-in.

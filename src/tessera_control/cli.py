@@ -641,6 +641,9 @@ def parser() -> argparse.ArgumentParser:
     from .research_owner_cli import add_research_owner_commands
 
     add_research_owner_commands(subcommands)
+    from .trading_plugins import add_trading_cli
+
+    add_trading_cli(subcommands)
     from .authority_cli import add_authority_commands
 
     add_authority_commands(subcommands)
@@ -677,6 +680,9 @@ def parser() -> argparse.ArgumentParser:
     from .credential_reenroll import add_parser as add_credentials_command
 
     add_credentials_command(subcommands)
+    from .storage_cli import add_parser as add_storage_command
+
+    add_storage_command(subcommands)
     add_workspace_commands(subcommands)
     _add_minikube_provisioning_command(subcommands)
     _add_astra_setup_command(subcommands)
@@ -1591,6 +1597,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     else:
         arguments = parser().parse_args(argv)
+    if arguments.command == "storage":
+        from .storage_cli import run as run_storage
+
+        return run_storage(arguments)
     if arguments.command == "credentials":
         from .credential_reenroll import run as run_credentials
 
@@ -1609,6 +1619,10 @@ def main(argv: list[str] | None = None) -> int:
         return run_agent_proposal(arguments)
     if arguments.command == "campaign":
         return run_campaign(arguments)
+    if arguments.command == "trading":
+        from .trading_plugins import run_trading_cli
+
+        return run_trading_cli(arguments)
     if arguments.command in {"modules", "experiments", "data"}:
         from .research_owner_cli import run_research_owner
 

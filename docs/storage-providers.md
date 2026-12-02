@@ -1,4 +1,4 @@
-# Storage providers for research data (ADR 0199-pending)
+# Storage providers for research data (ADR 0199)
 
 Research data (dated-row logs, raw vendor custody and cuts) is kept behind a narrow
 storage seam, `DatedDataStorage` (`tessera_control.dated_data_store`). **Where** those
@@ -49,6 +49,10 @@ class StorageReplication(Protocol):               # optional, on the opened stor
   `storage_unavailable`; Tessera never falls back to local files silently. A replication
   failure after an ingest or cut marks the request `failed` (the local working copy keeps
   the rows; the next successful sync pushes them).
+
+Core also ships `platform.artifacts`: the same local working copy, with objects
+placed by reference on the S3-compatible bucket profiles in `storage-backends.json` and
+licensed data behind an owner-approved policy. See [platform storage](platform-storage.md).
 
 ## Reading what is configured
 

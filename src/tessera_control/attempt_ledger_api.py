@@ -105,7 +105,7 @@ class PeriodReturnBody(BaseModel):
 
 
 class ComputeScore(BaseModel):
-    """Inputs of a score ( compute; the record takes the same plus a digest)."""
+    """Inputs of a score (compute; the record takes the same plus a digest)."""
 
     model_config = ConfigDict(extra="forbid")
 

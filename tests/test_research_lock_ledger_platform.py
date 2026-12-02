@@ -1,4 +1,4 @@
-""" on platform: the lock preview lists the attempt-ledger entries a lock would
+"""The lock preview lists the attempt-ledger entries a lock would
 append, the preview digest covers them, and an agent's committed lock of an enrolled
 experiment is recorded on the ledger (the lock was authorized by experiment governance)."""
 

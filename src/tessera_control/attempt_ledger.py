@@ -746,7 +746,7 @@ def record_campaign_run_attempts(
     *,
     now: str | None = None,
 ) -> list[AttemptEntry]:
-    """Platform patch 3 (ADR 0XXX, placeholder): count a completed campaign as an attempt.
+    """Platform patch 3 (ADR 0201): count a completed campaign as an attempt.
 
     Called by the campaign runner in its completion transaction, after the receipt row is
     written. Like :func:`record_run_attempt` it appends one counting ``attempt`` entry on every
@@ -1017,7 +1017,7 @@ def sync_experiment_locks(
 
     Deduped by ``version_id`` so a later lock of identical content is still chained (L-9).
     ``authorized_lock``: the caller is the lock hook of a lock the experiment governance
-    already authorized (owner, delegation, or a  lock commit); the entry records it and
+    already authorized (owner, delegation, or a lock commit); the entry records it and
     does not count toward N, so it is not an owner-only ledger decision.
     """
     if not authorized_lock:
@@ -1063,7 +1063,7 @@ def sync_experiment_locks(
 def planned_lock_entries(
     connection: sqlite3.Connection, version: Mapping[str, Any]
 ) -> list[dict[str, Any]]:
-    """Read-only ( lock preview): the ``experiment_lock`` entries
+    """Read-only (lock preview): the ``experiment_lock`` entries
     :func:`record_enrolled_experiment_lock` would append if ``version`` were locked now."""
     planned: list[dict[str, Any]] = []
     for program_id in programs_for_experiment(connection, version["experiment_id"]):
@@ -1717,7 +1717,7 @@ def record_run_attempt(
 
     Appends a counting ``attempt`` entry on every program that enrolls
     ``experiment_id`` or names ``module_id``. This does not read or write
-    campaign specs, receipts, approvals, or delegations; the experiments-linkage slice
+    campaign specs, receipts, approvals, or delegations; `the experiments-linkage slice`
     should call it after a run is admitted. Callers must be the instance owner
     or an agent with ``experiments:propose``.
     """

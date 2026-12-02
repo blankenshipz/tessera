@@ -1,4 +1,4 @@
-""" follow-up: split scoring, pinned ledger reads, enrollment-proposal reads, and the
+"""Split scoring, pinned ledger reads, enrollment-proposal reads, and the
 read-only lock plan of the attempt ledger."""
 
 from __future__ import annotations

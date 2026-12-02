@@ -33,6 +33,11 @@ DATA_TOOL_SCOPES = {
     "tessera_data_propose_ingest": "data:propose",
     "tessera_data_propose_cut": "data:propose",
     "tessera_data_withdraw": "data:propose",
+    # Licence policies. Read and propose only; there is no approve tool.
+    "tessera_data_licence_policies": "data:read",
+    "tessera_data_licence_policy": "data:read",
+    "tessera_data_propose_licence_policy": "data:propose",
+    "tessera_data_withdraw_licence_policy": "data:propose",
 }
 
 
@@ -200,3 +205,91 @@ def register_data_tools(
             return await client.data_withdraw(
                 request_id, expected_request_digest, rationale, idempotency_key
             )
+
+    if has("tessera_data_licence_policies"):
+
+        @server.tool(annotations=read)
+        async def tessera_data_licence_policies(
+            licence_label: str | None = None, as_of_cursor: str | None = None
+        ) -> dict[str, Any]:
+            """List licence policies (every version and status) that gate licensed-data
+            storage. Only an owner-approved policy admits a licensed placement. Changes
+            nothing."""
+            return await client.data_licence_policies(licence_label, as_of_cursor)
+
+    if has("tessera_data_licence_policy"):
+
+        @server.tool(annotations=read)
+        async def tessera_data_licence_policy(
+            policy_id: str, as_of_cursor: str | None = None
+        ) -> dict[str, Any]:
+            """Read one licence policy (``lpol_...``), its digest and status."""
+            return await client.data_licence_policy(policy_id, as_of_cursor)
+
+    if has("tessera_data_propose_licence_policy"):
+
+        @server.tool(annotations=write)
+        async def tessera_data_propose_licence_policy(
+            licence_label: str,
+            allowed_providers: list[str],
+            allowed_regions: list[str],
+            max_cloud_copies: int,
+            on_cancel: str,
+            max_lock_days: int,
+            idempotency_key: str,
+            notes: str | None = None,
+        ) -> dict[str, Any]:
+            """Propose a licence policy: the providers and regions licensed bytes may be
+            stored in, how many cloud copies, keep or delete on cancel, and the longest
+            bucket lock the licence allows. Only the instance owner approves it; nothing is
+            admitted before that. Persist idempotency_key."""
+            policy: dict[str, Any] = {
+                "licence_label": licence_label,
+                "allowed_providers": allowed_providers,
+                "allowed_regions": allowed_regions,
+                "max_cloud_copies": max_cloud_copies,
+                "on_cancel": on_cancel,
+                "max_lock_days": max_lock_days,
+            }
+            if notes is not None:
+                policy["notes"] = notes
+            return await client.data_propose_licence_policy(policy, idempotency_key)
+
+    if has("tessera_data_withdraw_licence_policy"):
+
+        @server.tool(annotations=write)
+        async def tessera_data_withdraw_licence_policy(
+            policy_id: str,
+            expected_policy_digest: str,
+            idempotency_key: str,
+            rationale: str | None = None,
+        ) -> dict[str, Any]:
+            """Withdraw a licence policy you proposed. Persist idempotency_key."""
+            return await client.data_withdraw_licence_policy(
+                policy_id, expected_policy_digest, rationale, idempotency_key
+            )
+
+
+#: Owner-only tools: never in ``DATA_TOOL_SCOPES``, so an agent credential never gets them by
+#: scope. Registered only by ``--licence-policy-revoke-tool`` on a separate operator server
+#: run with the owner's own credential; the control API refuses any other caller.
+OWNER_DATA_TOOLS = ("tessera_revoke_licence_policy",)
+
+
+def register_licence_policy_revoke_tool(server: FastMCP, client: ControlClient) -> None:
+    destructive = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
+
+    @server.tool(annotations=destructive)
+    async def tessera_revoke_licence_policy(
+        policy_id: str,
+        expected_policy_digest: str,
+        idempotency_key: str,
+        rationale: str | None = None,
+    ) -> dict[str, Any]:
+        """Owner only: revoke an approved licence policy (the licence ended). Every licensed
+        placement under its label is refused from now on; the reply's ``on_cancel`` says
+        whether existing objects are kept or deleted by the reconcile job. Name the exact
+        policy digest (read it with tessera_data_licence_policy). Persist idempotency_key."""
+        return await client.data_revoke_licence_policy(
+            policy_id, expected_policy_digest, rationale, idempotency_key
+        )

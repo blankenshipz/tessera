@@ -1242,6 +1242,7 @@ def create_server(
     module_actions: frozenset[str] | None = None,
     experiment_actions: frozenset[str] | None = None,
     data_actions: frozenset[str] | None = None,
+    licence_policy_revoke_tool: bool = False,
 ) -> FastMCP:
     server = FastMCP(
         "Tessera research bench",
@@ -1357,6 +1358,11 @@ def create_server(
     if person_enrollment_tool:
         # Owner-only; run with the owner's own credential file.
         register_person_enrollment_tools(server, client)
+    if licence_policy_revoke_tool:
+        # Owner-only; run with the owner's own credential file (the API refuses others).
+        from tessera_mcp.data_tools import register_licence_policy_revoke_tool
+
+        register_licence_policy_revoke_tool(server, client)
     if model_spend_resolve_tool:
         # Operator-enabled; the control API accepts it only from a person's session credential.
         register_model_spend_resolve_tool(server, client)
@@ -1383,6 +1389,10 @@ def create_server(
     if data_actions:
         # Registered only when the credential's live scopes include data:read/propose.
         register_data_tools(server, client, data_actions)
+        from tessera_control.trading_plugins import register_trading_mcp_tools
+
+        # Installed Trading tool sets (tessera.trading.mcp_tools), same data scopes.
+        register_trading_mcp_tools(server, client, data_actions)
     return server
 
 
@@ -1514,6 +1524,15 @@ def main(argv=None):
         ),
     )
     parser.add_argument(
+        "--licence-policy-revoke-tool",
+        action="store_true",
+        help=(
+            "register tessera_revoke_licence_policy. The control API accepts it only from the "
+            "owner, so run this as a separate operator server with the owner's own credential "
+            "file; alone it exposes no other tools"
+        ),
+    )
+    parser.add_argument(
         "--storage-retention-tool",
         action="store_true",
         help=(
@@ -1558,6 +1577,7 @@ def main(argv=None):
         arguments.approval_tool
         or arguments.review_decision_tool
         or arguments.person_enrollment_tool
+        or arguments.licence_policy_revoke_tool
         or arguments.model_spend_resolve_tool
         or arguments.reasoning_grant_tool
     ):
@@ -1571,6 +1591,7 @@ def main(argv=None):
     if live is None and not (
         arguments.review_decision_tool
         or arguments.person_enrollment_tool
+        or arguments.licence_policy_revoke_tool
         or arguments.model_spend_resolve_tool
         or arguments.reasoning_grant_tool
         or approve_only
@@ -1594,6 +1615,8 @@ def main(argv=None):
         extra["provider_registration_tools"] = True
     if arguments.person_enrollment_tool:
         extra["person_enrollment_tool"] = True
+    if arguments.licence_policy_revoke_tool:
+        extra["licence_policy_revoke_tool"] = True
     if arguments.review_decision_tool:
         extra["review_decision_tool"] = True
     elif live is not None and live & REVIEW_ACTIONS:
@@ -1613,6 +1636,7 @@ def main(argv=None):
         arguments.approval_tool
         or arguments.review_decision_tool
         or arguments.person_enrollment_tool
+        or arguments.licence_policy_revoke_tool
         or arguments.model_spend_resolve_tool
         or arguments.reasoning_grant_tool
     ) and not arguments.storage_retention_tool

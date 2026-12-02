@@ -100,7 +100,7 @@ def test_storage_listing_names_secrets_never_values(tmp_path):
     assert listed["active_provider"] == "local"
     assert listed["configured_secret_names"] == ["api_key"]
     assert "some-ref" not in json.dumps(listed)
-    assert [p["provider_id"] for p in listed["providers"]] == ["local"]
+    assert [p["provider_id"] for p in listed["providers"]] == ["local", "platform.artifacts"]
 
 
 def test_data_api_lists_storage_read_only_and_defaults_to_local(tmp_path):

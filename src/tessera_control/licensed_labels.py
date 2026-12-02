@@ -1,0 +1,33 @@
+"""Which licence labels mean *licensed* data (platform storage; ADR 0245).
+
+A connector declares a licence label (``Connector.licence_label``). Most labels name a
+licence with obligations (a vendor's terms, per-series terms): that data is **licensed**.
+Only the labels below are not: ``unlabelled`` (nothing declared) and labels for data that is
+public by law or by its own licence, or synthetic. ``unknown-lineage`` is licensed: data whose
+lineage cannot be resolved is treated as if it could be licensed (fail closed).
+
+This set is the single source of truth for both placement (``platform_artifacts_storage``)
+and compute admission (``licensed_inputs``). Adding a label here is a reviewed code change.
+"""
+
+from __future__ import annotations
+
+from . import license_labels
+
+#: Labels whose data is not licensed. Everything else is.
+PUBLIC_LICENCE_LABELS = frozenset(
+    {
+        license_labels.UNLABELLED,
+        "us-gov-public",
+        "public-domain",
+        "cc0",
+        "synthetic",
+    }
+)
+
+
+def is_licensed_label(label: str) -> bool:
+    return label not in PUBLIC_LICENCE_LABELS
+
+
+__all__ = ["PUBLIC_LICENCE_LABELS", "is_licensed_label"]

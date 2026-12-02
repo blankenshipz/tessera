@@ -287,7 +287,7 @@ def test_a_trading_campaign_meeting_every_required_check_is_admitted(tmp_path, m
     gate, gate_digest = _locked(env, "gate", {"criteria": criteria})
     lock = _lock(env, _fold())
     monkeypatch.setattr(
-        availability, "snapshot_available_at", lambda connection, sid: "2020-01-01T00:00:00Z"
+        availability, "snapshot_available_at", lambda connection, sid: "2004-06-01T00:00:00Z"
     )
     names = ("lift_vs_baseline", "lift_vs_null")
     stage = _stage(

@@ -631,7 +631,10 @@ def provider_admits(
     from .code_approval import PRIVATE_CODE_APPROVED, snapshot_code_approval
     from .code_approval import _entries as manifest_entries
     from .data_class import DataClassRefused, snapshot_data_class
+    from .licensed_inputs import require_snapshot_allowed
 
+    # Licensed data never reaches third-party or shared compute (Salad), under any setting.
+    require_snapshot_allowed(connection, provider_id, snapshot_id)
     allowed, policy = _effective(
         connection, provider_id, worker_principal_id, narrowed, approval_digest
     )

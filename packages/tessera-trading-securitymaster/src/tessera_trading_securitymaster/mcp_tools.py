@@ -53,10 +53,10 @@ def register_secmaster_tools(server, client, actions: frozenset[str] | None = No
         return ok
 
     async def get(path: str, as_of_cursor: str | None, **query: Any) -> dict[str, Any]:
-        return await client._data_get(PREFIX + path, as_of_cursor, query)
+        return await client.research_get(PREFIX + path, as_of_cursor, query)
 
     async def post(path: str, body: dict[str, Any], key: str) -> dict[str, Any]:
-        return await client._request("POST", PREFIX + path, body=body, key=key)
+        return await client.research_post(PREFIX + path, body, key)
 
     if has("tessera_trading_secmaster_status"):
 

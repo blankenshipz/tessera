@@ -66,7 +66,7 @@ LOCK_COMMIT_REFUSALS = frozenset(
 # Stable codes a score compute or record relays to the agent; prose never is.
 SCORE_REFUSALS = frozenset({"score_result_changed", "receipt_missing", "ledger_chain_broken"})
 
-# A pinned read whose state moved ( ``as_of_cursor``).
+# A pinned read whose state moved (``as_of_cursor``).
 CURSOR_REFUSALS = frozenset({"cursor_moved", "cursor_unstable"})
 
 
@@ -1003,6 +1003,14 @@ class ControlClient:
         suffix = "?" + urlencode(params) if params else ""
         return await self._request("GET", path + suffix, refusal_codes=CURSOR_REFUSALS)
 
+    async def research_get(self, path, as_of_cursor=None, query=None):
+        """Public read of a research route (plugin tool sets use this, not ``_data_get``)."""
+        return await self._data_get(path, as_of_cursor, query)
+
+    async def research_post(self, path, body, key):
+        """Public idempotent write of a research proposal route (``key`` is required)."""
+        return await self._request("POST", path, body=body, key=key)
+
     async def data_connectors(self, as_of_cursor=None):
         return await self._data_get("/data/connectors", as_of_cursor)
 
@@ -1057,6 +1065,47 @@ class ControlClient:
         return await self._request(
             "POST",
             f"/data/requests/{segment(request_id)}/withdraw",
+            body=body,
+            key=idempotency_key,
+        )
+
+    # Licence policies (read and propose; approval is the owner's)
+    async def data_licence_policies(self, licence_label=None, as_of_cursor=None):
+        return await self._data_get(
+            "/data/licence-policies", as_of_cursor, {"licence_label": licence_label}
+        )
+
+    async def data_licence_policy(self, policy_id, as_of_cursor=None):
+        return await self._data_get("/data/licence-policies/" + segment(policy_id), as_of_cursor)
+
+    async def data_propose_licence_policy(self, policy, idempotency_key):
+        return await self._request(
+            "POST", "/data/licence-policies", body=policy, key=idempotency_key
+        )
+
+    async def data_withdraw_licence_policy(
+        self, policy_id, expected_policy_digest, rationale, idempotency_key
+    ):
+        body = {"expected_policy_digest": expected_policy_digest}
+        if rationale is not None:
+            body["rationale"] = rationale
+        return await self._request(
+            "POST",
+            f"/data/licence-policies/{segment(policy_id)}/withdraw",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def data_revoke_licence_policy(
+        self, policy_id, expected_policy_digest, rationale, idempotency_key
+    ):
+        """Owner credential only (the control API refuses any other)."""
+        body = {"expected_policy_digest": expected_policy_digest}
+        if rationale is not None:
+            body["rationale"] = rationale
+        return await self._request(
+            "POST",
+            f"/data/licence-policies/{segment(policy_id)}/revoke",
             body=body,
             key=idempotency_key,
         )

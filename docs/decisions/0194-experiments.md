@@ -299,7 +299,7 @@ This branch adds the deferred linkage:
 * **Every run is an attempt (D-4).** Experiment summaries report `locks`,
   `campaign_runs` (campaigns whose spec binds the experiment) and
   `attempts = locks + campaign_runs`. The attempt ledger's
-  `record_run_attempt` hook (the research-ledger slice) is not wired here:
+  `record_run_attempt` hook (the attempt-ledger slice) is not wired here:
   that branch carries its own schema change, and the hook needs a verified
   receipt, so it belongs on the completion path in the receipts lane after the
   ledger merges.

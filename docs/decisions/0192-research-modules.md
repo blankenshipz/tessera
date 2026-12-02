@@ -149,7 +149,7 @@ kill switch, promotion ladder) is out of scope here.
    a verifier on the instance and it passes: `required_check_unknown`,
    `required_check_unverifiable` or `required_check_failed` (409, reason code
    on the delegated path). `lookahead_reidentification` is verified by the
-   as-of check above. The other three have no verifier on this branch, so
+   as-of check above. The other three have no verifier yet, so
    every Trading-pinned campaign is refused until the plan-binding and
    split-lock verifiers land. That is deliberate: a check is never skipped.
    `GET /modules` shows each check as `verifiable` or `unverifiable`.

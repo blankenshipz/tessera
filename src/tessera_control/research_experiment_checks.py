@@ -2,7 +2,7 @@
 
 Registered at import (``campaign_store`` imports this module), so a pinned module that requires
 ``kill_rule`` or ``beat_baseline_and_null`` is admitted only when the campaign binds locked
-experiments that make those checks machine-checkable (adversarial review 2: H-5, M-2; maintainer D-4).
+experiments that make those checks machine-checkable (adversarial review 2: H-5, M-2, D-4).
 
 * ``kill_rule``: the spec binds a locked, current plan (``role: plan``) whose content has
   machine-readable ``kill_conditions``. When the pinned module's enabled config names plans
