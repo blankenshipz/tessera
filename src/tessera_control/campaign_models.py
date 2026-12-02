@@ -36,6 +36,7 @@ from .evaluation_models import MetricCategory, stored_metric_categories
 from .gate_evidence_models import OutcomeId
 from .models import RawString4000, Sha256Digest, StrictDuration
 from .public_fetch_models import canonical_public_host, public_fetch_host
+from .research_experiments import MAX_EXPERIMENT_BINDINGS, ExperimentBinding
 from .research_models import NonBlank200, NonBlank4000
 from .research_modules import ModuleId, check_spec_module
 from .salad_workload_contract import WorkloadContractV1
@@ -1133,6 +1134,13 @@ class CampaignSpecV2(_Strict):
     # Admission refuses a dataset snapshot input declared available after it. Omitted when
     # absent so existing digests stay.
     as_of: AvailableAt | None = None
+    # ADR 0194: locked experiments this campaign is bound to (plan and gate).
+    # Admission refuses a missing, unlocked or superseded experiment. Omitted when absent so
+    # existing digests stay.
+    experiments: (
+        Annotated[list[ExperimentBinding], Field(min_length=1, max_length=MAX_EXPERIMENT_BINDINGS)]
+        | None
+    ) = None
 
     @field_validator("not_before")
     @classmethod
@@ -1171,12 +1179,26 @@ class CampaignSpecV2(_Strict):
             value.pop("module_digest", None)
         if self.config_digest is None:
             value.pop("config_digest", None)
+        if self.experiments is None:
+            value.pop("experiments", None)
         return value
 
     @model_validator(mode="after")
     def _structure(self) -> CampaignSpecV2:
         if (self.module_id is None) != (self.module_digest is None):
             raise ValueError("module_id and module_digest must be set together")
+        if self.experiments is not None:
+            ids = [binding.experiment_id for binding in self.experiments]
+            if len(set(ids)) != len(ids):
+                raise ValueError("experiments must name each experiment once")
+            gated = {stage.key for stage in self.stages if stage.gate_evidence is not None}
+            for binding in self.experiments:
+                for key in binding.stage_keys or ():
+                    if key not in gated:
+                        raise ValueError(
+                            f"experiment {binding.experiment_id} names stage {key}, which has "
+                            "no gate_evidence"
+                        )
         if self.config_digest is not None and self.module_id is None:
             raise ValueError("config_digest requires module_id and module_digest")
         encoded = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))

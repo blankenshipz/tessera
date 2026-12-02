@@ -18,7 +18,8 @@ every plan and gate, not runs).
 
 Agents with ``experiments:read`` or ``experiments:propose`` can read and propose
 plan and gate experiments. Only the instance owner can lock or reject. There is
-no lock tool and no delegated-decision route on this slice.
+no lock tool. A delegated lock or reject uses `/experiments/versions/{id}/delegated-decision`
+and needs `experiments:decide_delegated` plus a covering `experiment_rule`.
 
 Error codes (HTTP status, and the ``detail`` string or conflict class):
 
@@ -43,9 +44,20 @@ from .execution_api import Key, result
 from .experiments import EXPORT_DEFAULT_BYTES, EXPORT_MAX_BYTES, ExperimentStore
 from .external_agent_api import Actor
 from .research_api_errors import CodedErrorRoute
-from .research_experiment_commands import ResearchExperimentStore
-from .research_experiments import Experiment, ExperimentId
-from .research_module_api import ErrorOut
+from .research_experiment_commands import (
+    LOCK_ESCALATED,
+    PREVIEW_STALE,
+    ExperimentDelegationRefused,
+    LockEscalated,
+    ResearchExperimentStore,
+)
+from .research_experiments import (
+    MAX_EXPERIMENT_BINDINGS,
+    Experiment,
+    ExperimentBinding,
+    ExperimentId,
+)
+from .research_module_api import DelegationRefusedOut, ErrorOut
 from .research_read_cursor import (
     CURSOR_MOVED,
     CURSOR_UNSTABLE,
@@ -100,6 +112,9 @@ EXPERIMENT_CONFLICT_CODES: dict[str, str] = {
     "experiment_not_locked": "only a locked version can be judged",
     CURSOR_MOVED: "the state changed since as_of_cursor; read again without it",
     CURSOR_UNSTABLE: "the state kept changing during the read; retry",
+    PREVIEW_STALE: "the version, its impact or the ledger changed since the preview",
+    LOCK_ESCALATED: "the owner decides this lock (see `reasons`); nothing was locked",
+    "outside_delegation": "outside the delegation (see `reasons`); escalated to the owner",
 }
 
 
@@ -147,6 +162,100 @@ class WithdrawVersion(BaseModel):
     reason: Rationale | None = None
 
 
+class DelegatedExperimentDecision(BaseModel):
+    """Lock or reject a pending version under an owner-signed experiment_rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    delegation_id: Annotated[str, StringConstraints(min_length=1, max_length=200)]
+    decision: Literal["locked", "rejected"]
+    expected_content_digest: Digest
+    rationale: Rationale | None = None
+
+
+class LockCommit(BaseModel):
+    """Lock under a preview read from ``GET .../lock-preview``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    preview_digest: Digest
+    expected_content_digest: Digest
+    # Required when the preview says ``requires: decide_delegated`` (the lock stops campaigns).
+    delegation_id: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
+    rationale: Rationale | None = None
+
+
+class LockStopsModuleOut(BaseModel):
+    module_id: str
+    content_digest: str
+    stops_campaigns: int
+    stops_standing_approvals: int
+
+
+class LockStopsCampaignOut(BaseModel):
+    module_id: str
+    campaign_id: str
+    project_id: str
+    status: str
+    stops: bool
+
+
+class LockStopsApprovalOut(BaseModel):
+    module_id: str
+    standing_approval_id: str
+    project_id: str
+    stops: bool
+
+
+class LockStopsOut(BaseModel):
+    modules: list[LockStopsModuleOut]
+    campaigns: list[LockStopsCampaignOut]
+    standing_approvals: list[LockStopsApprovalOut]
+    stops_campaigns: int
+    stops_standing_approvals: int
+
+
+class LedgerWriteOut(BaseModel):
+    """An attempt-ledger entry the lock would append (``experiment_lock``, not counted in N)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    program_id: str
+    kind: str
+    experiment_id: str
+    version_id: str
+    counts_toward_n: bool
+
+
+class LockPreviewOut(BaseModel):
+    """What a lock would do now. Nothing is written; send ``preview_digest`` to lock-commit."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version_id: str
+    experiment_id: str
+    version: int
+    status: Literal["proposed", "locked", "rejected"]
+    content_digest: str
+    proposal_digest: str
+    amends_version: int | None = None
+    current_version: int | None = None
+    blockers: list[str]
+    stops: LockStopsOut
+    ledger_writes: list[LedgerWriteOut]
+    escalations: list[str]
+    requires: Literal["propose", "decide_delegated"]
+    preview_digest: str
+    self_approval: bool
+
+
+class LockEscalatedOut(BaseModel):
+    detail: str
+    code: Literal["lock_escalated"]
+    reasons: list[str]
+    escalated_to: Literal["owner"]
+
+
 class ExperimentVersionOut(BaseModel):
     """A single append-only plan or gate version."""
 
@@ -189,7 +298,10 @@ class ExperimentSummaryOut(BaseModel):
     current_content_digest: str | None = None
     pending_version: ExperimentVersionOut | None = None
     latest_title: str | None = None
+    # Locks plus bound campaign runs (maintainer, D-4).
     attempts: int
+    locks: int | None = None
+    campaign_runs: int | None = None
 
 
 class ModuleRefOut(BaseModel):
@@ -559,6 +671,44 @@ def judge_experiment(
     return store.judge(actor, experiment_id, _payload(body))
 
 
+class BindingCheckRequest(BaseModel):
+    """Campaign-spec ``experiments`` bindings to dry-run (review 2, M-5)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    experiments: Annotated[
+        list[ExperimentBinding], Field(min_length=1, max_length=MAX_EXPERIMENT_BINDINGS)
+    ]
+
+
+class BindingResultOut(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    experiment_id: str
+    role: Literal["plan", "gate"]
+    ok: bool
+    code: str | None = None
+    detail: str | None = None
+    version: int | None = None
+    current_version: int | None = None
+    superseded: bool | None = None
+    delegated_approval_escalates: bool | None = None
+
+
+class BindingCheckOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ok: bool
+    results: list[BindingResultOut]
+
+
+@router.post("/experiment-definitions/bindings/check", response_model=BindingCheckOut)
+def check_bindings(body: BindingCheckRequest, actor: Actor, store: Experiments) -> dict[str, Any]:
+    """Read-only: what admission would say about these bindings, and whether a delegated
+    approval would escalate (a superseded version bound with ``on_superseded: allow``)."""
+    return store.check_bindings(actor, body.model_dump(mode="json"))
+
+
 @router.get("/experiments/versions/{version_id}", response_model=VersionReadOut, responses=_READ)
 def get_version(
     version_id: VersionId, actor: Actor, store: Experiments, as_of_cursor: AsOfCursor = None
@@ -577,3 +727,120 @@ def withdraw_version(
 ) -> JSONResponse:
     """Closed as ``status=rejected``, ``approval_class=withdrawn``; a new version can follow."""
     return result(store.withdraw(actor, key, version_id, _payload(body)))
+
+
+_DELEGATED_REFUSED = {
+    409: {
+        "model": DelegationRefusedOut,
+        "description": "Outside the delegation: nothing was decided and an escalated ledger "
+        "row asks the owner. `reasons` holds codes such as no_experiment_rule, kind_not_allowed, "
+        "decision_not_allowed, self_approval, superseded_allow_needs_owner, "
+        "max_approvals_reached, delegation_expired. Its code is `outside_delegation`. A plain "
+        "conflict carries its own code (`experiment_version_not_pending`, "
+        "`experiment_digest_stale`, ...) and no `reasons`.",
+    }
+}
+
+
+@router.post(
+    "/experiments/versions/{version_id}/delegated-decision",
+    response_model=DecidedVersionOut,
+    responses=_DELEGATED_REFUSED,
+)
+@router.post(
+    "/experiment-definitions/versions/{version_id}/delegated-decision",
+    response_model=DecidedVersionOut,
+    responses=_DELEGATED_REFUSED,
+)
+def delegated_experiment_decision(
+    version_id: VersionId,
+    body: DelegatedExperimentDecision,
+    actor: Actor,
+    key: Key,
+    store: Experiments,
+) -> JSONResponse:
+    """Lock or reject a pending version only if the named delegation's experiment_rule covers it."""
+    try:
+        status, content = store.delegated_decide(actor, key, version_id, _payload(body))
+    except ExperimentDelegationRefused as error:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(error),
+                "code": "outside_delegation",
+                "outside_delegation": True,
+                "reasons": error.reasons,
+                "escalated_to": "owner",
+            },
+        )
+    return JSONResponse(status_code=status, content=content)
+
+
+@router.get("/experiments/versions/{version_id}/lock-preview", response_model=LockPreviewOut)
+def lock_preview(version_id: VersionId, actor: Actor, store: Experiments) -> dict[str, Any]:
+    """Read-only: the attempt-ledger entries a lock would append, the running
+    campaigns and standing approvals it would stop, what would refuse or escalate it, and the
+    permission the commit needs. Agents see stopped campaigns of their own project only."""
+    return store.lock_preview(actor, version_id)
+
+
+_COMMIT = {
+    **_conflicts(
+        "preview_stale",
+        "experiment_version_not_pending",
+        "experiment_digest_stale",
+        "experiment_current_changed",
+        "experiment_content_invalid",
+        "experiment_content_digest_changed",
+    ),
+}
+
+
+@router.post(
+    "/experiments/versions/{version_id}/lock-commit",
+    response_model=DecidedVersionOut,
+    responses={
+        **_COMMIT,
+        403: {
+            "model": ErrorOut,
+            "description": "Not a proposer (`forbidden`); a lock that stops campaigns also "
+            "needs `experiments:decide_delegated`.",
+        },
+        409: {
+            "model": LockEscalatedOut | DelegationRefusedOut | ErrorOut,
+            "description": _COMMIT[409]["description"]
+            + "; `lock_escalated`: the lock amends a plan admitted campaigns rely on "
+            "(reason experiment_in_use) or is the caller's own version (reason self_approval); "
+            "`outside_delegation`: a lock that stops campaigns, under D-3 delegation rules.",
+        },
+    },
+)
+def lock_commit(
+    version_id: VersionId, body: LockCommit, actor: Actor, key: Key, store: Experiments
+) -> JSONResponse:
+    """Propose-level lock under the digest of a lock preview; refused with
+    ``preview_stale`` when anything it showed has changed. The owner's ``/lock`` is unchanged."""
+    try:
+        status, content = store.lock_commit(actor, key, version_id, _payload(body))
+    except ExperimentDelegationRefused as error:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(error),
+                "code": "outside_delegation",
+                "outside_delegation": True,
+                "reasons": error.reasons,
+                "escalated_to": "owner",
+            },
+        )
+    except LockEscalated as error:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(error),
+                "code": LOCK_ESCALATED,
+                "reasons": error.reasons,
+                "escalated_to": "owner",
+            },
+        )
+    return JSONResponse(status_code=status, content=content)

@@ -35,6 +35,7 @@ from .campaign_models import (
     stage_provider,
     topological_order,
 )
+from .research_experiments import EXPERIMENT_NOT_LOCKED, ExperimentBindingRefused
 from .research_modules import MODULE_PIN_CODES
 from .store import Conflict, Forbidden, NotFound, Store, _parse_utc, _utc_string
 
@@ -337,6 +338,12 @@ def _check(runner, connection, row, now) -> tuple[str | None, Any]:
                 spec=normalize(spec),
                 scope=(row["org_id"], row["project_id"]),
             )
+    except ExperimentBindingRefused as error:
+        # ADR 0194: a superseded, missing or mismatched experiment never becomes valid again;
+        # an unlocked one may be locked later, so that start is only refused this time.
+        if error.code != EXPERIMENT_NOT_LOCKED:
+            raise _Permanent(error.code) from error
+        return error.code, None
     except (Conflict, Forbidden, NotFound, KeyError, ValueError) as error:
         return f"{type(error).__name__}: {error}"[:300], None
     except sqlite3.OperationalError:

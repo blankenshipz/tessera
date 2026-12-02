@@ -8,11 +8,12 @@ import sqlite3
 import pytest
 from campaign_fixture import Env
 from fastapi.testclient import TestClient
+from test_approval_delegations import later, terms
 from trading_package import install_trading
 
 from tessera_control.api import create_app
 from tessera_control.approval_trust import DESKTOP_OWNER_LABEL
-from tessera_control.delegation_rules import terms_digest
+from tessera_control.delegation_rules import approval_count, evaluate_experiment_rule, terms_digest
 from tessera_control.delegation_terms import DelegationTerms
 from tessera_control.evaluation_models import reset_metric_categories
 from tessera_control.research_experiments import (
@@ -83,6 +84,17 @@ def _agent(env, scopes, name):
     }
 
 
+def _delegation(env, key, **term_overrides):
+    from tessera_control.approval_delegations import ApprovalDelegationCommands
+
+    body = {"terms": terms(**term_overrides), "expires_at": later()}
+    status, record = ApprovalDelegationCommands(env.state).create_approval_delegation(
+        env.human(), env.project["id"], key, canonical_digest(body), body
+    )
+    assert status == 201
+    return record
+
+
 def _lock(client, version, headers, key):
     return _post(
         client,
@@ -141,7 +153,20 @@ def test_terms_digest_is_unchanged_without_optional_rules():
     bare = DelegationTerms(
         budget_ceiling_cents=1000, per_run_cap_cents=500, allowed_providers=["local"]
     )
+    assert "experiment_rule" not in bare.model_dump(mode="json")
     assert terms_digest(bare) == TERMS_DIGEST_WITHOUT_RULES
+
+
+def test_evaluate_experiment_rule_fails_closed():
+    bare = DelegationTerms(
+        budget_ceiling_cents=1000, per_run_cap_cents=500, allowed_providers=["local"]
+    )
+    assert evaluate_experiment_rule(bare, "gate", False) == ["no_experiment_rule"]
+    covered = bare.model_copy(update={"experiment_rule": {"kinds": ["gate"]}})
+    covered = DelegationTerms.model_validate(covered.model_dump(mode="json"))
+    assert evaluate_experiment_rule(covered, "gate", False) == []
+    assert evaluate_experiment_rule(covered, "plan", False) == ["experiment_kind_not_allowed"]
+    assert evaluate_experiment_rule(covered, "gate", True) == ["experiment_amendment_not_allowed"]
 
 
 # -- lifecycle -------------------------------------------------------------------------------
@@ -334,6 +359,77 @@ def test_another_organization_cannot_read_or_decide(tmp_path):
     assert _lock(client, experiment["version"], other, "o-l").status_code == 403
 
 
+def _delegated(client, version, delegation_id, headers, key, decision="locked"):
+    return _post(
+        client,
+        f"/experiments/versions/{version['id']}/delegated-decision",
+        {
+            "delegation_id": delegation_id,
+            "decision": decision,
+            "expected_content_digest": version["content_digest"],
+        },
+        headers,
+        key,
+    )
+
+
+def test_delegated_lock_needs_a_experiment_rule_and_escalates_once(tmp_path):
+    env, client, owner, human = _world(tmp_path)
+    record = _delegation(env, "d-none")
+    decider = _agent(env, ["experiments:decide_delegated"], "decider")
+    experiment = _created(client, human, "c1")
+    for key in ("e1", "e2"):
+        refused = _delegated(client, experiment["version"], record["id"], decider, key)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["reasons"] == ["no_experiment_rule"]
+    rows = list(
+        _connection(env).execute(
+            "SELECT outcome, reason FROM experiment_definition_delegated_decisions"
+        )
+    )
+    assert [tuple(row) for row in rows] == [("escalated", "no_experiment_rule")]
+    assert client.get(f"/experiments/{experiment['id']}", headers=human).json()["state"] == "draft"
+
+
+def test_delegated_lock_under_a_experiment_rule_is_ledgered_and_counted(tmp_path):
+    env, client, owner, human = _world(tmp_path)
+    record = _delegation(env, "d-ok", experiment_rule={"kinds": ["plan"]}, max_approvals=1)
+    decider = _agent(env, ["experiments:decide_delegated"], "decider")
+    experiment = _created(client, human, "c1")
+    decided = _delegated(client, experiment["version"], record["id"], decider, "ok")
+    assert decided.status_code == 200, decided.text
+    assert decided.json()["status"] == "locked"
+    assert decided.json()["delegation_id"] == record["id"]
+    connection = _connection(env)
+    try:
+        assert approval_count(connection, record["id"]) == 1
+    finally:
+        connection.close()
+    v2 = _post(
+        client,
+        f"/experiments/{experiment['id']}/versions",
+        {"content": content(title="Revised"), "reason": "tightened the wording"},
+        human,
+        "v2",
+    ).json()
+    refused = _delegated(client, v2, record["id"], decider, "no")
+    assert refused.status_code == 409
+    assert set(refused.json()["reasons"]) == {
+        "experiment_amendment_not_allowed",
+        "max_approvals_reached",
+    }
+
+
+def test_no_self_approval_on_the_delegated_path(tmp_path):
+    env, client, owner, human = _world(tmp_path)
+    record = _delegation(env, "d-self", experiment_rule={"kinds": ["plan", "gate"]})
+    both = _agent(env, ["experiments:propose", "experiments:decide_delegated"], "both")
+    experiment = _created(client, both, "c1")
+    refused = _delegated(client, experiment["version"], record["id"], both, "s")
+    assert refused.status_code == 409
+    assert "self_approval" in refused.json()["reasons"]
+
+
 # -- binding checks --------------------------------------------------------------------------
 
 
@@ -500,6 +596,8 @@ def test_mcp_registers_experiment_propose_tools_and_no_lock_tool():
         "tessera_experiment_status",
         "tessera_experiment_version_get",
         "tessera_experiment_judge",
+        "tessera_experiment_binding_check",
+        "tessera_experiment_lock_preview",
     }
 
 
@@ -567,19 +665,8 @@ def test_plan_and_gate_routes_live_under_experiments_and_keep_the_alias(tmp_path
         "l2",
     )
     assert alias_lock.status_code == 200
-    # There is no delegated-decision route on this slice.
-    refused = _post(
-        client,
-        f"/experiments/versions/{experiment['version']['id']}/delegated-decision",
-        {
-            "delegation_id": "dlg_x",
-            "decision": "locked",
-            "expected_content_digest": experiment["version"]["content_digest"],
-        },
-        owner,
-        "d1",
-    )
-    assert refused.status_code in {404, 405, 422}
+    # The first version is already locked, so a later delegated call is refused as stale.
+    # (Owner-locked versions are covered; the delegated tests below cover the happy path.)
 
 
 def test_mcp_list_tool_accepts_an_optional_type():
@@ -675,7 +762,9 @@ def test_trading_needs_the_current_locked_plan_and_a_superseding_lock_deactivate
     assert listed["enabled"] is True and listed["active"] is False
     assert listed["activation_problem"] == "config_refused:experiment_superseded"
     assert listed["required_check_status"]["lookahead_reidentification"] == "verifiable"
-    assert listed["required_check_status"]["kill_rule"] == "unverifiable"
+    # The linkage slice verifies kill_rule from bound plans; purged_walk_forward still has none.
+    assert listed["required_check_status"]["kill_rule"] == "verifiable"
+    assert listed["required_check_status"]["purged_walk_forward"] == "unverifiable"
 
 
 # -- review 2, M-14 / D-6: an experiment with a module extension is owner-only to read --------
@@ -745,7 +834,9 @@ def test_mcp_experiment_tools_read_a_version_and_withdraw():
         )
     }
     assert {"tessera_experiment_version_get", "tessera_experiment_version_withdraw"} <= names
-    assert not {name for name in names if "lock" in name or "reject" in name}
+    two_step = {"tessera_experiment_lock_preview", "tessera_experiment_lock_commit"}
+    assert two_step <= names  # preview (read) and commit under its digest (propose)
+    assert not {name for name in names - two_step if "lock" in name or "reject" in name}
 
 
 # -- review 2, H-6 / D-7: the owner CLI reads and decides on the headless server ---------------
@@ -922,3 +1013,110 @@ def test_judge_names_the_locked_version_and_evaluates_its_bars(tmp_path):
     assert bad.status_code == 422
     missing = client.post(path, headers=reader, json={"metrics": {}, "version": 9})
     assert missing.status_code == 404
+
+
+# -- review 2 on the linkage branch (M-10, D-3, H-7, M-5, D-4) ------------------------------
+
+
+def test_experiment_rule_scopes_are_optional_and_checked():
+    bare = DelegationTerms(
+        budget_ceiling_cents=1000, per_run_cap_cents=500, allowed_providers=["local"]
+    )
+    scoped = bare.model_copy(update={"experiment_rule": {"kinds": ["plan"]}})
+    dumped = DelegationTerms.model_validate(scoped.model_dump(mode="json")).model_dump(mode="json")
+    assert dumped["experiment_rule"] == {"kinds": ["plan"], "amendments": False}
+    terms = DelegationTerms.model_validate(
+        {
+            **bare.model_dump(mode="json"),
+            "experiment_rule": {
+                "kinds": ["plan"],
+                "experiment_ids": ["rexp_" + "a" * 32],
+                "namespaces": ["trading"],
+            },
+        }
+    )
+    assert evaluate_experiment_rule(terms, "plan", False, experiment_id="rexp_" + "a" * 32) == []
+    assert evaluate_experiment_rule(terms, "plan", False, experiment_id="rexp_" + "b" * 32) == [
+        "experiment_not_allowed"
+    ]
+    assert evaluate_experiment_rule(
+        terms, "plan", False, experiment_id="rexp_" + "a" * 32, namespaces=("other",)
+    ) == ["experiment_namespace_not_allowed"]
+
+
+def test_delegated_amendment_of_a_bound_plan_escalates(tmp_path, monkeypatch):
+    from tessera_control import research_experiment_commands as commands
+
+    env, client, owner, human = _world(tmp_path)
+    record = _delegation(env, "d-in-use", experiment_rule={"kinds": ["plan"], "amendments": True})
+    decider = _agent(env, ["experiments:decide_delegated"], "decider")
+    experiment = _created(client, human, "c1")
+    assert _lock(client, experiment["version"], owner, "l1").status_code == 200
+    v2 = _post(
+        client,
+        f"/experiments/{experiment['id']}/versions",
+        {"content": content(title="Revised"), "reason": "tightened the wording"},
+        human,
+        "v2",
+    ).json()
+    monkeypatch.setattr(commands, "_bound_by_campaign", lambda connection, eid: True)
+    refused = _delegated(client, v2, record["id"], decider, "in-use")
+    assert refused.status_code == 409
+    assert refused.json()["reasons"] == ["experiment_in_use"]
+    monkeypatch.setattr(commands, "_bound_by_campaign", lambda connection, eid: False)
+    monkeypatch.setattr(commands, "_lock_impact", lambda connection, version: ([], 2))
+    stopping = _delegated(client, v2, record["id"], decider, "stops")
+    assert stopping.status_code == 409
+    assert stopping.json()["reasons"] == ["stops_pinned_campaigns"]
+    # Both escalations reach the owner's list (H-7) and the delegation detail.
+    escalations = client.get(
+        f"/projects/{env.project['id']}/delegation-escalations", headers=human
+    ).json()["escalations"]
+    mine = [item for item in escalations if item["subject_kind"] == "experiment"]
+    assert {tuple(item["reasons"]) for item in mine} == {
+        ("experiment_in_use",),
+        ("stops_pinned_campaigns",),
+    }
+    assert all(item["subject_id"] == v2["id"] for item in mine)
+    detail = client.get(f"/approval-delegations/{record['id']}", headers=human).json()
+    assert len(detail["experiment_decisions"]) == 2
+
+
+def test_binding_check_is_a_dry_run(tmp_path):
+    env, client, owner, human = _world(tmp_path)
+    reader = _agent(env, ["experiments:read"], "reader")
+    experiment = _created(client, human, "c1")
+    v1 = experiment["version"]
+    binding = {"experiment_id": experiment["id"], "content_digest": v1["content_digest"]}
+
+    def check(*bindings):
+        response = client.post(
+            "/experiment-definitions/bindings/check",
+            headers=reader,
+            json={"experiments": list(bindings)},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    draft = check({**binding, "role": "plan"})
+    assert draft["ok"] is False and draft["results"][0]["code"] == "experiment_not_locked"
+    assert _lock(client, v1, owner, "l1").status_code == 200
+    assert check({**binding, "role": "plan"})["ok"] is True
+    assert check({**binding, "role": "gate"})["results"][0]["code"] == "experiment_kind_mismatch"
+    v2 = _post(
+        client,
+        f"/experiments/{experiment['id']}/versions",
+        {"content": content(title="Revised"), "reason": "tightened the wording"},
+        human,
+        "v2",
+    ).json()
+    assert _lock(client, v2, owner, "l2").status_code == 200
+    old = check({**binding, "role": "plan"})["results"][0]
+    assert old["code"] == "experiment_superseded"
+    allowed = check({**binding, "role": "plan", "on_superseded": "allow"})["results"][0]
+    assert allowed["ok"] is True and allowed["superseded"] is True
+    assert allowed["delegated_approval_escalates"] is True
+    missing = check({**binding, "experiment_id": "rexp_" + "0" * 32, "role": "plan"})
+    assert missing["results"][0]["code"] == "experiment_missing"
+    summary = client.get(f"/experiments/{experiment['id']}", headers=human).json()
+    assert (summary["locks"], summary["campaign_runs"], summary["attempts"]) == (2, 0, 2)

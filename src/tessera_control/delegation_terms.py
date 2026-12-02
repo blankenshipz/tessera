@@ -142,6 +142,47 @@ class ModuleRule(_Strict):
         return value
 
 
+class ExperimentRule(_Strict):
+    """Written rule for locking or rejecting experiment versions (ADR 0194).
+
+    Optional; absent, a delegation decides no experiment and fails closed. ``amendments`` false
+    (the default) covers only an experiment's first lock, never a change to a locked experiment.
+    """
+
+    kinds: Annotated[list[Literal["plan", "gate"]], Field(min_length=1, max_length=2)]
+    amendments: bool = False
+    # Review 2, M-10: optional scopes, omitted from the canonical form when absent.
+    experiment_ids: (
+        Annotated[
+            list[Annotated[str, StringConstraints(pattern=r"^rexp_[0-9a-f]{32}$")]],
+            Field(min_length=1, max_length=50),
+        ]
+        | None
+    ) = None
+    namespaces: (
+        Annotated[
+            list[Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]],
+            Field(min_length=1, max_length=8),
+        ]
+        | None
+    ) = None
+
+    @field_validator("kinds", "experiment_ids", "namespaces")
+    @classmethod
+    def unique_experiment_kinds(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None and len(set(value)) != len(value):
+            raise ValueError("experiment rule lists must be unique")
+        return value
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_scopes(self, handler):
+        value = handler(self)
+        for name in ("experiment_ids", "namespaces"):
+            if value.get(name) is None:
+                value.pop(name, None)
+        return value
+
+
 class DelegationTerms(_Strict):
     version: Literal[1] = TERMS_VERSION
     # A program the operator configured (program budgets); when set, the campaign's project must
@@ -162,6 +203,9 @@ class DelegationTerms(_Strict):
     # ADR 0192: module enable/disable/configure this delegation may decide.
     # Absent from the canonical form (and so from the terms digest) when unset.
     module_rule: ModuleRule | None = None
+    # ADR 0194: experiment versions this delegation may lock or reject.
+    # Absent from the canonical form (and so from the terms digest) when unset.
+    experiment_rule: ExperimentRule | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent_review_rule(self, handler):
@@ -170,6 +214,8 @@ class DelegationTerms(_Strict):
             value.pop("review_rule", None)
         if self.module_rule is None:
             value.pop("module_rule", None)
+        if self.experiment_rule is None:
+            value.pop("experiment_rule", None)
         return value
 
     @field_validator("allowed_providers")

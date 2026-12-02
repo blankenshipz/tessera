@@ -36,8 +36,12 @@ def test_every_action_has_a_typed_request_response_and_documented_conflicts():
             body = operation["requestBody"]["content"]["application/json"]["schema"]
             assert "$ref" in body, (method, path)
             conflict = operation["responses"].get("409")
-            if path in {"/experiments", "/experiment-definitions"}:
-                assert conflict is None  # create cannot conflict
+            if path in {
+                "/experiments",
+                "/experiment-definitions",
+                "/experiment-definitions/bindings/check",
+            }:
+                assert conflict is None  # create and the binding dry-run cannot conflict
                 continue
             assert conflict, (method, path)
             codes = set(CODE.findall(conflict["description"]))

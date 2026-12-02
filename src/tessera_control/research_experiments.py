@@ -13,8 +13,14 @@ lock, a change is a new version (an amendment) with a mandatory reason; nothing 
 place. The latest locked version is current; an older locked version is superseded.
 
 A module (for example Trading) may cite a locked experiment by id and content digest
-(``experiment_ref``). Campaign-spec binding, admission checks, and delegated locking live on a
-follow-up branch and are not part of this slice.
+(``experiment_ref``). A v2 campaign spec may also bind locked experiments (``experiments``,
+omitted when absent, so existing spec digests are unchanged); admission refuses a binding
+whose experiment is missing, not locked, or superseded (unless the binding's policy allows
+superseded).
+
+TODO(ADR 0194): echo the bound experiment digests on the campaign receipt once the receipt
+lanes in flight on ``campaign_receipts.py`` land. Until then the binding is read from the
+approved spec (whose digest the receipt already carries) and from this module's tables.
 """
 
 from __future__ import annotations
@@ -24,7 +30,7 @@ import sqlite3
 from datetime import date
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, StringConstraints, field_validator, model_validator
+from pydantic import Field, StringConstraints, field_validator, model_serializer, model_validator
 
 from .evaluation_models import MetricCategory, stored_metric_categories
 from .research_models import StrictResearchRequest
@@ -53,6 +59,41 @@ EXPERIMENT_KIND_MISMATCH = "experiment_kind_mismatch"
 EXPERIMENT_BINDING_CODES = frozenset(
     {EXPERIMENT_MISSING, EXPERIMENT_NOT_LOCKED, EXPERIMENT_SUPERSEDED, EXPERIMENT_KIND_MISMATCH}
 )
+
+
+StageKey = Annotated[str, StringConstraints(min_length=1, max_length=128)]
+MAX_EXPERIMENT_BINDINGS = 8
+
+
+class ExperimentBinding(StrictResearchRequest):
+    """A campaign spec's binding to a locked experiment version (ADR 0194).
+
+    ``role`` must equal the experiment's kind. A gate binding may name the stages (each with
+    ``gate_evidence``) the gate experiment governs. ``on_superseded`` is the admission policy when a
+    newer version of the experiment has been locked since: ``refuse`` (default) or ``allow``.
+    """
+
+    experiment_id: ExperimentId
+    content_digest: Digest
+    role: ExperimentKind
+    stage_keys: Annotated[list[StageKey], Field(max_length=32)] | None = None
+    on_superseded: Literal["refuse", "allow"] = "refuse"
+
+    @model_validator(mode="after")
+    def _shape(self) -> ExperimentBinding:
+        if self.stage_keys is not None:
+            if self.role != "gate":
+                raise ValueError("stage_keys apply to a gate experiment binding only")
+            if not self.stage_keys or len(set(self.stage_keys)) != len(self.stage_keys):
+                raise ValueError("stage_keys must be non-empty and unique")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent(self, handler):
+        value = handler(self)
+        if self.stage_keys is None:
+            value.pop("stage_keys", None)
+        return value
 
 
 class ExperimentBindingRefused(Conflict, ValueError):  # noqa: N818 - matches Conflict naming
@@ -94,7 +135,7 @@ class ExperimentDates(StrictResearchRequest):
 
 
 MetricKey = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_.]{0,63}$")]
-StageKey = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
+CriterionStageKey = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")]
 MAX_CRITERIA = 16
 _COMPARE = {
     "ge": lambda value, bar: value >= bar,
@@ -115,7 +156,7 @@ class Criterion(StrictResearchRequest):
     metric: MetricKey
     comparison: Literal["ge", "gt", "le", "lt"]
     threshold: Annotated[float, Field(allow_inf_nan=False)]
-    stage_key: StageKey | None = None
+    stage_key: CriterionStageKey | None = None
     minimum_samples: Annotated[int, Field(ge=1, le=2**63 - 1)] | None = None
 
 
@@ -444,6 +485,90 @@ def check_experiment_binding(
             f"version {current['version']}",
         )
     return version
+
+
+def check_spec_experiments(connection: sqlite3.Connection, spec: Any) -> None:
+    """No-op without ``experiments``; otherwise every binding must hold (admission)."""
+    bindings = getattr(spec, "experiments", None)
+    if not bindings:
+        return
+    for binding in bindings:
+        check_experiment_binding(
+            connection,
+            binding.experiment_id,
+            binding.content_digest,
+            kind=binding.role,
+            allow_superseded=binding.on_superseded == "allow",
+        )
+
+
+def experiment_decision_rows(
+    connection: sqlite3.Connection,
+    *,
+    delegation_id: str | None = None,
+    project_id: str | None = None,
+    org_id: str | None = None,
+    escalated_only: bool = False,
+    actor_id: str | None = None,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Delegated experiment decisions in the shape of the owner's escalation and delegation
+    views (review 2, H-7), like ``module_decision_rows``."""
+    if not _has_table(connection, "experiment_definition_delegated_decisions"):
+        return []
+    clauses, args = [], []
+    for column, value in (
+        ("delegation_id", delegation_id),
+        ("project_id", project_id),
+        ("org_id", org_id),
+        ("actor_principal_id", actor_id),
+    ):
+        if value is not None:
+            clauses.append(f"{column}=?")
+            args.append(value)
+    if escalated_only:
+        clauses.append("outcome='escalated'")
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = connection.execute(
+        f"""SELECT * FROM experiment_definition_delegated_decisions{where}
+        ORDER BY created_at DESC, rowid DESC LIMIT ?""",
+        (*args, limit),
+    ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "delegation_id": row["delegation_id"],
+            "subject_kind": "experiment",
+            "subject_id": row["version_id"],
+            "campaign_id": None,
+            "kind": "experiment_lock",
+            "experiment_id": row["experiment_id"],
+            "version_id": row["version_id"],
+            "outcome": row["outcome"],
+            "reasons": (row["reason"] or "").split(",") if row["reason"] else [],
+            "evaluation": json.loads(row["evaluation_json"]),
+            "actor_principal_id": row["actor_principal_id"],
+            "created_at": row["created_at"],
+        }
+        for row in rows
+    ]
+
+
+SUPERSEDED_ALLOW_NEEDS_OWNER = "superseded_allow_needs_owner"
+
+
+def superseded_allowed_bindings(connection: sqlite3.Connection, spec: Any) -> list[str]:
+    """Bindings that admission lets through only because ``on_superseded`` is ``allow``
+    (review 2, M-1). A delegated approval of such a spec escalates to the owner: an older,
+    looser plan must not move the goalposts without the owner."""
+    found = []
+    for binding in getattr(spec, "experiments", None) or ():
+        if binding.on_superseded != "allow":
+            continue
+        current = current_locked(experiment_versions(connection, binding.experiment_id))
+        if current is not None and current["content_digest"] != binding.content_digest:
+            found.append(binding.experiment_id)
+    return found
 
 
 def locked_experiment_extension(

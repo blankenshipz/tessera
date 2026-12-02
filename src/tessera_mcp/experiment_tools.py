@@ -2,7 +2,8 @@
 
 Agents can list and read experiments and propose a plan or gate experiment or a new
 version of one. Existing tools such as ``tessera_experiment_results`` are unchanged.
-Locking and rejecting are the instance owner's; there is no tool that locks.
+Locking and rejecting are the instance owner's, except the two-step lock: a
+read-only lock preview and a propose-level lock commit under the preview's digest.
 """
 
 from __future__ import annotations
@@ -22,6 +23,10 @@ EXPERIMENT_TOOL_SCOPES = {
     "tessera_experiment_version_get": "experiments:read",
     "tessera_experiment_version_withdraw": "experiments:propose",
     "tessera_experiment_judge": "experiments:read",
+    "tessera_experiment_binding_check": "experiments:read",
+    "tessera_experiment_delegated_decision": "experiments:decide_delegated",
+    "tessera_experiment_lock_preview": "experiments:read",
+    "tessera_experiment_lock_commit": "experiments:propose",
 }
 
 
@@ -122,6 +127,85 @@ def register_experiment_tools(
             version and content digest judged against; record them with your result. Outcomes:
             pass, fail, killed, continue, incomplete, not_machine_readable. Changes nothing."""
             return await client.judge_experiment(experiment_id, metrics, version)
+
+    if EXPERIMENT_TOOL_SCOPES["tessera_experiment_binding_check"] in held:
+
+        @server.tool(annotations=read)
+        async def tessera_experiment_binding_check(
+            experiments: list[dict[str, Any]],
+        ) -> dict[str, Any]:
+            """Dry-run campaign-spec ``experiments`` bindings
+            (``[{experiment_id, content_digest, role, stage_keys?, on_superseded?}]``) before
+            you submit a campaign. Each result says what admission would say (``ok`` or a code
+            such as experiment_not_locked, experiment_superseded) and whether a delegated
+            approval would escalate to the owner (a superseded version bound with
+            ``on_superseded: allow``). Changes nothing."""
+            return await client.check_experiment_bindings(experiments)
+
+    if EXPERIMENT_TOOL_SCOPES["tessera_experiment_delegated_decision"] in held:
+
+        @server.tool(annotations=write)
+        async def tessera_experiment_delegated_decision(
+            version_id: str,
+            delegation_id: str,
+            decision: str,
+            expected_content_digest: str,
+            idempotency_key: str,
+            rationale: str | None = None,
+        ) -> dict[str, Any]:
+            """Ask for a delegated decision (``locked`` or ``rejected``) on a pending plan or
+            gate version under an owner-signed delegation's ``experiment_rule``. It decides only
+            inside the rule (kinds, amendments, experiment ids, namespaces), never on your own
+            proposal, never a lock that would stop running campaigns, and never an amendment of
+            a plan a campaign is bound to; otherwise nothing is decided and the owner gets an
+            escalation (409 with ``reasons``). Persist idempotency_key."""
+            return await client.experiment_delegated_decision(
+                version_id,
+                delegation_id,
+                decision,
+                expected_content_digest,
+                rationale,
+                idempotency_key,
+            )
+
+    if EXPERIMENT_TOOL_SCOPES["tessera_experiment_lock_preview"] in held:
+
+        @server.tool(annotations=read)
+        async def tessera_experiment_lock_preview(version_id: str) -> dict[str, Any]:
+            """Preview locking a pending plan or gate version. Changes nothing.
+
+            Lists the attempt-ledger entries the lock would append, the running campaigns and
+            standing approvals it would stop, ``blockers`` that would refuse it, ``escalations``
+            that would send it to the owner, ``self_approval``, the permission the commit needs
+            (``requires``: ``propose`` or ``decide_delegated``) and ``preview_digest`` for
+            ``tessera_experiment_lock_commit``."""
+            return await client.experiment_lock_preview(version_id)
+
+    if EXPERIMENT_TOOL_SCOPES["tessera_experiment_lock_commit"] in held:
+
+        @server.tool(annotations=write)
+        async def tessera_experiment_lock_commit(
+            version_id: str,
+            preview_digest: str,
+            expected_content_digest: str,
+            idempotency_key: str,
+            delegation_id: str | None = None,
+            rationale: str | None = None,
+        ) -> dict[str, Any]:
+            """Lock a pending version under the ``preview_digest`` you just read. Refused with
+            ``preview_stale`` when anything in the preview changed (preview again). A lock that
+            stops campaigns needs ``experiments:decide_delegated`` and ``delegation_id`` and is
+            escalated to the owner under the delegation rules; amending a plan admitted
+            campaigns rely on, or locking your own version, escalates (``lock_escalated``).
+            Persist idempotency_key and reuse identical arguments on reconnect."""
+            return await client.experiment_lock_commit(
+                version_id,
+                preview_digest,
+                expected_content_digest,
+                delegation_id,
+                rationale,
+                idempotency_key,
+            )
 
     if EXPERIMENT_TOOL_SCOPES["tessera_experiment_version_withdraw"] in held:
 

@@ -27,6 +27,7 @@ from . import (
     campaign_preapproval,
     program_budget,
     provider_trust,
+    research_experiment_checks,  # noqa: F401 - registers experiment check verifiers
     smoke_credentials,
 )
 from .approval_trust import decision_provenance, require_decision_actor
@@ -96,6 +97,7 @@ from .execution import ExecutionStore
 from .external_agents import ExternalAgentStore
 from .receipt_agent_view import agent_receipt_response
 from .research_checks import check_required_checks
+from .research_experiments import check_spec_experiments
 from .research_modules import check_spec_module, pinned_required_checks
 from .snapshots import SnapshotStore
 from .store import (
@@ -529,6 +531,8 @@ class CampaignStore(
         check_spec_module(spec)
         required = pinned_required_checks(spec)
         check_spec_availability(connection, spec, required)
+        # ADR 0194: bound experiments must be locked and current (unless allowed).
+        check_spec_experiments(connection, spec)
         # Fail closed on every other required check (unknown or unverifiable refuses).
         check_required_checks(connection, spec, required)
         normal = normalize(spec)

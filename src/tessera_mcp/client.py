@@ -49,6 +49,19 @@ def _as_of(as_of_cursor) -> str:
     """The ``as_of_cursor`` query suffix of a pinned research read."""
     return "" if as_of_cursor is None else "?" + urlencode({"as_of_cursor": as_of_cursor})
 
+# Stable codes a lock commit relays to the agent; prose is never relayed.
+LOCK_COMMIT_REFUSALS = frozenset(
+    {
+        "preview_stale",
+        "lock_escalated",
+        "experiment_version_not_pending",
+        "experiment_digest_stale",
+        "experiment_current_changed",
+        "experiment_content_invalid",
+        "experiment_content_digest_changed",
+    }
+)
+
 
 class ControlClient:
     def __init__(self, config: Config, transport=None):
@@ -112,11 +125,13 @@ class ControlClient:
                         # Only a stable code from the caller's allowlist is relayed, never text.
                         raw = await response.aread()
                         try:
-                            detail = json.loads(raw[:8192]).get("detail")
+                            parsed = json.loads(raw[:8192])
+                            candidates = (parsed.get("code"), parsed.get("detail"))
                         except (ValueError, AttributeError):
-                            detail = None
-                        if isinstance(detail, str) and detail in refusal_codes:
-                            raise ControlRefusal(detail)
+                            candidates = ()
+                        for candidate in candidates:
+                            if isinstance(candidate, str) and candidate in refusal_codes:
+                                raise ControlRefusal(candidate)
                     if response.status_code == 409 and relay_refusal:
                         # Only for routes whose refusal body is {status, reason} operator text
                         # (provider registration): the model needs the reason to fix its request.
@@ -718,6 +733,65 @@ class ControlClient:
     async def experiment_version(self, version_id, as_of_cursor=None):
         return await self._request(
             "GET", "/experiments/versions/" + segment(version_id) + _as_of(as_of_cursor)
+        )
+
+    async def experiment_delegated_decision(
+        self,
+        version_id,
+        delegation_id,
+        decision,
+        expected_content_digest,
+        rationale,
+        idempotency_key,
+    ):
+        body = {
+            "delegation_id": delegation_id,
+            "decision": decision,
+            "expected_content_digest": expected_content_digest,
+        }
+        if rationale is not None:
+            body["rationale"] = rationale
+        return await self._request(
+            "POST",
+            f"/experiment-definitions/versions/{segment(version_id)}/delegated-decision",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def experiment_lock_preview(self, version_id):
+        return await self._request(
+            "GET", f"/experiments/versions/{segment(version_id)}/lock-preview"
+        )
+
+    async def experiment_lock_commit(
+        self,
+        version_id,
+        preview_digest,
+        expected_content_digest,
+        delegation_id,
+        rationale,
+        idempotency_key,
+    ):
+        body = {
+            "preview_digest": preview_digest,
+            "expected_content_digest": expected_content_digest,
+        }
+        if delegation_id is not None:
+            body["delegation_id"] = delegation_id
+        if rationale is not None:
+            body["rationale"] = rationale
+        return await self._request(
+            "POST",
+            f"/experiments/versions/{segment(version_id)}/lock-commit",
+            body=body,
+            key=idempotency_key,
+            relay_outside_delegation=True,
+            refusal_codes=LOCK_COMMIT_REFUSALS,
+        )
+
+    async def check_experiment_bindings(self, experiments):
+        return await self._request(
+            "POST", "/experiment-definitions/bindings/check", body={"experiments": experiments}
         )
 
     async def judge_experiment(self, experiment_id, metrics, version=None):

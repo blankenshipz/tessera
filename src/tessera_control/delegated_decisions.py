@@ -39,6 +39,12 @@ from .delegation_receipts import delegation_receipt_section  # noqa: F401 - re-e
 from .delegation_rules import evaluate_approval, evaluate_gate
 from .delegation_terms import Identifier, Slug, _Strict
 from .research_checks import RequiredCheckRefused
+from .research_experiments import (
+    SUPERSEDED_ALLOW_NEEDS_OWNER,
+    ExperimentBindingRefused,
+    experiment_decision_rows,
+    superseded_allowed_bindings,
+)
 from .research_module_state import module_decision_rows
 from .research_modules import ModulePinRefused
 from .store import (
@@ -153,10 +159,18 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
                     )
                 except sqlite3.OperationalError:
                     raise  # transient storage trouble is not a refusal
-                except (ModulePinRefused, AvailabilityRefused, RequiredCheckRefused) as error:
+                except (
+                    ModulePinRefused,
+                    AvailabilityRefused,
+                    RequiredCheckRefused,
+                    ExperimentBindingRefused,
+                ) as error:
                     reasons.append(error.code)
                 except Exception:  # noqa: BLE001 - trust, data-class and reference refusals
                     reasons.append("spec_references_invalid")
+                # Review 2, M-1: binding a superseded plan or gate is the owner's call.
+                if superseded_allowed_bindings(connection, spec):
+                    reasons.append(SUPERSEDED_ALLOW_NEEDS_OWNER)
                 admission = program_budget.check_admission(
                     connection, campaign["project_id"], campaign["budget_cap_cents"]
                 )
@@ -496,6 +510,32 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
                     )
                 }
                 for item in modules
+            ]
+            experiments = experiment_decision_rows(
+                connection,
+                project_id=project_id,
+                org_id=actor["org_id"],
+                escalated_only=True,
+                actor_id=None if reads_every_campaign(actor) else actor["id"],
+                limit=offset + limit,
+            )
+            escalations += [
+                {
+                    key: item[key]
+                    for key in (
+                        "id",
+                        "delegation_id",
+                        "subject_kind",
+                        "subject_id",
+                        "campaign_id",
+                        "kind",
+                        "experiment_id",
+                        "version_id",
+                        "reasons",
+                        "created_at",
+                    )
+                }
+                for item in experiments
             ]
             escalations.sort(key=lambda item: (item["created_at"], item["id"]), reverse=True)
             return {"escalations": escalations[offset : offset + limit]}

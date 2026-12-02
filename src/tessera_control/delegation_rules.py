@@ -85,15 +85,20 @@ def committed_cents(connection: sqlite3.Connection, delegation_id: str) -> int:
 
 def approval_count(connection: sqlite3.Connection, delegation_id: str) -> int:
     """Campaigns approved under this delegation, cancelled ones included, plus research-module
-    changes approved under it (ADR 0192): what ``max_approvals`` limits and what the owner is
-    shown."""
+    changes and experiment versions approved under it (ADR 0192, 0194): what
+    ``max_approvals`` limits and what the owner is shown."""
     row = connection.execute(f"SELECT COUNT(*) {_APPROVED_UNDER}", (delegation_id,)).fetchone()
     modules = connection.execute(
         """SELECT COUNT(*) FROM research_module_delegated_decisions
         WHERE delegation_id=? AND outcome='approved'""",
         (delegation_id,),
     ).fetchone()
-    return int(row[0]) + int(modules[0])
+    experiments = connection.execute(
+        """SELECT COUNT(*) FROM experiment_definition_delegated_decisions
+        WHERE delegation_id=? AND outcome='approved'""",
+        (delegation_id,),
+    ).fetchone()
+    return int(row[0]) + int(modules[0]) + int(experiments[0])
 
 
 def _delegation_reasons(delegation: Delegation, now: datetime) -> list[str]:
@@ -452,4 +457,32 @@ def evaluate_module_rule(
         and config_digest not in rule.config_digests
     ):
         reasons.append("config_not_allowed")
+    return reasons
+
+
+def evaluate_experiment_rule(
+    terms: DelegationTerms | None,
+    kind: str,
+    amendment: bool,
+    *,
+    experiment_id: str | None = None,
+    namespaces: tuple[str, ...] = (),
+) -> list[str]:
+    """Reasons an experiment lock or reject is outside a delegation.
+
+    Empty when the rule covers it. ``namespaces`` are the module extension namespaces the version
+    carries; with a ``namespaces`` scope each must be listed (review 2, M-10).
+    """
+    if terms is None or terms.experiment_rule is None:
+        return ["no_experiment_rule"]
+    rule = terms.experiment_rule
+    reasons: list[str] = []
+    if kind not in rule.kinds:
+        reasons.append("experiment_kind_not_allowed")
+    if amendment and not rule.amendments:
+        reasons.append("experiment_amendment_not_allowed")
+    if rule.experiment_ids is not None and experiment_id not in rule.experiment_ids:
+        reasons.append("experiment_not_allowed")
+    if rule.namespaces is not None and any(name not in rule.namespaces for name in namespaces):
+        reasons.append("experiment_namespace_not_allowed")
     return reasons

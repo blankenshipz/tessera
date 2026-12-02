@@ -218,7 +218,7 @@ A module resolver also raises `experiment_missing`, `experiment_not_locked`,
   Schemas are unchanged.
 * The module digest of Trading changes, because its code and config schema
   changed.
-* Not yet: campaign-spec binding and delegated locking; receipt echo;
+* Not yet: receipt echo;
   family-wise attempt counting across experiments (the per-experiment
   `attempts` count is the input it will use); a desktop view of plan or gate
   experiments.
@@ -247,3 +247,59 @@ digest. Enforcing bars at campaign admission and judging a campaign's stage
 metrics belong to the campaign-linkage slice; the receipt echo remains a
 receipts-lane change.
 
+## Follow-up on the experiments-linkage slice
+
+This branch adds the deferred linkage:
+
+* `CampaignSpecV2.experiments` binds locked plan and gate experiments. The field
+  is omitted when absent, so V1/V2 spec digests stay unchanged. Admission
+  (`_check_references`) refuses `experiment_missing`, `experiment_not_locked`,
+  `experiment_superseded` and `experiment_kind_mismatch`. A standing start
+  abandons an irreversible code and only skips on `experiment_not_locked`.
+  Delegated campaign approval keeps the code as its reason. Receipts are
+  unchanged (TODO: echo the bound digests once the in-flight receipt work
+  lands).
+* Delegated plan/gate locking: an enrolled `experiments:decide_delegated`
+  caller may lock or reject under an owner-signed `experiment_rule` (`kinds`,
+  and `amendments`, default false). `experiment_rule` is omitted from canonical
+  terms when absent, so the terms digest stays `8552e5db…`. `max_approvals` is
+  shared with campaign and module approvals. A refusal rolls back and records
+  an escalation once. There is still no MCP tool that locks.
+* `POST /experiments/versions/{version_id}/delegated-decision` (and the
+  `/experiment-definitions` alias).
+
+### Review 2 on the linkage branch
+
+* **Experiment-backed required checks (D-4, H-5).** `research_experiment_checks`
+  registers verifiers. `kill_rule` passes when the spec binds the current
+  locked plan that the pinned module's config names (for Trading,
+  `experiment_ref`) and that plan has machine-readable `kill_conditions`
+  (`plan_not_bound`, `plan_not_module_plan`, `kill_conditions_missing`).
+  `beat_baseline_and_null` passes when the spec binds a current locked gate
+  whose `criteria` are each declared by a bound stage's `gate_evidence`
+  (`gate_not_bound`, `criteria_missing`, `criteria_unmeasured`). The platform
+  checks that the bar is declared and measured; that it compares against the
+  baseline and the null is what the owner locked. `purged_walk_forward` still
+  has no verifier, so Trading campaigns stay refused (D-2).
+* **Superseded bindings (M-1).** A delegated campaign approval of a spec that
+  binds a superseded version with `on_superseded: allow` escalates
+  (`superseded_allow_needs_owner`).
+* **Scoped rules (M-10).** `experiment_rule` gains optional `experiment_ids`
+  and `namespaces` (omitted when absent; terms digest unchanged). A delegated
+  amendment of an experiment a campaign binds escalates (`experiment_in_use`).
+* **Delegates cannot stop campaigns (D-3).** A delegated lock that would stop
+  pinned campaigns escalates (`stops_pinned_campaigns`).
+* **Owner views (H-7).** Experiment escalations appear in
+  `/delegation-escalations` (`subject_kind: experiment`), and the delegation
+  detail and decisions list add `experiment_decisions`.
+* **Agent tools (M-5).** Read-only `POST /experiment-definitions/bindings/check`
+  (MCP `tessera_experiment_binding_check`) dry-runs bindings;
+  `tessera_experiment_delegated_decision` (`experiments:decide_delegated`)
+  decides only inside the rule.
+* **Every run is an attempt (D-4).** Experiment summaries report `locks`,
+  `campaign_runs` (campaigns whose spec binds the experiment) and
+  `attempts = locks + campaign_runs`. The attempt ledger's
+  `record_run_attempt` hook (the research-ledger slice) is not wired here:
+  that branch carries its own schema change, and the hook needs a verified
+  receipt, so it belongs on the completion path in the receipts lane after the
+  ledger merges.
