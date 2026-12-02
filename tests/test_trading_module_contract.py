@@ -94,6 +94,32 @@ def test_an_extension_validates_against_the_trading_model():
         validate_experiment_content(content(extensions={"trading": {"embargo_sessions": 1}}))
 
 
+def test_the_plan_pins_the_delisting_policy_by_digest():
+    register_module(trading())
+
+    def validate(extension):
+        return validate_experiment_content(
+            content(extensions={"trading": extension}, metric_categories=["calibration"])
+        )
+
+    plan = _trading_experiment()
+    assert plan["delisting_policy_ref"]["accept_assumed"] is False
+    validate(plan)
+    without = {k: v for k, v in plan.items() if k != "delisting_policy_ref"}
+    with pytest.raises(ValueError):
+        validate(without)
+    for bad in ({"policy_digest": "not-a-digest"}, {"policy_digest": "A" * 64}):
+        with pytest.raises(ValueError):
+            validate({**plan, "delisting_policy_ref": {**plan["delisting_policy_ref"], **bad}})
+    with pytest.raises(ValueError):  # accept_assumed is a plain boolean, never a string
+        validate(
+            {
+                **plan,
+                "delisting_policy_ref": {**plan["delisting_policy_ref"], "accept_assumed": "yes"},
+            }
+        )
+
+
 def test_trading_reads_its_experiment_from_a_locked_experiment_ref(tmp_path):
     module = trading()
     register_module(module)

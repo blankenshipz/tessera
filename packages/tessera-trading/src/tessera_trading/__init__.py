@@ -26,6 +26,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StringConstraints,
     model_validator,
 )
@@ -128,7 +129,7 @@ class DelistingPolicyRef(_Card):
     are policy data on the instance, never in this plan."""
 
     policy_digest: Sha256
-    accept_assumed: bool = False
+    accept_assumed: StrictBool = False
 
 
 class TradingExperiment(_Card):
