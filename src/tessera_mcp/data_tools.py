@@ -21,6 +21,7 @@ from tessera_mcp.client import ControlClient
 
 DATA_TOOL_SCOPES = {
     "tessera_data_connectors": "data:read",
+    "tessera_data_storage": "data:read",
     "tessera_data_requests": "data:read",
     "tessera_data_request": "data:read",
     "tessera_data_journal": "data:read",
@@ -54,6 +55,16 @@ def register_data_tools(
             request schema an ingest must match, declared and operator limits, and the
             names (never the values) of the secrets the operator config supplies."""
             return await client.data_connectors(as_of_cursor=as_of_cursor)
+
+    if has("tessera_data_storage"):
+
+        @server.tool(annotations=read)
+        async def tessera_data_storage(as_of_cursor: str | None = None) -> dict[str, Any]:
+            """List storage providers for research data: built-in local files and any
+            installed plugin, with version, config schema, secret names (never values),
+            object-lock/immutability flags, capabilities and which one is active. Changes
+            nothing; choosing a provider is the operator's config, not a tool."""
+            return await client.data_storage(as_of_cursor=as_of_cursor)
 
     if has("tessera_data_requests"):
 

@@ -15,6 +15,14 @@ agent, and may only narrow what a connector declares::
       }
     }
 
+An optional ``"storage"`` block picks a storage provider (``storage_providers``);
+without it rows, custody and cuts stay garage-local files under ``data_root``::
+
+    "storage": {"provider": "cloudflare.r2", "settings": {"bucket": "b"},
+                "secrets": {"secret_access_key": "credential-ref:r2-secret"}}
+
+Storage settings are non-secret and may not hold a secret-looking key; secrets are refs only.
+
 ``credential-ref:<name>`` resolves to the file ``research-data-secrets/<name>`` in the state
 directory (directory 0700, file 0600, no symlinks). Secret values go only to the connector's
 ``from_operator`` and to the kit's redaction list; they are never stored, logged, journaled
@@ -30,7 +38,14 @@ import stat
 from pathlib import Path
 from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+)
 
 CONFIG_FILE = "research-data.json"
 SECRETS_DIR = "research-data-secrets"
@@ -53,12 +68,43 @@ class ConnectorOperatorConfig(BaseModel):
     max_window_days: Annotated[int, Field(ge=1, le=36600)] | None = None
 
 
+class StorageOperatorConfig(BaseModel):
+    """Which storage provider holds the data root's files, its settings and secret refs."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    provider: ConnectorKey
+    settings: dict[str, Any] = Field(default_factory=dict)
+    secrets: dict[SecretName, SecretRef] = Field(default_factory=dict)
+
+    @field_validator("settings")
+    @classmethod
+    def _no_inline_secrets(cls, value: dict[str, Any]) -> dict[str, Any]:
+        from .connector_kit import secret_like
+
+        def walk(item: Any) -> None:
+            if isinstance(item, dict):
+                for name, inner in item.items():
+                    if secret_like(str(name)):
+                        raise ValueError("storage settings must not hold a secret; use secrets")
+                    walk(inner)
+            elif isinstance(item, list):
+                for inner in item:
+                    walk(inner)
+            elif isinstance(item, str) and item.startswith("credential-ref:"):
+                raise ValueError("secret refs belong in storage.secrets")
+
+        walk(value)
+        return value
+
+
 class ResearchDataConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     data_root: Annotated[str, StringConstraints(min_length=1, max_length=4096)]
     daily_cost_cents_max: Annotated[int, Field(ge=0, le=100_000)] = 0
     connectors: dict[ConnectorKey, ConnectorOperatorConfig] = Field(default_factory=dict)
+    storage: StorageOperatorConfig | None = None
 
 
 def _private(path: Path, *, directory: bool) -> None:

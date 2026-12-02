@@ -55,6 +55,8 @@ DATA_CONFLICT_CODES: dict[str, str] = {
     "data_request_not_pending": "the request was already run, rejected or withdrawn",
     "data_request_digest_stale": "expected_request_digest does not match",
     "data_request_kind_mismatch": "the request is not of the kind this action takes",
+    "storage_unavailable": "the configured storage provider is missing, misconfigured or "
+    "failed (fails closed; never falls back to local files)",
     CURSOR_MOVED: "the data state changed since as_of_cursor; read again without it",
     CURSOR_UNSTABLE: "the data state kept changing during the read; retry",
 }
@@ -146,6 +148,29 @@ class ConnectorOut(_Out):
     runnable: bool = False
     configured: bool = False
     has_log: bool = False
+
+
+class StorageProviderOut(_Out):
+    provider_id: str
+    installed: bool
+    broken: str | None = None
+    active: bool = False
+    provider_version: str | None = None
+    summary: str | None = None
+    config_schema: dict[str, Any] | None = None
+    secret_names: list[str] = []
+    supports_object_lock: bool = False
+    immutable_custody: bool = False
+    capabilities: list[str] = []
+    manifest_digest: str | None = None
+
+
+class StorageListOut(_Out):
+    configured: bool
+    active_provider: str
+    configured_secret_names: list[str] = []
+    providers: list[StorageProviderOut]
+    cursor: str
 
 
 class ConnectorListOut(_Out):
@@ -264,6 +289,14 @@ _PINNED_CONFLICTS = _conflicts(*_PINNED)
 
 def _pinned(store: ResearchDataStore, read, as_of: str | None) -> dict[str, Any]:
     return pinned_read(store.read_revision, read, as_of)
+
+
+@router.get("/data/storage", response_model=StorageListOut, responses=_PINNED_CONFLICTS)
+def list_storage(actor: Actor, store: Data, as_of_cursor: AsOfCursor = None) -> dict[str, Any]:
+    """Storage providers: built-in ``local`` and installed plugins, each with its
+    manifest (version, config schema, secret names, lock/immutability flags, capabilities)
+    and which one the operator config selects. Never a secret value, bucket or endpoint."""
+    return _pinned(store, lambda: store.list_storage(actor), as_of_cursor)
 
 
 @router.get("/data/connectors", response_model=ConnectorListOut, responses=_PINNED_CONFLICTS)
@@ -407,6 +440,7 @@ _DECIDE = ("data_request_not_pending", "data_request_digest_stale")
         "ingest_window_too_long",
         "ingest_rate_limited",
         "ingest_cost_limited",
+        "storage_unavailable",
     ),
 )
 def run_ingest(
@@ -427,6 +461,7 @@ def run_ingest(
         "data_config_invalid",
         "connector_unknown",
         "connector_broken",
+        "storage_unavailable",
     ),
 )
 def execute_cut(

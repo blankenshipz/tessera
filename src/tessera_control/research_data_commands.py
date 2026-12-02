@@ -46,7 +46,7 @@ from .connector_kit import (
     interrupted_ingests,
     provenance_of,
 )
-from .dated_data_store import DatedDataStorage, LocalDatedDataStorage
+from .dated_data_store import DatedDataStorage
 from .dated_rows import (
     CUT_MANIFEST,
     CUT_ROWS,
@@ -65,6 +65,13 @@ from .research_data_config import (
 )
 from .research_module_commands import _audit, _owner_rooted, owner_decision_label
 from .research_read_cursor import DATA_DOMAIN, domain_revision, files_revision
+from .storage_providers import (
+    StorageReplication,
+    StorageUnavailable,
+    describe_storage,
+    resolve_storage,
+    storage_root,
+)
 from .store import LOCAL_ORG_ID, Conflict, Forbidden, NotFound, StoreError, _connect, utc_now
 from .store import canonical_digest as _digest
 
@@ -199,7 +206,23 @@ class ResearchDataStore(ExternalAgentStore):
     def storage(self) -> DatedDataStorage:
         if self._storage is not None:
             return self._storage
-        return LocalDatedDataStorage(self._require_config().data_root)
+        return self._open_storage(self._require_config())
+
+    def _open_storage(self, config) -> DatedDataStorage:
+        """The configured provider's storage; local files when none is named.
+        Fails closed with ``storage_unavailable``, never a silent local fallback."""
+        if self._storage is not None:
+            return self._storage
+        return resolve_storage(self.state_dir, config)
+
+    @staticmethod
+    def _replicate(storage: DatedDataStorage, action: str, ident: str) -> dict[str, Any] | None:
+        """Run a replicating storage's sync after a write; None for plain local files."""
+        if not isinstance(storage, StorageReplication):
+            return None
+        if action == "ingest":
+            return storage.sync_connector(ident)
+        return storage.publish_cut(ident)
 
     @staticmethod
     def _connector_class(connector_id: str) -> type[Connector]:
@@ -234,7 +257,7 @@ class ResearchDataStore(ExternalAgentStore):
                 config = load_data_config(self.state_dir)
             except DataConfigError:
                 config = None
-            root = None if config is None else config.data_root
+            root = None if config is None else storage_root(self.state_dir, config)
         installed = json.dumps(
             [
                 [cid, None if cls is None else str(cls.connector_version), error]
@@ -246,13 +269,20 @@ class ResearchDataStore(ExternalAgentStore):
             self.database_path, DATA_DOMAIN, extra=(config_bytes, installed, files_revision(root))
         )
 
+    def list_storage(self, principal) -> dict[str, Any]:
+        """Read only: discovered storage providers, their manifests and which one
+        the operator config selects. Secret names only; no bucket, endpoint or value."""
+        connection, _live = self._read(principal)
+        connection.close()
+        return describe_storage(self.state_dir, self._config())
+
     def list_connectors(self, principal) -> dict[str, Any]:
         connection, _live = self._read(principal)
         connection.close()
         config = self._config()
         storage = None
         if config is not None:
-            storage = self._storage or LocalDatedDataStorage(config.data_root)
+            storage = self._open_storage(config)
         connectors = []
         for cid, cls, error in available_connectors():
             if cls is None:
@@ -654,9 +684,7 @@ class ResearchDataStore(ExternalAgentStore):
                 settings=dict(operator.settings),
                 secrets=secrets,
                 request=request,
-                storage=LocalDatedDataStorage(config.data_root)
-                if self._storage is None
-                else self._storage,
+                storage=self._open_storage(config),
             )
             now = utc_now()
             connection.execute(
@@ -707,6 +735,17 @@ class ResearchDataStore(ExternalAgentStore):
                 redact=tuple(secrets.values()),
             ).to_json()
             status = "failed" if report["status"] == "halted" else "succeeded"
+            if status == "succeeded":
+                try:
+                    synced = self._replicate(storage, "ingest", connector_id)
+                except StorageUnavailable as error:
+                    report["storage_sync"] = {"ok": False, "error": str(error)[:500]}
+                    status = "failed"
+                else:
+                    if synced is not None:
+                        report["storage_sync"] = {"ok": True, **synced}
+        except StorageUnavailable as error:
+            report, status = {"status": "halted", "error": str(error)[:500]}, "failed"
         except (ConnectorError, DatedRowError, ValueError, OSError) as error:
             text = f"{type(error).__name__}: {error}"
             for value in secrets.values():
@@ -790,7 +829,12 @@ class ResearchDataStore(ExternalAgentStore):
                 "manifest": manifest,
                 "available_at": cut_available_at(files[0]["content"], files[1]["content"]),
             }
+            published = self._replicate(storage, "cut", request_id)
+            if published is not None:
+                result["storage_publish"] = {"ok": True, **published}
             status_text = "succeeded"
+        except StorageUnavailable as error:
+            result, status_text = {"error": str(error)[:500]}, "failed"
         except (DatedRowError, ValueError, OSError) as error:
             result, status_text = {"error": f"{type(error).__name__}: {error}"[:500]}, "failed"
         return 200, self._finish(request_id, status_text, result)

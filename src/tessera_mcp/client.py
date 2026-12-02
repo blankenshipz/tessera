@@ -1006,6 +1006,9 @@ class ControlClient:
     async def data_connectors(self, as_of_cursor=None):
         return await self._data_get("/data/connectors", as_of_cursor)
 
+    async def data_storage(self, as_of_cursor=None):
+        return await self._data_get("/data/storage", as_of_cursor)
+
     async def data_requests(self, kind=None, status=None, as_of_cursor=None):
         return await self._data_get(
             "/data/requests", as_of_cursor, {"kind": kind, "status": status}
