@@ -114,6 +114,33 @@ def test_the_report_lists_load_errors_without_values(groups, enabled):
     assert all(set(row) == {"group", "name", "error"} for row in report)
 
 
+def test_a_router_that_fails_to_mount_is_reported_and_logged_not_silent(groups, enabled, caplog):
+    def explode():
+        raise RuntimeError("secret detail that must not be echoed")
+
+    groups[trading_plugins.ROUTERS_GROUP] = [_Entry("ok", build_router), _Entry("broken", explode)]
+    mounted = trading_plugins.mount_trading_routers(create_app_stub())
+    assert mounted == ["ok"]
+    report = trading_plugins.trading_plugin_report()
+    assert {
+        "group": "tessera.trading.routers",
+        "name": "broken",
+        "error": "mount:RuntimeError",
+    } in report
+    assert "secret detail" not in json.dumps(report) + caplog.text
+    assert "broken" in caplog.text
+    # A later successful mount clears the failure.
+    groups[trading_plugins.ROUTERS_GROUP] = [_Entry("broken", build_router)]
+    assert trading_plugins.mount_trading_routers(create_app_stub()) == ["broken"]
+    assert all(row["error"] is None for row in trading_plugins.trading_plugin_report())
+
+
+def create_app_stub():
+    from fastapi import FastAPI
+
+    return FastAPI()
+
+
 def _world(tmp_path, monkeypatch, groups):
     env = Env(tmp_path)
     lib = write_library(tmp_path / "lib")

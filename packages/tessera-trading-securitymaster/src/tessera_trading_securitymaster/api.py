@@ -210,8 +210,12 @@ _DECIDE = (
 
 
 def build_router() -> APIRouter:
+    # The module gate is a router-level dependency, so a route added later cannot forget it.
     router = APIRouter(
-        prefix=PREFIX, route_class=CodedErrorRoute, tags=["trading-secmaster", "experimental"]
+        prefix=PREFIX,
+        route_class=CodedErrorRoute,
+        tags=["trading-secmaster", "experimental"],
+        dependencies=[Depends(_gate)],
     )
 
     @router.get("/status", response_model=ReadOut, responses=_READS)

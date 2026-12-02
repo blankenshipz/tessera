@@ -56,10 +56,10 @@ class ScopeError(ConnectorError):
 def trading_scope_problem() -> str | None:
     """Why the security master may not run here, or None inside the trading scope."""
     try:
-        from tessera_control.research_modules import module_ids
+        from tessera_control.trading_plugins import trading_enabled
     except Exception:  # noqa: BLE001 - a broken control plane is out of scope too
         return "the Tessera research module registry is unavailable"
-    if TRADING_MODULE_ID not in module_ids():
+    if not trading_enabled():  # the one registry check, owned by core's plugin hooks
         return (
             "the security master runs only in the trading platform scope: "
             "the trading module is not enabled on this instance"

@@ -32,6 +32,7 @@ loaded at all, even when installed and enabled; restart the process to change it
 from __future__ import annotations
 
 import importlib.metadata
+import logging
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -44,6 +45,9 @@ CLI_GROUP = "tessera.trading.cli"
 GROUPS = (CONNECTORS_GROUP, ROUTERS_GROUP, MCP_TOOLS_GROUP, CLI_GROUP)
 DISABLE_ENV = "TESSERA_TRADING_PLUGINS"
 _OFF = frozenset({"off", "0", "false", "no", "disabled"})
+_LOG = logging.getLogger(__name__)
+# Router plugins that loaded but failed to mount, by name -> exception class (never the message).
+_MOUNT_FAILURES: dict[str, str] = {}
 
 
 @dataclass(frozen=True)
@@ -94,7 +98,12 @@ def load_plugins(group: str) -> tuple[LoadedPlugin, ...]:
 def trading_plugin_report() -> list[dict[str, Any]]:
     """Name, group and load error of every trading plugin (secret-free; for status reads)."""
     return [
-        {"group": item.group, "name": item.name, "error": item.error}
+        {
+            "group": item.group,
+            "name": item.name,
+            "error": item.error
+            or (_MOUNT_FAILURES.get(item.name) if item.group == ROUTERS_GROUP else None),
+        }
         for group in GROUPS
         for item in load_plugins(group)
     ]
@@ -125,8 +134,11 @@ def mount_trading_routers(app: Any) -> list[str]:
         try:
             router = item.plugin()
             app.include_router(router)
-        except Exception:  # noqa: BLE001 - one bad plugin must not stop the server
+        except Exception as failure:  # noqa: BLE001 - one bad plugin must not stop the server
+            _MOUNT_FAILURES[item.name] = f"mount:{type(failure).__name__}"
+            _LOG.warning("trading router %r not mounted (%s)", item.name, type(failure).__name__)
             continue
+        _MOUNT_FAILURES.pop(item.name, None)
         mounted.append(item.name)
     return mounted
 

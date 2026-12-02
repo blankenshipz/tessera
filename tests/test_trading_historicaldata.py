@@ -845,3 +845,37 @@ def test_importing_core_does_not_import_the_wrappers():
         env={"PYTHONPATH": env_path, "PATH": "/usr/bin:/bin"},
     )
     assert result.stdout.strip() == "False"
+
+
+def test_a_redirect_is_never_followed_and_the_key_never_leaves_the_link_host(tmp_path):
+    """Review F-m7: the header secret goes only to the download link's host."""
+    seen: list[httpx.Request] = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(302, headers={"Location": "https://elsewhere.example/steal"})
+
+    connector, _ = _http(handler, api_key="k" * 20)
+    request = {"collection": "day_by_date", "window": WINDOW}
+    report, _, _ = _run(connector, request, tmp_path, redact=(LINK,))
+    assert report.status == "halted" and "HTTP 302" in (report.error or "")
+    assert [r.url.host for r in seen] == [httpx.URL(LINK).host]
+    assert all("elsewhere" not in str(r.url) for r in seen)
+
+
+def test_a_url_on_another_host_is_refused_before_anything_is_sent():
+    seen: list[httpx.Request] = []
+
+    def record(request):
+        seen.append(request)
+        return httpx.Response(200)
+
+    connector, _ = _http(record, api_key="k" * 20)
+    client = httpx.Client(transport=httpx.MockTransport(record))
+    connector._url = lambda path: "https://elsewhere.example/" + path  # a template gone wrong
+    with pytest.raises(ConnectorError, match="not the download link's host"):
+        connector._get(client, "manifest.json")
+    connector._url = lambda path: LINK.replace("https://", "http://") + "/" + path
+    with pytest.raises(ConnectorError, match="not the download link's host"):
+        connector._get(client, "manifest.json")
+    assert seen == []

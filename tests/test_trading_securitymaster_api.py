@@ -332,3 +332,22 @@ def test_cli_builds_and_reads_as_the_local_owner(tmp_path, monkeypatch, trading,
     with pytest.raises(SystemExit, match="trading_module_disabled"):
         cli.main(["secmaster", "--state-dir", state, "status"])
     _ = Clock  # fixture clock unused here: the CLI uses the wall clock
+
+
+def test_every_route_refuses_when_the_trading_module_is_off(tmp_path, monkeypatch, trading):
+    """Review F-m3: the gate is router-level, so no route (present or added later) is open."""
+    env, client, owner = _world(tmp_path, monkeypatch)
+    trading["on"] = False
+    routes = [r for r in build_router().routes if r.path.startswith(PREFIX)]
+    assert len(routes) == len(build_router().routes) >= 19
+    for route in routes:
+        path = route.path
+        for name in ("security_id", "proposal_id", "item_id"):
+            path = path.replace("{" + name + "}", "x")
+        for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
+            headers = owner | ({"Idempotency-Key": "off"} if method == "POST" else {})
+            response = client.request(
+                method, path, headers=headers, json={} if method == "POST" else None
+            )
+            assert response.status_code == 409, (method, route.path, response.status_code)
+            assert response.json()["code"] == "trading_module_disabled", (method, route.path)

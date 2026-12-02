@@ -19,6 +19,6 @@ quantities after 28 days, corporate actions after 90 days, `adj_*` only at downl
 bars at bar close); each listing lifecycle (`{SYMBOL}_day.csv` vs
 `{SYMBOL}_day_delisted_{date}.csv`) is its own entity; blank cells are never zero; the data
 class is always `private_derived`. The download link, keys and purchased files belong in
-the private `tessera-trading-lab` deployment, never here.
+the private deployment, never here.
 
 Design and verification notes: `DESIGN.md` (this package).

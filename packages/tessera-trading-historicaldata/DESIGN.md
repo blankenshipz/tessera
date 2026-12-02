@@ -1,6 +1,6 @@
 # Trading-scoped HistoricalData.net wrappers
 
-Status: part of the Trading module v1 (research and paper only; no order placement).
+Status: part of the Trading module v1 (research and backtest only; no order placement).
 Rides on ADR 0199 (connector kit). No core file changed.
 
 The vendor is **HistoricalData.net** (`.net`). An earlier pass looked at `historicaldata.com`,
@@ -136,7 +136,7 @@ and HTTP sync drops it by default (`unfinished_bars: refuse` is available).
   and requires attribution in published research. Keep the data in the private deployment
   only.
 * Public (tessera repo): this package and synthetic tests. Private
-  (`tessera-trading-lab` and the instance state directory): the `research-data.json`
+  (the private deployment and the instance state directory): the `research-data.json`
   entry, the `credential-ref:historicaldata-net-link` secret file, `local_root` and the
   purchased files.
 

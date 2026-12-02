@@ -171,6 +171,7 @@ class HistoricalDataHttpConnector(Connector):
         self._link = download_link.rstrip("/")
         self._link_path = urlunsplit((split.scheme, split.netloc, split.path.rstrip("/"), "", ""))
         self._link_query = split.query
+        self._host = split.netloc.lower()  # the only host the header secret may reach
         self._api_key = api_key
         self._hidden = tuple(v for v in (self._link, self._link_query, api_key) if len(v) >= 8)
         self.file_url_template = file_url_template
@@ -216,7 +217,7 @@ class HistoricalDataHttpConnector(Connector):
         if parsed.collection != "day_by_date" and not parsed.symbols:
             raise ConnectorError("a per-security collection needs symbols")
         query = {"start": start, "end": end}
-        client = self._client or httpx.Client(timeout=self.timeout_seconds)
+        client = self._client or httpx.Client(timeout=self.timeout_seconds, follow_redirects=False)
         try:
             path = manifest_path(parsed.collection)
             content = self._get(client, path)
@@ -270,10 +271,16 @@ class HistoricalDataHttpConnector(Connector):
         headers = {}
         if self._api_key:
             headers[self.auth_header] = self._api_key
+        url = self._url(path)
+        target = urlsplit(url)
+        if target.scheme != "https" or target.netloc.lower() != self._host:
+            # The header secret goes only to the download link's own host (review F-m7).
+            raise ConnectorError(f"historicaldata.net {path}: not the download link's host")
         for attempt in range(self.max_retries + 1):
             self._space()
             try:
-                response = client.get(self._url(path), headers=headers)
+                # A redirect is never followed: it could carry the secret to another host.
+                response = client.get(url, headers=headers, follow_redirects=False)
             except httpx.HTTPError as failure:
                 # Fixed text: an httpx error carries the URL, and the URL is the link.
                 if attempt < self.max_retries:

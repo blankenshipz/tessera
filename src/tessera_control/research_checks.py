@@ -9,8 +9,8 @@ instance, and every verifier must pass. A check with no verifier refuses the cam
 ``lookahead_reidentification`` is verified by the as-of check (``availability``), which runs
 just before these verifiers. The other three are refused until the slice that verifies them
 registers its verifier (``register_check_verifier``): ``research_experiment_checks`` verifies
-``kill_rule`` and ``beat_baseline_and_null`` from bound experiments; split-lock partition checks
-for ``purged_walk_forward`` are still missing.
+``kill_rule`` and ``beat_baseline_and_null`` from bound experiments, and
+``research_split_checks`` verifies ``purged_walk_forward`` from the stage's split locks.
 """
 
 from __future__ import annotations
