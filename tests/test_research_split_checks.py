@@ -28,12 +28,17 @@ from tessera_control.split_policy import purged_walk_forward
 from tessera_control.store import _connect, canonical_digest, utc_now
 
 NOW = "2026-11-25T00:00:00Z"
-# The synthetic Synthetic plan declares embargo_sessions=3 and label_horizon_sessions=1.
+# The tests' plan declares embargo_sessions=3 and label_horizon_sessions=1, walk-forward days
+# 2004-01-01..2006-12-31 with test year 2005, and a sealed window of 2007.
 DAYS = [
     (date(2004, 1, 1) + timedelta(days=n)).isoformat()
-    for n in range(3 * 366)
+    for n in range(4 * 366)
     if (date(2004, 1, 1) + timedelta(days=n)).weekday() < 5
 ]
+PLAN = {
+    "walk_forward": {"start": "2004-01-01", "end": "2006-12-31", "test_years": [2005]},
+    "sealed_holdout": {"start": "2007-01-01", "end": "2007-12-31"},
+}
 
 
 @pytest.fixture(autouse=True)
@@ -51,15 +56,19 @@ def _world(tmp_path):
     return world
 
 
-def _fold(embargo=3, horizon=1):
+def _fold(embargo=3, horizon=1, year=2005, holdout=True):
     built = purged_walk_forward(
         DAYS,
-        test_start="2005-01-01",
-        test_end="2005-12-31",
+        test_start=f"{year}-01-01",
+        test_end=f"{year}-12-31",
         embargo_sessions=embargo,
         label_horizon=horizon,
     )
-    return {name: list(part.keys) for name, part in built.partitions().items()}
+    parts = {name: list(part.keys) for name, part in built.partitions().items()}
+    if holdout:
+        used = {key for name, keys in parts.items() if name != "policy" for key in keys}
+        parts["holdout"] = [d for d in DAYS if "2007-01-01" <= d <= "2007-12-31" and d not in used]
+    return parts
 
 
 def _lock(env, partitions) -> str:
@@ -131,6 +140,7 @@ def _enable_synthetic(env, **plan_changes):
 
     module = synthetic()
     recorded = register_module(module)
+    plan_changes = {**PLAN, **plan_changes}
     kill = [{"metric": "synthetic.net_sharpe", "comparison": "le", "threshold": 0}]
     plan, plan_digest = _locked(
         env,
@@ -194,9 +204,8 @@ def test_a_policy_built_fold_with_the_declared_embargo_passes(tmp_path):
     _passes(env, _ns([_lock(env, _fold())]))
     # A longer embargo than declared is stricter, so it passes too.
     _passes(env, _ns([_lock(env, _fold(embargo=5, horizon=2))]))
-    # A sealed holdout strictly after the fold and its embargo is untouched.
-    later = [d for d in DAYS if d >= "2006-03-01"]
-    _passes(env, _ns([_lock(env, _fold() | {"holdout": later})]))
+    # The sealed holdout is the plan's window, strictly after the fold and its embargo.
+    assert "holdout" in _fold()
 
 
 def test_missing_or_malformed_evidence_fails_closed(tmp_path):
@@ -273,6 +282,71 @@ def test_a_holdout_inside_or_overlapping_the_fold_is_a_leak(tmp_path):
     assert _reason(env, _ns([_lock(env, earlier)])) == "holdout_leak"
     inside_embargo = fold | {"holdout": [d for d in DAYS if "2006-01-01" <= d <= "2006-01-03"]}
     assert _reason(env, _ns([_lock(env, inside_embargo)])) == "holdout_leak"
+
+
+def test_a_lock_without_a_sealed_holdout_is_refused(tmp_path):
+    """Review F-M1(a): the holdout is required, not optional."""
+    env = _world(tmp_path).env
+    _enable_synthetic(env)
+    assert _reason(env, _ns([_lock(env, _fold(holdout=False))])) == "holdout_missing"
+
+
+def test_a_holdout_outside_the_plans_sealed_window_is_refused(tmp_path):
+    env = _world(tmp_path).env
+    _enable_synthetic(env)
+    fold = _fold()
+    wide = fold | {"holdout": [d for d in DAYS if d >= "2006-06-01"]}
+    assert _reason(env, _ns([_lock(env, wide)])) == "holdout_outside_plan"
+
+
+def test_every_plan_test_year_needs_exactly_one_lock(tmp_path):
+    """Review F-M1(b): one trivial fold does not satisfy a plan with several test years."""
+    env = _world(tmp_path).env
+    two = {"test_years": [2005, 2006]}
+    _enable_synthetic(env, walk_forward={**PLAN["walk_forward"], **two})
+    first, second = _lock(env, _fold(year=2005)), _lock(env, _fold(year=2006))
+    assert _reason(env, _ns([first])) == "fold_year_missing"
+    _passes(env, _ns([first, second]))
+    assert _reason(env, _ns([first, _lock(env, _fold(year=2005, embargo=4))])) == (
+        "fold_year_duplicated"
+    )
+
+
+def test_a_fold_that_tests_a_year_the_plan_does_not_name_is_refused(tmp_path):
+    env = _world(tmp_path).env
+    _enable_synthetic(env)
+    other = _lock(env, _fold(year=2006))
+    assert _reason(env, _ns([other])) == "fold_not_in_plan"
+
+
+def test_sessions_outside_the_plans_range_are_refused(tmp_path):
+    """Review F-M1(c): the lock's calendar is checked against the plan."""
+    env = _world(tmp_path).env
+    narrow = {"walk_forward": {"start": "2004-06-01", "end": "2006-12-31", "test_years": [2005]}}
+    _enable_synthetic(env, **narrow)
+    assert _reason(env, _ns([_lock(env, _fold())])) == "calendar_outside_plan"
+
+
+def test_two_folds_on_different_calendars_are_refused(tmp_path):
+    env = _world(tmp_path).env
+    _enable_synthetic(env, walk_forward={**PLAN["walk_forward"], "test_years": [2005, 2006]})
+    first = _fold(year=2005)
+    # The same fold with one mid-range session missing from every partition: embargo,
+    # train and the rebuild no longer see it, so build it on a calendar that lacks the day.
+    gone = "2004-07-01"
+    calendar = [d for d in DAYS if d != gone]
+    built = purged_walk_forward(
+        calendar,
+        test_start="2006-01-01",
+        test_end="2006-12-31",
+        embargo_sessions=3,
+        label_horizon=1,
+    )
+    second = {name: list(part.keys) for name, part in built.partitions().items()}
+    used = {key for name, keys in second.items() if name != "policy" for key in keys}
+    second["holdout"] = [d for d in DAYS if "2007-01-01" <= d <= "2007-12-31" and d not in used]
+    reason = _reason(env, _ns([_lock(env, first), _lock(env, second)]))
+    assert reason == "calendar_inconsistent"
 
 
 def test_a_synthetic_campaign_meeting_every_required_check_is_admitted(tmp_path, monkeypatch):

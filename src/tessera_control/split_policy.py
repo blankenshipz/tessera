@@ -242,6 +242,18 @@ SPLIT_LOCK_MALFORMED = "split_lock_malformed"
 TRAIN_TEST_OVERLAP = "train_test_overlap"
 EMBARGO_TOO_SHORT = "embargo_too_short"
 HOLDOUT_LEAK = "holdout_leak"
+HOLDOUT_MISSING = "holdout_missing"
+HOLDOUT_OUTSIDE_PLAN = "holdout_outside_plan"
+
+
+def lock_policy_record(partitions: Mapping[str, Sequence[str]]) -> dict[str, str]:
+    """The ``name=value`` policy record of a stored lock as a dict (empty if malformed)."""
+    record: dict[str, str] = {}
+    for entry in partitions.get(POLICY_PARTITION) or ():
+        name, sep, value = entry.partition("=")
+        if sep:
+            record[name] = value
+    return record
 
 
 def walk_forward_lock_problem(
@@ -249,14 +261,18 @@ def walk_forward_lock_problem(
     *,
     required_embargo_sessions: int,
     required_label_horizon: int,
+    holdout_window: tuple[str, str] | None = None,
+    require_holdout: bool = True,
 ) -> tuple[str, str] | None:
     """Why a stored lock is not valid purged walk-forward evidence, or ``None`` (fail closed).
 
     Checks, in order: the policy record (``split_lock_malformed``); pairwise disjoint train,
     test, embargo and purged sets with every train key before the test window
     (``train_test_overlap``); an embargo and label horizon at least the declared ones
-    (``embargo_too_short``); an optional sealed ``holdout`` partition strictly after the test
-    window and its embargo and disjoint from everything else (``holdout_leak``); and finally
+    (``embargo_too_short``); a sealed ``holdout`` partition (required unless
+    ``require_holdout`` is false: ``holdout_missing``) strictly after the test window and its
+    embargo and disjoint from everything else (``holdout_leak``), inside ``holdout_window`` (the
+    plan's sealed days) when one is given (``holdout_outside_plan``); and finally
     that the membership is exactly what the policy rebuilds over the lock's own calendar
     (``split_lock_malformed``), which proves the purge.
     """
@@ -295,11 +311,17 @@ def walk_forward_lock_problem(
             f"embargo {required_embargo_sessions} / horizon {required_label_horizon}",
         )
     holdout = set(keys.get(HOLDOUT_PARTITION, ()))
+    if not holdout and require_holdout:
+        return HOLDOUT_MISSING, "the lock carries no sealed holdout partition"
     if holdout:
         used = set().union(*sets.values())
         latest = max(sets["test"] | sets["embargo"] | {test_end})
         if holdout & used or min(holdout) <= latest:
             return HOLDOUT_LEAK, "the sealed holdout overlaps or precedes the walk-forward fold"
+        if holdout_window is not None:
+            first, last = holdout_window
+            if any(key[:10] < first or key[:10] > last for key in holdout):
+                return HOLDOUT_OUTSIDE_PLAN, "the sealed holdout is not inside the plan's window"
     calendar = sorted(set().union(*sets.values()))
     built = {name: values for name, values in keys.items() if name != HOLDOUT_PARTITION}
     try:

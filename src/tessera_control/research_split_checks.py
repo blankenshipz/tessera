@@ -8,8 +8,14 @@ that requires ``purged_walk_forward`` is admitted only when:
 * the spec has at least one stage with ``gate_evidence`` (``split_evidence_missing``);
 * every such stage's split lock exists and its stored members reproduce the recorded digests
   (``split_lock_missing``), and is a purged walk-forward fold whose embargo and label horizon
-  are at least the declared ones, with disjoint train/test/embargo/purged sets and an untouched
-  sealed holdout (``split_policy.walk_forward_lock_problem``).
+  are at least the declared ones, with disjoint train/test/embargo/purged sets and a sealed
+  holdout that is present, untouched and inside the plan's sealed window
+  (``split_policy.walk_forward_lock_problem``);
+* the locks are reconciled with the plan (``fold_*``, ``calendar_*``): the policy declares the
+  walk-forward start and end, the test years and the sealed window; there is exactly one lock
+  per declared test year and no other; each fold tests one declared year; every session lies in
+  the declared range; and the locks agree on one calendar (no session dropped or invented
+  between two folds). A calendar pinned by digest in the plan is not yet checked.
 
 Everything else fails closed with ``required_check_failed: purged_walk_forward: <reason>``.
 """
@@ -26,7 +32,7 @@ from .research_checks import (
     RequiredCheckRefused,
     register_check_verifier,
 )
-from .split_policy import KIND, walk_forward_lock_problem
+from .split_policy import KIND, lock_policy_record, walk_forward_lock_problem
 
 
 def _fail(reason: str, detail: str) -> RequiredCheckRefused:
@@ -66,7 +72,71 @@ def declared_split_policy(connection: sqlite3.Connection, module_id: str | None)
         raise _fail("split_policy_unavailable", str(error)[:200]) from None
     if policy.get("kind") != KIND or embargo < 0 or horizon < 0:
         raise _fail("split_policy_unavailable", "the declared policy is not purged walk-forward")
-    return {"embargo_sessions": embargo, "label_horizon_sessions": horizon}
+    try:
+        window = (str(policy["holdout"]["start"]), str(policy["holdout"]["end"]))
+        years = sorted({int(year) for year in policy["test_years"]})
+        first, last = str(policy["start"]), str(policy["end"])
+    except Exception:  # noqa: BLE001 - a policy that cannot name the plan's folds fails closed
+        raise _fail(
+            "split_policy_unavailable",
+            "the declared policy names no start, end, test years and sealed window",
+        ) from None
+    if not years or not window[0] <= window[1] or not first <= last:
+        raise _fail("split_policy_unavailable", "the declared policy ranges are inconsistent")
+    return {
+        "embargo_sessions": embargo,
+        "label_horizon_sessions": horizon,
+        "holdout_window": window,
+        "test_years": years,
+        "start": first,
+        "end": last,
+    }
+
+
+def _sessions(members: dict[str, list[str]]) -> list[str]:
+    return sorted(
+        {key for name, keys in members.items() if name not in {"holdout", "policy"} for key in keys}
+    )
+
+
+def plan_reconciliation_problem(
+    locks: dict[str, dict[str, list[str]]], declared: dict[str, Any]
+) -> tuple[str, str] | None:
+    """Why the locks do not match the plan's folds, calendar and sealed window, or ``None``."""
+    per_year: dict[int, str] = {}
+    calendars: dict[str, list[str]] = {}
+    for lock_id, members in locks.items():
+        record = lock_policy_record(members)
+        start, end = record["test_start"][:10], record["test_end"][:10]
+        if start[:4] != end[:4] or int(start[:4]) not in declared["test_years"]:
+            return (
+                "fold_not_in_plan",
+                f"split lock {lock_id}: its test window is not a plan test year",
+            )
+        year = int(start[:4])
+        if year in per_year:
+            return "fold_year_duplicated", f"split locks {per_year[year]} and {lock_id} test {year}"
+        per_year[year] = lock_id
+        sessions = _sessions(members)
+        used = {key for name in ("train", "test", "purged") for key in members.get(name, ())}
+        if any(key[:10] < declared["start"] or key[:10] > declared["end"] for key in used):
+            return (
+                "calendar_outside_plan",
+                f"split lock {lock_id}: a session is outside the plan's range",
+            )
+        calendars[lock_id] = sessions
+    missing = sorted(set(declared["test_years"]) - set(per_year))
+    if missing:
+        return "fold_year_missing", f"no split lock tests plan year(s) {missing}"
+    union = sorted({key for sessions in calendars.values() for key in sessions})
+    for lock_id, sessions in calendars.items():
+        span = [key for key in union if sessions[0] <= key <= sessions[-1]]
+        if span != sessions:
+            return (
+                "calendar_inconsistent",
+                f"split lock {lock_id} is missing sessions another lock has",
+            )
+    return None
 
 
 def verify_purged_walk_forward(connection: sqlite3.Connection, spec: Any) -> None:
@@ -78,6 +148,7 @@ def verify_purged_walk_forward(connection: sqlite3.Connection, spec: Any) -> Non
     if not locks:
         raise _fail("split_evidence_missing", "no stage carries gate_evidence with a split lock")
     declared = declared_split_policy(connection, getattr(spec, "module_id", None))
+    verified: dict[str, dict[str, list[str]]] = {}
     for lock_id in dict.fromkeys(locks):
         members = verified_lock_members(connection, lock_id)
         if members is None:
@@ -86,9 +157,14 @@ def verify_purged_walk_forward(connection: sqlite3.Connection, spec: Any) -> Non
             members,
             required_embargo_sessions=declared["embargo_sessions"],
             required_label_horizon=declared["label_horizon_sessions"],
+            holdout_window=declared["holdout_window"],
         )
         if problem is not None:
             raise _fail(problem[0], f"split lock {lock_id}: {problem[1]}")
+        verified[lock_id] = members
+    problem = plan_reconciliation_problem(verified, declared)
+    if problem is not None:
+        raise _fail(problem[0], problem[1])
 
 
 register_check_verifier(PURGED_WALK_FORWARD, verify_purged_walk_forward)

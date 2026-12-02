@@ -188,3 +188,25 @@ def test_synthetic_split_policy_feeds_the_base_split_kind():
     assert len(fold.embargo) == policy["embargo_sessions"]
     # The EXAMPLE card's embargo is at least its label horizon, so nothing is purged.
     assert fold.purged == ()
+
+
+def test_a_walk_forward_lock_without_a_sealed_holdout_is_refused_by_default():
+    from tessera_control.split_policy import walk_forward_lock_problem
+
+    days = [f"2020-01-{d:02d}" for d in range(1, 29)]
+    fold = purged_walk_forward(
+        days, test_start="2020-01-20", test_end="2020-01-28", embargo_sessions=2, label_horizon=1
+    )
+    parts = {name: part.keys for name, part in fold.partitions().items()}
+    assert "holdout" not in parts
+    problem = walk_forward_lock_problem(
+        parts, required_embargo_sessions=2, required_label_horizon=1
+    )
+    assert problem is not None and problem[0] == "holdout_missing"
+    # Only a caller that says so may do without one.
+    assert (
+        walk_forward_lock_problem(
+            parts, required_embargo_sessions=2, required_label_horizon=1, require_holdout=False
+        )
+        is None
+    )
