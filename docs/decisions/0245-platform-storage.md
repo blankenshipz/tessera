@@ -71,8 +71,11 @@ owner's. A revoke stops licensed placements under the label at once; the policy'
 `on_cancel` binds the reconcile job.
 
 **Licensed data stays off shared compute.** A label is licensed for compute when a connector
-declared it for rows in a dated-rows cut, or when a snapshot or output carries it and a
-licence policy is on record for it. Labels follow lineage as ADR 0113 labels do. A stage,
+declared it for rows in a dated-rows cut, or when a snapshot or output carries it, unless it
+is one of the public labels (`licensed_labels.PUBLIC_LICENCE_LABELS`). No licence policy is
+needed: a policy governs where licensed data may be placed, not whether it is licensed. A
+lineage that cannot be read counts as licensed (`unknown-lineage`). Labels follow lineage as
+ADR 0113 labels do. A stage,
 data ticket or workload route with licensed inputs is refused for any provider that is not
 the operator's own capacity (registered with `third_party` false), before any lease, with
 `licensed_input_refused`. The check runs first in `check_stage_inputs` (submit, approve,
@@ -85,8 +88,9 @@ input check, retry re-admission, tickets, workload routes). No trust setting lif
   of their data leaves the machine; misconfiguration fails closed.
 - A campaign that reads licensed data cannot use Salad or any other third-party provider. It
   runs on the operator's own capacity or not at all.
-- A snapshot label becomes licensed for compute when any licence policy is recorded for it,
-  even a rejected one. Choose labels for licences deliberately.
+- Every snapshot label that is not a public label is licensed for compute, with or without a
+  policy. A snapshot carrying a permissive label such as an open-source licence is therefore
+  also kept off shared compute; add a label to the public set only through a reviewed change.
 - Scheduling of the scrub and reconcile jobs, versioned deletes after retain-until, and
   per-object audit of licence deletions remain future work.
 

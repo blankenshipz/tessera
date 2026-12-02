@@ -37,7 +37,8 @@ a pending ADR draft (`docs/decisions/0245-platform-storage.md` in the source tre
   Refusals are typed codes.
 - **Licensed data never reaches shared compute.** A campaign stage, data ticket or workload
   route whose inputs carry licensed data (a connector-declared licensed label in a dated-rows
-  cut, or a snapshot label with a licence policy on record, followed through lineage) is
+  cut, or any snapshot label that is not a public label, followed through lineage; an unreadable
+  lineage counts as licensed) is
   refused for any provider that is not the operator's own capacity, Salad included, before
   any lease, with `licensed_input_refused`. Placement records it as a permanent
   `license_label` skip. No trust setting lifts it.

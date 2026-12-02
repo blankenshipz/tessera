@@ -753,7 +753,9 @@ def test_data_class_is_always_private_and_licence_never_public(tmp_path):
     root = tmp_path / "library"
     with pytest.raises(ConnectorError, match="private_derived"):
         HistoricalDataArchiveConnector(local_root=root, settings={"data_class": "public"})
-    for label in ("public", "cc0", "Not A Slug"):
+    from tessera_control.licensed_labels import PUBLIC_LICENCE_LABELS
+
+    for label in (*sorted(PUBLIC_LICENCE_LABELS), "public", "Not A Slug"):
         with pytest.raises(ConnectorError):
             HistoricalDataArchiveConnector(local_root=root, settings={"licence_label": label})
     with pytest.raises(ConnectorError, match="private_derived"):

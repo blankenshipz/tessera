@@ -27,6 +27,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from tessera_control.connector_kit import ConnectorError, Observation
 from tessera_control.dated_rows import format_utc, parse_utc
+from tessera_control.licensed_labels import is_licensed_label
 
 TRADING_MODULE_ID = "tessera.trading"
 MODULE_SCOPE = "trading"
@@ -84,7 +85,9 @@ def licence_label_of(settings: Mapping[str, Any]) -> str:
     label = settings.get("licence_label", DEFAULT_LICENCE_LABEL)
     if not isinstance(label, str) or not _LABEL.match(label):
         raise ConnectorError("licence_label must be a lowercase slug")
-    if label in {"public", "public-domain", "cc0", "unlabelled"}:
+    # Core's own test, not a local list: any label core treats as not licensed (unlabelled,
+    # us-gov-public, public-domain, cc0, synthetic, and any added later) cannot label vendor data.
+    if not is_licensed_label(label) or label == "public":
         raise ConnectorError("licence_label must name the vendor licence, not a public one")
     return label
 

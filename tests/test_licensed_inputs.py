@@ -30,6 +30,7 @@ from tessera_control.licensed_inputs import (
     LicensedInputRefused,
     LicensedSnapshotRefused,
 )
+from tessera_control.licensed_labels import is_licensed_label
 from tessera_control.store import _connect
 
 LICENCE = "vendor-x"
@@ -106,13 +107,33 @@ def test_public_and_unlabelled_cut_sources_are_not_licensed(env):
         assert licensed_inputs.snapshot_licensed_labels(db, env.snapshot_id) == []
 
 
-def test_a_human_label_is_licensed_only_when_a_licence_policy_is_on_record(env):
+def test_every_non_public_human_label_is_licensed_with_or_without_a_policy(env):
+    """Review F-B3: a policy governs placement, never whether a label is licensed."""
     add(env, env.snapshot_id, [LICENCE, "cc-by"])
     with _db(env) as db:
-        assert licensed_inputs.snapshot_licensed_labels(db, env.snapshot_id) == []
-    _policy_on_record(env, status="rejected")  # ever under a licence: stays licensed
+        assert licensed_inputs.snapshot_licensed_labels(db, env.snapshot_id) == sorted(
+            [LICENCE, "cc-by"]
+        )
+    _policy_on_record(env, status="rejected")  # a policy on record changes nothing here
     with _db(env) as db:
-        assert licensed_inputs.snapshot_licensed_labels(db, env.snapshot_id) == [LICENCE]
+        assert licensed_inputs.snapshot_licensed_labels(db, env.snapshot_id) == sorted(
+            [LICENCE, "cc-by"]
+        )
+
+
+@pytest.mark.parametrize("label", ["historicaldata-net-license", "secmaster-derived"])
+def test_a_trading_label_without_a_policy_is_still_licensed(env, label):
+    """Repro B2: core's own definition says licensed, and so does the gate."""
+    assert is_licensed_label(label)
+    add(env, env.snapshot_id, [label])
+    with _db(env) as db:
+        assert licensed_inputs.snapshot_licensed_labels(db, env.snapshot_id) == [label]
+
+
+def test_public_human_labels_are_not_licensed(env):
+    add(env, env.snapshot_id, ["synthetic", "us-gov-public"])
+    with _db(env) as db:
+        assert licensed_inputs.snapshot_licensed_labels(db, env.snapshot_id) == []
 
 
 def test_licence_follows_lineage_through_stage_outputs(env):
@@ -143,6 +164,24 @@ def test_provider_admits_refuses_licensed_input_to_salad_before_any_trust_settin
     assert refused.value.code == LICENSED_INPUT_REFUSED
     assert isinstance(refused.value, DataClassRefused) and refused.value.admit_class is None
     assert str(refused.value).startswith(LICENSED_INPUT_REFUSED) and "Salad" in str(refused.value)
+
+
+def test_unreadable_lineage_fails_closed(env, monkeypatch):
+    """Review F-B3: a lineage that cannot be read is treated as licensed, not as nothing."""
+    spec = spec_of(env, [stage("s1", [snap(env, "a", env.snapshot_id)])])
+    spec = _on(spec, "s1", "salad")
+
+    def unreadable(*_args, **_kwargs):
+        raise ValueError("lineage cannot be read")
+
+    monkeypatch.setattr(licensed_inputs, "stage_licensed_labels", unreadable)
+    with _db(env) as db:
+        with pytest.raises(LicensedInputRefused) as refused:
+            CampaignStore.check_stage_inputs(
+                db, spec.stage("s1"), None, spec=spec, scope=_scope(env)
+            )
+    assert refused.value.labels == ["unknown-lineage"]
+    assert refused.value.code == LICENSED_INPUT_REFUSED
 
 
 def test_an_unregistered_provider_is_refused_and_the_operators_own_is_not(env):
@@ -211,8 +250,8 @@ def test_placement_skips_salad_for_licensed_input_and_runs_on_the_operators_capa
     _never_salad(world)
 
 
-def test_without_a_licence_on_record_the_same_label_still_goes_to_salad(tmp_path, near):
-    """Control: the refusal above is the licensed gate's, not the label allowlist's."""
+def test_without_a_licence_on_record_the_label_is_still_kept_off_salad(tmp_path, near):
+    """Review F-B3: no policy is needed; any non-public label is licensed."""
     _configure()
     world = cpu_world(tmp_path, near, slots=1)
     _trust(world, near)
@@ -220,6 +259,20 @@ def test_without_a_licence_on_record_the_same_label_still_goes_to_salad(tmp_path
     world.start()
     _label(world, [NON_COMMERCIAL])
     _trust(world, near, salad_labels=[NON_COMMERCIAL, "unlabelled", "open"])
+    world.tick_until(lambda: world.attempt() is not None)
+    assert world.attempt()["provider_id"] == NEAR
+    _never_salad(world)
+
+
+def test_a_public_label_is_not_licensed_and_still_goes_to_salad(tmp_path, near):
+    """Control: the refusal is the licensed gate's, and it spares public labels."""
+    _configure()
+    world = cpu_world(tmp_path, near, slots=1)
+    _trust(world, near)
+    world.spec = salad_spec_of(world, memory_bytes=2 * GIB)
+    world.start()
+    _label(world, ["synthetic"])
+    _trust(world, near, salad_labels=["synthetic", "unlabelled", "open"])
     world.tick_until(lambda: bool(_placed(world)))
     (placed,) = _placed(world)
     assert placed["provider_id"] == "salad"

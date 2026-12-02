@@ -10,9 +10,13 @@ not a trust level: no setting lifts it.
 
 * a connector declared it for rows in a dated-rows cut snapshot (``dated-rows.json``
   ``sources[].licence_label``) and it is not in ``PUBLIC_LICENCE_LABELS``; or
-* a snapshot or output carries it (ADR 0113 labels) and the owner has a licence policy on
-  record for it (``storage_licence_policies``, any status: a label that was ever under a
-  licence stays licensed).
+* a snapshot or output carries it (ADR 0113 labels, or ``unknown-lineage``) and it is not in
+  ``PUBLIC_LICENCE_LABELS``. Every non-public label is licensed whether or not the owner has
+  a licence policy on record for it: a policy (``storage_licence_policies``) governs where
+  the data may be *placed*, never whether it is licensed.
+
+An input whose lineage cannot be read is licensed (``unknown-lineage``): the check fails
+closed, never open.
 
 Labels flow through lineage exactly as ADR 0113 labels do (``license_labels``), so a derived
 output, a rerun of a pinned folder (reused stage outputs are artifact inputs) and a campaign
@@ -80,18 +84,6 @@ def cut_source_labels(connection: sqlite3.Connection, snapshot_id: str) -> froze
     return frozenset(found)
 
 
-def _policy_labels(connection: sqlite3.Connection) -> frozenset[str]:
-    try:
-        rows = connection.execute(
-            "SELECT DISTINCT licence_label FROM storage_licence_policies"
-        ).fetchall()
-    except sqlite3.OperationalError as error:
-        if "no such table" in str(error):
-            return frozenset()  # a database before the platform storage migration
-        raise
-    return frozenset(row[0] for row in rows)
-
-
 def _snapshot_labeller(connection: sqlite3.Connection, snapshot_id: str) -> frozenset[str]:
     """ADR 0113 labels plus connector-declared licensed labels (tagged so the two sources stay
     distinguishable: a declared label counts as licensed on its own)."""
@@ -105,26 +97,25 @@ def _snapshot_labeller(connection: sqlite3.Connection, snapshot_id: str) -> froz
 _DECLARED = "declared:"
 
 
-def _licensed(labels: frozenset[str], policies: frozenset[str]) -> list[str]:
+def _licensed(labels: frozenset[str]) -> list[str]:
     out = set()
     for label in labels:
-        if label.startswith(_DECLARED):
-            out.add(label.removeprefix(_DECLARED))
-        elif label in policies:
-            out.add(label)
+        name = label.removeprefix(_DECLARED)
+        if is_licensed_label(name):
+            out.add(name)
     return sorted(out)
 
 
 def snapshot_licensed_labels(connection: sqlite3.Connection, snapshot_id: str) -> list[str]:
-    return _licensed(_snapshot_labeller(connection, snapshot_id), _policy_labels(connection))
+    return _licensed(_snapshot_labeller(connection, snapshot_id))
 
 
 def stage_licensed_labels(
     connection: sqlite3.Connection, spec: Any, stage_key: str, org_id: str, project_id: str
 ) -> list[str]:
     """Licensed labels any input of the stage carries, through lineage. An input whose
-    lineage cannot be resolved adds nothing here (``unknown-lineage`` is the trust and
-    licence-label guards' concern); a declared but unreadable cut source is licensed."""
+    lineage cannot be resolved carries ``unknown-lineage``, which is licensed; a declared but
+    unreadable cut source is licensed too."""
     by_input = license_labels.effective_labels(
         connection,
         spec,
@@ -136,7 +127,7 @@ def stage_licensed_labels(
     found: set[str] = set()
     for labels in by_input.values():
         found |= labels
-    return _licensed(frozenset(found), _policy_labels(connection))
+    return _licensed(frozenset(found))
 
 
 def _message(provider_id: str | None, labels: list[str], where: str) -> str:
@@ -192,8 +183,8 @@ def require_stage_allowed(
             found |= set(stage_licensed_labels(connection, spec, stage.key, scope[0], scope[1]))
         except sqlite3.OperationalError:
             raise  # busy or locked: transient, the caller retries
-        except Exception:  # noqa: BLE001 - an unreadable lineage keeps the direct check above
-            pass
+        except Exception:  # noqa: BLE001 - unreadable lineage fails closed, never open
+            found.add(license_labels.UNKNOWN_LINEAGE)
     labels = sorted(found)
     if labels:
         raise LicensedInputRefused(_message(provider_id, labels, f"stage {stage.key!r}"), [*labels])
