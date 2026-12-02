@@ -10,6 +10,9 @@ labelled ``pytest``. Tests that exercise the policy itself opt out with
 
 from __future__ import annotations
 
+import os
+import sys
+
 import pytest
 
 from tessera_control.approval_trust import AUTOMATION_KEY
@@ -41,7 +44,65 @@ def _bridge_unlanded_migrations() -> None:
             migrations.MIGRATIONS[version] = bump(version + 1)
 
 
+# -- optional distributions -----------------------------------------------------------------
+# The Trading packages, the EDGAR and FRED connectors and the R2 storage provider are separate
+# distributions: a plain ``tessera-control`` install has none of them. The suite proves core
+# works without them by blocking their import: set ``TESSERA_TEST_ABSENT_PACKAGES`` to a
+# comma-separated list of top-level package names (prefix match, so ``tessera_trading`` also
+# blocks ``tessera_trading_securitymaster``). A test module that cannot import one of them is
+# skipped, not failed; everything else must pass.
+
+OPTIONAL_PACKAGES = (
+    "tessera_trading",
+    "tessera_connector_edgar",
+    "tessera_connector_fred",
+    "tessera_storage_cloudflare_r2",
+)
+
+
+class _BlockedPackages:
+    """A meta-path finder that makes the named packages unimportable."""
+
+    def __init__(self, names):
+        self.names = tuple(names)
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.startswith(self.names):
+            raise ModuleNotFoundError(f"No module named {fullname!r} (blocked by the test run)")
+        return None
+
+
+def _block_absent_packages() -> None:
+    names = [n.strip() for n in os.environ.get("TESSERA_TEST_ABSENT_PACKAGES", "").split(",")]
+    names = [n for n in names if n]
+    if not names:
+        return
+    for loaded in [m for m in sys.modules if m.startswith(tuple(names))]:
+        del sys.modules[loaded]
+    sys.meta_path.insert(0, _BlockedPackages(names))
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_make_collect_report(collector):
+    """A test module that needs an optional distribution that is not importable is skipped."""
+    outcome = yield
+    report = outcome.get_result()
+    if not report.failed or not os.environ.get("TESSERA_TEST_ABSENT_PACKAGES"):
+        return
+    text = str(report.longrepr)
+    for name in OPTIONAL_PACKAGES:
+        if f"No module named '{name}" in text:
+            report.outcome = "skipped"
+            report.longrepr = (
+                str(collector.path),
+                0,
+                f"Skipped: optional package {name} is absent",
+            )
+            return
+
+
 def pytest_configure(config):
+    _block_absent_packages()
     _bridge_unlanded_migrations()
     config.addinivalue_line(
         "markers", "real_owner_trust: do not auto-label owner credentials as test automation"

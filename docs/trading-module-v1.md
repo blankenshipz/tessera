@@ -16,6 +16,50 @@ only: it places no orders and ships no broker connector.** It adds no money-movi
 | Pluggable research-data storage, R2 provider | core, `packages/tessera-storage-cloudflare-r2` |
 | Platform storage, licensed-data guards | core (ADR 0245) |
 
+## Optional: install, enable, disable
+
+Trading is optional at three levels. Core never imports a Trading package, has no dependency
+on one, and installs, migrates, starts and passes its tests without them.
+
+1. **Not installed (the default).** A plain `tessera-control` install has no Trading route,
+   tool, command or connector, and nothing Trading is imported. The Trading code is separate
+   distributions under `packages/`.
+2. **Installed, not enabled.** Install next to `tessera-control`, then restart the control
+   plane and the MCP server (entry points are read at start):
+
+   ```
+   pip install ./packages/tessera-trading                    # the module: format, split policy, checks
+   pip install ./packages/tessera-trading-historicaldata     # optional: vendor-file wrappers
+   pip install ./packages/tessera-trading-securitymaster     # optional, EXPERIMENTAL
+   ```
+
+   Installing only makes the module discoverable. Its connectors are not listed, every Trading
+   route and `tessera trading ...` command refuses with `trading_module_disabled`, and its tool
+   sets register nothing.
+3. **Enabled on an instance.** The state is the instance's own config, in its database. Lock
+   a plan experiment first (ADR 0194), then propose the enable with that experiment as the
+   module config, and the owner approves it:
+
+   ```
+   POST /modules/tessera.trading/enable      {"config": {"experiment_ref": "rexp_<id>@<digest>"}}
+   tessera modules approve <proposal_id> --expected-proposal-digest <digest> ...
+   ```
+
+   Disable it the same way (`POST /modules/tessera.trading/disable`, then approve), or remove
+   the distribution. Restart so the tool sets and routes follow.
+
+**Off switch for a deployment.** `TESSERA_TRADING_PLUGINS=off` (also `0`, `false`, `no`,
+`disabled`) stops core loading any Trading plugin at all, even when installed and enabled:
+no route, tool, command or connector. It is read at start; unset it and restart to undo it.
+
+Tests: `tests/test_trading_optional_absent.py` (a fresh interpreter that refuses every
+optional distribution creates and migrates the database and builds the app, MCP server and CLI,
+with no Trading surface and no import of one) and `tests/test_trading_optional_disabled.py`
+(installed but not enabled, the off switch, and a module registered under its real id). The rest
+of the suite can be run with the optional distributions blocked:
+`TESSERA_TEST_ABSENT_PACKAGES=tessera_trading,tessera_connector_edgar,tessera_connector_fred,tessera_storage_cloudflare_r2`
+(tests that need one are skipped, not failed).
+
 ## Core hooks for Trading plugins
 
 Core mounts Trading plugins through four entry-point groups, read by
@@ -59,6 +103,15 @@ universe or final returns for any result.
 | 93 | **Reserved** for the retry-budget change (ADR 0236). Not part of this change. |
 | 94 | Research modules, experiments, attempt ledger, data requests (one migration) |
 | 95 | Platform storage references, upload records, licence policies |
+
+These tables are core's generic research-module, experiment, ledger and data-request tables:
+none is named for Trading, and the Trading packages have no schema of their own (their data are
+dated-row files under the operator's data root). They are additive, create no rows, and stay
+empty until a module is enabled, so they are inert when Trading is absent. They cannot be made
+conditional: migrations are one linear, contiguous chain (`migrate_database` walks every
+version, a database is the same shape on every instance, and the modules, experiments and
+ledger are core features that other research modules use too). The cost of an unused instance is
+a handful of empty tables.
 
 A database must reach 93 (the retry-budget change deployed first) before it can migrate to 94
 and 95. On a main that already has 93, rebase these commits and re-record the schema

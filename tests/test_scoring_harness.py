@@ -198,6 +198,7 @@ def test_long_top_half_is_equal_weighted():
 
 
 def test_trading_vocabulary_is_the_ten_bps_kill_rule():
+    pytest.importorskip("tessera_trading", reason="the optional Trading distribution")
     from tessera_trading.scoring import (
         BASELINE_COST,
         BASELINE_KILL_NET_SHARPE,

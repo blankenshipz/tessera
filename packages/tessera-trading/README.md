@@ -9,7 +9,7 @@ Install it next to `tessera-control` on a research instance:
 pip install ./packages/tessera-trading
 ```
 
-Installing only makes the module discoverable. It becomes active on an instance
+Installing only makes the module discoverable (restart the control plane and MCP server after installing). `TESSERA_TRADING_PLUGINS=off` stops core loading any Trading plugin, installed or not. See `docs/trading-module-v1.md`. It becomes active on an instance
 only after an enable proposal is approved by the instance owner (or under an
 owner-signed delegation with a `module_rule`).
 

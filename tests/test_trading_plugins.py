@@ -49,7 +49,9 @@ def groups(monkeypatch):
 @pytest.fixture
 def enabled(monkeypatch):
     state = {"on": True}
-    monkeypatch.setattr(research_modules, "module_ids", lambda: ("trading",) if state["on"] else ())
+    monkeypatch.setattr(
+        research_modules, "module_ids", lambda: ("tessera.trading",) if state["on"] else ()
+    )
     return state
 
 

@@ -14,25 +14,36 @@ Connectors are listed only while the ``trading`` research module is registered o
 instance (the registry is read from the instance's own database on every call), so installing
 a distribution never makes a connector runnable by itself. Routers, MCP tools and commands are
 mounted when installed, because a server cannot add them after enabling a module without a
-restart; each one refuses at use with ``trading_module_disabled`` until the module is enabled
-(the plugins do this themselves, and the tests here pin it). A plugin that fails to load is
+restart; each route and command refuses at use with ``trading_module_disabled`` until the
+module is enabled, and a tool set registers nothing while it is not (the plugins do this
+themselves, and the tests here pin it). A plugin that fails to load is
 skipped and listed in :func:`trading_plugin_report`, never fatal. Plugins use only public
 interfaces: ``ResearchDataStore.authorize`` and ``ResearchDataStore.data_config`` on the
 control side, ``ControlClient.research_get`` and ``research_post`` on the MCP side.
+
+Trading is optional at three levels. (1) Not installed: no entry point exists, so nothing is
+mounted, listed or added, and core never imports a Trading package. (2) Installed but not
+enabled on the instance (the default): connectors are not listed and every route, tool and
+command refuses with ``trading_module_disabled``. (3) A deployment-wide off switch: with
+``TESSERA_TRADING_PLUGINS=off`` (also ``0``, ``false``, ``no``, ``disabled``) no plugin is
+loaded at all, even when installed and enabled; restart the process to change it.
 """
 
 from __future__ import annotations
 
 import importlib.metadata
+import os
 from dataclasses import dataclass
 from typing import Any
 
-TRADING_MODULE_ID = "trading"
+TRADING_MODULE_ID = "tessera.trading"
 CONNECTORS_GROUP = "tessera.trading.connectors"
 ROUTERS_GROUP = "tessera.trading.routers"
 MCP_TOOLS_GROUP = "tessera.trading.mcp_tools"
 CLI_GROUP = "tessera.trading.cli"
 GROUPS = (CONNECTORS_GROUP, ROUTERS_GROUP, MCP_TOOLS_GROUP, CLI_GROUP)
+DISABLE_ENV = "TESSERA_TRADING_PLUGINS"
+_OFF = frozenset({"off", "0", "false", "no", "disabled"})
 
 
 @dataclass(frozen=True)
@@ -42,6 +53,11 @@ class LoadedPlugin:
     value: str
     plugin: Any | None
     error: str | None = None
+
+
+def plugins_disabled() -> bool:
+    """True when the deployment switched every Trading plugin off (``TESSERA_TRADING_PLUGINS``)."""
+    return os.environ.get(DISABLE_ENV, "").strip().lower() in _OFF
 
 
 def trading_enabled() -> bool:
@@ -62,6 +78,8 @@ def load_plugins(group: str) -> tuple[LoadedPlugin, ...]:
     """The loaded plugins of one trading group. Connectors need the module enabled."""
     if group not in GROUPS:
         raise ValueError(f"not a trading plugin group: {group!r}")
+    if plugins_disabled():
+        return ()
     if group == CONNECTORS_GROUP and not trading_enabled():
         return ()
     found: list[LoadedPlugin] = []

@@ -15,7 +15,7 @@ from typing import Any
 
 from tessera_control.connector_kit import ConnectorError
 
-TRADING_MODULE_ID = "trading"
+TRADING_MODULE_ID = "tessera.trading"
 MODULE_SCOPE = "trading"
 # Derived from licensed vendor files: never public.
 DATA_CLASS = "private_derived"

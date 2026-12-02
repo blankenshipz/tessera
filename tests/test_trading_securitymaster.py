@@ -46,7 +46,7 @@ PKG = ROOT / "packages" / "tessera-trading-securitymaster"
 
 @pytest.fixture
 def trading_on(monkeypatch):
-    monkeypatch.setattr(research_modules, "module_ids", lambda: ("trading",))
+    monkeypatch.setattr(research_modules, "module_ids", lambda: ("tessera.trading",))
 
 
 @pytest.fixture

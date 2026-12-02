@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from tessera_control.connector_kit import ConnectorError, Observation
 from tessera_control.dated_rows import format_utc, parse_utc
 
-TRADING_MODULE_ID = "trading"
+TRADING_MODULE_ID = "tessera.trading"
 MODULE_SCOPE = "trading"
 # Purchased or vendor data: never public. Core's DataClass vocabulary has exactly two
 # values and ``public`` needs a human declaration with evidence; these wrappers only

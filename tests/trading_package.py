@@ -13,6 +13,8 @@ from importlib.metadata import EntryPoint
 from pathlib import Path
 from types import ModuleType
 
+import pytest
+
 from tessera_control import research_modules
 
 TRADING_SRC = Path(__file__).resolve().parents[1] / "packages" / "tessera-trading" / "src"
@@ -25,7 +27,10 @@ def trading() -> ModuleType:
     """Import ``tessera_trading`` from the package source tree."""
     if str(TRADING_SRC) not in sys.path:
         sys.path.insert(0, str(TRADING_SRC))
-    return importlib.import_module("tessera_trading")
+    try:
+        return importlib.import_module("tessera_trading")
+    except ModuleNotFoundError:
+        pytest.skip("the optional tessera-trading distribution is not installed")
 
 
 def install_trading(monkeypatch, *extra: EntryPoint) -> ModuleType:
