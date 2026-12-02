@@ -20,6 +20,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_serializer
 
+from tessera_control.address_family import bounded
 from tessera_control.salad_billing import BillingPolicy, billing_projection
 from tessera_control.salad_secret_files import PrivateFileSecretResolver
 
@@ -170,8 +171,9 @@ def _provider_get(path, secret):
         # The existing httpx dependency supplies certifi. Explicit Mozilla roots
         # avoid Python installs with no default CA paths; TLS/hostname checks stay on.
         context = ssl.create_default_context(cafile=certifi.where())
-        connection = http.client.HTTPSConnection(
-            "api.salad.com", port=443, timeout=3, context=context
+        # Families raced within the deadline (ADR 0229): a hung IPv6 cannot spend it.
+        connection = bounded(
+            http.client.HTTPSConnection("api.salad.com", port=443, timeout=3, context=context)
         )
         deadline = time.monotonic() + 3
         connection.request(

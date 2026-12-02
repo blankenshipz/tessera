@@ -9,7 +9,9 @@ its campaign hold held forever. Once per runner pass this sweep:
 * selects ``unknown``, unsettled attempts that hold a grant (a bounded, rotating window), in a
   campaign of any status, and skips those a campaign pass owns: a ``blocked`` campaign
   (``_drive_blocked`` settles and retries there) and a live campaign whose stage is still
-  driven. A live campaign's attempt is taken only once its grant has been reconciled for
+  driven, including a stage of a ``running``/``stopping`` campaign held alone on the attempt
+  (``blocked_unknown`` under ADR 0234's ``continue``: ``_drive_held_unknowns`` settles it). A
+  live campaign's attempt is otherwise taken only once its grant has been reconciled for
   ``OWNER_GRACE_SECONDS``, so the owning pass always goes first;
 * settles each one whose grant is ``reconciled`` at the provider's settlement for that grant
   (``_settlement_for``: the recorded settlement and its basis), as ``failed_permanent`` (the
@@ -116,6 +118,7 @@ def _time(value: object) -> datetime | None:
 
 def _owned(runner: CampaignRunner, row: dict[str, Any], now: datetime) -> bool:
     """True when a campaign pass settles this attempt itself (the sweep leaves it alone)."""
+    from .campaign_delegation import FORWARD_LEGAL_STATUSES
     from .campaign_runner import TERMINAL_STAGE
     from .campaign_store import RUNNABLE_STATUSES
 
@@ -129,6 +132,12 @@ def _owned(runner: CampaignRunner, row: dict[str, Any], now: datetime) -> bool:
         return reconciled is not None and now < reconciled + timedelta(seconds=OWNER_GRACE_SECONDS)
     if status != "cancel_requested" and row["stage_status"] not in TERMINAL_STAGE:
         return True  # the stage's own driver
+    if status in FORWARD_LEGAL_STATUSES and row["stage_status"] == "blocked_unknown":
+        # ADR 0234: a running campaign's stage held alone on this attempt is driven by the
+        # campaign's own pass (``_drive_held_unknowns``), which settles, retries, falls back or
+        # fails only that stage; settling it here would bypass that (the stage would then be
+        # failed from its ended attempt). A non-isolating stage blocks its campaign instead.
+        return True
     return reconciled is None or now < reconciled + timedelta(seconds=OWNER_GRACE_SECONDS)
 
 

@@ -460,7 +460,8 @@ def _service_cause(world):
 
 
 def test_service_level_heartbeat_expiry_records_stop_cause(frame):
-    frame["clock"][0] += 31  # no heartbeat for longer than the service's 30 s bound
+    # No heartbeat for longer than the service's bound (the admitted pass gap, ADR 0238).
+    frame["clock"][0] += frame["service"].heartbeat_silence_seconds + 1
     frame["service"].loop()
     assert _status(frame)["stop_cause"] == "heartbeat_silence"
     assert _service_cause(frame) == "heartbeat_silence"
@@ -540,7 +541,7 @@ def test_control_cancel_records_stop_cause_and_the_first_cause_wins(frame):
 
 
 def test_heartbeat_silence_then_cancel_keeps_heartbeat_silence(frame):
-    frame["clock"][0] += 31
+    frame["clock"][0] += frame["service"].heartbeat_silence_seconds + 1
     frame["service"].loop()
     frame["service"].admin(dict(operation="cancel", reservation=frame["body"]["reservation"]))
     assert _status(frame)["stop_cause"] == "heartbeat_silence"

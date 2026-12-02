@@ -24,6 +24,18 @@ RestartSec=10
 # refused; it will not fix itself, so it is not restarted. Any other failure, including a
 # database that was briefly unavailable at start, exits 1 and is restarted.
 RestartPreventExitStatus=2
+# Each route's live check runs as a child in its own session, writing its output to private
+# files and an owner-only marker beside the route's receipt directory. KillMode=process makes
+# a stop, restart or upgrade signal the executor alone, so a child that has already created
+# or started a provider group keeps running (in this unit's cgroup) and writes its receipt;
+# OOMPolicy=continue keeps an out-of-memory kill of one process from stopping the whole unit.
+# On start the executor re-adopts each still-running child from its marker by the receipt
+# directory (pid, start time and exact command line must match) and finishes the route from
+# its receipt; it never launches a second child for that route (ADR 0242). The child's own
+# deadline and the guardian's silence, deadline and budget authority still bound it.
+# TimeoutStopSec bounds only the executor's own exit now (SIGKILL after it, children spared).
+KillMode=process
+OOMPolicy=continue
 TimeoutStopSec=30
 NoNewPrivileges=yes
 PrivateTmp=yes

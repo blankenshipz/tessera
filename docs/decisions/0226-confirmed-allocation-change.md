@@ -79,8 +79,11 @@ recorded what that read returned, so the two cannot be told apart afterwards.
      - The check runs before the write's own provider read, so the change is failed closed even
        when that read errors or comes back empty.
      - The only refusals that come earlier are the ones that never depend on a pending change:
-       the frame not armed, already uncertain or in recovery, a binding mismatch, or an output
-       request before begin-once.
+       the frame not armed, already uncertain or in recovery, a binding mismatch, and for the
+       chunked output routes (`/v1/workload/outputs`, `/v1/workload/output-chunk`) a request
+       before begin-once or one past the output request budget. The legacy single-output route
+       (`/v1/workload/output`) checks begin-once only after this step, so with a change pending
+       an early legacy output request fails the change closed first. Either order fails closed.
    - **Writers stay open.** Closing custody's writers cannot be undone, so it waits until the
      change is flagged.
 7. **What each read returned.** This is recorded at both set sites, with the same digests

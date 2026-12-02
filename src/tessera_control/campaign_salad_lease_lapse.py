@@ -276,6 +276,25 @@ def _started(driver: SaladStageDriver, ctx: _Ctx, attempt: dict[str, Any]) -> bo
         )
 
 
+# ADR 0241: requeue reasons that are a lapse of the lease or worker authority before the route.
+LAPSE_REASONS = frozenset(
+    {LEASE_LAPSED_BEFORE_ROUTE, LEASE_WINDOW_SHORT_BEFORE_ROUTE, WORKER_UNAVAILABLE_BEFORE_ROUTE}
+)
+# The ``waiting_reason`` prefix of an executor-reported deferral (``record_salad_deferral``).
+EXECUTOR_DEFERRED_PREFIX = "executor_deferred:"
+
+
+def deferral_reason(driver: SaladStageDriver, attempt_id: str) -> str | None:
+    """The executor's last reported deferral of the attempt's route, or None."""
+    row = driver.runner._one(
+        "SELECT waiting_reason FROM campaign_salad_attempts WHERE attempt_id=?", (attempt_id,)
+    )
+    reason = None if row is None else row["waiting_reason"]
+    if isinstance(reason, str) and reason.startswith(EXECUTOR_DEFERRED_PREFIX):
+        return reason[len(EXECUTOR_DEFERRED_PREFIX) :][:120]
+    return None
+
+
 def requeue(
     driver: SaladStageDriver,
     ctx: _Ctx,
@@ -285,11 +304,18 @@ def requeue(
     """Unwind the attempt (possibly over several passes) and close it ``not_started`` within
     ADR 0046's repeat bound; True when this pass made progress."""
     key = attempt["stage_key"]
+    deferral = deferral_reason(driver, attempt["id"])
     driver._emit_once(
         ctx,
         REQUEUE_EVENT,
         {"attempt_id": attempt["id"]},
-        {"stage_key": key, "attempt": attempt["attempt"], "reason": reason},
+        {
+            "stage_key": key,
+            "attempt": attempt["attempt"],
+            "reason": reason,
+            # ADR 0241: why the executor last held the route back (its own report), if it did.
+            "deferral_reason": deferral,
+        },
     )
     if not driver.unwind(ctx, key, attempt):
         return True
@@ -317,14 +343,19 @@ def requeue(
         "worker authority lapsed before the route started; nothing was sent to the provider",
     )
     detail = f"{reason}: {why}; released at 0 ({reason})"
+    if deferral:
+        detail = f"{detail}; executor deferral: {deferral}"
     others = [a for a in driver.runner._attempts(ctx, key) if a["id"] != attempt["id"]]
     repeats = repeat_count(others, reason)
     failure_class = NOT_STARTED
-    if repeats >= MAX_AUTO_REQUEUES:
+    if repeats >= MAX_AUTO_REQUEUES and reason not in LAPSE_REASONS:
         # ADR 0046's identical-repeat bound: the release at 0 stands, but the stage's own
         # scientific retry bound decides from here.
         failure_class = "t1_salad_unclaimed"
         detail = f"{detail}; not requeued as not started: {reason} repeated {repeats + 1} times"
+    # ADR 0241: a lapse of worker authority before the route is never the stage's own failure,
+    # however often it repeats; it stays ``not_started`` and the attempt-number cap ends it
+    # (``not_started_exhausted``), never a scientific retry.
     driver.runner._set_attempt(
         attempt["id"],
         status="failed_transient",

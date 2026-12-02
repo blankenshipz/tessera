@@ -1,10 +1,11 @@
-"""Salad campaign executor: fakes only (no subprocess, no network, no live Salad)."""
+"""Salad campaign executor: fakes and tiny stand-in children only (no network, no live Salad)."""
 
 import hashlib
 import json
 import os
 import stat
-import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -293,13 +294,10 @@ def test_a_stale_worker_heartbeats_once_before_its_first_lease(tmp_path):
         item("awaiting_lease", route_id=None, operation_id=None),
         item("awaiting_lease", attempt_id="att_2", route_id=None, operation_id=None),
     ]
-    assert [a["action"] for a in h.executor.run_once()] == ["packaged", "packaged"]
+    # ADR 0241: the serial executor leases the second item only once the first is done.
+    assert [a["action"] for a in h.executor.run_once()] == ["packaged", "route_deferred"]
     # One heartbeat per pass, sent before lease authority is asked for.
-    assert h.names() == ["heartbeat", "acquire", "package", "record_package"] + [
-        "acquire",
-        "package",
-        "record_package",
-    ]
+    assert h.names() == ["heartbeat", "acquire", "package", "record_package"]
 
 
 def test_a_heartbeat_failure_is_noted_and_does_not_end_the_pass(tmp_path):
@@ -332,7 +330,8 @@ def test_a_leased_attempt_keeps_its_keepalive_beside_a_new_lease(tmp_path):
         item("awaiting_lease", attempt_id="att_2", route_id=None, operation_id=None),
     ]
     h.executor.run_once()
-    assert h.names() == ["heartbeat", "renew", "heartbeat", "acquire", "package", "record_package"]
+    # ADR 0241: the held lease occupies the one slot, so the second grant is not leased yet.
+    assert h.names() == ["heartbeat", "renew"]
 
 
 def test_no_lease_when_grant_is_not_pending_or_plan_budget_exceeds_profile(tmp_path):
@@ -599,19 +598,18 @@ def test_a_profile_for_another_worker_is_refused(tmp_path):
         )
 
 
-def test_subprocess_runner_uses_isolated_unchanged_live_driver_and_bounds_it(tmp_path, monkeypatch):
-    seen = {}
-
-    def fake_run(command, **kwargs):
-        seen.update(command=command, **kwargs)
-        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-
-    monkeypatch.setattr(module.subprocess, "run", fake_run)
+def test_subprocess_runner_uses_isolated_unchanged_live_driver_and_bounds_it(tmp_path):
+    # The default argv is the isolated unchanged driver; a child outliving its bound is
+    # terminated and ``RouteTimeout`` raised (a real sleeping child stands in for it).
+    assert subprocess_route_runner.command[1:] == ("-I", "-m", "tessera_control.salad_live_check")
+    assert "--run" in subprocess_route_runner.argv(tmp_path / "c.json", tmp_path / "r")
+    receipts = tmp_path / "r"
+    receipts.mkdir(mode=0o700)
+    runner = module.LiveCheckRunner(
+        (sys.executable, "-c", "import time; time.sleep(60)"), poll_seconds=0.02
+    )
     with pytest.raises(RouteTimeout):
-        subprocess_route_runner(tmp_path / "c.json", tmp_path / "r", 77)
-    command = seen["command"]
-    assert command[1:4] == ["-I", "-m", "tessera_control.salad_live_check"]
-    assert "--run" in command and seen["timeout"] == 77 and seen["check"] is False
+        runner(tmp_path / "c.json", receipts, 1)
 
 
 def test_config_is_closed_and_private(tmp_path):
@@ -1074,15 +1072,34 @@ def test_a_control_without_record_rejection_behaves_as_before(tmp_path):
     assert [(a["action"], a["detail"]) for a in actions] == [("error", "Conflict")]
 
 
-def _fake_live_check(monkeypatch, stdout, stderr=b"", receipt_dir=None):
-    def fake_run(command, **kwargs):
-        if receipt_dir is not None:
-            target = Path(receipt_dir) / module.RECEIPT_NAME
-            target.write_text(json.dumps(RECEIPT))
-            target.chmod(0o600)
-        return subprocess.CompletedProcess(command, 2, stdout=stdout, stderr=stderr)
+_FAKE_LIVE_CHECK = (
+    "import sys, json\n"
+    "out, err, receipt = (open(p, 'rb').read() for p in sys.argv[1:4])\n"
+    "sys.stdout.buffer.write(out); sys.stderr.buffer.write(err)\n"
+    "if receipt:\n"
+    "    path = sys.argv[-1] + '/salad-live-receipt.json'\n"
+    "    open(path, 'wb').write(receipt)\n"
+    "    import os; os.chmod(path, 0o600)\n"
+    "sys.exit(2)\n"
+)
 
-    monkeypatch.setattr(module.subprocess, "run", fake_run)
+
+def _fake_live_check(monkeypatch, stdout, stderr=b"", receipt_dir=None):
+    """A real tiny child in place of the live driver: prints ``stdout``/``stderr`` and, with
+    ``receipt_dir``, writes the receipt there (``subprocess_route_runner`` is swapped)."""
+    base = Path(tempfile.mkdtemp())
+    files = []
+    for name, data in (
+        ("out", stdout),
+        ("err", stderr),
+        ("receipt", json.dumps(RECEIPT).encode() if receipt_dir is not None else b""),
+    ):
+        (base / name).write_bytes(data)
+        files.append(str(base / name))
+    runner = module.LiveCheckRunner(
+        (sys.executable, "-c", _FAKE_LIVE_CHECK, *files), poll_seconds=0.02
+    )
+    monkeypatch.setattr(sys.modules[__name__], "subprocess_route_runner", runner)
 
 
 def _no_receipt_detail(tmp_path):
@@ -1116,6 +1133,8 @@ def test_runner_reports_only_status_and_reason_when_no_receipt(tmp_path, monkeyp
         b"x" * 500000,
         b"[1, 2]\n",
     ],
+    # Short ids: the child inherits PYTEST_CURRENT_TEST, which an oversized id would overflow.
+    ids=["empty", "not_json", "bad_tokens", "long_reason", "oversized", "list"],
 )
 def test_runner_uses_fixed_code_for_garbage_or_oversized_output(tmp_path, monkeypatch, stdout):
     _fake_live_check(monkeypatch, stdout)

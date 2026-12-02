@@ -392,6 +392,11 @@ CampaignSpecV1 = CampaignSpec
 # -- spec version 2 (ADR 0040) --------------------------------------------------------
 
 ProviderId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,63}$")]
+# ADR 0234: what a stage's failure or unknown outcome does to the rest of its campaign.
+StageFailurePolicy = Literal["continue", "stop"]
+STAGE_FAILURE_CONTINUE = "continue"
+STAGE_FAILURE_STOP = "stop"
+
 OutputKind = Literal[
     "dataset", "model", "cache", "metrics", "code", "log", "evidence_rows", "other"
 ]
@@ -1003,6 +1008,9 @@ class StageV2(_Strict):
     # ADR 0164: the roles this stage acts in; only a stage declaring a seal's role may read the
     # sealed data. Absent keeps the digest.
     roles: Annotated[list[SealRole], Field(min_length=1, max_length=MAX_STAGE_ROLES)] | None = None
+    # ADR 0234: what this stage's own failure (or unknown outcome) does to the rest of the
+    # campaign; overrides the campaign-level value. Absent keeps the digest.
+    on_stage_failure: StageFailurePolicy | None = None
 
     @model_validator(mode="after")
     def _one_image(self) -> StageV2:
@@ -1047,6 +1055,8 @@ class StageV2(_Strict):
     @model_serializer(mode="wrap")
     def _omit_absent(self, handler):
         value = handler(self)
+        if self.on_stage_failure is None:
+            value.pop("on_stage_failure", None)
         if self.placement_tags is None:
             value.pop("placement_tags", None)
         if self.memory_bytes is None:
@@ -1107,6 +1117,9 @@ class CampaignSpecV2(_Strict):
     stages: Annotated[list[StageV2], Field(min_length=1, max_length=MAX_STAGES_V2)]
     # ADR 0164: inputs and artifacts sealed for a role; absent keeps every existing digest.
     seals: Annotated[list[SealSpec], Field(min_length=1, max_length=MAX_SEALS)] | None = None
+    # ADR 0234: ``continue`` (the default when absent): a failed or unknown stage holds only its
+    # transitive dependants; ``stop``: the fail-fast stop of ADR 0038. Absent keeps the digest.
+    on_stage_failure: StageFailurePolicy | None = None
 
     @field_validator("not_before")
     @classmethod
@@ -1126,6 +1139,8 @@ class CampaignSpecV2(_Strict):
             value.pop("not_before", None)
         if self.seals is None:
             value.pop("seals", None)
+        if self.on_stage_failure is None:
+            value.pop("on_stage_failure", None)
         return value
 
     @model_validator(mode="after")
@@ -1298,6 +1313,8 @@ class NormalStage:
     expected_duration_seconds: int | None = None
     # ADR 0095: the pinned snapshot input that carries the stage's code, or None.
     code_input: str | None = None
+    # ADR 0234: the stage's own ``on_stage_failure`` override, or None (the spec's applies).
+    on_stage_failure: str | None = None
     # ADR 0123: the image-build plan (``BuildSpec`` as a dict) or None.
     build: dict[str, Any] | None = None
     # ADR 0164: the roles the stage acts in (a sealed input needs its role here).
@@ -1387,6 +1404,14 @@ class NormalSpec:
     not_before: str | None = None
     # ADR 0164: the spec's seals (v2 only); empty when the spec declares none.
     seals: tuple[SealSpec, ...] = ()
+    # ADR 0234: the spec-level ``on_stage_failure``. A v1 spec keeps the fail-fast stop of
+    # ADR 0038 (its shape is frozen); a v2 spec that omits the field continues.
+    on_stage_failure: str = "continue"
+
+    def failure_policy(self, key: str) -> str:
+        """The ``on_stage_failure`` that governs a failure (or unknown outcome) of ``key``."""
+        own = self.stage(key).on_stage_failure
+        return own if own is not None else self.on_stage_failure
 
     def stage(self, key: str) -> NormalStage:
         return next(item for item in self.stages if item.key == key)
@@ -1455,6 +1480,7 @@ def _normalize_v1(spec: CampaignSpec) -> NormalSpec:
         (),
         tuple(stages),
         spec.worker_principal_id,
+        on_stage_failure=STAGE_FAILURE_STOP,
     )
 
 
@@ -1585,6 +1611,7 @@ def _normalize_v2(spec: CampaignSpecV2) -> NormalSpec:
                 code_input=stage.code_input,
                 build=None if stage.build is None else stage.build.model_dump(mode="json"),
                 roles=tuple(stage.roles or ()),
+                on_stage_failure=stage.on_stage_failure,
             )
         )
     return NormalSpec(
@@ -1597,6 +1624,7 @@ def _normalize_v2(spec: CampaignSpecV2) -> NormalSpec:
         None,
         spec.not_before,
         tuple(spec.seals or ()),
+        spec.on_stage_failure or STAGE_FAILURE_CONTINUE,
     )
 
 

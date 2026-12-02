@@ -95,7 +95,9 @@ When a project holds 100+ Salad container groups, the guardian became saturated:
 - **Minimum age.** `SETTLED_GROUP_MIN_AGE_SECONDS` (1 h) is one constant. The guardian enforces
   it from its own first `terminal` frame-record row, and control applies it to the frame's
   settlement `closed_at` only to skip early calls. By then the post-stop events and
-  container-log reads are long done.
+  container-log reads are long done. A frame with no `terminal` record is refused as too recent
+  on every request (no provider read, fail safe), so its group is never cleaned up
+  automatically and has to be deleted by hand.
 - **One transaction.** The delete event, its frame-record row and the stored receipt (with the
   event sequence and digest) commit together.
 - **Deferred reads.** A watch read deferred by the pass budget for a whole watch interval

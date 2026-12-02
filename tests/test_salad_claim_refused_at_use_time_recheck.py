@@ -95,12 +95,15 @@ def test_a_recheck_refusal_records_the_claim_refused_and_the_create_is_unsent(
         "stage": "use_time_recheck",
         "reason": "admission_denied",
         "provider_call_made": False,
+        "detail": "recheck_refused",  # ADR 0235: the step that refused
     }
     assert effect_unsent(state, state["effects"][-1]) and not sent_launch_effects(state)
     assert _claimed(h, operation_id) is False
 
 
-def test_a_failure_after_the_recheck_records_nothing_and_the_claim_stands(tmp_path, monkeypatch):
+def test_a_failure_after_the_recheck_is_recorded_refused_and_unsent(tmp_path, monkeypatch):
+    """ADR 0235 (was: records nothing and the claim stands): every failure before the provider
+    call, here the credential check after the recheck, records ``claim_refused``."""
     h = fixture(tmp_path, monkeypatch)
     resolve = h.server.resolver.resolve
     count = 0
@@ -116,9 +119,10 @@ def test_a_failure_after_the_recheck_records_nothing_and_the_claim_stands(tmp_pa
     monkeypatch.setattr(h.server.resolver, "resolve", resolve_then_revoke)
     wire(h, *preflight(h, absent=True))
     state = dispatch(h, "create")
-    assert state["receipts"][-1]["proxy_reason"] == "credential_unavailable"
-    assert _events(h, "salad_proxy.claim") and not _events(h, "salad_proxy.claim_refused")
-    assert _claimed(h, state["proposal"]["operation_id"]) is True
+    assert state["receipts"][-1]["proxy_reason"] == "admission_denied"
+    (refused,) = _events(h, "salad_proxy.claim_refused")
+    assert refused["detail"] == "credential_recheck"
+    assert _claimed(h, state["proposal"]["operation_id"]) is False
 
 
 def test_a_failed_refusal_write_leaves_the_bare_pre_call_receipt_as_the_proof(

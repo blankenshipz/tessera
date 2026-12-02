@@ -35,7 +35,7 @@ STOP_ONLY_RECOVERY_CAUSE = "stop_only_recovery"  # recovery the service set with
 ACCOUNTING_UNAVAILABLE_CAUSE = "accounting_unavailable"
 SERVICE_STOP_CAUSES = frozenset(
     {
-        "heartbeat_silence",  # no control heartbeat reached the service for 30 s
+        "heartbeat_silence",  # no control heartbeat within the service bound (ADR 0238)
         "deadline",  # the service's stop deadline (route deadline or running cap) passed
         "clock_uncertain",  # the service clock read before the last heartbeat
         "rate_unknown",  # the published rate could not be read fresh or changed
@@ -333,6 +333,7 @@ class SaladGuardian:
         custody_work_started: Callable[[str], bool] | None = None,
         service_stop_cause: Callable[[str], str | None] | None = None,
         provisioning_seconds: int | None = None,
+        resume_operations: frozenset[str] | set[str] = frozenset(),
     ):
         if provisioning_seconds is not None and (
             type(provisioning_seconds) is not int
@@ -429,8 +430,13 @@ class SaladGuardian:
             # counts from here; an assignment armed by an older build has none and never
             # triggers it.
             self.db.execute("ALTER TABLE assignments ADD COLUMN armed_at REAL")
-        # Every process recovery is stop-only, even if a prior owner died before
-        # recording an effect. Never renew running authority from saved state.
+        # Every process recovery is stop-only, even if a prior owner died before recording an
+        # effect, except a bounded resume (ADR 0242): an operation the composing service names
+        # in ``resume_operations`` (it already judged its own outage bound and in-memory state)
+        # stays armed only when every rule ``tick`` checks before its read still holds now, on
+        # the persisted columns alone. Nothing is renewed: no clock is moved, so a rule that
+        # would have fired during the outage (heartbeat, missed poll, deadline) refuses here
+        # and the operation takes the ordinary restart stop. ``resumed`` names the survivors.
         with self.db:
             restarted = [
                 operation
@@ -439,13 +445,56 @@ class SaladGuardian:
                     "WHERE stopping=0 AND status NOT IN ('stopped','reconciled')"
                 ).fetchall()
             ]
+            now = self.clock()
+            resumed = frozenset(
+                operation
+                for operation in restarted
+                if operation in resume_operations and self._resumable(operation, now)
+            )
+            placeholders = ",".join("?" * len(resumed))
             self.db.execute(
                 "UPDATE assignments SET stopping=1,reason='guardian_restart' "
                 "WHERE status NOT IN ('stopped','reconciled')"
+                + (f" AND operation NOT IN ({placeholders})" if resumed else ""),
+                tuple(resumed),
             )
             for operation in restarted:
-                # The restart is the first stop decision of these operations only.
-                self._first_stop_cause(operation, GUARDIAN_RESTART_CAUSE)
+                if operation not in resumed:
+                    # The restart is the first stop decision of these operations only.
+                    self._first_stop_cause(operation, GUARDIAN_RESTART_CAUSE)
+        self.resumed = resumed
+
+    def _resumable(self, operation: str, now: float) -> bool:
+        """True only when an armed, never-stopped operation would pass every pre-read rule of
+        ``tick`` at ``now`` (ADR 0242). Any doubt (unreadable row, a stop cause, an uncertain
+        allocation, a pre-start read failure being retried) is False."""
+        try:
+            row = self.db.execute(
+                "SELECT assignment,heartbeat,last_poll,stopping,status,allocation_uncertain,"
+                "orphan,first_running,read_fail_since FROM assignments WHERE operation=?",
+                (operation,),
+            ).fetchone()
+            if row is None or row[3] or row[4] != "armed" or row[5] or row[6] or row[8]:
+                return False
+            if self.db.execute(
+                "SELECT 1 FROM events WHERE operation=? AND substr(kind,1,?)=? LIMIT 1",
+                (operation, len(STOP_CAUSE_PREFIX), STOP_CAUSE_PREFIX),
+            ).fetchone():
+                return False
+            data = json.loads(row[0])
+            data["binding"] = CustodyBinding(**data["binding"])
+            a = GuardianAssignment(**data)
+            heartbeat, last_poll = float(row[1]), float(row[2])
+            return (
+                math.isfinite(now)
+                and heartbeat <= now
+                and last_poll <= now
+                and now < a.effective_deadline(row[7])
+                and now - heartbeat < a.heartbeat_seconds
+                and now - last_poll <= a.poll_seconds * 2
+            )
+        except Exception:
+            return False
 
     def close(self):
         if self._lock_fd is not None:

@@ -715,6 +715,23 @@ def create_app(
 
     app.router.lifespan_context = scanner_lifespan
 
+    # Worker enrollment expiry (ADR 0240): records one operator audit event when a registered
+    # worker credential nears or passes its renewable expiry or seven-day bound.
+    enrollment_previous = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def enrollment_lifespan(application: FastAPI):
+        from . import worker_enrollment_health
+
+        handle = worker_enrollment_health.start_background(state_dir / "tessera.sqlite3")
+        try:
+            async with enrollment_previous(application) as state:
+                yield state
+        finally:
+            handle.stop()
+
+    app.router.lifespan_context = enrollment_lifespan
+
     if storage_retention:
         # Retention timer: reports (dry run) or, only when the operator's policy sets
         # auto_apply, applies; composed with the existing lifespan like the runner.

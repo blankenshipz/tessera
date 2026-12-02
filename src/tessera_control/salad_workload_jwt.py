@@ -45,12 +45,20 @@ def normalized_uuid(value):
     return uuid.UUID(value).hex
 
 
+def _bounded_https(host, *, timeout):
+    from .address_family import bounded
+
+    return bounded(http.client.HTTPSConnection(host, timeout=timeout))
+
+
 class SaladWorkloadJWT:
     """One fixed JWKS cache; unknown kids do not cause attacker-driven fetches."""
 
-    def __init__(self, *, clock=time.time, connection_factory=http.client.HTTPSConnection):
+    def __init__(self, *, clock=time.time, connection_factory=None):
         self.clock = clock
-        self.factory = connection_factory
+        # Default: a bounded HTTPS connection whose connect races the address families
+        # (ADR 0229), so a black-holed family cannot spend the fetch's 2 s deadline.
+        self.factory = connection_factory or _bounded_https
         self.keys = {}
         self.refreshed = None
         self.last_attempt = None

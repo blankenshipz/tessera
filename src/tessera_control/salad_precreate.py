@@ -123,6 +123,12 @@ EXCHANGE_FIELDS = (
     "proxy_detail",
     "proxy_field",
     "proxy_request_kind",
+    # A connected address family means a provider connection was made (ADR 0229).
+    "proxy_address_family",
+    # A pre-send class and type name (ADR 0235): set by the transport or by the server's own
+    # post-claim refusal, never by the bare pre-claim refusal.
+    "proxy_presend",
+    "proxy_error_type",
 )
 
 

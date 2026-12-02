@@ -24,6 +24,7 @@ from .control_channel import (
     DEFAULT_TIMEOUT_SECONDS,
     ControlChannelError,
     HttpControlChannel,
+    _header_value,
     classify_control_failure,
     validate_operator_timeout,
 )
@@ -57,6 +58,13 @@ _REFUSAL_BACKOFF_MAX_SECONDS = 900.0
 ABANDONED_MARKER = "abandoned.json"
 ABANDONED_SCHEMA = "tessera.worker.grant-abandoned.v1"
 LIST_PATH = "/worker/execution-grants"
+# Control rejecting this worker's own credential (HTTP 401, or a 403 that is not an
+# authority-gone detail) is not a grant verdict and retrying in a tight loop cannot help: the
+# poller stops calling control, waits this long doubling to the cap (with jitter), re-reads
+# its credential file before each retry, and reports itself degraded until a call succeeds.
+_AUTH_BACKOFF_MIN_SECONDS = 60.0
+_AUTH_BACKOFF_MAX_SECONDS = 900.0
+CREDENTIAL_REJECTED = "worker_credential_rejected"
 
 
 @dataclass(frozen=True)
@@ -326,11 +334,15 @@ class DevelopmentGrantPoller:
                 operator_private_directory(public_path)
         if config.registry_auth_file is not None:
             private_registry_auth_file(config.registry_auth_file)
+        # An injected channel (a test double) keeps its own token; only the channel built
+        # here from the credential file is refreshed from that file after a rejection.
+        self._owns_channel = channel is None
         self.channel = channel or HttpControlChannel(
             config.control_url,
             read_private_credential(config.credential_file),
             timeout_seconds=config.control_timeout_seconds,
         )
+        self._credential_stamp = self._stamp()
         # Resolved once, after the private root exists: every per-grant service carries it.
         self.stage_watch = resolve_stage_watch(config.stage_watch, self.root)
         self.service_factory = service_factory or self._default_service
@@ -346,6 +358,12 @@ class DevelopmentGrantPoller:
         # grant id -> (consecutive permanent control refusals, wall time of the first one).
         # In memory only: a restarted poller counts again, still with backoff.
         self._refusals: dict[str, tuple[int, str]] = {}
+        # Consecutive rejections of this worker's credential, the clock time before which
+        # control is not called again, and the wall time of the first rejection.
+        self._auth_failures = 0
+        self._auth_retry_at = 0.0
+        self._auth_rejected_since: str | None = None
+        self.credential_rejections = 0
         self.grants_run = 0
         self.errors = 0
         self.refusals = 0
@@ -422,10 +440,20 @@ class DevelopmentGrantPoller:
             # lease/package requests or reconciles a persisted runtime descriptor; it
             # never re-leases.  A control outage (no HTTP status, 5xx, 408/425/429) is
             # not a verdict on the grant and does not count toward the give-up bound.
-            transient = isinstance(error, ConnectionError) and (
-                classify_control_failure(error) == "transient"
-            )
-            if not transient:
+            kind = classify_control_failure(error) if isinstance(error, ConnectionError) else None
+            if kind == "auth":
+                # A 403 here may refuse this grant (a snapshot, skill or issuer that no longer
+                # covers it), not the credential: ask control with one listing at once.
+                probe = self._probe_credential()
+                if probe == "rejected":
+                    # The credential itself was refused: not a verdict on the grant, so it
+                    # does not count toward the give-up bound; the whole poller backs off.
+                    return {"state": "error", "credential_rejected": True}
+                if probe == "unknown":
+                    # Control unreachable: neither a grant verdict nor a known rejection.
+                    return {"state": "error", "detail": safe_error_detail(error, self.root)}
+                # The credential is accepted, so the refusal is the grant's: it counts.
+            if kind != "transient":
                 self._failures[grant_id] = self._failures.get(grant_id, 0) + 1
             failure: dict[str, Any] = {
                 "state": "error",
@@ -574,15 +602,27 @@ class DevelopmentGrantPoller:
             "abandoned": 0,
         }
         report["cycles"] += 1
+        rejections = self.credential_rejections
         self._cycle(report)
         self.grants_run += len(report["grants"])
         self.errors += report["errors"]
         self.refusals += report["refused"]
         self.abandoned += report["abandoned"]
-        return [
+        entries = [
             {"service": "development-poll", "grant_id": item["grant_id"], "grant_run": True}
             for item in report["grants"]
         ]
+        if self.credential_rejections > rejections:
+            # One line per refused call, not per skipped cycle: counts and a delay only.
+            entries.append(
+                {
+                    "service": "development-poll",
+                    "action": CREDENTIAL_REJECTED,
+                    "rejections": self._auth_failures,
+                    "retry_in_seconds": round(max(0.0, self._auth_retry_at - self.clock()), 1),
+                }
+            )
+        return entries
 
     def _prune_orphan_networks(self) -> None:
         """Startup reconciliation: remove Tessera-labelled orphan networks, once.
@@ -650,7 +690,99 @@ class DevelopmentGrantPoller:
             # Ids, statuses and reasons only (ADR 0160).
             report.setdefault("termination_evidence", []).extend(swept)
 
+    def _stamp(self) -> tuple[int, int, int] | None:
+        """Identity of the credential file (inode, size, mtime), never its content."""
+        try:
+            info = os.lstat(self.config.credential_file)
+        except (OSError, TypeError, ValueError):
+            return None
+        return (info.st_ino, info.st_size, info.st_mtime_ns)
+
+    def _credential_rejected(self) -> None:
+        self._auth_failures += 1
+        self.credential_rejections += 1
+        if self._auth_rejected_since is None:
+            self._auth_rejected_since = self.wall_clock().isoformat()
+        delay = backoff_delay(
+            self._auth_failures,
+            max(_AUTH_BACKOFF_MIN_SECONDS, float(self.config.poll_seconds)),
+            _AUTH_BACKOFF_MAX_SECONDS,
+            self.jitter(),
+        )
+        self._auth_retry_at = self.clock() + delay
+
+    def _probe_credential(self) -> str:
+        """One grant listing: ``accepted``, ``rejected`` (backs off) or ``unknown``."""
+        try:
+            self.channel.get(LIST_PATH)
+        except ConnectionError as error:
+            if classify_control_failure(error) == "auth":
+                self._credential_rejected()
+                return "rejected"
+            return "unknown"
+        self._credential_accepted()
+        return "accepted"
+
+    def _credential_accepted(self) -> None:
+        self._auth_failures = 0
+        self._auth_retry_at = 0.0
+        self._auth_rejected_since = None
+
+    def _refresh_credential(self) -> bool:
+        """Re-read a replaced credential file into the poller's own channel.
+
+        True when the file changed and was read (a rotated token is tried at once). A file
+        that is unreadable or not private keeps the old token; nothing is logged or returned.
+        """
+        stamp = self._stamp()
+        if not self._owns_channel or stamp is None or stamp == self._credential_stamp:
+            return False
+        try:
+            token = _header_value(
+                read_private_credential(self.config.credential_file), "Bearer token"
+            )
+        except (DevelopmentWorkerError, ValueError, OSError):
+            return False
+        self.channel.bearer_token = token
+        self._credential_stamp = stamp
+        return True
+
+    def _backing_off(self) -> bool:
+        """True while a rejected credential keeps this poller from calling control."""
+        if not self._auth_failures:
+            return False
+        if self._refresh_credential():
+            return False
+        return self.clock() < self._auth_retry_at
+
+    def degraded_reason(self) -> str | None:
+        """``worker_credential_rejected`` while control refuses this worker's credential."""
+        return CREDENTIAL_REJECTED if self._auth_failures else None
+
+    def health(self) -> dict[str, Any]:
+        """Counters and times only, for the service health file; never a token or path."""
+        retry = max(0.0, self._auth_retry_at - self.clock()) if self._auth_failures else None
+        return {
+            "credential": "rejected" if self._auth_failures else "accepted",
+            "credential_rejections": self.credential_rejections,
+            "credential_rejected_since": self._auth_rejected_since,
+            "credential_retry_in_seconds": None if retry is None else round(retry, 1),
+            "errors": self.errors,
+            "grants": self.grants_run,
+        }
+
     def _cycle(self, report: dict[str, Any]) -> None:
+        if self._backing_off():
+            report["credential_rejected"] = True
+            return
+        if self._auth_failures:
+            # Probe with the listing before driving any grant on a credential just refused.
+            probe = self._probe_credential()
+            if probe != "accepted":
+                if probe == "rejected":
+                    report["credential_rejected"] = True
+                report["errors"] += 1
+                return
         attempted: set[str] = set()
         for grant_id in self._recoverable():
             if not self._room(report):
@@ -660,10 +792,16 @@ class DevelopmentGrantPoller:
             if image is None or image not in self.config.allowed_images:
                 continue
             self._record(report, grant_id, self._run_one(grant_id, image))
+            if self._auth_failures:
+                report["credential_rejected"] = True
+                return
         self._sweep_termination(report)
         try:
             listing = self.channel.get(LIST_PATH)
-        except ConnectionError:
+        except ConnectionError as error:
+            if classify_control_failure(error) == "auth":
+                self._credential_rejected()
+                report["credential_rejected"] = True
             report["errors"] += 1
             return
         grants = listing.get("grants") if isinstance(listing, dict) else None
@@ -685,3 +823,6 @@ class DevelopmentGrantPoller:
             directory = _private_dir(self._grant_dir(grant_id))
             self._remember_image(directory, image)
             self._record(report, grant_id, self._run_one(grant_id, image))
+            if self._auth_failures:
+                report["credential_rejected"] = True
+                return

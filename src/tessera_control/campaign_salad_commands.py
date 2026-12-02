@@ -21,6 +21,7 @@ from pydantic import (
     field_validator,
 )
 
+from .campaign_salad_lease_lapse import EXECUTOR_DEFERRED_PREFIX
 from .campaign_stage_failure_stop import HELD_CAMPAIGN_STATUS, attempt_held
 from .store import Conflict, NotFound, StoreError, _connect, canonical_digest, utc_now
 
@@ -291,6 +292,9 @@ EXECUTOR_REFUSAL_CODES = frozenset(
     {"different_profile", "plan_budget_above_profile", "step_breaker_open"}
 )
 EXECUTOR_REFUSED_EVENT = "campaign.salad_executor_refused"
+_DEFERRAL_PATTERN = r"^[a-z_]{1,40}$"
+_DetailKey = Annotated[str, StringConstraints(pattern=r"^[a-z_]{1,32}$")]
+_DetailValue = int | Annotated[str, StringConstraints(max_length=40)]
 # Phases before any route is started: nothing can have been sent to the provider.
 _REFUSABLE_PHASES = (
     "awaiting_lease",
@@ -300,6 +304,18 @@ _REFUSABLE_PHASES = (
     "capability_ready",
     "route_proposed",
 )
+
+
+# ADR 0241: the executor's report that it deferred an attempt's route (a closed short token);
+# the waiting reason becomes ``EXECUTOR_DEFERRED_PREFIX + reason``.
+DEFERRED_EVENT = "campaign.salad_route_deferred"
+_DEFERRABLE_PHASES = (*_REFUSABLE_PHASES, "route_started")
+
+
+class _SaladDeferral(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    reason: Annotated[str, StringConstraints(max_length=40, pattern=_DEFERRAL_PATTERN)]
+    detail: Annotated[dict[_DetailKey, _DetailValue], Field(max_length=6)] | None = None
 
 
 class _SaladRouteLost(BaseModel):
@@ -341,7 +357,8 @@ def _salad_attempt(
     row = connection.execute(
         """SELECT sa.*, a.campaign_id, a.stage_key, a.grant_id, c.status AS campaign_status,
         c.project_id AS campaign_project_id, g.worker_principal_id AS grant_worker,
-        a.status AS attempt_status, a.settled_cents AS attempt_settled_cents,
+        a.status AS attempt_status, a.attempt AS attempt_number,
+        a.settled_cents AS attempt_settled_cents,
         g.status AS grant_status
         FROM campaign_salad_attempts sa
         JOIN campaign_stage_attempts a ON a.id = sa.attempt_id
@@ -667,6 +684,69 @@ class SaladWorkerCommands:
             audience="worker",
         )
 
+    def record_salad_deferral(self, worker, attempt_id, key, payload):
+        """ADR 0241: the executor deferred this attempt's route (no free slot, a short lease
+        window, a full guardian). Only the attempt's own worker, and only before the route runs
+        (``awaiting_lease`` through ``route_started``). The waiting reason becomes
+        ``EXECUTOR_DEFERRED_PREFIX + reason`` when it changes, never over an executor refusal;
+        one event per (attempt, reason). Nothing is unwound: a requeue only quotes the reason."""
+        try:
+            body = _SaladDeferral.model_validate(payload)
+        except ValidationError as error:
+            raise _invalid(error) from None
+
+        def command(connection, live):
+            row = _salad_attempt(connection, live, attempt_id, _EVIDENCE_CAMPAIGN_STATUSES)
+            if row["phase"] not in _DEFERRABLE_PHASES or row["attempt_status"] not in (
+                "admitted",
+                "running",
+            ):
+                raise Conflict("Salad attempt is past the point an executor may defer it.")
+            reason = EXECUTOR_DEFERRED_PREFIX + body.reason
+            current = row["waiting_reason"]
+            if current == reason or str(current or "").startswith(EXECUTOR_REFUSED_PREFIX):
+                return 200, {"attempt_id": row["attempt_id"], "waiting_reason": current}
+            seen = connection.execute(
+                """SELECT 1 FROM events WHERE project_id=? AND event_type=?
+                AND json_extract(payload_json, '$.attempt_id') = ?
+                AND json_extract(payload_json, '$.reason') = ? LIMIT 1""",
+                (row["campaign_project_id"], DEFERRED_EVENT, row["attempt_id"], body.reason),
+            ).fetchone()
+            if seen is None:
+                return 200, _salad_move(
+                    self,
+                    connection,
+                    live,
+                    row,
+                    {"waiting_reason": reason},
+                    DEFERRED_EVENT,
+                    {
+                        "stage_key": row["stage_key"],
+                        "attempt": row["attempt_number"],
+                        "phase": row["phase"],
+                        "reason": body.reason,
+                        "detail": dict(body.detail or {}),
+                    },
+                )
+            updated = connection.execute(
+                "UPDATE campaign_salad_attempts SET waiting_reason=?, revision=revision+1, "
+                "updated_at=? WHERE attempt_id=? AND revision=?",
+                (reason, utc_now(), row["attempt_id"], row["revision"]),
+            ).rowcount
+            if updated != 1:
+                raise Conflict("Salad attempt changed concurrently.")
+            return 200, {"attempt_id": row["attempt_id"], "waiting_reason": reason}
+
+        return self._mutate(
+            worker,
+            key,
+            "POST",
+            f"/worker/campaign-salad/{attempt_id}/deferral",
+            canonical_digest(dict(payload)),
+            command,
+            audience="worker",
+        )
+
     def record_salad_outcome(self, worker, attempt_id, key, payload):
         try:
             body = _SaladOutcome.model_validate(payload)
@@ -756,7 +836,8 @@ class SaladWorkerCommands:
                 a.campaign_id, a.stage_key, a.grant_id, a.admitted_attempt_id,
                 ss.profile, c.status AS campaign_status,
                 EXISTS (SELECT 1 FROM campaign_steering st WHERE st.campaign_id = a.campaign_id
-                  AND st.paused = 1) AS steering_paused
+                  AND st.paused = 1) AS steering_paused,
+                a.status = 'unknown' AS attempt_held_unknown
                 FROM campaign_salad_attempts sa
                 JOIN campaign_stage_attempts a ON a.id = sa.attempt_id
                 JOIN campaigns c ON c.id = a.campaign_id
@@ -767,7 +848,8 @@ class SaladWorkerCommands:
                 AND (
                   (sa.phase IN ('awaiting_lease','leased','awaiting_review','reviewed',
                     'capability_ready','route_proposed','route_started','executing')
-                   AND c.status IN ('running','stopping','cancel_requested'))
+                   AND c.status IN ('running','stopping','cancel_requested')
+                   AND NOT (sa.phase = 'awaiting_lease' AND a.status = 'unknown'))
                   OR (sa.phase IN ('leased','awaiting_review','reviewed','capability_ready',
                     'route_proposed','route_started','executing')
                    AND c.status IN ('blocked','paused_delegation_lapsed'))
@@ -782,6 +864,16 @@ class SaladWorkerCommands:
             ).fetchall()
             work = [dict(row) for row in rows]
             for item in work:
+                # ADR 0234: an attempt whose outcome is unknown, in a campaign that keeps
+                # running beside it, is listed as its blocked campaign's would be (keepalive and
+                # observation only, never a lease or a launch).
+                if (
+                    item.pop("attempt_held_unknown")
+                    and item["phase"] != "unknown"
+                    and item["campaign_status"] in ("running", "stopping")
+                ):
+                    item["campaign_status"] = "blocked"
+                    continue
                 # A route a sibling's failure stopped before it started is listed as held:
                 # the executor keeps it alive for the runner's release and never launches it.
                 if item["phase"] == "route_started" and attempt_held(

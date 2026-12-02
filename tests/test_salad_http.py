@@ -1242,21 +1242,19 @@ def test_bounded_connection_bounds_dns_and_connect(monkeypatch):
         connection.connect()
     assert time.monotonic() - started < 1
     release.set()
-    # Connect gets only the time left, never a fresh full timeout.
+    # Connect gets only the time left (the construction deadline), never a fresh full
+    # timeout; the families are raced inside it (ADR 0229).
     seen = []
 
-    def connect(address, timeout):
-        seen.append((address, timeout))
+    def connect(host, port, deadline):
+        seen.append((host, port, deadline - time.monotonic()))
         raise TimeoutError("synthetic connect timeout")
 
-    monkeypatch.setattr(
-        wire.socket, "getaddrinfo", lambda *a, **k: [(None, None, None, "", ("192.0.2.1", 443))]
-    )
-    monkeypatch.setattr(wire.socket, "create_connection", connect)
+    monkeypatch.setattr(wire, "connect_within", connect)
     connection = wire.BoundedHTTPSConnection(wire.HOST, port=443, timeout=12)
     with pytest.raises(TimeoutError):
         connection.connect()
-    assert seen[0][0] == ("192.0.2.1", 443) and 0 < seen[0][1] <= 12
+    assert seen[0][:2] == (wire.HOST, 443) and 0 < seen[0][2] <= 12
     # An exhausted deadline refuses before any DNS or connect.
     monkeypatch.setattr(wire.socket, "getaddrinfo", lambda *a, **k: pytest.fail("resolved"))
     connection = wire.BoundedHTTPSConnection(wire.HOST, port=443, timeout=12)

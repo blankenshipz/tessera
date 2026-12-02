@@ -22,10 +22,20 @@ from .execution_targets import require_admission_hook
 from .provider_inputs import ProviderInputStore
 from .remote_execution import RemoteExecutionStore
 from .remote_execution_models import ProviderReadback, derived_salad_argv
-from .salad_http import NOT_SENT_SUMMARY, SaladHTTPTransport
+from . import salad_presend
+from .remote_execution_salad import (
+    PREFLIGHT_INTENT_MAX_AGE_SECONDS,
+    PREFLIGHT_MAX_AGE_SECONDS,
+    preflight_refusal,
+)
+from .salad_http import PREFLIGHT_READ_TOTAL_SECONDS, SaladHTTPTransport, not_sent_summary
 from .salad_proxy import ACTION, GUARDIAN_ONLY_OPERATIONS
 from .salad_proxy_contract import ProxyPolicy, ProxyRequest, ProxyResult
-from .salad_safety_service import DISPATCH_IPC_SECONDS
+from .salad_safety_service import (
+    ADMIN_LOOP_FRESH_SECONDS,
+    DISPATCH_IPC_SECONDS,
+    DISPATCH_RECHECK_SECONDS,
+)
 from .salad_secret_files import PrivateFileSecretResolver
 from .salad_workload_contract import capability_network_matches
 from .salad_workload_jwt import strict_json
@@ -39,6 +49,72 @@ PRECLAIM_REFUSAL_DETAILS = frozenset(
 IPC_TIMEOUT_SECONDS = 12
 # The guardian's create-rejected settle bound counts this IPC wait (see there).
 assert IPC_TIMEOUT_SECONDS <= DISPATCH_IPC_SECONDS
+# observed_at in a guardian reply is the loop tick that admitted the request; it must be at
+# most this many seconds older than our send (``SaladSafetyClient._exchange``). The guardian
+# stamps the tick at the END of each pass and refuses a request accepted more than
+# ADMIN_LOOP_FRESH_SECONDS after it, and it accepts only after we connected and sent, so any
+# reply its own freshness rule admits passes this one: a long pass delays the reply (bounded
+# by IPC_TIMEOUT_SECONDS), never the tick. A pass longer than IPC_TIMEOUT_SECONDS times out
+# ``ready``, which is then recorded as ``guardian_not_ready`` (below), not a standing claim.
+READY_TICK_SKEW_SECONDS = 2
+# Time left for the second use-time claim recheck and credential check after the preflight
+# re-read below (a local SQLite transaction and a metadata read).
+USE_TIME_RECHECK_MARGIN_SECONDS = 1.0
+# The intent write and claim after a preflight is read, before the intent-age check.
+PREFLIGHT_INTENT_WRITE_SECONDS = 0.5
+
+
+def budget_table(**overrides):
+    """The nested wait budgets in front of a provider create (ADR 0235): rows
+    ``(inner, inner_seconds, outer, outer_seconds)``; ``overrides`` replace named constants
+    (for the check's own tests). Each inner wait must fit its outer bound."""
+    c = dict(
+        IPC_TIMEOUT_SECONDS=IPC_TIMEOUT_SECONDS,
+        DISPATCH_IPC_SECONDS=DISPATCH_IPC_SECONDS,
+        DISPATCH_RECHECK_SECONDS=DISPATCH_RECHECK_SECONDS,
+        PREFLIGHT_READ_TOTAL_SECONDS=PREFLIGHT_READ_TOTAL_SECONDS,
+        PREFLIGHT_INTENT_WRITE_SECONDS=PREFLIGHT_INTENT_WRITE_SECONDS,
+        PREFLIGHT_INTENT_MAX_AGE_SECONDS=PREFLIGHT_INTENT_MAX_AGE_SECONDS,
+        PREFLIGHT_MAX_AGE_SECONDS=PREFLIGHT_MAX_AGE_SECONDS,
+        USE_TIME_RECHECK_MARGIN_SECONDS=USE_TIME_RECHECK_MARGIN_SECONDS,
+        ADMIN_LOOP_FRESH_SECONDS=ADMIN_LOOP_FRESH_SECONDS,
+        READY_TICK_SKEW_SECONDS=READY_TICK_SKEW_SECONDS,
+    )
+    unknown = set(overrides) - set(c)
+    if unknown:
+        raise KeyError(sorted(unknown)[0])
+    c.update(overrides)
+    reread = c["PREFLIGHT_READ_TOTAL_SECONDS"] + c["USE_TIME_RECHECK_MARGIN_SECONDS"]
+    return [
+        ("IPC_TIMEOUT_SECONDS", c["IPC_TIMEOUT_SECONDS"], "DISPATCH_IPC_SECONDS",
+         c["DISPATCH_IPC_SECONDS"]),
+        # The whole preflight (one connection, one total) plus the intent write fits the
+        # intent-age bound, so a preflight that completes is never stale at its intent.
+        ("PREFLIGHT_READ_TOTAL_SECONDS+PREFLIGHT_INTENT_WRITE_SECONDS",
+         c["PREFLIGHT_READ_TOTAL_SECONDS"] + c["PREFLIGHT_INTENT_WRITE_SECONDS"],
+         "PREFLIGHT_INTENT_MAX_AGE_SECONDS", c["PREFLIGHT_INTENT_MAX_AGE_SECONDS"]),
+        ("PREFLIGHT_INTENT_MAX_AGE_SECONDS", c["PREFLIGHT_INTENT_MAX_AGE_SECONDS"],
+         "PREFLIGHT_MAX_AGE_SECONDS", c["PREFLIGHT_MAX_AGE_SECONDS"]),
+        # ``ready`` (up to IPC_TIMEOUT_SECONDS) is NOT nested in the preflight age: the
+        # preflight is re-read after it when it would be stale (``preflight_stale_after_ready``
+        # when still stale). The re-read and the second recheck fit the use-time bound ...
+        ("PREFLIGHT_READ_TOTAL_SECONDS+USE_TIME_RECHECK_MARGIN_SECONDS", reread,
+         "PREFLIGHT_MAX_AGE_SECONDS", c["PREFLIGHT_MAX_AGE_SECONDS"]),
+        # ... and the guardian's post-ready recheck allowance, which its lost-create margin
+        # (DISPATCH_CHAIN_SECONDS) counts.
+        ("PREFLIGHT_READ_TOTAL_SECONDS+USE_TIME_RECHECK_MARGIN_SECONDS", reread,
+         "DISPATCH_RECHECK_SECONDS", c["DISPATCH_RECHECK_SECONDS"]),
+        ("ADMIN_LOOP_FRESH_SECONDS", c["ADMIN_LOOP_FRESH_SECONDS"], "READY_TICK_SKEW_SECONDS",
+         c["READY_TICK_SKEW_SECONDS"]),
+    ]
+
+
+# Waits that are deliberately NOT nested, and what the design does instead of waiting.
+BUDGET_DEFERRALS = {
+    "IPC_TIMEOUT_SECONDS in PREFLIGHT_MAX_AGE_SECONDS": salad_presend.PREFLIGHT_STALE_AFTER_READY,
+    "guardian pass in IPC_TIMEOUT_SECONDS": salad_presend.GUARDIAN_NOT_READY,
+}
+salad_presend.check_budget_nesting(budget_table())
 # Reissue (which revokes the old ticket) once the remaining lifetime falls under
 # min(600 s, max(60 s, a quarter of the ticket's issued lifetime)).
 INPUT_TICKET_REFRESH_SECONDS = 600
@@ -81,6 +157,7 @@ CREATE_RELEASE_REASONS = frozenset({"provider_rejected_request", "request_not_se
 # call is recorded as ``salad_proxy.claim_refused`` (ADR 0205 amendment); only these actions.
 CLAIM_REFUSAL_ACTIONS = frozenset({"create", "start"})
 CLAIM_REFUSAL_STAGE = "use_time_recheck"
+CLAIM_REFUSAL_OPERATIONS = frozenset({"create_stopped", "start"})
 
 
 class ProviderReadUnavailable(Conflict):
@@ -97,6 +174,9 @@ class ProviderReadUnavailable(Conflict):
     detail = None
     field = None
     request_kind = None
+    address_family = None
+    presend = None
+    error_type = None
 
 
 def _failed_read_diagnostics(source, state, reallocated=False):
@@ -109,6 +189,8 @@ def _failed_read_diagnostics(source, state, reallocated=False):
         proxy_detail=getattr(source, "detail", None),
         proxy_field=getattr(source, "field", None),
         proxy_request_kind=getattr(source, "request_kind", None),
+        proxy_presend=getattr(source, "presend", None),
+        proxy_error_type=getattr(source, "error_type", None),
     )
 
 
@@ -566,12 +648,12 @@ class TrustedSaladExecutionStore(RemoteExecutionStore):
             )
         return allowed
 
-    def record_claim_refused(self, worker, ident, effect_id):
-        """Record that this server's own use-time recheck refused a committed create/start claim.
+    def record_claim_refused(self, worker, ident, effect_id, *, detail=None):
+        """Record that this server refused a committed create/start claim before its provider call.
 
-        Server-only (no public route): the trusted server calls it from ``request`` when a
-        ``claim_proxy(recheck=True)`` raised, which every path to the provider call passes
-        first, so no provider call was made for this one-use nonce in that request, and no other
+        Server-only (no public route): the trusted server calls it from ``request`` for any
+        failure while ``provider_call_started`` is False (ADR 0235; ``detail`` names the step
+        from ``salad_presend.SERVER_PRESEND``), so no provider call was made for this one-use nonce in that request, and no other
         request can make one (``claim_proxy`` refuses a consumed nonce and any effect with a
         receipt). Accepted only for the route's newest create/start effect, while it has no
         receipt, with its committed claim, from the operation's own worker on a store composed
@@ -616,6 +698,8 @@ class TrustedSaladExecutionStore(RemoteExecutionStore):
                 reason="admission_denied",
                 provider_call_made=False,
             )
+            if detail in salad_presend.SERVER_PRESEND:
+                payload["detail"] = detail
             self._event(
                 db,
                 live,
@@ -891,6 +975,9 @@ class TrustedSaladServer:
             refusal.detail = result.detail
             refusal.field = result.field
             refusal.request_kind = result.request_kind
+            refusal.address_family = result.address_family
+            refusal.presend = result.presend
+            refusal.error_type = result.error_type
             raise refusal
         observation = result.observation
         preflight = dict(
@@ -924,19 +1011,18 @@ class TrustedSaladServer:
             )
             return ProxyResult(status="blocked", reason="admission_denied", detail=detail)
         failure_reason = "credential_unavailable"
-        # True only while a use-time recheck of the committed claim runs; both rechecks precede
-        # the one provider call, so a failure while it is set made no provider call.
-        rechecking = False
-        # True only from a successful create ``ready`` until ``transport.send`` is called: a
-        # failure while it is set provably sent no create, so it is reported as unsent.
-        unsent_after_ready = False
+        # ADR 0235: False until immediately before ``transport.send``. Every failure while it is
+        # False made no provider call for this claim, so it is recorded as refused (create and
+        # start) and reported unsent (create), named by ``window``: the step that was running.
+        provider_call_started = False
+        window = salad_presend.CREDENTIAL_RECHECK
         try:
             self._credential()
             with self.resolver.resolve(
                 self.policy.management.reference, self.policy.management.version
             ) as secret:
                 failure_reason = "admission_denied"
-                rechecking = True
+                window = salad_presend.RECHECK_REFUSED
                 state = self.store.claim_proxy(
                     self.worker,
                     request.route_id,
@@ -945,13 +1031,17 @@ class TrustedSaladServer:
                     preflight,
                     recheck=True,
                 )
-                rechecking = False
                 failure_reason = "credential_unavailable"
+                window = salad_presend.CREDENTIAL_RECHECK
                 self._credential()
                 failure_reason = "provider_unavailable"
                 if request.operation in {"create_stopped", "start"}:
+                    window = salad_presend.GUARDIAN_NOT_READY
                     self.safety.ready(state)
-                    unsent_after_ready = request.operation == "create_stopped"
+                    # ``ready`` may wait up to IPC_TIMEOUT_SECONDS, longer than the preflight's
+                    # use-time bound: re-read the preflight instead of failing the recheck.
+                    window = salad_presend.PREFLIGHT_STALE_AFTER_READY
+                    preflight = self._fresh_after_ready(request, state, preflight, secret)
                 elif request.operation in {"stop", "delete"}:
                     # Guardian/custody outage must not block the exact provider stop.
                     try:
@@ -962,7 +1052,7 @@ class TrustedSaladServer:
                 # IPC can stall just like secret resolution. It cannot extend
                 # target freshness, credential expiry or current execution authority.
                 failure_reason = "admission_denied"
-                rechecking = True
+                window = salad_presend.RECHECK_REFUSED
                 state = self.store.claim_proxy(
                     self.worker,
                     request.route_id,
@@ -971,11 +1061,11 @@ class TrustedSaladServer:
                     preflight,
                     recheck=True,
                 )
-                rechecking = False
                 failure_reason = "credential_unavailable"
+                window = salad_presend.CREDENTIAL_RECHECK
                 self._credential()
                 failure_reason = "provider_unavailable"
-                unsent_after_ready = False
+                provider_call_started = True
                 result = self.transport.send(
                     request.operation, self.policy.target.selection, state["provider_id"], secret
                 )
@@ -1019,30 +1109,87 @@ class TrustedSaladServer:
                 return result
         except Exception as error:
             _reraise_read_timeout(error, request)
-            if unsent_after_ready:
-                self._report_unsent_create(state)
-            if rechecking and request.operation in {"create_stopped", "start"}:
-                self._record_claim_refused(request)
+            if not provider_call_started:
+                return self._refused_before_call(request, state, window, error, failure_reason)
             return ProxyResult(status="unknown", reason=failure_reason)
 
-    def _report_unsent_create(self, state):
-        """Best effort: tell the guardian a ready-admitted create was never sent.
+    def _fresh_after_ready(self, request, state, preflight, secret):
+        """The preflight to recheck after ``ready``: the given one while it still has
+        USE_TIME_RECHECK_MARGIN_SECONDS of its use-time bound left, else one fresh re-read
+        (reads only, no effect). A failed or still-stale re-read raises (the caller names it
+        ``preflight_stale_after_ready``), so the create or start is refused before any call."""
+        action = "create" if request.operation == "create_stopped" else "start"
+        margin = PREFLIGHT_MAX_AGE_SECONDS - USE_TIME_RECHECK_MARGIN_SECONDS
+        if preflight_refusal(preflight, action, state["provider_id"], max_age=margin) != (
+            "preflight_stale"
+        ):
+            return preflight
+        result = self.transport.preflight(self.policy.target.selection, secret)
+        if result.status != "observed" or result.observation is None:
+            raise ProviderReadUnavailable("Fresh provider preflight unavailable.")
+        observation = result.observation
+        fresh = dict(
+            observation,
+            route_digest=state["proposal_digest"],
+            available=observation.get("available", False),
+            quota_ok=observation.get("quota_ok", False),
+            group_absent=observation.get("group_absent", False),
+            state=observation.get("state", "unknown"),
+            provider_id=observation.get("provider_id"),
+        )
+        if preflight_refusal(fresh, action, state["provider_id"], max_age=margin) == (
+            "preflight_stale"
+        ):
+            raise ProviderReadUnavailable("Fresh provider preflight unavailable.")
+        return fresh
 
-        Called only for a failure after the create's ``ready`` succeeded and before
-        ``transport.send`` was called (a use-time recheck, the credential check), so no
-        provider call was made. The report carries the transport's own ``request_not_sent``
-        summary; the guardian fences at once and releases the reservation only on its own
-        exact-name 404 and complete project-list reads after its settle. A failed report
-        leaves the deadline+margin path."""
+    def _refused_before_call(self, request, state, window, error, failure_reason):
+        """A failure after the claim and before the provider call (ADR 0235): log a closed
+        token and the exception type, record ``claim_refused`` (create/start), report the
+        create unsent to the guardian with its own detail, and return a named result."""
+        name = salad_presend.error_type(error)
+        _LOG.warning(
+            "salad request refused before the provider call: operation=%s detail=%s "
+            "error_type=%s",
+            request.operation,
+            window,
+            name,
+        )
+        if request.operation == "create_stopped":
+            self._report_unsent_create(state, window)
+        if request.operation in CLAIM_REFUSAL_OPERATIONS:
+            recorded = self._record_claim_refused(request, window)
+            # ``admission_denied``: control's one reading of a server-refused, unsent effect.
+            failure_reason = "admission_denied"
+            if not recorded:
+                # No record: the bare pre-call receipt (no exchange field) stays the only proof
+                # (``salad_precreate.unrecorded_refusal_unsent``); the cause is in the log above.
+                return ProxyResult(status="unknown", reason=failure_reason)
+        return ProxyResult(
+            status="unknown", reason=failure_reason, detail=window, presend=window, error_type=name
+        )
+
+    def _report_unsent_create(self, state, detail):
+        """Best effort: tell the guardian this claimed create was never sent.
+
+        Called only for a failure before ``transport.send`` was called, so no provider call was
+        made. The report is the status-0 summary carrying the server's OWN closed detail (never
+        the transport's bare one), which the guardian stores; it fences at once and releases the
+        reservation only on its own exact-name 404 and complete project-list reads after its
+        settle (a report before any ``ready`` is refused after fencing: the never-ready path).
+        A failed report leaves the deadline+margin path."""
         try:
-            self.safety.create_rejected(state, dict(NOT_SENT_SUMMARY))
+            self.safety.create_rejected(state, not_sent_summary(detail))
         except Exception:  # noqa: BLE001 - never turns the original failure into anything else
             pass
 
-    def _record_claim_refused(self, request):
+    def _record_claim_refused(self, request, detail=None):
         """Best effort: a failed write leaves the claim standing (fail closed, ADR 0205)."""
         try:
-            self.store.record_claim_refused(self.worker, request.route_id, request.effect_id)
+            self.store.record_claim_refused(
+                self.worker, request.route_id, request.effect_id, detail=detail
+            )
+            return True
         except Exception as error:  # noqa: BLE001 - never turns a refusal into anything else
             self.input_log.append(
                 dict(
@@ -1280,6 +1427,7 @@ class TrustedSaladServer:
             termination_confirmed=bool(terminal) and not reallocated,
             provenance="provider",
             proxy_reason="reallocation_uncertain" if reallocated else result.reason,
+            proxy_address_family=getattr(result, "address_family", None),
             **_failed_read_diagnostics(
                 result, "unknown" if reallocated else provider_state, reallocated
             ),

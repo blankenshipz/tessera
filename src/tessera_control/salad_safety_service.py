@@ -34,6 +34,8 @@ from pathlib import Path
 from tessera_worker.provider_inputs import _origin
 from tessera_worker.service_loop import HEALTH_SCHEMA, write_health
 
+from .address_family import configured_preference
+from .salad_presend import PRESEND_DETAILS
 from .exit_codes import CONFIG_CHECK_SCHEMA, CONFIG_REFUSED, OK, RUNTIME_FAILURE
 from .models import ExecutionSpec
 from .remote_execution_models import (
@@ -395,9 +397,14 @@ class ProviderUnknown(ValueError):
     transport's closed diagnostics (never a value, body or organization/project path). The
     guardian reads them defensively, so an unlabeled failure is a generic transient one."""
 
-    def __init__(self, reason=None, detail=None, field=None, request_kind=None):
+    def __init__(
+        self, reason=None, detail=None, field=None, request_kind=None, address_family=None
+    ):
         super().__init__("provider_unknown")
         self.request_kind = request_kind
+        # Which address family the failed request connected over (ADR 0229); None: it never
+        # connected (every family failed) or no transport family was reported.
+        self.address_family = address_family if address_family in ("ipv4", "ipv6") else None
         self.reason = reason
         self.detail = detail
         self.field = field
@@ -521,6 +528,57 @@ ABSENCE_PASS_BUDGET_SECONDS = 6.0
 WATCH_READ_FAILURE_CLOCK_SECONDS = 1800
 assert WATCH_READ_FAILURE_CLOCK_SECONDS < LOST_CREATE_WATCH_SECONDS
 WATCH_STATES = ("ok", "retrying", "needs_operator")
+# ADR 0238: a never-bound recovering frame whose lost-create absence cannot be proven (the
+# project list is partial at 100+ groups, unavailable, or the exact read fails) runs this clock
+# from the first unconfirmed attempt. When it has run, the frame enters the named
+# ``needs_operator`` lost-create state (event and frame record, once). It stays reserved,
+# recovering and counted as an open billable frame (nothing is released); its exact-name reads
+# back off (below); the exit is a proven automatic absence or the operator attestation.
+LOST_CREATE_UNCONFIRMED_CLOCK_SECONDS = 1800
+# Exact-name reads of a never-bound recovering frame run at most every LOST_CREATE_READ_SECONDS.
+# In the needs-operator state they back off, doubling from the watch interval up to this bound,
+# so a list that stays full cannot keep every pass reading every such frame. A name seen in the
+# pass's shared list (even a partial one) is read at once.
+LOST_CREATE_NEEDS_OPERATOR_MAX_BACKOFF_SECONDS = 300
+assert LOST_CREATE_WATCH_INTERVAL_SECONDS <= LOST_CREATE_NEEDS_OPERATOR_MAX_BACKOFF_SECONDS
+assert LOST_CREATE_NEEDS_OPERATOR_MAX_BACKOFF_SECONDS < LOST_CREATE_UNCONFIRMED_CLOCK_SECONDS
+LOST_CREATE_STATES = ("waiting", "unconfirmed", "needs_operator")
+# ADR 0238: IPC (heartbeat, ready, status, ...) on the unix admin socket is drained between
+# frames of a pass and after it, not one call per pass. The first call of a pass is always
+# served (the old one-call slot); a further call starts only while the pass's IPC time is under
+# this budget, so a flood of calls can never starve frame work. Worst case per pass: the budget
+# plus one more call (ADMIN_ACCEPT_WINDOW_SECONDS), which is the old slot plus the one-frame
+# gap's slack, so the admitted unseen-run gap (and the cost it charges) is unchanged.
+IPC_PASS_DRAIN_SECONDS = UNSEEN_RUN_GAP_SECONDS - (
+    UNIX_ADMIN_FRAME_SECONDS
+    + UNIX_ADMIN_BUDGET_SECONDS
+    + CHUNK_REQUEST_SECONDS
+    + LOOP_PASS_ALLOWANCE_SECONDS
+)
+assert IPC_PASS_DRAIN_SECONDS > 0
+assert (
+    IPC_PASS_DRAIN_SECONDS
+    + ADMIN_ACCEPT_WINDOW_SECONDS
+    + CHUNK_REQUEST_SECONDS
+    + LOOP_PASS_ALLOWANCE_SECONDS
+    <= UNSEEN_RUN_GAP_SECONDS
+)
+# A bound workload call (token bind, input, output) is refused once the last control heartbeat
+# is this old. It is a refusal, not a stop, and stays stricter than the liveness stop clocks
+# below (ADR 0238): heartbeats are now answered between frames, so a live controller's last
+# heartbeat is never this old at the pass end where workload requests are served.
+WORKLOAD_HEARTBEAT_FRESH_SECONDS = 30
+# At most this many IPC calls in one pass, whatever their speed.
+IPC_PASS_CALL_LIMIT = 64
+# ADR 0238: the liveness clocks (the service's heartbeat silence and the guardian's control
+# disconnect, and the guardian's missed-poll bound) must cover the pass gap the service admits
+# for its frame count (unseen_run_gap_seconds), or a slow healthy pass stops a healthy run. The
+# default is that gap; a configured bound below it refuses startup, and none may exceed this
+# ceiling. The route deadline and the running cap are checked before these clocks and are
+# unchanged, and admission already charges each run its whole per-run cap.
+LIVENESS_BOUND_MAX_SECONDS = 2 * (
+    UNSEEN_RUN_GAP_SECONDS + (MAX_OPEN_BILLABLE_FRAMES_LIMIT - 1) * EXTRA_FRAME_PASS_SECONDS
+)
 # ADR 0228: a settled frame's group is deleted no sooner than this after the guardian first
 # recorded the frame terminal. The post-stop events and container-log reads (each bounded by the
 # transport deadline) are long done by then. Control applies the same constant to the frame's
@@ -699,14 +757,60 @@ def frame_verdict(status, reason):
     return "open"
 
 
+def liveness_bounds(max_open_billable_frames, heartbeat_silence_seconds, missed_poll_seconds):
+    """ADR 0238: the (heartbeat silence, missed poll) bounds for ``max_open_billable_frames``.
+
+    Each defaults to the admitted pass gap for that frame count (unseen_run_gap_seconds). A
+    configured bound below the gap, above LIVENESS_BOUND_MAX_SECONDS, or not a finite number is
+    refused with a closed message naming it (the guardian then refuses to start): a slow
+    healthy pass must never read as a silent controller or a missed poll."""
+    gap = unseen_run_gap_seconds(max_open_billable_frames)
+    bounds = []
+    for name, value in (
+        ("heartbeat_silence", heartbeat_silence_seconds),
+        ("missed_poll", missed_poll_seconds),
+    ):
+        if value is None:
+            value = gap
+        if type(value) not in {int, float} or not math.isfinite(value):
+            raise ValueError("invalid_" + name + "_seconds")
+        if value < gap:
+            raise ValueError(name + "_below_pass_gap")
+        if value > LIVENESS_BOUND_MAX_SECONDS:
+            raise ValueError("invalid_" + name + "_seconds")
+        bounds.append(float(value))
+    return tuple(bounds)
+
+
+# Bounded restart resume (ADR 0242). A restart of this service keeps a frame armed (out of
+# stop-only recovery) only when the outage since the last persisted loop pass is at most
+# ``restart_resume_seconds`` (0..600; 0 turns it off: every frame is stop-only, as before), and
+# the frame's own rules (heartbeat, poll, deadline) still hold with the outage counted, and the
+# frame needs no state that died with the process. The guardian configuration's default is
+# DEFAULT_RESTART_RESUME_SECONDS; the constructor's own default is 0 (a direct embedding keeps
+# the stop-only restart unless it asks).
+DEFAULT_RESTART_RESUME_SECONDS = 120
+MAX_RESTART_RESUME_SECONDS = 600
+# The persisted liveness (``service_state`` row ``alive_at``) is written at most this often: a
+# stale value only overstates an outage, so the throttle can only refuse a resume.
+ALIVE_WRITE_SECONDS = 1.0
+# A frame resumes at most this many times: what a restart loses in memory (exit-watch read
+# counters, retry schedules) is then reset a bounded number of times, never without limit.
+MAX_RESTART_RESUMES_PER_FRAME = 3
+RESTART_RESUMED_KIND = "guardian_restart_resumed"
+
+
 def validate_service_parameters(
     *,
     allocation_deadline_seconds=DEFAULT_ALLOCATION_SECONDS,
     provisioning_deadline_seconds=None,
+    heartbeat_silence_seconds=None,
+    missed_poll_seconds=None,
     max_open_billable_frames=1,
     total_cap_cents=None,
     max_prestart_rebinds=3,
     prestart_read_deadline_seconds=DEFAULT_PRESTART_READ_DEADLINE_SECONDS,
+    restart_resume_seconds=0,
 ):
     """Refuse (ValueError, a closed message naming the setting) a service parameter out of range.
 
@@ -743,6 +847,7 @@ def validate_service_parameters(
         or not 1 <= max_open_billable_frames <= MAX_OPEN_BILLABLE_FRAMES_LIMIT
     ):
         raise ValueError("invalid_max_open_billable_frames")
+    liveness_bounds(max_open_billable_frames, heartbeat_silence_seconds, missed_poll_seconds)
     if total_cap_cents is not None and (
         type(total_cap_cents) is not int or not 1 <= total_cap_cents <= 1_000_000
     ):
@@ -759,6 +864,11 @@ def validate_service_parameters(
         or not 0 <= prestart_read_deadline_seconds <= MAX_PRESTART_READ_DEADLINE_SECONDS
     ):
         raise ValueError("invalid_prestart_read_deadline")
+    if (
+        type(restart_resume_seconds) is not int
+        or not 0 <= restart_resume_seconds <= MAX_RESTART_RESUME_SECONDS
+    ):
+        raise ValueError("invalid_restart_resume_seconds")
     return provisioning_deadline_seconds
 
 
@@ -785,6 +895,9 @@ class SaladSafetyService(ContainerExitWatch):
         max_prestart_rebinds=3,
         prestart_read_deadline_seconds=DEFAULT_PRESTART_READ_DEADLINE_SECONDS,
         provisioning_deadline_seconds=None,
+        heartbeat_silence_seconds=None,
+        missed_poll_seconds=None,
+        restart_resume_seconds=0,
     ):
         # Named, validated settings, one validator shared with ``--check-config``: see
         # validate_service_parameters for each range.
@@ -795,7 +908,15 @@ class SaladSafetyService(ContainerExitWatch):
             total_cap_cents=total_cap_cents,
             max_prestart_rebinds=max_prestart_rebinds,
             prestart_read_deadline_seconds=prestart_read_deadline_seconds,
+            heartbeat_silence_seconds=heartbeat_silence_seconds,
+            missed_poll_seconds=missed_poll_seconds,
+            restart_resume_seconds=restart_resume_seconds,
         )
+        # ADR 0238: liveness clocks sized to the admitted pass gap for the frame count.
+        self.heartbeat_silence_seconds, self.missed_poll_seconds = liveness_bounds(
+            max_open_billable_frames, heartbeat_silence_seconds, missed_poll_seconds
+        )
+        self.restart_resume_seconds = restart_resume_seconds
         self.allocation_deadline_seconds = allocation_deadline_seconds
         self.provisioning_deadline_seconds = provisioning_deadline_seconds
         self.max_open_billable_frames = max_open_billable_frames
@@ -896,6 +1017,16 @@ class SaladSafetyService(ContainerExitWatch):
             # was such an input read failure: 1, or 0 for a refusal for any other reason;
             # NULL before any refusal. A later refusal for another reason resets it to 0.
             "last_refusal_read_failure": "INTEGER",
+            # ADR 0238: first unconfirmed lost-create absence attempt of a never-bound
+            # recovering frame (None until one, and after a resolution), the named
+            # needs-operator state its clock leads to, and the closed reason.
+            "absence_unconfirmed_since": "REAL",
+            "absence_needs_operator": "INTEGER DEFAULT 0",
+            "absence_unconfirmed_reason": "TEXT",
+            # ADR 0242: an input ticket was installed for this frame at least once. The ticket
+            # and its served/refund budgets live in memory only, so such a frame never resumes
+            # after a restart. Only ever set.
+            "input_ticket_installed": "INTEGER DEFAULT 0",
         }.items():
             if name not in columns:
                 self.db.execute(f"ALTER TABLE reservations ADD COLUMN {name} {declaration}")
@@ -910,27 +1041,42 @@ class SaladSafetyService(ContainerExitWatch):
             "reservation TEXT, operation TEXT, at REAL, open_frames INTEGER, frame_limit INTEGER)"
         )
         self.db.executescript(FRAME_RECORD_SCHEMA)
-        with self.db:
-            # A restart is the first stop cause of every frame not already in recovery.
-            for (name,) in self.db.execute(
-                "SELECT reservation FROM reservations WHERE recovery=0"
-            ).fetchall():
-                self._first_recovery_cause(name, "guardian_restart")
-            self.db.execute("UPDATE reservations SET recovery=1")
-        self.guardian = SaladGuardian(
-            root / "guardian.db",
-            custody=self.custody,
-            observe=self._observe,
-            stop=self._stop,
-            clock=clock,
-            allocation_seconds=allocation_deadline_seconds,
-            provisioning_seconds=provisioning_deadline_seconds,
-            custody_started=self._custody_started,
-            custody_work_started=self._custody_work_started,
-            max_prestart_rebinds=max_prestart_rebinds,
-            prestart_read_deadline_seconds=prestart_read_deadline_seconds,
-            service_stop_cause=self._recorded_stop_cause,
+        # ADR 0242: this service's own liveness, one row written by loop passes.
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS service_state (name TEXT PRIMARY KEY, value REAL)"
         )
+        self._alive_written = None
+        # Read before anything this process does; a frame named here may stay armed.
+        outage, candidates = self._restart_candidates()
+        try:
+            self.guardian = SaladGuardian(
+                root / "guardian.db",
+                custody=self.custody,
+                observe=self._observe,
+                stop=self._stop,
+                clock=clock,
+                allocation_seconds=allocation_deadline_seconds,
+                provisioning_seconds=provisioning_deadline_seconds,
+                custody_started=self._custody_started,
+                custody_work_started=self._custody_work_started,
+                max_prestart_rebinds=max_prestart_rebinds,
+                prestart_read_deadline_seconds=prestart_read_deadline_seconds,
+                service_stop_cause=self._recorded_stop_cause,
+                # The guardian narrows these to the operations whose own rules still hold.
+                resume_operations=frozenset(op for op in candidates.values() if op is not None),
+            )
+        except BaseException:
+            # No guardian: nothing resumes, every frame is stop-only, as before.
+            self._restart_settle(outage, set())
+            raise
+        # A bound candidate resumes only if the guardian kept its assignment armed; an unbound
+        # one (no create was ever admitted) has nothing for the guardian to keep.
+        self.restart_resumed = frozenset(
+            reservation
+            for reservation, operation in candidates.items()
+            if operation is None or operation in self.guardian.resumed
+        )
+        self._restart_settle(outage, self.restart_resumed)
         self.loop_at = None
         # Real-time pacing for bounded rate-read retries (tests may replace both).
         # Idempotent-read retries sleep a jittered share of the backoff (never longer than it,
@@ -959,6 +1105,147 @@ class SaladSafetyService(ContainerExitWatch):
         # Bound frames whose guardian stopped or reconciled them, already closed by one loop
         # pass of this process: later passes skip them (in memory; a restart re-reads each once).
         self._closed_frames = set()
+        # ADR 0238: bound frames seen final (guardian ``stopped``/``reconciled``, never re-armed):
+        # their frozen accrual is summed without accounting or a guardian read (``_committed``).
+        self._final_bound = set()
+        # ADR 0238: IPC drained between frames. ``ipc_drain`` is installed by ``serve`` (None:
+        # no listener, nothing to drain); the pass's IPC time and calls bound the drain.
+        self.ipc_drain = None
+        self._pass_ipc_seconds = 0.0
+        self._pass_ipc_calls = 0
+        # ADR 0238: pass-time metrics for guardian health (seconds; None before a pass).
+        self.last_pass_seconds = None
+        self.last_pass_gap_seconds = None
+        self.max_pass_gap_seconds = None
+        self.passes_over_gap = 0
+        self.last_over_gap = None
+        self._last_pass_start = None
+        # Exact-name reads of never-bound recovering frames in the needs-operator state: when the
+        # next is due, and the current backoff (ADR 0238; in memory, a restart reads at once).
+        self.next_name_read = {}
+        self._name_read_backoff = {}
+        self._absence_unconfirmed_reason = None
+
+    def _restart_candidates(self):
+        """ADR 0242, before the guardian opens: (outage seconds or None, {reservation: operation
+        or None}) of the frames a restart may keep armed. Empty when resume is off, the
+        persisted ``alive_at`` is missing, unreadable or in the future, or the outage passed
+        ``restart_resume_seconds``: then every frame is stop-only, as before."""
+        if self.restart_resume_seconds <= 0:
+            return None, {}
+        now = self.clock()
+        try:
+            found = self.db.execute(
+                "SELECT value FROM service_state WHERE name='alive_at'"
+            ).fetchone()
+            alive_at = float(found[0])
+            outage = now - alive_at
+            if not (math.isfinite(outage) and 0 <= outage <= self.restart_resume_seconds):
+                return None, {}
+            self.db.row_factory = __import__("sqlite3").Row
+            rows = [
+                dict(row) for row in self.db.execute("SELECT * FROM reservations WHERE recovery=0")
+            ]
+        except Exception:
+            return None, {}
+        return outage, {
+            row["reservation"]: row["operation"] if row["provider_id"] else None
+            for row in rows
+            if self._resumable_frame(row, now)
+        }
+
+    def _resumable_frame(self, row, now):
+        """True only when nothing about the frame needs what died with the old process and
+        every rule of ``_loop_frame`` still holds at ``now`` with the outage counted. Any doubt
+        is False (the ordinary ``guardian_restart`` stop)."""
+        try:
+            if row["recovery"] or row["stop_cause"] is not None:
+                return False
+            # Persisted states that are stop-bound or still being settled: never resumed.
+            if any(
+                row[name]
+                for name in (
+                    "allocation_uncertain",
+                    "budget_fenced",
+                    "rate_unknown",
+                    "watch_needs_operator",
+                    # ADR 0238: the lost-create needs-operator clock is a recovering frame's.
+                    "absence_needs_operator",
+                    # The input ticket and its served/refund budgets were in memory only.
+                    "input_ticket_installed",
+                )
+            ) or any(
+                row[name] is not None
+                for name in (
+                    "allocation_pending",
+                    "lost_create_resolution",
+                    "create_rejection",
+                    "group_deleted",
+                    "absence_unconfirmed_since",
+                    "absence_unconfirmed_reason",
+                )
+            ):
+                return False
+            # Unbound after a create admission: a create may have happened while no one
+            # watched, and only the lost-create recovery may answer it.
+            if not row["provider_id"] and row["last_ready_at"] is not None:
+                return False
+            heartbeat = float(row["heartbeat"])
+            if not (
+                heartbeat <= now
+                # The configured silence bound (ADR 0238), exactly as ``_loop_frame`` applies it.
+                and now - heartbeat < self.heartbeat_silence_seconds
+                and now < self._stop_deadline(row)
+            ):
+                return False
+            (resumes,) = self.db.execute(
+                "SELECT count(*) FROM events WHERE reservation=? AND kind=?",
+                (row["reservation"], RESTART_RESUMED_KIND),
+            ).fetchone()
+            return resumes < MAX_RESTART_RESUMES_PER_FRAME
+        except Exception:
+            return False
+
+    def _restart_settle(self, outage, resumed):
+        """One transaction: a resumed frame gets its ``guardian_restart_resumed`` event (with the
+        outage); every other frame not in recovery gets ``guardian_restart`` as its first stop
+        cause, and every frame but the resumed ones is in stop-only recovery."""
+        now = self.clock()
+        detail = None if outage is None else json.dumps({"outage_seconds": round(outage, 3)})
+        with self.db:
+            for name, operation in self.db.execute(
+                "SELECT reservation, operation FROM reservations WHERE recovery=0"
+            ).fetchall():
+                if name in resumed:
+                    self.db.execute(
+                        "INSERT INTO events(reservation,operation,at,kind,detail) "
+                        "VALUES(?,?,?,?,?)",
+                        (name, operation, now, RESTART_RESUMED_KIND, detail),
+                    )
+                else:
+                    self._first_recovery_cause(name, "guardian_restart")
+            names = sorted(resumed)
+            self.db.execute(
+                "UPDATE reservations SET recovery=1"
+                + (f" WHERE reservation NOT IN ({','.join('?' * len(names))})" if names else ""),
+                names,
+            )
+
+    def _note_alive(self, now):
+        """Persist this service's liveness (ADR 0242), at most every ALIVE_WRITE_SECONDS. A
+        failed write is a diagnostic only: a stale value can only refuse a later resume."""
+        if self._alive_written is not None and 0 <= now - self._alive_written < ALIVE_WRITE_SECONDS:
+            return
+        try:
+            with self.db:
+                self.db.execute(
+                    "INSERT INTO service_state(name,value) VALUES('alive_at',?) "
+                    "ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                    (now,),
+                )
+            self._alive_written = now
+        except Exception:
+            self.diagnostic_write_failures += 1
 
     def close(self):
         self.guardian.close()
@@ -1103,6 +1390,7 @@ class SaladSafetyService(ContainerExitWatch):
                 getattr(result, "detail", None),
                 getattr(result, "field", None),
                 getattr(result, "request_kind", None),
+                getattr(result, "address_family", None),
             )
         return result
 
@@ -1120,14 +1408,11 @@ class SaladSafetyService(ContainerExitWatch):
                 (row["reservation"], kind, code),
             ).fetchone()
             reason, detail, field, request_kind = read_failure_diagnostics(error)
-            companion = (
-                None
-                if reason is None
-                else json.dumps(
-                    dict(reason=reason, detail=detail, field=field, request_kind=request_kind),
-                    sort_keys=True,
-                )
-            )
+            tokens = dict(reason=reason, detail=detail, field=field, request_kind=request_kind)
+            family = getattr(error, "address_family", None)
+            if family in ("ipv4", "ipv6"):
+                tokens["address_family"] = family  # ADR 0229: the family that connected
+            companion = None if reason is None else json.dumps(tokens, sort_keys=True)
             if (
                 last
                 and 0 <= now - last[0] < WORKLOAD_REFUSAL_DEDUP_SECONDS
@@ -1409,10 +1694,20 @@ class SaladSafetyService(ContainerExitWatch):
         A stopped/reconciled reservation contributes only its frozen accrued
         estimate; any other contributes the larger of its accrual and its
         admitted per-run cap. A lost-create-closed frame still under the late-resource
-        watch counts as the latter (``_late_watch_held``)."""
+        watch counts as the latter (``_late_watch_held``).
+
+        ADR 0238: a bound frame once seen final (guardian ``stopped`` or ``reconciled``; final
+        states are never re-armed, and its accounting writes nothing more) is summed from its
+        stored accrual without accounting it or reading its guardian status again, so the cost
+        of a status or a reserve grows with the open frames, not with every frame ever seen."""
         total = Decimal(0)
-        for (name,) in self.db.execute("SELECT reservation FROM reservations").fetchall():
+        for name, accrued_text in self.db.execute(
+            "SELECT reservation,accrued_cents FROM reservations"
+        ).fetchall():
             if name == exclude:
+                continue
+            if name in self._final_bound:
+                total += Decimal(accrued_text)
                 continue
             row = self._row(name)
             if account:  # never inside a caller's write transaction (it commits)
@@ -1421,6 +1716,9 @@ class SaladSafetyService(ContainerExitWatch):
             accrued = Decimal(row["accrued_cents"])
             if self._settled(row) and not self._late_watch_held(row):
                 total += accrued
+                if row["provider_id"] and not self._lost_create_closed(row):
+                    # Final (stopped/reconciled) bound frame: from now on its stored accrual.
+                    self._final_bound.add(name)
                 continue
             cap = row["cost_cap"]
             if cap is None:
@@ -1711,6 +2009,14 @@ class SaladSafetyService(ContainerExitWatch):
                 # Never admitted a create (ADR 0205): released after this instant on the
                 # guardian's own absence reads.
                 status["never_ready_eligible_at"] = row["heartbeat"] + NEVER_READY_SETTLE_SECONDS
+            if row["recovery"] and self._never_bound(row):
+                # ADR 0238: the lost-create absence clock and its named state.
+                status["lost_create_absence"] = dict(
+                    state=self._lost_create_state(row),
+                    unconfirmed_since=row["absence_unconfirmed_since"],
+                    reason=row["absence_unconfirmed_reason"],
+                    clock_seconds=LOST_CREATE_UNCONFIRMED_CLOCK_SECONDS,
+                )
         status["input_delivery"] = (
             self.inputs.status(row["operation"]) if self.inputs else dict(ticket_held=False)
         )
@@ -1901,6 +2207,13 @@ class SaladSafetyService(ContainerExitWatch):
             "SELECT MIN(at) FROM frame_records WHERE reservation=? AND kind='terminal'",
             (row["reservation"],),
         ).fetchone()[0]
+        if terminal is None:
+            # ADR 0238: a frame stopped without a ``terminal`` record (stopped before
+            # records existed, or never asked for its status) is proven settled now by the
+            # guardian's own ``stopped`` status above: its terminal row is recorded here, and its
+            # minimum age runs from it. Never deleted before that age.
+            self._frame_record(row["reservation"], status)
+            raise ValueError("group_cleanup_too_recent")
         now = self.clock()
         if (
             terminal is None
@@ -2162,6 +2475,10 @@ class SaladSafetyService(ContainerExitWatch):
                 type(value) is not str or len(value) > 200 or not value.isprintable()
             ):
                 raise ValueError("invalid_admin_request")
+        # ADR 0235: a status-0 (never sent) report's detail is a closed pre-send token, stored
+        # with the report so each producer (transport class or server refusal) stays distinct.
+        if rejection["status"] == 0 and rejection["detail"] not in PRESEND_DETAILS | {None}:
+            raise ValueError("invalid_admin_request")
         return dict(rejection)
 
     def _never_ready_eligible(self, row, now):
@@ -2239,6 +2556,8 @@ class SaladSafetyService(ContainerExitWatch):
                 raise ValueError("create_rejection_settle_pending")
         elif now < row["deadline"] + LOST_CREATE_MARGIN_SECONDS:
             raise ValueError("lost_create_margin_pending")
+        # ADR 0238: the closed reason of an unconfirmed absence, for the loop's clock.
+        self._absence_unconfirmed_reason = "read_failed"
         try:
             o = self._absence_observation(row)
         except Exception:
@@ -2249,9 +2568,19 @@ class SaladSafetyService(ContainerExitWatch):
             or o.get("group_not_found") is not True
             or o.get("list_read") not in {"absent", "absent_partial", "present", "unavailable"}
         ):
+            self._absence_unconfirmed_reason = (
+                "group_seen"
+                if type(o) is dict and o.get("group_not_found") is False
+                else "malformed"
+            )
             raise ValueError("lost_create_absence_unconfirmed")
         if o["list_read"] == "present":
+            self._absence_unconfirmed_reason = "group_listed"
             raise ValueError("lost_create_group_listed")
+        self._absence_unconfirmed_reason = {
+            "absent_partial": "list_partial",
+            "unavailable": "list_unavailable",
+        }.get(o["list_read"])
         # Automatic: a complete page proves absence. Operator: the list read must still
         # have reached the project (a well-formed page, 100+ items allowed).
         if o["list_read"] == "absent_partial" and attestation is None:
@@ -2287,11 +2616,22 @@ class SaladSafetyService(ContainerExitWatch):
         )
         if rejected:
             record["rejection"] = rejection
+        if row["absence_needs_operator"] or row["absence_unconfirmed_since"] is not None:
+            # ADR 0238: the resolution ends the unconfirmed clock (and a needs-operator state).
+            record["absence_unconfirmed_since"] = row["absence_unconfirmed_since"]
+            record["needs_operator"] = bool(row["absence_needs_operator"])
+        if o["list_read"] == "absent_partial" and row["last_ready_at"] is not None:
+            # ADR 0238 (sent-create rule): a partial list never proves a create that may have been
+            # sent (a ``ready`` was admitted) did not bill. The attestation settles at the
+            # frame's hold, never at 0 cents, and the hold stays committed for the watch.
+            record["zero_cost_refused"] = True
+            record["settle_floor"] = "hold"
         detail = json.dumps(record, sort_keys=True)
         with self.db:
             changed = self.db.execute(
                 "UPDATE reservations SET lost_create_resolution=?,reconciled_attestation="
-                "COALESCE(?,reconciled_attestation) WHERE reservation=? AND recovery=1 "
+                "COALESCE(?,reconciled_attestation),absence_unconfirmed_since=NULL,"
+                "absence_needs_operator=0 WHERE reservation=? AND recovery=1 "
                 "AND provider_id IS NULL AND allocation IS NULL AND machine IS NULL "
                 "AND lost_create_resolution IS NULL AND first_running_at IS NULL "
                 "AND begun=0 AND output=0 AND seen_running=0 AND allocation_uncertain=0"
@@ -2936,7 +3276,10 @@ class SaladSafetyService(ContainerExitWatch):
             "unallocated",
             proposal.selection.manifests.image,
             row["deadline"],
-            poll_seconds=15,
+            # ADR 0238: the guardian's control-disconnect and missed-poll (2 x poll) clocks cover
+            # the admitted pass gap for the configured frame count.
+            heartbeat_seconds=self.heartbeat_silence_seconds,
+            poll_seconds=self.missed_poll_seconds / 2,
             running_seconds=row["running_seconds"],
         )
 
@@ -3526,6 +3869,13 @@ class SaladSafetyService(ContainerExitWatch):
                 if state["status"] != "armed" or state["allocation_uncertain"]:
                     raise ValueError("guardian_unready")
         if action == "input_ticket":
+            # Persisted before the ticket is held (ADR 0242): a restart never resumes a frame
+            # whose ticket or input budgets only this process knew.
+            with self.db:
+                self.db.execute(
+                    "UPDATE reservations SET input_ticket_installed=1 WHERE reservation=?",
+                    (reservation,),
+                )
             self.inputs.install(
                 install["operation"],
                 install["ticket"],
@@ -3652,6 +4002,79 @@ class SaladSafetyService(ContainerExitWatch):
             )
         return dict(group_not_found=True, list_read=list_read)
 
+    def _listed_present(self, row):
+        """True when this pass already holds a shared list (complete or partial) for ``row``'s
+        project that names its reserved group (no new read is made here)."""
+        cache = self._pass_lists
+        if not cache:
+            return False
+        p = RemoteProposal.model_validate_json(row["proposal"]).selection.salad
+        listing = cache.get((p.organization, p.project))
+        return bool(listing) and p.group in listing.get("names", ())
+
+    def _needs_operator_backoff(self, reservation, *, advance=True):
+        """ADR 0238: the current read interval of a needs-operator lost create, doubling from
+        LOST_CREATE_WATCH_INTERVAL_SECONDS up to LOST_CREATE_NEEDS_OPERATOR_MAX_BACKOFF_SECONDS
+        (``advance`` moves it on after an exact read)."""
+        current = self._name_read_backoff.get(reservation, LOST_CREATE_WATCH_INTERVAL_SECONDS)
+        if advance:
+            self._name_read_backoff[reservation] = min(
+                2 * current, LOST_CREATE_NEEDS_OPERATOR_MAX_BACKOFF_SECONDS
+            )
+        return current
+
+    def _absence_unconfirmed(self, row, now, reason):
+        """ADR 0238: run the clock of a lost create whose absence could not be proven.
+
+        The first unconfirmed attempt starts it (shown in status, ``lost_create_absence``; the
+        frame's event log is unchanged until the state below). When it has run
+        LOST_CREATE_UNCONFIRMED_CLOCK_SECONDS the frame enters the named ``needs_operator``
+        lost-create state: an event naming the frame and the reason, and a frame record, once.
+        Nothing is released: the frame stays reserved, recovering and an open billable frame."""
+        reservation = row["reservation"]
+        if row["provider_id"] or row["lost_create_resolution"]:
+            return
+        since = row["absence_unconfirmed_since"]
+        if since is None or not 0 <= now - since:
+            since = now  # a clock that went back restarts the run, never shortens it
+        expired = now - since >= LOST_CREATE_UNCONFIRMED_CLOCK_SECONDS
+        with self.db:
+            self.db.execute(
+                "UPDATE reservations SET absence_unconfirmed_since=?,absence_unconfirmed_reason=? "
+                "WHERE reservation=? AND provider_id IS NULL AND lost_create_resolution IS NULL",
+                (since, reason, reservation),
+            )
+            if expired and not row["absence_needs_operator"]:
+                self.db.execute(
+                    "UPDATE reservations SET absence_needs_operator=1 WHERE reservation=?",
+                    (reservation,),
+                )
+                detail = dict(
+                    frame=reservation,
+                    reason=reason,
+                    unconfirmed_since=since,
+                    clock_seconds=LOST_CREATE_UNCONFIRMED_CLOCK_SECONDS,
+                )
+                self.db.execute(
+                    "INSERT INTO events(reservation,operation,at,kind,detail) VALUES(?,?,?,?,?)",
+                    (
+                        reservation,
+                        row["operation"],
+                        now,
+                        "lost_create_needs_operator",
+                        json.dumps(detail, sort_keys=True),
+                    ),
+                )
+                self._frame_note(reservation, "lost_create_needs_operator", detail)
+                # The exact read backs off from here (its first read is one interval later).
+                self.next_name_read[reservation] = now + self._needs_operator_backoff(reservation)
+
+    def _lost_create_state(self, row):
+        """The named state of a never-bound recovering frame (LOST_CREATE_STATES)."""
+        if row["absence_needs_operator"]:
+            return "needs_operator"
+        return "unconfirmed" if row["absence_unconfirmed_since"] is not None else "waiting"
+
     def _watch_due(self, reservation, now):
         """When this frame's next late-group watch read is due. A frame first seen by this
         process (a restart) is not due at once: its first read is spread over one watch
@@ -3664,10 +4087,95 @@ class SaladSafetyService(ContainerExitWatch):
             self.next_absence[reservation] = due
         return due
 
+    def ipc_may_start(self):
+        """ADR 0238: whether one more IPC call may start in this pass. The first always may (the
+        old one-call slot); a further one only while the pass's IPC time is under
+        IPC_PASS_DRAIN_SECONDS and its calls under IPC_PASS_CALL_LIMIT."""
+        if self._pass_ipc_calls == 0:
+            return True
+        return (
+            self._pass_ipc_calls < IPC_PASS_CALL_LIMIT
+            and self._pass_ipc_seconds < IPC_PASS_DRAIN_SECONDS
+        )
+
+    def note_ipc(self, seconds):
+        """Charge one served IPC call to the pass's IPC budget."""
+        self._pass_ipc_calls += 1
+        self._pass_ipc_seconds += max(0.0, float(seconds))
+
+    def mark_loop_live(self):
+        """Stamp the loop tick an IPC call is judged against (``admin``'s freshness and the
+        reply's ``observed_at``). Called only by the loop thread between frames or after a pass,
+        so the tick is the live loop's own; never before this process completed one pass."""
+        if self.loop_at is not None:
+            self.loop_at = self.clock()
+
+    def _before_midpass_ipc(self):
+        """Before the first IPC call between frames: the aggregate cap is enforced first, as at
+        the end of a pass, so a call admitted mid-pass never sees an unenforced breach."""
+        if self.total_cap_cents is not None:
+            self._enforce_total_cap()
+
+    def _drain_ipc_mid_pass(self):
+        """ADR 0238: answer pending IPC between two frames of a pass, within the pass's IPC
+        budget. An admin call is handled as outside a pass: it never shares the pass's read
+        retry windows, its shared group lists or its absence budget."""
+        if self.ipc_drain is None or self.loop_at is None or not self.ipc_may_start():
+            return
+        saved = (self.retry_windows, self._pass_lists, self._pass_started)
+        self.retry_windows = self._pass_lists = self._pass_started = None
+        try:
+            self.ipc_drain(self._before_midpass_ipc)
+        except Exception as error:  # noqa: BLE001 - IPC never aborts the pass
+            log_unclosed_refusal(error, "admin")
+        finally:
+            self.retry_windows, self._pass_lists, self._pass_started = saved
+
+    def pass_metrics(self):
+        """ADR 0238: pass-time metrics for guardian health (seconds)."""
+        return dict(
+            last_pass_seconds=self.last_pass_seconds,
+            last_pass_gap_seconds=self.last_pass_gap_seconds,
+            max_pass_gap_seconds=self.max_pass_gap_seconds,
+            admitted_pass_gap_seconds=self.unseen_run_gap_seconds,
+            passes_over_gap=self.passes_over_gap,
+            last_over_gap=self.last_over_gap,
+            last_pass_ipc_calls=self._pass_ipc_calls,
+        )
+
+    def _note_pass_start(self, started):
+        """Record the poll-to-poll gap (pass start to pass start, so it includes the IPC and
+        HTTPS work between passes). A gap over the admitted one is a finding: counted, kept as
+        ``last_over_gap`` for guardian health, and a closed journal line. It never stops or
+        releases anything by itself."""
+        last, self._last_pass_start = self._last_pass_start, started
+        if last is None or not 0 <= started - last:
+            return
+        gap = started - last
+        self.last_pass_gap_seconds = gap
+        self.max_pass_gap_seconds = max(self.max_pass_gap_seconds or 0.0, gap)
+        if gap <= self.unseen_run_gap_seconds:
+            return
+        self.passes_over_gap += 1
+        detail = dict(
+            gap_seconds=round(gap, 3),
+            admitted_gap_seconds=self.unseen_run_gap_seconds,
+            max_open_billable_frames=self.max_open_billable_frames,
+        )
+        self.last_over_gap = dict(detail, at=started)
+        # The finding lives in guardian health (``pass_metrics``) and the journal, never in a
+        # frame's event log: it is about the service, not about any one reservation.
+        print(
+            json.dumps(dict(service="salad-guardian", action="pass_over_gap", **detail)),
+            file=sys.stderr,
+        )
+
     def _loop_pass(self):
         self._absence_reads_left = LOST_CREATE_READS_PER_PASS
         self._pass_lists = {}
         self._pass_started = self.clock()
+        self._pass_ipc_calls, self._pass_ipc_seconds = 0, 0.0
+        self._note_pass_start(self._pass_started)
         self._drain_start_events()
         self._drain_container_logs()
         now = self.clock()
@@ -3688,9 +4196,14 @@ class SaladSafetyService(ContainerExitWatch):
             start = self._pass_count % len(frames)
             frames = frames[start:] + frames[:start]
         self._pass_count += 1
-        for reservation in frames:
+        for index, reservation in enumerate(frames):
+            if index:
+                # ADR 0238: pending heartbeats and ready calls are answered between frames.
+                self._drain_ipc_mid_pass()
             try:
-                self._loop_frame(reservation, now)
+                # Each frame judges its clocks at its own start: a heartbeat answered between
+                # frames is never later than this frame's ``now``.
+                self._loop_frame(reservation, self.clock())
             except Exception as error:  # never KeyboardInterrupt/SystemExit
                 # One frame's failure never aborts the pass for the others nor skips the
                 # aggregate cap below: that frame is failed closed and reported.
@@ -3699,6 +4212,8 @@ class SaladSafetyService(ContainerExitWatch):
             # After every frame was accounted and polled: the aggregate over all frames.
             self._enforce_total_cap()
         self.loop_at = self.clock()
+        self.last_pass_seconds = max(0.0, self.loop_at - self._pass_started)
+        self._note_alive(self.loop_at)
 
     def _loop_frame_failed(self, reservation, error):
         """Fail one frame closed after its pass raised, and record only the error's type name.
@@ -3800,6 +4315,9 @@ class SaladSafetyService(ContainerExitWatch):
                     if self.inputs:
                         self.inputs.drop(row["operation"])
                     self.next_close_check.pop(reservation, None)
+                    # ADR 0238: the terminal record (the settled-cleanup age anchor) is written
+                    # when the loop first sees the frame final, not only on a status call.
+                    self._frame_record(reservation, self.guardian.status(row["operation"]))
                     # Closed for good (stopped and reconciled are final): its close duties are
                     # done, so later passes of this process skip it (``_loop_pass``).
                     self._closed_frames.add(reservation)
@@ -3811,7 +4329,7 @@ class SaladSafetyService(ContainerExitWatch):
             expired = "clock_uncertain"
         elif now >= self._stop_deadline(row):
             expired = "deadline"
-        elif now - row["heartbeat"] >= 30:
+        elif now - row["heartbeat"] >= self.heartbeat_silence_seconds:
             expired = "heartbeat_silence"
         else:
             expired = None
@@ -3839,11 +4357,19 @@ class SaladSafetyService(ContainerExitWatch):
         if not row["provider_id"]:
             if row["recovery"]:
                 # Lost-create recovery is read by immutable reserved name only.
+                throttled = bool(row["absence_needs_operator"]) and not self._listed_present(row)
                 try:
                     if self._listed_absent(row):
                         # ADR 0228: this pass's complete shared list has no such name, so the
                         # exact read could only fail; skip it and take the unbound path below.
                         raise ValueError("provider_unknown")
+                    if throttled and now < self.next_name_read.get(reservation, 0):
+                        # ADR 0238: a needs-operator frame's exact read backs off.
+                        raise ValueError("provider_unknown")
+                    if throttled:
+                        self.next_name_read[reservation] = now + self._needs_operator_backoff(
+                            reservation
+                        )
                     self._provider(row)
                     row = self._row(reservation)
                     self.guardian.arm(self._assignment(row), stop_only=True)
@@ -3860,7 +4386,12 @@ class SaladSafetyService(ContainerExitWatch):
                         and now >= self.next_absence.get(reservation, 0)
                         and self._absence_read_slot()
                     ):
-                        self.next_absence[reservation] = now + LOST_CREATE_READ_SECONDS
+                        self.next_absence[reservation] = now + (
+                            self._needs_operator_backoff(reservation, advance=False)
+                            if row["absence_needs_operator"]
+                            else LOST_CREATE_READ_SECONDS
+                        )
+                        self._absence_unconfirmed_reason = None
                         try:
                             # Past the margin the ordinary path applies even after
                             # a reported rejection; before it only a fast path: a
@@ -3870,6 +4401,17 @@ class SaladSafetyService(ContainerExitWatch):
                                 rejected=not margin and rejected,
                                 never_ready=not margin and not rejected,
                             )
+                        except ValueError as error:
+                            # Stays reserved and blocking; an unproven absence runs its clock.
+                            if str(error) in {
+                                "lost_create_absence_unconfirmed",
+                                "lost_create_group_listed",
+                            }:
+                                self._absence_unconfirmed(
+                                    self._row(reservation),
+                                    now,
+                                    self._absence_unconfirmed_reason or "read_failed",
+                                )
                         except Exception:
                             pass  # stays reserved and blocking
                     return
@@ -4152,7 +4694,10 @@ class SaladSafetyService(ContainerExitWatch):
                 raise ValueError("workload_rejected")
             candidate = normalized_uuid(instance["machine_id"])
             verify(candidate)
-            if self.clock() >= self._stop_deadline(row) or self.clock() - row["heartbeat"] >= 30:
+            if (
+                self.clock() >= self._stop_deadline(row)
+                or self.clock() - row["heartbeat"] >= WORKLOAD_HEARTBEAT_FRESH_SECONDS
+            ):
                 raise ValueError("workload_rejected")
             bound = normalized_uuid(instance["instance_id"]) + ":" + candidate
             with self.db:
@@ -4179,7 +4724,10 @@ class SaladSafetyService(ContainerExitWatch):
             or machine != row["machine"]
         ):
             raise ValueError("workload_rejected")
-        if self.clock() >= self._stop_deadline(row) or self.clock() - row["heartbeat"] >= 30:
+        if (
+            self.clock() >= self._stop_deadline(row)
+            or self.clock() - row["heartbeat"] >= WORKLOAD_HEARTBEAT_FRESH_SECONDS
+        ):
             raise ValueError("workload_rejected")
         if row.get("allocation_pending") and path not in {INPUT_PATH, FAILED_PATH}:
             # ADR 0226 (review B2): while a change of identity is unconfirmed only the read-only
@@ -4718,31 +5266,47 @@ class GuardianHealth:
         self.last_loop_at = self.started_at
         self.consecutive_errors = 0
         self.last_error_class = None
+        # A closed startup alert (``unsafe_socket``); written only when set, so the running
+        # document keeps its shape.
+        self.alert = None
         self._last_write = None
+        # ADR 0238: the service's pass-time metrics (``SaladSafetyService.pass_metrics``).
+        self.passes = None
 
     def write(self, state):
         self._last_write = self.monotonic()
+        document = {
+            "schema": HEALTH_SCHEMA,
+            "name": HEALTH_NAME,
+            "pid": os.getpid(),
+            "state": state,
+            "started_at": self.started_at,
+            "last_loop_at": self.last_loop_at,
+            "loops": self.loops,
+            "consecutive_errors": self.consecutive_errors,
+            "last_error_class": self.last_error_class,
+            # ADR 0238: pass time and the admitted gap; passes over it are findings.
+            **({} if self.passes is None else {"guardian_passes": self.passes}),
+        }
+        if self.alert is not None:
+            document["alert"] = self.alert
         try:
-            write_health(
-                self.path,
-                {
-                    "schema": HEALTH_SCHEMA,
-                    "name": HEALTH_NAME,
-                    "pid": os.getpid(),
-                    "state": state,
-                    "started_at": self.started_at,
-                    "last_loop_at": self.last_loop_at,
-                    "loops": self.loops,
-                    "consecutive_errors": self.consecutive_errors,
-                    "last_error_class": self.last_error_class,
-                },
-            )
+            write_health(self.path, document)
         except Exception:  # noqa: BLE001 - a health file never stops the guardian
             print('{"service":"salad-guardian","action":"health_write_failed"}', file=sys.stderr)
 
-    def tick(self):
+    def tick(self, passes=None):
         self.loops += 1
         self.last_loop_at = self.wall()
+        if passes is not None:
+            over = self.passes is not None and passes.get("passes_over_gap", 0) > (
+                self.passes.get("passes_over_gap", 0)
+            )
+            self.passes = dict(passes)
+            if over:
+                # A finding is written at once, not at the next interval.
+                self.write("running")
+                return
         if self._last_write is None or self.monotonic() - self._last_write >= self.interval:
             self.write("running")
 
@@ -4753,42 +5317,83 @@ class GuardianHealth:
         self.write("stopped")
 
 
+def _serve_unix_connection(service, connection, proxy_uid):
+    """Answer one admin frame on an accepted unix connection (the caller closes it)."""
+    try:
+        # Loop freshness is judged here, before the frame read and work.
+        accepted_at = service.clock()
+        _, uid, _ = struct.unpack(
+            "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        )
+        if uid != proxy_uid:
+            raise ValueError("proxy_identity_rejected")
+        raw = read_admin_frame(connection)
+        # Same whole-request budget as the HTTPS admin channel.
+        with alarm_budget(UNIX_ADMIN_BUDGET_SECONDS):
+            reply = service.admin(strict_json(raw), accepted_at=accepted_at)
+    except Exception as error:
+        # Trusted local peer only: a closed code, never free text.
+        log_unclosed_refusal(error, "admin")
+        reply = {"error": "request_rejected", "code": refusal_code(error)}
+    try:
+        connection.sendall(encoded(reply) + b"\n")
+    except OSError:
+        # A departed client must never stop the guardian loop.
+        pass
+
+
+def drain_unix_ipc(service, unix_listener, proxy_uid, prepare=None):
+    """ADR 0238: answer every pending unix admin call the pass's IPC budget admits.
+
+    Runs on the loop thread only, between frames of a pass (``prepare`` given) and after it.
+    ``prepare`` runs once before the first call served here; the loop tick is stamped before
+    each call, since the loop is live and between frames. Returns the number served."""
+    served = 0
+    # A service without the ADR 0238 hooks (a minimal stand-in) keeps the old one call per pass.
+    may_start = getattr(service, "ipc_may_start", None)
+    clock = getattr(service, "clock", time.monotonic)
+    while may_start() if may_start is not None else served == 0:
+        try:
+            connection, _ = unix_listener.accept()
+        except (TimeoutError, BlockingIOError):
+            break
+        with connection:
+            if served == 0 and prepare is not None:
+                try:
+                    prepare()
+                except Exception as error:  # noqa: BLE001 - the call is then refused, not lost
+                    log_unclosed_refusal(error, "admin")
+            started = clock()
+            if may_start is not None:
+                service.mark_loop_live()
+            _serve_unix_connection(service, connection, proxy_uid)
+            if may_start is not None:
+                service.note_ipc(clock() - started)
+        served += 1
+    return served
+
+
 def serve(
     service, server, *, shutdown=lambda: False, unix_listener=None, proxy_uid=None, health=None
 ):
-    while not shutdown():
-        service.loop()
-        if health is not None:
-            health.tick()
-        if unix_listener is not None:
-            try:
-                connection, _ = unix_listener.accept()
-            except TimeoutError:
-                pass
-            else:
-                with connection:
-                    try:
-                        # Loop freshness is judged here, before the frame read and work.
-                        accepted_at = service.clock()
-                        _, uid, _ = struct.unpack(
-                            "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-                        )
-                        if uid != proxy_uid:
-                            raise ValueError("proxy_identity_rejected")
-                        raw = read_admin_frame(connection)
-                        # Same whole-request budget as the HTTPS admin channel.
-                        with alarm_budget(UNIX_ADMIN_BUDGET_SECONDS):
-                            reply = service.admin(strict_json(raw), accepted_at=accepted_at)
-                    except Exception as error:
-                        # Trusted local peer only: a closed code, never free text.
-                        log_unclosed_refusal(error, "admin")
-                        reply = {"error": "request_rejected", "code": refusal_code(error)}
-                    try:
-                        connection.sendall(encoded(reply) + b"\n")
-                    except OSError:
-                        # A departed client must never stop the guardian loop.
-                        pass
-        server.handle_request()
+    hooks = hasattr(service, "ipc_may_start")
+    if unix_listener is not None and hooks:
+        # Between frames of a pass (ADR 0238): heartbeats and ready are not starved by a pass.
+        service.ipc_drain = lambda prepare: drain_unix_ipc(
+            service, unix_listener, proxy_uid, prepare
+        )
+    metrics = getattr(service, "pass_metrics", None)
+    try:
+        while not shutdown():
+            service.loop()
+            if health is not None:
+                health.tick(None if metrics is None else metrics())
+            if unix_listener is not None:
+                drain_unix_ipc(service, unix_listener, proxy_uid)
+            server.handle_request()
+    finally:
+        if hooks:
+            service.ipc_drain = None
 
 
 # The closed set of configuration keys: key -> kind. A key outside this table, a missing required
@@ -4815,6 +5420,11 @@ GUARDIAN_CONFIG_OPTIONAL = {
     "max_open_billable_frames": "int",
     "max_prestart_rebinds": "int",
     "prestart_read_deadline_seconds": "number",
+    # ADR 0238: liveness clocks; each defaults to (and may not be below) the admitted pass gap.
+    "heartbeat_silence_seconds": "number",
+    "missed_poll_seconds": "number",
+    # ADR 0242: 0..600, default DEFAULT_RESTART_RESUME_SECONDS; 0 makes every restart stop-only.
+    "restart_resume_seconds": "int",
     "unix_socket": "path",
     "proxy_uid": "uid",
 }
@@ -4892,6 +5502,9 @@ def validate_guardian_config(cfg):
         "prestart_read_deadline_seconds": cfg.get(
             "prestart_read_deadline_seconds", DEFAULT_PRESTART_READ_DEADLINE_SECONDS
         ),
+        "heartbeat_silence_seconds": cfg.get("heartbeat_silence_seconds"),
+        "missed_poll_seconds": cfg.get("missed_poll_seconds"),
+        "restart_resume_seconds": cfg.get("restart_resume_seconds", DEFAULT_RESTART_RESUME_SECONDS),
     }
     try:
         validate_service_parameters(**params)
@@ -4920,6 +5533,88 @@ def _check_socket_directory(socket_path):
         raise ValueError("unsafe_socket")
 
 
+class UnsafeSocket(ValueError):
+    """The configured unix socket path is refused at startup (``unsafe_socket``). ``detail`` is
+    closed (UNSAFE_SOCKET_DETAILS); ``config_refused`` says whether the operator must fix the
+    path (exit 2: not a socket, another owner, an unsafe directory) or a restart may succeed
+    (exit 1: a live peer still holds it, or the probe itself failed)."""
+
+    def __init__(self, detail):
+        super().__init__("unsafe_socket")
+        self.detail = detail if detail in UNSAFE_SOCKET_DETAILS else "probe_failed"
+        self.config_refused = self.detail in UNSAFE_SOCKET_CONFIG_DETAILS
+
+
+UNSAFE_SOCKET_CONFIG_DETAILS = frozenset({"not_a_socket", "foreign_owner", "unsafe_directory"})
+UNSAFE_SOCKET_DETAILS = UNSAFE_SOCKET_CONFIG_DETAILS | {"live_peer", "probe_failed"}
+STALE_SOCKET_PROBE_SECONDS = 1.0
+
+
+def clear_stale_socket(socket_path):
+    """Before binding: remove a socket left by a crash, refuse anything else (ADR 0242).
+
+    Nothing at the path: nothing to do. A socket (lstat, never following a link) owned by this
+    uid, in the private directory ``_check_socket_directory`` accepts, whose connect() is
+    refused (ECONNREFUSED: no process listens) is stale and is unlinked; it returns True.
+    Any other state raises UnsafeSocket: not a socket (a file, a directory, a symlink),
+    another owner, a live peer that accepts, or any other error of the probe."""
+    path = Path(socket_path)
+    try:
+        _check_socket_directory(path)
+    except (ValueError, OSError):
+        raise UnsafeSocket("unsafe_directory") from None
+    try:
+        before = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise UnsafeSocket("probe_failed") from None
+    if not stat.S_ISSOCK(before.st_mode):
+        raise UnsafeSocket("not_a_socket")
+    if before.st_uid != os.getuid():
+        raise UnsafeSocket("foreign_owner")
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.settimeout(STALE_SOCKET_PROBE_SECONDS)
+        try:
+            probe.connect(str(path))
+        except ConnectionRefusedError:
+            pass  # no listener: stale
+        except OSError:
+            raise UnsafeSocket("probe_failed") from None
+        else:
+            raise UnsafeSocket("live_peer")
+    finally:
+        probe.close()
+    try:
+        after = os.lstat(path)
+        if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+            raise UnsafeSocket("probe_failed")
+        os.unlink(path)
+    except UnsafeSocket:
+        raise
+    except OSError:
+        raise UnsafeSocket("probe_failed") from None
+    return True
+
+
+def _socket_refused_line(error):
+    """The closed alert line an operator's journal shows for a refused socket."""
+    print(
+        json.dumps(
+            {
+                "service": "salad-guardian",
+                "action": "startup_refused",
+                "reason": "unsafe_socket",
+                "detail": error.detail,
+            },
+            sort_keys=True,
+        ),
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def prepare_guardian_startup(config_path):
     """Everything startup checks about the operator's configuration, without any effect.
 
@@ -4936,6 +5631,10 @@ def prepare_guardian_startup(config_path):
     try:
         params = validate_guardian_config(cfg)
     except ValueError as error:
+        raise GuardianConfigRefused(str(error)) from None
+    try:
+        configured_preference()  # ADR 0229: a typo in the address-family knob refuses startup
+    except OSError as error:
         raise GuardianConfigRefused(str(error)) from None
     resolver = None
     try:
@@ -5048,9 +5747,15 @@ def main(argv=None):
         listener = None
         if cfg.get("unix_socket"):
             socket_path = Path(cfg["unix_socket"])
-            # A stale socket left by a crash is a runtime failure (an operator removes it).
-            if socket_path.exists():
-                raise ValueError("unsafe_socket")
+            # A stale socket left by a crash (no live peer) is removed; anything else at the
+            # path refuses with ``unsafe_socket`` (exit 2 when the operator must fix the path,
+            # 1 when a live peer may yet let go of it). The guardian lock is already held.
+            if clear_stale_socket(socket_path):
+                print(
+                    '{"service":"salad-guardian","action":"stale_socket_removed"}',
+                    file=sys.stderr,
+                    flush=True,
+                )
             listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             listener.bind(str(socket_path))
             os.chmod(socket_path, 0o600)
@@ -5069,6 +5774,19 @@ def main(argv=None):
         return OK
     except KeyboardInterrupt:
         return OK
+    except UnsafeSocket as error:
+        failure = error
+        _socket_refused_line(error)
+        if health is None and args.health_file:
+            # The refusal is visible in the health file too (``alert``), not only the journal.
+            health = GuardianHealth(args.health_file)
+        if health is not None:
+            health.alert = "unsafe_socket"
+        if error.config_refused:
+            print('{"state":"unavailable","reason":"config_refused","alert":"unsafe_socket"}')
+            return CONFIG_REFUSED
+        print('{"state":"unavailable","reason":"unsafe_socket"}')
+        return RUNTIME_FAILURE
     except Exception as error:
         failure = error
         print('{"state":"unavailable","reason":"service_prerequisite_or_runtime_failure"}')

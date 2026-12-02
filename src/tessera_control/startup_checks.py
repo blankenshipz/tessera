@@ -202,13 +202,17 @@ def width_finding(reports: Sequence[tuple[str, dict[str, Any]]]) -> Finding | No
     for i, (lower_name, lower) in enumerate(ordered):
         for upper_name, upper in ordered[i + 1 :]:
             if lower > upper:  # type: ignore[operator]
+                named = {}
+                if lower_name == "serve" and upper_name == "salad-executor":
+                    # ADR 0241: the same finding name serve start refuses with.
+                    named = {"finding": "salad_executor_width_below_control"}
                 return Finding(
                     check_id,
                     AREA,
                     "fail",
                     f"Route widths disagree: {WIDTH_KEYS[lower_name]} ({lower}) is larger than "
                     f"{WIDTH_KEYS[upper_name]} ({upper}). Set control ≤ executor ≤ guardian.",
-                    detail,
+                    {**detail, **named},
                 )
     if levels.get("serve", 0) is None:
         return Finding(

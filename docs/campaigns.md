@@ -16,7 +16,7 @@ A spec (`version: 1`) with `name`, `budget_cap_cents` (0..5000, USD), `deadline_
 `worker_principal_id` and 1..32 `stages`. Each stage names its `image` (a pinned
 `name@sha256:` reference), `argv`, `output_paths`, `max_output_bytes`,
 `max_duration_seconds`, a per-attempt hold `max_exposure_cents`, `grant_ttl_seconds`,
-`retry {max_attempts, transient_exit_codes}`, optional `metrics`
+`retry {max_attempts, transient_exit_codes}`, optional `on_stage_failure` (v2, below), optional `metrics`
 (`{name, path, json_pointer}`) and `stop_when` rules (`{metric, op, value}`), and its
 `inputs`: a retained project snapshot (`kind: snapshot`, with digest and `data_class`) or
 the declared outputs of earlier stages (`kind: stage`). A stage with one snapshot input
@@ -283,8 +283,9 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
   8 data inputs per stage plus the stage's `code_input` when it names one (ADR 0121; the code
   input is not counted as a data input or an edge), 1 MiB of canonical JSON, 1..128 typed outputs per stage, and at most
   16 MiB per declared output.
-- If an experiment budget's exposure is unknown the stage is `refused_budget` with reason
-  `exposure_unknown` (not `budget_refused`); nothing is dispatched.
+- If an experiment budget's exposure is unknown a new reservation waits (`campaign.reservation_waiting`,
+  reason `exposure_unknown`); nothing is dispatched and nothing is refused
+  ([ADR 0234](decisions/0234-stage-failure-isolation.md)).
 - A stored spec whose digest no longer matches its approval (`spec_digest_mismatch`), or that
   the running code can no longer parse (`stored_spec_unreadable`, for example a stricter model
   after a deploy), blocks a running or stopping campaign with one `campaign.blocked` event
@@ -301,13 +302,45 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
 - **Budget.** A stage attempt reserves `max_exposure_cents` against
   `budget_cap_cents` in one transaction. If `held + settled + hold` would exceed the cap,
   the attempt is `refused_budget`, a `campaign.stage_refused` event is recorded, nothing
-  is dispatched, and the campaign starts no further stages. Settlement is chosen
+  is dispatched, and the campaign starts no further stages. (An unknown outcome that could
+  matter makes the reservation wait instead; see below.) Settlement is chosen
   by the stage's provider: local Docker settles at 0 (`local_zero`), a self-hosted
   provider settles `local_zero` or `human_reconcile`, and Salad uses its billing source.
   A provider with no settlement source refuses to settle (`settlement_unavailable`).
-  Unknown exposure on the stage's experiment budget refuses new reservations. If project
+  Unknown exposure on the stage's experiment budget makes new reservations wait (below). If project
   limits keep a stage from getting a grant, one `campaign.stage_waiting_limits` event is recorded.
   Project limits, concurrency and the task budget still apply underneath.
+- **Stage failure isolation (ADR 0234).** A v2 spec may set `on_stage_failure: continue | stop`
+  on the campaign and on a stage; the failing stage's own value governs, a v2 spec without the
+  field means `continue`, and a v1 spec keeps `stop`. An absent field is omitted from the
+  canonical spec, so digests are unchanged; any other value is refused with 400 at submit.
+  - `stop` is the fail-fast stop of ADR 0038: the failure becomes the campaign stop reason
+    `stage_failed:<key>:<reason>`, pending stages are skipped, and an unknown outcome blocks the
+    campaign at once.
+  - `continue`: a failed stage records one `campaign.stage_failed` event (`stage_key`, `reason`,
+    `on_stage_failure`, `dependants`) and no stop reason. Its transitive dependants are `skipped`;
+    independent stages reserve and run under the same caps (campaign cap, route width,
+    concurrency, provider exposure gates) and keep their scientific retries. The campaign ends
+    `failed` when no stage can still run; the receipt's stage statuses show what succeeded.
+  - An unknown outcome under `continue` makes the stage `blocked_unknown` with one
+    `campaign.stage_held_unknown` event. Its dependants wait `pending`. The campaign stays
+    `running` while another stage can progress, and the running pass applies the same evidence
+    exits to the held stage as a blocked campaign (not-started auto-reconcile, a person's
+    reconcile). When every remaining stage is held, depends on a held stage or waits on an
+    unknown for its reservation, the campaign blocks with one `campaign.blocked` event carrying
+    `needs_operator` (`needs_operator:unknown_holds_rest:<key>`), `held_stages` and
+    `bound_seconds` (1800).
+  - A reservation made while an unknown outcome could matter waits instead of being refused: no
+    attempt, one `campaign.reservation_waiting` event (`stage_key`, `attempt`, `reason` one of
+    `unknown_attempt`, `unknown_attempt_cap`, `exposure_unknown`). `refused_budget` is for a real
+    overrun with every outcome known.
+  - An attempt whose own status is `unknown` is never leased or launched while its campaign
+    runs: the Salad work list lists it as `blocked` (keepalive and observation only), and the
+    lease route and pending-grant list refuse its grant.
+  - Money is unchanged: the campaign cap bounds everything, an unknown keeps its hold, and the
+    Salad exposure gates still hold every positive Salad hold behind an unknown Salad attempt
+    with open exposure. The charge-overdue, `budget_overrun`, settlement-mismatch, stored-spec
+    and runner-error blocks still block the whole campaign.
 - **Scratch (ADR 0059).** A CPU stage may set `scratch_bytes` (1 MiB to 64 GiB) to ask for
   a larger `/work` scratch than the operator's default. It is part of the approved plan and
   is granted only within the provider's operator ceiling (`max_scratch_bytes`, 64 MiB unless
@@ -364,7 +397,9 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
   `transient_exit_codes`. Everything else (an undeclared exit, any refused step) is permanent. An unknown
   observation, a missing receipt or manifest is not retried: it marks the attempt
   `unknown`, which makes the stage
-  `blocked_unknown` and the campaign `blocked` until a human reconciles it. A retry uses
+  `blocked_unknown` and the campaign `blocked` until a human reconciles it (under
+  `on_stage_failure: continue` only that stage and its dependants are held while another stage can
+  still move; see the next section). A retry uses
   a fresh grant under the same approval. A scientific replicate is a separate stage.
 - **Infrastructure retries (ADR 0058).** A confirmed exit with a code the spec names as
   infrastructure (`retry.infra_exit_codes`, default 137: the container was killed) is

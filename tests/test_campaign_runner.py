@@ -591,7 +591,9 @@ def test_reserve_creates_nothing_once_the_campaign_is_no_longer_running(tmp_path
     assert world.attempts(cid) == []
 
 
-def test_unknown_experiment_exposure_blocks_a_new_reservation(tmp_path, monkeypatch):
+def test_unknown_experiment_exposure_holds_a_new_reservation_waiting(tmp_path, monkeypatch):
+    # ADR 0234 (H-22): unknown exposure makes the reservation wait; it is never a terminal
+    # budget refusal (no attempt, no stop reason, one waiting event).
     world = World(tmp_path)
     campaign = _single(world)
     cid = campaign["id"]
@@ -602,9 +604,11 @@ def test_unknown_experiment_exposure_blocks_a_new_reservation(tmp_path, monkeypa
     with world.runner.store.runner_connection() as connection:
         assert world.runner._lease(connection)  # state transitions require the lease
     assert world.runner._reserve(ctx, "s1") is False
-    (attempt,) = world.attempts(cid)
-    assert attempt["status"] == "refused_budget" and attempt["failure_class"] == "exposure_unknown"
-    assert world.events_of("campaign.stage_refused")[0]["payload"]["reason"] == "exposure_unknown"
+    assert world.attempts(cid) == []
+    assert world.events_of("campaign.stage_refused") == []
+    assert world.row("SELECT stop_reason FROM campaigns WHERE id=?", cid)["stop_reason"] is None
+    (waiting,) = world.events_of("campaign.reservation_waiting")
+    assert waiting["payload"]["reason"] == "exposure_unknown"
 
 
 def test_experiment_exposure_helper_reads_budget_status(monkeypatch):

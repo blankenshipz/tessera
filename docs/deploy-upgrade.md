@@ -55,9 +55,14 @@ HTTP 2xx. A service without `stop_argv` is not stopped: execute refuses it unles
 Preflight refuses the upgrade, in the dry run and under `--execute` and before anything is stopped,
 while any Salad campaign attempt is `executing`:
 `salad.executing (N Salad attempt(s) executing: a restart loses the run; wait for it to finish or pass --allow-executing-salad)`.
-Restarting the Salad executor while a route's child runs loses that run. The restarted executor
-finishes only from a receipt already on disk or relays the guardian's confirmed group stop (ADR
-0160), so the attempt ends `unknown` for a person to reconcile. Wait for the route to finish, or
+A plain executor restart (a crash, an OOM kill, `systemctl restart`) no longer loses a running
+route: the example unit sets `KillMode=process` and `OOMPolicy=continue`, the live-check child
+runs in its own session, and the restarted executor re-adopts it from its marker in the route's
+`receipts-child/` directory (ADR 0242). An upgrade is different: it replaces the installed code
+under a child that keeps running, so preflight still refuses it while a route executes. Forcing
+it can leave a child running old code against new files, and if that child fails the restarted
+executor finishes only from a receipt already on disk or relays the guardian's confirmed group
+stop (ADR 0160), so the attempt ends `unknown` for a person to reconcile. Wait for the route to finish, or
 record a [deploy request](deploy-request.md). `--allow-executing-salad` turns the refusal into a
 warning when losing the run is accepted. The receipt records the count as `salad_executing`.
 Reserved, preparing and queued (`route_started`) attempts do not block: after v0.104.0 a restart

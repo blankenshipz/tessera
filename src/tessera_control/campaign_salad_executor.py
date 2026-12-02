@@ -33,7 +33,6 @@ import logging
 import math
 import os
 import re
-import subprocess
 import sys
 import threading
 import time
@@ -334,6 +333,8 @@ class ControlPort(Protocol):
         self, attempt_id: str, route_id: str, guardian_final: dict[str, Any]
     ) -> None: ...
     def record_refusal(self, attempt_id: str, code: str, step: str) -> None: ...
+    def record_deferral(self, attempt_id: str, reason: str) -> None: ...
+    def set_route_capacity(self, capacity: dict[str, Any]) -> None: ...
     def guardian_final(self, route_id: str) -> dict[str, Any] | None: ...
     def record_custody_evidence(self, attempt_id: str, route_id: str) -> None: ...
 
@@ -448,36 +449,84 @@ def live_check_stderr_class(stderr: bytes | None) -> str | None:
     return LIVE_CHECK_STDERR_UNCLASSIFIED
 
 
-def subprocess_route_runner(config_path: Path, receipt_dir: Path, timeout: int):
-    """Run the unchanged live driver in a fresh interpreter; return its receipt, if any."""
-    try:
-        completed = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-m",
-                "tessera_control.salad_live_check",
-                "--run",
-                "--server-config",
-                str(config_path),
-                "--receipt-directory",
-                str(receipt_dir),
-            ],
-            timeout=timeout,
-            capture_output=True,
-            check=False,
+LIVE_CHECK_MODULE = "tessera_control.salad_live_check"
+
+
+class LiveCheckRunner:
+    """Run the unchanged live driver in a fresh interpreter; return its receipt, if any.
+
+    The child is started to outlive the executor (its own session, stdin from /dev/null,
+    stdout/stderr in private files, an owner-only marker naming it; ``salad_live_child``), and
+    waited for by polling. After a crash or restart ``adopt`` hands the next executor the very
+    same still-running child, so a route with effects is finished from its receipt instead of
+    reported lost (ADR 0242). ``command`` is the interpreter and module prefix of the argv."""
+
+    def __init__(
+        self,
+        command: Sequence[str] | None = None,
+        *,
+        poll_seconds: float | None = None,
+    ) -> None:
+        from . import salad_live_child
+
+        self.command = tuple(command or (sys.executable, "-I", "-m", LIVE_CHECK_MODULE))
+        self.poll_seconds = salad_live_child.POLL_SECONDS if poll_seconds is None else poll_seconds
+
+    def argv(self, config_path: Path, receipt_dir: Path) -> list[str]:
+        return [
+            *self.command,
+            "--run",
+            "--server-config",
+            str(config_path),
+            "--receipt-directory",
+            str(receipt_dir),
+        ]
+
+    def spawn(self, config_path: Path, receipt_dir: Path, timeout: int):
+        from . import salad_live_child
+
+        def unmarked(error: BaseException) -> None:
+            _LOG.warning("live check child marker unwritten: %s", type(error).__name__)
+
+        return salad_live_child.spawn(
+            self.argv(config_path, receipt_dir), receipt_dir, timeout, on_marker_error=unmarked
         )
-    except subprocess.TimeoutExpired:
-        raise RouteTimeout from None
-    stderr_class = live_check_stderr_class(completed.stderr)
+
+    def __call__(self, config_path: Path, receipt_dir: Path, timeout: int):
+        return self.wait(self.spawn(config_path, receipt_dir, timeout), receipt_dir)
+
+    def adopt(self, receipt_dir: Path):
+        """The still-running child of an earlier executor for this route, else None."""
+        from . import salad_live_child
+
+        return salad_live_child.adopt(receipt_dir, self.command)
+
+    def wait(self, child, receipt_dir: Path):
+        """Wait for a started or adopted child; then the receipt exactly as a finish reads it.
+
+        Past its deadline the child's process group is terminated and ``RouteTimeout`` raised."""
+        from . import salad_live_child
+
+        if not child.wait(poll_seconds=self.poll_seconds):
+            raise RouteTimeout
+        return live_check_result(
+            receipt_dir,
+            salad_live_child.read_tail(child.stdout_path, _REPORT_SCAN_BYTES),
+            salad_live_child.read_tail(child.stderr_path, _REPORT_SCAN_BYTES),
+        )
+
+
+def live_check_result(receipt_dir: Path, stdout: bytes | None, stderr: bytes | None):
+    """The receipt a finished live check left, logging only its closed diagnostics."""
+    stderr_class = live_check_stderr_class(stderr)
     if stderr_class is not None:
         # The child's stderr is otherwise discarded; keep only its closed class so a failed
         # cancel or an unexpected exit is diagnosable without echoing any text.
         _LOG.warning("live check stderr: %s", stderr_class)
     receipt = read_receipt(receipt_dir)
     if receipt is None:
-        detail = live_check_exit_detail(completed.stdout)
-        error = live_check_report_error(completed.stdout)
+        detail = live_check_exit_detail(stdout)
+        error = live_check_report_error(stdout)
         _LOG.warning(
             "live check exited without a receipt: %s%s", detail, f" ({error})" if error else ""
         )
@@ -502,6 +551,9 @@ def subprocess_route_runner(config_path: Path, receipt_dir: Path, timeout: int):
             ended,
         )
     return receipt
+
+
+subprocess_route_runner = LiveCheckRunner()
 
 
 def read_receipt(receipt_dir: Path) -> dict[str, Any] | None:
@@ -645,6 +697,11 @@ def _write_private_json(path: Path, document: dict[str, Any]) -> None:
 
 
 _UNREAD = object()
+# A deferral key control accepts (``record_salad_deferral``): a short closed, stable token. The
+# numbers and classes travel in the small ``detail`` mapping, never in the key.
+_DEFERRAL_TOKEN = re.compile(r"[a-z_]{1,40}")
+# A guardian frame reading older than this is never used for a decision or reported as current.
+GUARDIAN_SAMPLE_MAX_AGE_SECONDS = 60
 
 
 class _RouteRun:
@@ -661,6 +718,13 @@ class _RouteRun:
     def run(self, runner: RouteRunner, config_path: Path, receipts: Path, timeout: int) -> None:
         try:
             self.receipt = runner(config_path, receipts, timeout)
+        except BaseException as error:  # noqa: BLE001 - handed to the pass unchanged
+            self.error = error
+
+    def adopted(self, runner: Any, child: Any, receipts: Path) -> None:
+        """Wait for an earlier executor's still-running child (ADR 0242)."""
+        try:
+            self.receipt = runner.wait(child, receipts)
         except BaseException as error:  # noqa: BLE001 - handed to the pass unchanged
             self.error = error
 
@@ -920,6 +984,13 @@ class SaladCampaignExecutor:
         self._concurrency_held = False  # a concurrent route ended without a receipt: drain first
         self._executing_elsewhere: set[str] = set()
         self._pass_frame_limit: Any = _UNREAD
+        # Lease at admission (ADR 0241): the guardian's last successful reads (open frames and
+        # limit; the limit alone) and the deferral reports already delivered, by (attempt,
+        # reason). In memory only; the registry heartbeat carries the capacity figures.
+        self._guardian_seen: tuple[int, int] | None = None
+        self._guardian_limit_seen: int | None = None
+        self._guardian_sampled_at: datetime | None = None
+        self._deferral_reported: set[tuple[str, str]] = set()
         # Attempts whose last control call was refused, by step: if control then stops listing
         # one, that is journaled once instead of the executor going quiet (v0.104.0).
         self._refused: dict[str, str] = {}
@@ -1204,6 +1275,8 @@ class SaladCampaignExecutor:
             self._report_refusal(attempt, "plan_budget_above_profile", "grant_poll")
             return
         if attempt not in self._leases:
+            if not self._lease_gate_admits(item):
+                return
             self._step = "lease"
             self._heartbeat_before_lease(attempt)
             lease = self.control.acquire_lease(grant, _key("lease", attempt))
@@ -1229,6 +1302,129 @@ class SaladCampaignExecutor:
         item["phase"] = "leased"
         self._note("packaged", attempt, package["operation_id"])
 
+    def _occupied_slots(self, exclude: str | None = None) -> set[str]:
+        """The attempts that hold a paid-route slot now: this pass's listed work items whose
+        phase holds a lease and has not finished, a lease this process took for a still
+        ``awaiting_lease`` item (its package not recorded yet), and routes in flight or executing
+        elsewhere that the list does not show. Keyed by attempt id, so nothing counts twice."""
+        held = LEASE_HELD_PHASES | {"route_started", "executing"}
+        slots: set[str] = set()
+        for entry in self._pass_items:
+            attempt = entry["attempt_id"]
+            if entry["phase"] in held or (
+                entry["phase"] == "awaiting_lease" and attempt in self._leases
+            ):
+                slots.add(attempt)
+        slots |= set(self._in_flight) | set(self._executing_elsewhere)
+        slots.discard(exclude)
+        return slots
+
+    def _lease_gate_admits(self, item: dict[str, Any]) -> bool:
+        """ADR 0241: a new lease is taken only when the executor can use it soon. A deferral
+        takes no lease and packages nothing; it is not a failure, and control is told why.
+        With no other slot held the gate always admits."""
+        attempt = item["attempt_id"]
+        occupied = len(self._occupied_slots(attempt))
+        if occupied == 0:
+            return True
+        if occupied >= self.config.max_concurrent_paid_routes:
+            self._defer(attempt, "executor_route_limit")
+            return False
+        # Only a guardian reading no older than GUARDIAN_SAMPLE_MAX_AGE_SECONDS bounds the gate;
+        # a stale one is ignored, so a "full" reading cannot defer new leases forever.
+        seen, limit = self._fresh_guardian()
+        if seen is not None:
+            limit = seen[1]
+        if limit is not None and occupied + 1 > limit:
+            self._defer(attempt, "guardian_frame_limit", open=occupied, limit=limit)
+            return False
+        if seen is not None and seen[0] + 1 > seen[1]:
+            self._defer(attempt, "guardian_frame_limit", open=seen[0], limit=seen[1])
+            return False
+        return True
+
+    def _fresh_guardian(self) -> tuple[tuple[int, int] | None, int | None]:
+        """The guardian figures (frames seen, limit seen) when the last sample is fresh, else
+        ``(None, None)``."""
+        at = self._guardian_sampled_at
+        if at is None:
+            return None, None
+        age = (self.wall_clock() - at).total_seconds()
+        if age > GUARDIAN_SAMPLE_MAX_AGE_SECONDS or age < -GUARDIAN_SAMPLE_MAX_AGE_SECONDS:
+            return None, None
+        return self._guardian_seen, self._guardian_limit_seen
+
+    def _resample_guardian(self) -> None:
+        """Re-read the guardian's frame capacity through an in-flight route, when there is one.
+
+        The guardian's read needs a route's reservation (there is no route-independent read), so
+        with no route in flight nothing is sampled and the last sample ages out. A failed read
+        keeps the old sample, which then ages out the same way."""
+        read = getattr(self.control, "guardian_capacity", None)
+        if read is None:
+            return
+        for attempt in sorted(self._in_flight):
+            try:
+                answer = read(self._in_flight[attempt].item["route_id"])
+            except Exception:  # noqa: BLE001 - an unreadable guardian is just no fresh sample
+                continue
+            if answer is None:
+                return
+            count, limit = answer
+            if type(count) is int and type(limit) is int and limit >= 1:
+                self._guardian_seen = (count, limit)
+                self._guardian_sampled_at = self.wall_clock()
+            return
+
+    def _defer(self, attempt: str, key: str, **detail: int | str) -> None:
+        """Note a deferral and tell control once per (attempt, key). ``key`` is a stable token;
+        the numbers and classes go in ``detail`` (control keeps the first one's). A failed
+        report is logged and ignored; an older control without the command is tolerated."""
+        shown = ",".join(f"{name}={value}" for name, value in detail.items())
+        self._note("route_deferred", attempt, f"{key}:{shown}" if shown else key)
+        token = key
+        if (attempt, token) in self._deferral_reported or _DEFERRAL_TOKEN.fullmatch(token) is None:
+            return
+        report = getattr(self.control, "record_deferral", None)
+        if report is None:
+            return
+        try:
+            report(attempt, token, {k: v for k, v in list(detail.items())[:6]})
+        except Exception as error:  # noqa: BLE001 - never fails the route
+            self._note("deferral_report_failed", attempt, type(error).__name__)
+            return
+        self._deferral_reported.add((attempt, token))
+
+    def capacity_report(self) -> dict[str, Any]:
+        """The route-capacity figures the registry heartbeat carries (ADR 0241)."""
+        slots = self._occupied_slots()
+        executing = set(self._in_flight) | set(self._executing_elsewhere)
+        executing |= {e["attempt_id"] for e in self._pass_items if e["phase"] == "executing"}
+        self._resample_guardian()
+        seen, limit = self._fresh_guardian()
+        sampled = self._guardian_sampled_at if (seen is not None or limit is not None) else None
+        return {
+            "max_concurrent_paid_routes": self.config.max_concurrent_paid_routes,
+            "in_flight": min(len(executing & slots), 64),
+            "leased_pending": min(len(slots - executing), 64),
+            "guardian_open_frames": None if seen is None else seen[0],
+            "guardian_max_open_frames": seen[1] if seen is not None else limit,
+            "guardian_sampled_at": (
+                None if sampled is None else sampled.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            ),
+            "lease_at_admission": True,
+        }
+
+    def _send_heartbeat(self) -> None:
+        """The registry heartbeat, with the capacity figures when the control port takes them."""
+        setter = getattr(self.control, "set_route_capacity", None)
+        if setter is not None:
+            try:
+                setter(self.capacity_report())
+            except Exception:  # noqa: BLE001 - a capacity report never stops a heartbeat
+                pass
+        self.control.heartbeat()
+
     def _heartbeat_before_lease(self, attempt_id: str) -> None:
         """At most one registry heartbeat per pass, sent right before asking for a lease.
 
@@ -1244,7 +1440,7 @@ class SaladCampaignExecutor:
             return
         self._heartbeat_sent = True
         try:
-            self.control.heartbeat()
+            self._send_heartbeat()
         except Exception as error:
             self._note("heartbeat_failed", attempt_id, type(error).__name__)
 
@@ -1265,7 +1461,7 @@ class SaladCampaignExecutor:
         if lease is None:
             return
         try:
-            self.control.heartbeat()
+            self._send_heartbeat()
             # Only a heartbeat that went through spares the pass-end fallback (F-5).
             self._renewal_heartbeat = True
         except Exception as error:  # noqa: BLE001 - liveness is retried next pass, never a fence
@@ -1613,10 +1809,10 @@ class SaladCampaignExecutor:
                 margin=EXECUTOR_WINDOW_MARGIN_SECONDS,
             )
         except Exception as error:  # noqa: BLE001 - unreadable: defer, never launch
-            self._note("route_deferred", attempt, f"lease_unreadable:{type(error).__name__}")
+            self._defer(attempt, "lease_unreadable", error_class=type(error).__name__)
             return False
         if short is not None:
-            self._note("route_deferred", attempt, f"lease_window_short:{short}s")
+            self._defer(attempt, "lease_window_short", short_seconds=int(short))
             return False
         return True
 
@@ -1632,15 +1828,16 @@ class SaladCampaignExecutor:
         try:
             answer = read(item["route_id"])
         except Exception as error:  # noqa: BLE001 - unreadable guardian: defer, never launch
-            self._note(
-                "route_deferred", attempt, f"guardian_capacity_unreadable:{type(error).__name__}"
-            )
+            self._defer(attempt, "guardian_capacity_unreadable", error_class=type(error).__name__)
             return False
         if answer is None:
             return True
         count, limit = answer
+        if type(count) is int and type(limit) is int and limit >= 1:
+            self._guardian_seen = (count, limit)
+            self._guardian_sampled_at = self.wall_clock()
         if count >= limit:
-            self._note("route_deferred", attempt, f"guardian_frame_limit:{count}/{limit}")
+            self._defer(attempt, "guardian_frame_limit", open=count, limit=limit)
             return False
         return True
 
@@ -1700,7 +1897,7 @@ class SaladCampaignExecutor:
                 reason = "guardian_frame_limit"
             else:
                 return True
-        self._note("route_deferred", attempt, reason)
+        self._defer(attempt, reason)
         return False
 
     def _guardian_frame_limit(self) -> int | None:
@@ -1718,6 +1915,8 @@ class SaladCampaignExecutor:
                 continue
             if type(value) is int and value >= 1:
                 self._pass_frame_limit = value
+                self._guardian_limit_seen = value
+                self._guardian_sampled_at = self.wall_clock()
                 break
         return self._pass_frame_limit
 
@@ -1808,6 +2007,8 @@ class SaladCampaignExecutor:
         termination evidence (ADR 0160); nothing else is recorded and no outcome is invented."""
         self._keepalive(item)
         receipts = self._route_dir(item["route_id"]) / "receipts"
+        if receipts.is_dir() and self._adopt(item, receipts):
+            return
         receipt = read_receipt(receipts) if receipts.is_dir() else None
         if receipt is not None:
             with self._kept_alive(item["attempt_id"]):
@@ -1825,6 +2026,59 @@ class SaladCampaignExecutor:
             self._report_no_receipt(item)
         self._report_group_stop(item)
         self._report_route_lost(item)
+
+    def _adopt(self, item: dict[str, Any], receipts: Path) -> bool:
+        """ADR 0242: an earlier executor's live-check child still runs this route. Adopt it:
+        the route is busy, never reported lost and never relaunched; once the child ends its
+        receipt is finished exactly as a child of this process (or its deadline applies the
+        timeout path). False (the ordinary resume) when no marker names a live, identical
+        process, or the runner cannot adopt."""
+        adopt = getattr(self.route_runner, "adopt", None)
+        if adopt is None:
+            return False
+        child = adopt(receipts)
+        if child is None:
+            return False
+        attempt = item["attempt_id"]
+        config_path = receipts.parent / "live-config.json"
+        self._note("route_adopted", attempt)
+        if self.concurrent:
+            # As a launched route: its thread only waits; ``_harvest`` finishes it.
+            run = _RouteRun(item, config_path, None)
+            self._in_flight[attempt] = run
+            run.thread = threading.Thread(
+                target=run.adopted, args=(self.route_runner, child, receipts), name="salad-route"
+            )
+            try:
+                run.thread.start()
+            except Exception as error:  # noqa: BLE001 - finished below as the runner's failure
+                run.thread, run.error = None, error
+                self._harvest()
+            return True
+        # Serial: the pass waits as for its own child, under the same keepalive.
+        keepalive = self._child_keepalive(attempt)
+        try:
+            with keepalive:
+                receipt = self.route_runner.wait(child, receipts)
+        except RouteTimeout:
+            self._note("route_timeout", attempt)
+            return True
+        except RouteExitedWithoutReceipt as error:
+            self._note("no_receipt", attempt, error.detail)
+            self.no_receipt.add(attempt)
+            self._report_no_receipt(item)
+            return True
+        finally:
+            config_path.unlink(missing_ok=True)
+            self._save_keepalive(item["route_id"], self._apply_keepalive(keepalive))
+        if receipt is None:
+            self._note("no_receipt", attempt)
+            self.no_receipt.add(attempt)
+            self._report_no_receipt(item)
+            return True
+        with self._kept_alive(attempt):
+            self._finish(item, self._with_keepalive(item["route_id"], receipt))
+        return True
 
     def _late_import(self, item: dict[str, Any]) -> None:
         """A late-importable ``unknown`` attempt (the runner called it silent): finish it only
@@ -2347,6 +2601,7 @@ class StoreControl:
         self.state_dir, self.worker = Path(state_dir), worker
         self.guardian_status = guardian_status
         self.guardian_open_frames = guardian_open_frames
+        self.route_capacity: dict[str, Any] | None = None
         self.campaigns = CampaignStore(self.state_dir)
         self.grants = WorkerGrantStore(self.state_dir)
         self.executions = ExecutionStore(self.state_dir)
@@ -2428,9 +2683,15 @@ class StoreControl:
     def heartbeat(self):
         import uuid
 
+        payload: dict[str, Any] = {}
+        if self.route_capacity is not None:
+            payload["salad_route_capacity"] = self.route_capacity
         self.registry.heartbeat(
-            self.worker, "salad-exec-worker-" + uuid.uuid4().hex, canonical_digest({}), {}
+            self.worker, "salad-exec-worker-" + uuid.uuid4().hex, canonical_digest(payload), payload
         )
+
+    def set_route_capacity(self, capacity):
+        self.route_capacity = dict(capacity)
 
     def record_rejection(self, attempt_id, step, error):
         from .stage_rejections import record
@@ -2606,6 +2867,17 @@ class StoreControl:
             attempt_id,
             _key(f"refusal-{code}", attempt_id),
             {"code": code, "step": step},
+        )
+
+    def record_deferral(self, attempt_id, reason, detail=None):
+        """ADR 0241: the executor deferred this attempt's route: a stable key and, apart from
+        it, a small detail mapping (numbers, an error class)."""
+        payload: dict[str, Any] = {"reason": reason}
+        if detail:
+            payload["detail"] = dict(detail)
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+        self.campaigns.record_salad_deferral(
+            self.worker, attempt_id, _key("deferral-" + digest, attempt_id), payload
         )
 
     def record_custody_evidence(self, attempt_id, route_id):

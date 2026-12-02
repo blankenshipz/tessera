@@ -37,6 +37,15 @@ enabling them. The guardian
 (`--run` is required; without it the program prints `disabled` and exits 0)
 should be running before the executor.
 
+## Provider address family
+
+Provider HTTPS connects race IPv6 and IPv4 inside each request's deadline
+([ADR 0229](../../docs/decisions/0229-provider-connect-address-family.md)), so a
+host where one family hangs needs no resolver change. To pin a preference, set
+`Environment=TESSERA_PROVIDER_ADDRESS_FAMILY=prefer_ipv4` (or `ipv4_only`,
+`ipv6_only`; default `auto`) in a drop-in for control, the Salad executor and the
+Salad guardian. The guardian refuses to start on an unknown value.
+
 ## Install
 
 1. Create a dedicated user: `useradd --system --home-dir /var/lib/tessera tessera`.
@@ -62,7 +71,8 @@ to `/var/lib/tessera/health/<name>.json` (schema `tessera.service-health.v1`,
 fields `state`, `last_loop_at`, `loops`, `consecutive_errors`). The file is
 written between steps, never during one, so a long Salad route step leaves it
 stale. The probe is therefore report-only: `tessera-health-check FILE MAX_AGE`
-exits 1 when the state is not `running` or the file is older than `MAX_AGE`
+exits 1 when the state is not `running` (for example `degraded`, with a
+`degraded_reason` such as `worker_credential_rejected`, ADR 0240) or the file is older than `MAX_AGE`
 (the unit uses 3600 seconds; set it above your longest step plus one poll
 interval). A failed probe appears in `systemctl --failed`; it never restarts a
 service. Enable with

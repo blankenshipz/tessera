@@ -180,7 +180,7 @@ def test_a_short_lease_that_barely_waited_is_not_requeued(tmp_path):
     assert not world.events(REQUEUE_EVENT)
 
 
-def test_repeats_of_the_short_window_past_the_bound_keep_t1_salad_unclaimed(tmp_path):
+def test_repeats_of_the_short_window_past_the_bound_stay_not_started(tmp_path):
     world = SaladWorld(tmp_path, stages=lambda env: [_stage(env)], max_task_cents=1000)
     reasons = []
     for number in range(1, MAX_AUTO_REQUEUES + 2):
@@ -218,7 +218,7 @@ def test_repeats_of_the_short_window_past_the_bound_keep_t1_salad_unclaimed(tmp_
             break
     assert len(reasons) == MAX_AUTO_REQUEUES + 1
     assert reasons[:MAX_AUTO_REQUEUES] == [NOT_STARTED] * MAX_AUTO_REQUEUES
-    assert reasons[-1] == "t1_salad_unclaimed"
+    assert reasons[-1] == NOT_STARTED  # ADR 0241: never t1_salad_unclaimed
 
 
 def _stage(env):
@@ -308,7 +308,7 @@ def test_an_unreadable_lease_defers(tmp_path):
     h = _harness(tmp_path, control)
     control.items = [item("route_started")]
     log = h.executor.run_once()
-    assert ("route_deferred", "lease_unreadable:LookupError") in _details(log)
+    assert ("route_deferred", "lease_unreadable:error_class=LookupError") in _details(log)
     assert "mark_executing" not in h.names() and h.runs == []
 
 
@@ -324,7 +324,7 @@ def test_a_full_guardian_defers_then_launches_when_capacity_frees(tmp_path):
     h = _harness(tmp_path, control)
     control.items = [item("route_started")]
     log = h.executor.run_once()
-    assert ("route_deferred", "guardian_frame_limit:1/1") in _details(log)
+    assert ("route_deferred", "guardian_frame_limit:open=1,limit=1") in _details(log)
     assert "mark_executing" not in h.names() and h.runs == []
     assert control.rejections == []
     control.capacity = (0, 1)
@@ -337,7 +337,9 @@ def test_an_unreadable_guardian_capacity_defers(tmp_path):
     h = _harness(tmp_path, control)
     control.items = [item("route_started")]
     log = h.executor.run_once()
-    assert ("route_deferred", "guardian_capacity_unreadable:ValueError") in _details(log)
+    assert ("route_deferred", "guardian_capacity_unreadable:error_class=ValueError") in _details(
+        log
+    )
     assert "mark_executing" not in h.names() and h.runs == []
 
 
@@ -377,11 +379,13 @@ def test_concurrent_mode_defers_a_short_lease_and_a_full_guardian(tmp_path):
     assert ("mark_executing", "att_1") not in control.calls and runner.threads == {}
     control.bounds = _bounds(remaining=10**6)
     log = executor.run_once()
-    assert ("route_deferred", "guardian_frame_limit:1/1") in actions(log, "att_1")
+    assert ("route_deferred", "guardian_frame_limit:open=1,limit=1") in actions(log, "att_1")
     assert ("mark_executing", "att_1") not in control.calls and runner.threads == {}
     control.capacity = ValueError("down")
     log = executor.run_once()
-    assert ("route_deferred", "guardian_capacity_unreadable:ValueError") in actions(log, "att_1")
+    assert ("route_deferred", "guardian_capacity_unreadable:error_class=ValueError") in actions(
+        log, "att_1"
+    )
     control.capacity = (0, 1)
     log = executor.run_once()
     runner.wait_started("route_1")

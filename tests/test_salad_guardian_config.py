@@ -52,6 +52,9 @@ def test_minimal_validates_with_todays_defaults():
         "total_cap_cents": None,
         "max_prestart_rebinds": 3,
         "prestart_read_deadline_seconds": service.DEFAULT_PRESTART_READ_DEADLINE_SECONDS,
+        "heartbeat_silence_seconds": None,
+        "missed_poll_seconds": None,
+        "restart_resume_seconds": service.DEFAULT_RESTART_RESUME_SECONDS,
     }
 
 

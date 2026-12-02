@@ -397,7 +397,12 @@ tool, from a terminal and not through any API ([ADR 0103](docs/decisions/0103-cr
 [credential health](docs/credential-health.md)). `tessera credentials reenroll` re-enrolls an
 expired credential from standard input (the only place a secret is entered), and the read-only MCP tool
 `tessera_credential_reenroll_command` shows an agent the exact command for the owner to run, never accepting
-a secret ([re-enrollment](docs/operations/credential-reenrollment.md)).
+a secret ([re-enrollment](docs/operations/credential-reenrollment.md)). Worker enrollments are reported
+the same way: each registered worker credential's renewable expiry and seven-day bound, with a
+warning a day before the bound, a critical alert six hours before it (or when renewals stop), and
+one operator audit event per crossing; a development poller whose credential is rejected backs
+off and reports itself degraded instead of retrying every poll
+([ADR 0240](docs/decisions/0240-worker-enrollment-rotation.md)).
 
 **What still needs a human (Salad stages).** By default every Salad stage stops for a
 person at its source assessment and at each attempt's plan and source-use reviews; a bare

@@ -12,7 +12,7 @@ import hashlib
 import json
 import logging
 import sqlite3
-import subprocess
+import sys
 from contextlib import nullcontext
 
 import pytest
@@ -30,7 +30,6 @@ from tessera_control.campaign_salad_executor import (
     RouteExitedWithoutReceipt,
     live_check_error_summary,
     live_check_report_error,
-    subprocess_route_runner,
 )
 from tessera_control.remote_execution import RouteRevisionChanged
 from tessera_control.salad_live_check import (
@@ -475,7 +474,16 @@ def test_error_summary_rechecks_every_field():
 
 
 def completed(stdout=b""):
-    return subprocess.CompletedProcess(args=[], returncode=2, stdout=stdout, stderr=b"")
+    """A real tiny child in place of the live driver, printing ``stdout``."""
+    return campaign_salad_executor.LiveCheckRunner(
+        (
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write(sys.argv[1].encode())",
+            stdout.decode(),
+        ),
+        poll_seconds=0.02,
+    )
 
 
 def test_a_child_without_a_receipt_logs_its_sanitized_error(monkeypatch, tmp_path, caplog):
@@ -488,10 +496,10 @@ def test_a_child_without_a_receipt_logs_its_sanitized_error(monkeypatch, tmp_pat
     assert live_check_report_error(stdout) == (
         "exception=ValueError message='trusted session composition unavailable'"
     )
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: completed(stdout))
     monkeypatch.setattr(campaign_salad_executor, "read_receipt", lambda directory: None)
+    (tmp_path / "r").mkdir(mode=0o700)
     with caplog.at_level(logging.WARNING), pytest.raises(RouteExitedWithoutReceipt):
-        subprocess_route_runner(tmp_path / "c.json", tmp_path, 5)
+        completed(stdout)(tmp_path / "c.json", tmp_path / "r", 5)
     assert "trusted session composition unavailable" in caplog.text
 
 
@@ -501,8 +509,8 @@ def test_a_receipt_with_held_errors_is_logged(monkeypatch, tmp_path, caplog):
         "last_held_error": {"exception": "ValueError", "message": "x", "step": "evidence"},
         "cancel_cause": {"class": "execution_complete", "error": None},
     }
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: completed())
     monkeypatch.setattr(campaign_salad_executor, "read_receipt", lambda directory: receipt)
+    (tmp_path / "r").mkdir(mode=0o700)
     with caplog.at_level(logging.WARNING):
-        assert subprocess_route_runner(tmp_path / "c.json", tmp_path, 5) is receipt
+        assert completed()(tmp_path / "c.json", tmp_path / "r", 5) is receipt
     assert "held 2 error(s)" in caplog.text and "step=evidence" in caplog.text

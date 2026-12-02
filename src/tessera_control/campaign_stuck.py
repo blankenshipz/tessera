@@ -1,7 +1,7 @@
 """Stuck-campaign detector (platform, read-mostly): findings, receipts and acknowledgement.
 
 The campaign runner drives campaigns, but nothing watched for one that stopped making progress.
-This module scans a project's campaigns for six conditions, records each as a finding with a
+This module scans a project's campaigns for seven conditions, records each as a finding with a
 reason code and a suggested next action, and puts every state change on a receipt (an event whose
 payload carries a digest of the evidence). It takes no action on a campaign: it never cancels,
 resumes, resolves or retries anything. A person (or an agent holding the scope) acts through the
@@ -10,6 +10,9 @@ existing routes; acknowledging a finding only says it has been seen.
 Reason codes and suggested actions:
 
 * ``campaign_blocked``: the campaign is ``blocked`` (evidence names the stop reason).
+* ``blocked_past_bound``: a campaign blocked because every stage that is left waits on an unknown
+  outcome (ADR 0234: its ``campaign.blocked`` event names ``needs_operator``) has stayed blocked
+  past that event's ``bound_seconds``; evidence names the holding stage and the bound.
 * ``delegation_lapsed``: ``paused_delegation_lapsed``.
 * ``attempt_outcome_unknown``: an attempt is ``unknown`` or a stage is ``blocked_unknown``. A
   Salad stage held because it may not move to another profile (ADR 0169) adds
@@ -19,6 +22,10 @@ Reason codes and suggested actions:
 * ``stale_execution_lease``: a live grant's latest lease expired more than the grace ago.
 * ``runner_lease_stale``: the runner lease expired more than the grace ago while campaigns are
   active (one finding per affected campaign).
+* ``salad_slot_mismatch`` (ADR 0241): an active campaign has Salad attempts on a worker whose
+  fresh executor capacity report counts more routes in flight than control has ``executing``
+  attempts for it, or the guardian reports more open frames than control's slot ledger holds.
+  Evidence is the four counts only.
 * ``no_progress``: an active campaign and all its stages and attempts unchanged for
   ``unchanged_seconds`` and not already explained by a code above. A verified run's bookkeeping
   step held past its automatic replays (ADR 0237) is reported at once under the same code (the
@@ -44,11 +51,16 @@ from .store import Store, _parse_utc, _utc_string
 
 CODES = {
     "campaign_blocked": "inspect_stop_reason_then_resume_or_cancel",
+    # ADR 0234: a person reconciles the named stage's unknown attempt, or cancels the campaign
+    # (a held stage is finished for the stage-cancel route, and a blocked campaign refuses it).
+    "blocked_past_bound": "reconcile_the_named_unknown_attempt_or_cancel_the_campaign",
     "delegation_lapsed": "renew_delegation_by_reapproval",
     "attempt_outcome_unknown": "resolve_unknown_attempt",
     "stale_execution_lease": "reconcile_or_cancel_the_grant",
     "runner_lease_stale": "check_the_campaign_runner_service",
     "no_progress": "check_provider_capacity_or_cancel",
+    # ADR 0241: the executor or guardian counts more routes than control's slot ledger holds.
+    "salad_slot_mismatch": "reconcile_the_slot_ledger_with_executor_and_guardian",
     # ADR 0107: the heavy-stage placement guard.
     "heavy_stage_on_local": "check_salad_credential_or_profile",
     "heavy_stage_refused_local": "restore_remote_capacity_or_allow_local",
@@ -216,6 +228,35 @@ def heavy_local_audit(
     return out
 
 
+def _needs_operator_past_bound(
+    connection: sqlite3.Connection, project_id: str, campaign_id: str, now: datetime
+) -> dict[str, Any] | None:
+    """The latest ``campaign.blocked`` event of a blocked campaign, when it names a
+    needs-operator reason (ADR 0234) and its bound has passed; evidence only."""
+    row = connection.execute(
+        """SELECT payload_json, created_at FROM events WHERE project_id=?
+        AND event_type='campaign.blocked' AND json_extract(payload_json,'$.campaign_id')=?
+        ORDER BY cursor DESC LIMIT 1""",
+        (project_id, campaign_id),
+    ).fetchone()
+    if row is None:
+        return None
+    payload = json.loads(row["payload_json"])
+    reason = payload.get("needs_operator")
+    bound = payload.get("bound_seconds")
+    if not isinstance(reason, str) or not isinstance(bound, int):
+        return None
+    age = _age(now, row["created_at"])
+    if age < bound:
+        return None
+    return {
+        "needs_operator": reason[:120],
+        "stage_key": str(payload.get("stage_key") or "")[:80] or None,
+        "bound_seconds": bound,
+        "blocked_seconds": age,
+    }
+
+
 def detect(
     connection: sqlite3.Connection,
     org_id: str,
@@ -246,6 +287,9 @@ def detect(
                     },
                 )
             )
+            past = _needs_operator_past_bound(connection, project_id, c["id"], now)
+            if past is not None:
+                found.append(_finding(c["id"], "blocked_past_bound", "", past["stage_key"], past))
         elif c["status"] == "paused_delegation_lapsed":
             found.append(
                 _finding(
@@ -490,7 +534,43 @@ def detect(
                     },
                 )
             )
+    found.extend(_slot_mismatches(connection, project_id, open_ids, now))
     return sorted(found, key=lambda f: f["id"])
+
+
+def _slot_mismatches(
+    connection: sqlite3.Connection, project_id: str, open_ids: list[str], now: datetime
+) -> list[dict[str, Any]]:
+    """``salad_slot_mismatch`` findings (ADR 0241), one per campaign and worker."""
+    if not open_ids:
+        return []
+    from .campaign_providers import get_provider
+    from .campaign_salad_slots import slot_mismatch
+
+    try:
+        provider = get_provider("salad")
+    except KeyError:
+        return []
+    found = []
+    for cid in open_ids:
+        workers = [
+            r[0]
+            for r in connection.execute(
+                """SELECT DISTINCT g.worker_principal_id FROM campaign_stage_attempts a
+                LEFT JOIN campaign_salad_attempts sa ON sa.attempt_id=a.id
+                JOIN execution_grants g ON g.id=a.grant_id WHERE a.campaign_id=?
+                AND (a.provider_id='salad' OR sa.attempt_id IS NOT NULL)
+                ORDER BY 1""",
+                (cid,),
+            )
+        ]
+        for worker in workers:
+            evidence = slot_mismatch(
+                connection, provider, now=now, project_id=project_id, worker=worker
+            )
+            if evidence is not None:
+                found.append(_finding(cid, "salad_slot_mismatch", worker, None, evidence))
+    return found
 
 
 def _profile_decision(

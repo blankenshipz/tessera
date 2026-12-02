@@ -69,6 +69,15 @@ def list_campaigns(
     return store.list_campaigns(actor, project_id, offset, limit)
 
 
+@router.get("/projects/{project_id}/salad-slots")
+def salad_slots(project_id: str, actor: Actor, store: Campaigns) -> dict[str, Any]:
+    """ADR 0241: the one slot ledger (held slots, the control, executor and guardian limits,
+    free slots and the binding limit) of each Salad provider instance."""
+    from .campaign_salad_slots import project_ledgers
+
+    return project_ledgers(store, actor, project_id)
+
+
 @router.get("/campaigns/{campaign_id}")
 def get_campaign(campaign_id: str, actor: Actor, store: Campaigns) -> dict[str, Any]:
     return store.get_campaign(actor, campaign_id)

@@ -1494,9 +1494,23 @@ class SaladRouteProvider:
         (``ROUTE_SLOT_SQL``): it holds a grant, its status is not terminal, and its phase is
         between the grant and the end of its route; plus every ``unknown`` attempt whose route
         end is not confirmed and whose grant is not reconciled (``unknown_route_holders``)."""
-        if self.route_width is None:
-            return None
-        return max(self.route_width - len(self.slot_holders(rt)), 0)
+        if rt is None:
+            return None  # no runtime to read the ledger from
+        return self.slot_ledger(rt, ctx, stage)["free_slots"]
+
+    def slot_ledger(self, rt: RunnerServices, ctx: Any, stage: Any) -> dict[str, Any]:
+        """The one slot ledger (ADR 0241): control width, the executor's reported route limit
+        and the guardian's open frames, for the worker ``stage`` would run on."""
+        from .campaign_salad_slots import ledger
+
+        worker = None
+        try:
+            worker = self.grant_request(rt, ctx, stage).worker_principal_id or None
+        except Exception:  # noqa: BLE001 - a stage with no readable worker scopes to the provider
+            worker = None
+        campaign = getattr(ctx, "campaign", None)
+        project_id = campaign["project_id"] if campaign is not None else None
+        return ledger(rt, self, now=rt.now(), project_id=project_id, worker_principal_id=worker)
 
     def slot_holders(self, rt: RunnerServices) -> list[dict[str, Any]]:
         """Every attempt holding a Salad route slot and why (ADR 0233): ``route_active`` (with
@@ -1525,6 +1539,14 @@ class SaladRouteProvider:
         for holder in self.slot_holders(rt):
             counts[holder["reason"]] = counts.get(holder["reason"], 0) + 1
         return ", ".join(f"{n} {reason}" for reason, n in sorted(counts.items())) or "none"
+
+    def slot_wait_detail(self, rt: RunnerServices, ctx: Any, stage: Any) -> str:
+        """The ledger's defer reason or binding limit, with the held slots as counts."""
+        from .campaign_salad_slots import held_summary
+
+        entry = self.slot_ledger(rt, ctx, stage)
+        why = entry["defer_reason"] or entry["binding_limit"] or "control_width"
+        return f"{why}; held: {held_summary(entry)}"
 
     def slot_free(self, rt: RunnerServices, ctx: Any, stage: Any) -> bool:
         slots = self.free_slots(rt, ctx, stage)
@@ -1671,6 +1693,10 @@ class SaladRouteProvider:
             lambda sql, params: connection.execute(sql, params).fetchone(), attempt
         )
         if receipt is None:
+            return None
+        if receipt.get("platform_fault") is not None:
+            # ADR 0235: a certificate failure or our own fault before connecting fails the same
+            # way on every class and candidate: never a fallback trigger.
             return None
         if receipt.get("create_rejection") is not None:
             return "create_rejected"

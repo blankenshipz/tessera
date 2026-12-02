@@ -243,6 +243,8 @@ def _poll(arguments: argparse.Namespace) -> int:
         health_file=arguments.health_file,
         name="development-poll",
         stop=stop,
+        health_extra=poller.health,
+        degraded=poller.degraded_reason,
     )
     print(
         json.dumps(
@@ -252,6 +254,7 @@ def _poll(arguments: argparse.Namespace) -> int:
                 "errors": poller.errors,
                 "grants": poller.grants_run,
                 "refused": poller.refusals,
+                "credential_rejections": poller.credential_rejections,
             },
             sort_keys=True,
         )

@@ -273,6 +273,9 @@ class WorkerRegistryStore(Store):
             if body.get(name) is not None
         }
 
+        if body.get("salad_route_capacity") is not None:
+            memory["salad_route_capacity"] = body["salad_route_capacity"]
+
         def command(
             connection: sqlite3.Connection, live: dict[str, Any]
         ) -> tuple[int, dict[str, Any]]:

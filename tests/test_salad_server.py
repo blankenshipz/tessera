@@ -593,7 +593,9 @@ def test_ready_loss_after_claim_consumes_nonce_without_mutation(tmp_path, monkey
     factory = wire(h, *preflight(h, absent=True))
     state = dispatch(h, "create")
     assert state["state"] == "unknown"
-    assert state["receipts"][-1]["proxy_reason"] == "provider_unavailable"
+    # ADR 0235: a ready loss after the claim is a recorded server refusal before the call.
+    assert state["receipts"][-1]["proxy_reason"] == "admission_denied"
+    assert state["receipts"][-1]["proxy_presend"] == "guardian_not_ready"
     assert all(
         path.endswith(("/containers", "/quotas", "/gpu-classes", "/sce-gpu-availability"))
         for _, path, _, _ in factory.calls
@@ -621,7 +623,9 @@ def test_revocation_during_effect_resolution_prevents_provider_mutation(tmp_path
     monkeypatch.setattr(h.server.resolver, "resolve", resolve_then_revoke)
     factory = wire(h, *preflight(h, absent=True))
     state = dispatch(h, "create")
-    assert state["receipts"][-1]["proxy_reason"] == "credential_unavailable"
+    # ADR 0235: a credential failure after the claim is a recorded refusal before the call.
+    assert state["receipts"][-1]["proxy_reason"] == "admission_denied"
+    assert state["receipts"][-1]["proxy_presend"] == "credential_recheck"
     assert len(factory.calls) == 4
     assert state["state"] == "unknown"
 

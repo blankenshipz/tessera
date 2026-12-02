@@ -458,7 +458,8 @@ writer death and final billing remain unknown. Unknown output/stop is quarantine
 
 Stopping this service is **not** stopping Salad workloads. Preserve its supervisor
 and credentials through reconciliation. On service restart every retained operation
-is stop-only, including consumed begin-once and lost-create reservations. It
+is stop-only, including consumed begin-once and lost-create reservations, except a frame the
+bounded restart resume keeps armed (ADR 0242, below). It
 reconciles the same immutable reserved name; neither reconnect nor new epoch can
 reset the consumed operation. For normal return/reconnect, keep this independent
 service alive and reconnect control/proxy to the same reservation. After service
@@ -791,3 +792,40 @@ The retry's input snapshot is composed with it (under the declared output's name
 attempt right after the one that produced it, and the retry's recorded inputs list it by digest;
 the snapshot is private-derived data, so the provider must be trusted to receive that class. The
 retry is a new operation with its own claim and hold. Without the provider's confirmation the attempt stays unknown and held.
+
+## Bounded restart resume and the stale socket (ADR 0242)
+
+Each loop pass records the service's own liveness (`service_state.alive_at`, at most once a
+second). On start, the outage is now minus that time. When the outage is at most
+`restart_resume_seconds` (config, 0..600, default 120; 0 turns resume off), a frame stays armed
+instead of becoming stop-only, but only if every rule a running pass checks still holds with
+the outage counted: the configured heartbeat-silence and missed-poll bounds (ADR 0238; default
+the admitted pass gap), on the service and in the guardian's assignment, and its stop and route
+deadlines. So in practice only a restart shorter than those bounds resumes, which the example
+unit's `RestartSec=10` fits. A frame never resumes when it:
+
+- is already in recovery or has a stop cause;
+- has an uncertain allocation, a budget fence, an unknown rate or a pending allocation change;
+- has a needs-operator watch, a lost-create resolution, a create rejection or a deleted group;
+- has an unconfirmed or needs-operator lost-create absence clock (ADR 0238);
+- is unbound after a create admission (a create may have gone unwatched);
+- has a staged input ticket installed (the ticket and its served-byte budgets live only in
+  memory);
+- has already resumed 3 times (what a restart loses, such as read counters, cannot be reset
+  without bound).
+
+A resumed frame gets one `guardian_restart_resumed` event with `outage_seconds`; every other
+frame takes the stop-only path with cause `guardian_restart`, as before. A missing, unreadable
+or future `alive_at`, including the first start after an upgrade, is an unbounded outage. The
+`SaladSafetyService` constructor defaults the bound to 0; the config file default is 120.
+
+A unix socket left by a crash no longer blocks startup. The path is checked with `lstat` (links
+are never followed) in the private socket directory: a socket owned by this user whose
+`connect()` is refused (no live peer) is removed (`stale_socket_removed`). Anything else is
+refused as `unsafe_socket` with a closed detail:
+
+- `not_a_socket`, `foreign_owner` or `unsafe_directory` exits 2 (the operator must fix the path);
+- `live_peer` or `probe_failed` exits 1 and is restarted.
+
+The refusal is written to stderr and to the health file as `stopped` with `alert:
+"unsafe_socket"`.

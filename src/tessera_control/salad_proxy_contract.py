@@ -127,6 +127,15 @@ class ProxyResult(Frozen):
         ]
         | None
     ) = None
+    # The address family the last provider request of this call connected over (ADR 0229);
+    # None when that request never connected (nothing sent) or no request was made.
+    address_family: Literal["ipv4", "ipv6"] | None = None
+    # ADR 0235: why a request failed before any bytes were sent (a closed token from
+    # ``salad_presend.PRESEND_DETAILS``: the transport's DNS/connect/TLS/local class, or the
+    # trusted server's own pre-call refusal), and the exception's type name (never its text).
+    # For a create not sent ``detail`` carries the same token; a read keeps its legacy detail.
+    presend: Annotated[str | None, Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")] = None
+    error_type: Annotated[str | None, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")] = None
 
 
 class ProviderCall(Frozen):

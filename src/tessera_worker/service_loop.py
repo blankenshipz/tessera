@@ -85,12 +85,17 @@ def run_service(
     wait: Callable[[float], bool] | None = None,
     max_cycles: int | None = None,
     health_extra: Callable[[], dict[str, Any]] | None = None,
+    degraded: Callable[[], str | None] | None = None,
 ) -> int:
     """Call ``step`` until stopped, once, or ``max_cycles`` steps; return 0.
 
     Step errors never end the loop. ``max_cycles`` counts every step, failed or not.
     ``health_extra`` (optional) adds the service's own counters under ``"service"`` (for a step
     that handles its errors itself, such as the Salad executor); a failing callback is skipped.
+    ``degraded`` (optional) returns a short reason code while the service runs but cannot do
+    its work (a refused credential); the health ``state`` is then ``degraded`` with that
+    ``degraded_reason``, so a supervisor's ``state == "running"`` check reports it unhealthy.
+    A failing callback is treated as degraded too.
     """
     if max_cycles is not None and (type(max_cycles) is not int or max_cycles < 1):
         raise ValueError("max_cycles must be a positive integer")
@@ -104,12 +109,18 @@ def run_service(
     def health() -> None:
         if health_file is None:
             return
-        extra: dict[str, Any] = {}
+        reason: str | None = None
+        if degraded is not None and state == "running":
+            try:
+                reason = degraded()
+            except Exception as error:  # noqa: BLE001 - class name only; never green on failure
+                reason = f"degraded_check_failed:{type(error).__name__}"
+        extra: dict[str, Any] = {} if reason is None else {"degraded_reason": str(reason)[:128]}
         if health_extra is not None:
             try:
-                extra = {"service": dict(health_extra())}
+                extra["service"] = dict(health_extra())
             except Exception as error:  # noqa: BLE001 - class name only; health still written
-                extra = {"service_error_class": type(error).__name__}
+                extra["service_error_class"] = type(error).__name__
         try:
             write_health(
                 health_file,
@@ -118,7 +129,7 @@ def run_service(
                     "schema": HEALTH_SCHEMA,
                     "name": name,
                     "pid": os.getpid(),
-                    "state": state,
+                    "state": "degraded" if reason is not None else state,
                     "started_at": started,
                     "last_loop_at": clock(),
                     "loops": loops,

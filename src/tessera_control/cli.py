@@ -1463,6 +1463,12 @@ def _serve_startup(arguments: argparse.Namespace, *, check_only: bool) -> _Serve
                 arguments.salad_credential_directory
             )
         configure_providers(provider_config or None)
+        from .campaign_salad_slots import width_below_control_refusal
+
+        # ADR 0241: control never grants more Salad routes than the executor's own limit.
+        refusal = width_below_control_refusal(arguments.state_dir)
+        if refusal is not None:
+            raise ValueError(refusal)
         from . import program_budget
         from .campaign_gates import configure_go_authority
 

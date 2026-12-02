@@ -38,7 +38,8 @@ class WorkerGrantStore(ExecutionStore):
                 )
                 AND NOT EXISTS (
                     SELECT 1 FROM campaign_stage_attempts ca JOIN campaigns c
-                    ON c.id = ca.campaign_id WHERE ca.grant_id = g.id AND c.status <> 'running'
+                    ON c.id = ca.campaign_id WHERE ca.grant_id = g.id
+                    AND (c.status <> 'running' OR ca.status = 'unknown')
                 )
                 AND NOT EXISTS (
                     SELECT 1 FROM campaign_salad_attempts sa JOIN campaign_stage_attempts ca

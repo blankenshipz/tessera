@@ -24,6 +24,21 @@ RestartSec=10
 # an unsafe file it names); it will not fix itself, so it is not restarted. Any other failure
 # (a key fetch that timed out at boot, a bind or TLS error, an error in the serve loop) exits 1
 # and is restarted.
+#
+# Restart and running frames (ADR 0242): a restart within "restart_resume_seconds" of the last
+# loop pass (config key, 0..600, default 120; 0 = every restart is stop-only) keeps a frame
+# armed only while its own heartbeat, poll and deadline bounds still hold with the outage
+# counted and it needs no state that died with the process (a held input ticket, a pending
+# create, an uncertain allocation); every other frame is stopped with cause guardian_restart.
+# RestartSec below is part of that outage: keep it well under the heartbeat-silence and
+# missed-poll bounds (ADR 0238; default the admitted pass gap).
+#
+# Unix socket ("unix_socket"): a socket left by a crash (owned by this user, in the private
+# directory, with no process listening) is removed at startup and the journal shows
+# "stale_socket_removed". Anything else at that path is refused as "unsafe_socket" (journal line
+# "startup_refused", and "alert" in the health file): not a socket, another owner or an unsafe
+# directory exits 2 (fix the path); a live peer still accepting exits 1 and is retried. Do not
+# add an ExecStartPre that deletes the socket: it could remove a live peer's socket.
 RestartPreventExitStatus=2
 TimeoutStopSec=30
 NoNewPrivileges=yes
