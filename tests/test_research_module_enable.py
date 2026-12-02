@@ -6,9 +6,9 @@ import json
 from pathlib import Path
 
 import pytest
+from synthetic_module_fixture import install_synthetic
 from test_campaign_models_v2 import _spec2, _stage2
 from test_module_hook_compat import V2_DIGEST_V080
-from trading_package import install_trading
 
 from tessera_control.campaign_models import parse_spec, spec_digest
 from tessera_control.credential_lease_models import OpaqueSecretRef
@@ -39,14 +39,14 @@ def _clean():
 
 
 @pytest.fixture
-def trading(monkeypatch):
-    return install_trading(monkeypatch)
+def synthetic(monkeypatch):
+    return install_synthetic(monkeypatch)
 
 
-def test_configure_modules_without_state_registers_nothing_and_trading_is_not_live(trading):
-    # Trading is installed (its own distribution) but must stay inert.
+def test_configure_modules_without_state_registers_nothing_and_synthetic_is_not_live(synthetic):
+    # Synthetic is installed (its own distribution) but must stay inert.
     installed = discover_installed()
-    assert any(item["manifest"].module_id == "tessera.trading" for item in installed)
+    assert any(item["manifest"].module_id == "tessera.synthetic" for item in installed)
     assert configure_modules() == ()
     assert module_ids() == ()
     assert registered_metric_categories() == {}
@@ -54,10 +54,10 @@ def test_configure_modules_without_state_registers_nothing_and_trading_is_not_li
     assert spec_digest(parse_spec(_spec2(_stage2("a")))) == V2_DIGEST_V080
 
 
-def test_trading_manifest_omits_an_empty_config_schema(trading):
-    dumped = trading.manifest().model_dump(mode="json")
+def test_synthetic_manifest_omits_an_empty_config_schema(synthetic):
+    dumped = synthetic.manifest().model_dump(mode="json")
     assert "config_schema" not in dumped
-    assert manifest_digest(trading.manifest()) == manifest_digest(trading.manifest())
+    assert manifest_digest(synthetic.manifest()) == manifest_digest(synthetic.manifest())
 
 
 def test_empty_instance_state_enables_nothing(tmp_path: Path):
@@ -66,15 +66,15 @@ def test_empty_instance_state_enables_nothing(tmp_path: Path):
     assert module_ids() == ()
 
 
-def test_enabled_row_activates_the_module_and_a_digest_mismatch_does_not(tmp_path: Path, trading):
+def test_enabled_row_activates_the_module_and_a_digest_mismatch_does_not(tmp_path: Path, synthetic):
     database, _header = initialize_state(tmp_path / "state")
     inst = next(
-        item for item in discover_installed() if item["manifest"].module_id == "tessera.trading"
+        item for item in discover_installed() if item["manifest"].module_id == "tessera.synthetic"
     )
-    from trading_package import insert_locked_trading_plan
+    from synthetic_module_fixture import insert_locked_synthetic_plan
 
-    config = {"experiment_ref": insert_locked_trading_plan(database)}
-    _config, config_digest = validate_module_config(trading.config_model(), config)
+    config = {"experiment_ref": insert_locked_synthetic_plan(database)}
+    _config, config_digest = validate_module_config(synthetic.config_model(), config)
     connection = _connect(database)
     try:
         connection.execute(
@@ -83,7 +83,7 @@ def test_enabled_row_activates_the_module_and_a_digest_mismatch_does_not(tmp_pat
              config_digest, revision, updated_at, updated_by)
             VALUES (?, 1, ?, ?, ?, ?, 1, ?, ?)""",
             (
-                "tessera.trading",
+                "tessera.synthetic",
                 inst["manifest"].module_version,
                 inst["digest"],
                 json.dumps(config),
@@ -95,8 +95,8 @@ def test_enabled_row_activates_the_module_and_a_digest_mismatch_does_not(tmp_pat
         connection.commit()
     finally:
         connection.close()
-    assert configure_modules(database_path=database) == ("tessera.trading",)
-    assert "trading.rank_ic" in registered_metric_categories()
+    assert configure_modules(database_path=database) == ("tessera.synthetic",)
+    assert "synthetic.rank_ic" in registered_metric_categories()
     reset_modules()
     reset_metric_categories()
     # A stale digest leaves the module installed but not enabled.
@@ -104,7 +104,7 @@ def test_enabled_row_activates_the_module_and_a_digest_mismatch_does_not(tmp_pat
     try:
         connection.execute(
             "UPDATE research_module_state SET module_digest=? WHERE module_id=?",
-            ("a" * 64, "tessera.trading"),
+            ("a" * 64, "tessera.synthetic"),
         )
         connection.commit()
     finally:
@@ -113,18 +113,18 @@ def test_enabled_row_activates_the_module_and_a_digest_mismatch_does_not(tmp_pat
     assert registered_metric_categories() == {}
     # H-4: a config naming a plan that is not the current locked version does not activate.
     missing = {"experiment_ref": "rexp_" + "0" * 32 + "@" + "0" * 64}
-    _missing, missing_digest = validate_module_config(trading.config_model(), missing)
+    _missing, missing_digest = validate_module_config(synthetic.config_model(), missing)
     connection = _connect(database)
     try:
         connection.execute(
             "UPDATE research_module_state SET module_digest=?, config_json=?, config_digest=? "
             "WHERE module_id=?",
-            (inst["digest"], json.dumps(missing), missing_digest, "tessera.trading"),
+            (inst["digest"], json.dumps(missing), missing_digest, "tessera.synthetic"),
         )
         connection.commit()
         from tessera_control.research_module_state import enabled_rows
 
-        row = next(r for r in enabled_rows(connection) if r["module_id"] == "tessera.trading")
+        row = next(r for r in enabled_rows(connection) if r["module_id"] == "tessera.synthetic")
         from tessera_control.research_modules import activation_problem
 
         assert activation_problem(inst, row, connection) == "config_refused:experiment_missing"
@@ -208,7 +208,7 @@ def test_optional_config_digest_is_omitted_and_requires_a_module_pin():
     pinned = parse_spec(
         _spec2(
             _stage2("a"),
-            module_id="tessera.trading",
+            module_id="tessera.synthetic",
             module_digest="b" * 64,
             config_digest="c" * 64,
         )
@@ -258,19 +258,19 @@ def test_secret_like_fields_must_be_secret_refs_at_any_depth():
 # -- M-8: a row whose config no longer validates is not activated ---------------------------
 
 
-def test_activation_refuses_a_config_the_installed_model_rejects(tmp_path: Path, trading):
+def test_activation_refuses_a_config_the_installed_model_rejects(tmp_path: Path, synthetic):
     from tessera_control.research_modules import activation_problem, installed_module
 
-    item = installed_module("tessera.trading")
+    item = installed_module("tessera.synthetic")
     row = {
-        "module_id": "tessera.trading",
+        "module_id": "tessera.synthetic",
         "module_digest": item["digest"],
         "config": {"unexpected": 1},
         "config_digest": canonical_digest({"unexpected": 1}),
     }
     assert activation_problem(item, row) == "config_invalid"
     good, digest = validate_module_config(
-        trading.config_model(), {"experiment_ref": "rexp_" + "0" * 32 + "@" + "0" * 64}
+        synthetic.config_model(), {"experiment_ref": "rexp_" + "0" * 32 + "@" + "0" * 64}
     )
     assert activation_problem(item, {**row, "config": good, "config_digest": "0" * 64}) == (
         "config_digest_mismatch"

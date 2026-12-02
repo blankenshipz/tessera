@@ -60,6 +60,15 @@ of the suite can be run with the optional distributions blocked:
 `TESSERA_TEST_ABSENT_PACKAGES=tessera_trading,tessera_connector_edgar,tessera_connector_fred,tessera_storage_cloudflare_r2`
 (tests that need one are skipped, not failed).
 
+Core's research-module governance, experiment, pin, split-check and attempt-ledger tests do not
+need Trading at all: they run on a small synthetic module that lives only in the test fixtures
+(`tests/synthetic_research_module`, with `tests/synthetic_module_fixture.py`; module id
+`tessera.synthetic`). It has the same interface as a domain module and is never shipped
+(`test_the_synthetic_module_is_a_test_fixture_and_never_shipped`). The assertions that are about
+Trading itself (its vocabulary, experiment ref, split policy, required checks, and a check that
+the stand-in keeps Trading's shape) are in `tests/test_trading_module_contract.py`, which skips
+when Trading is absent.
+
 ## Core hooks for Trading plugins
 
 Core mounts Trading plugins through four entry-point groups, read by

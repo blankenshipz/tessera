@@ -172,11 +172,11 @@ def test_timestamp_keys_are_accepted_and_mixed_kinds_refused():
         )
 
 
-def test_trading_split_policy_feeds_the_base_split_kind():
-    from trading_package import trading, trading_plan_content
+def test_synthetic_split_policy_feeds_the_base_split_kind():
+    from synthetic_module_fixture import synthetic, synthetic_plan_content
 
     config = {"experiment_ref": "rexp_" + "0" * 32 + "@" + "0" * 64}
-    policy = trading().split_policy(config, resolve=lambda *_: trading_plan_content())
+    policy = synthetic().split_policy(config, resolve=lambda *_: synthetic_plan_content())
     assert policy["kind"] == "purged_walk_forward"
     fold = purged_walk_forward(
         [f"2001-01-{day:02d}" for day in range(1, 31)],

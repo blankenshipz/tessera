@@ -9,8 +9,8 @@ from datetime import date, timedelta
 
 import pytest
 from campaign_runner_harness import World
+from synthetic_module_fixture import synthetic, synthetic_plan_content
 from test_campaign_code_receipts import _grants_to, _spec, _stage
-from trading_package import trading, trading_plan_content
 
 from tessera_control import availability
 from tessera_control.evaluation_models import reset_metric_categories
@@ -28,7 +28,7 @@ from tessera_control.split_policy import purged_walk_forward
 from tessera_control.store import _connect, canonical_digest, utc_now
 
 NOW = "2026-11-25T00:00:00Z"
-# The synthetic Trading plan declares embargo_sessions=3 and label_horizon_sessions=1.
+# The synthetic Synthetic plan declares embargo_sessions=3 and label_horizon_sessions=1.
 DAYS = [
     (date(2004, 1, 1) + timedelta(days=n)).isoformat()
     for n in range(3 * 366)
@@ -125,28 +125,28 @@ def _locked(env, kind, content) -> tuple[str, str]:
     return experiment_id, digest
 
 
-def _enable_trading(env, **plan_changes):
-    """Register Trading, lock its plan, and enable it with that plan as its config."""
+def _enable_synthetic(env, **plan_changes):
+    """Register Synthetic, lock its plan, and enable it with that plan as its config."""
     from tessera_control.research_module_state import validate_module_config
 
-    module = trading()
+    module = synthetic()
     recorded = register_module(module)
-    kill = [{"metric": "trading.net_sharpe", "comparison": "le", "threshold": 0}]
+    kill = [{"metric": "synthetic.net_sharpe", "comparison": "le", "threshold": 0}]
     plan, plan_digest = _locked(
         env,
         "plan",
         {
             "kill_conditions": kill,
-            "extensions": {"trading": trading_plan_content(**plan_changes)},
+            "extensions": {"synthetic": synthetic_plan_content(**plan_changes)},
         },
     )
     config = {"experiment_ref": f"{plan}@{plan_digest}"}
     _, config_digest = validate_module_config(module.config_model(), config)
-    stamp_registered_config("tessera.trading", config_digest)
+    stamp_registered_config("tessera.synthetic", config_digest)
     env.execute(
         """INSERT INTO research_module_state (module_id, enabled, module_version, module_digest,
         config_json, config_digest, revision, updated_at, updated_by)
-        VALUES ('tessera.trading', 1, ?, ?, ?, ?, 1, ?, 'test')""",
+        VALUES ('tessera.synthetic', 1, ?, ?, ?, ?, 1, ?, 'test')""",
         recorded.manifest.module_version,
         recorded.digest,
         json.dumps(config),
@@ -156,7 +156,7 @@ def _enable_trading(env, **plan_changes):
     return recorded, config_digest, (plan, plan_digest)
 
 
-def _ns(lock_ids, module_id="tessera.trading"):
+def _ns(lock_ids, module_id="tessera.synthetic"):
     from types import SimpleNamespace as NS
 
     return NS(
@@ -190,7 +190,7 @@ def _passes(env, spec):
 
 def test_a_policy_built_fold_with_the_declared_embargo_passes(tmp_path):
     env = _world(tmp_path).env
-    _enable_trading(env)
+    _enable_synthetic(env)
     _passes(env, _ns([_lock(env, _fold())]))
     # A longer embargo than declared is stricter, so it passes too.
     _passes(env, _ns([_lock(env, _fold(embargo=5, horizon=2))]))
@@ -204,7 +204,7 @@ def test_missing_or_malformed_evidence_fails_closed(tmp_path):
     assert _reason(env, _ns([])) == "split_evidence_missing"
     # No registered/enabled module declaring a policy: refused, never assumed.
     assert _reason(env, _ns([_lock(env, _fold())])) == "split_policy_unavailable"
-    _enable_trading(env)
+    _enable_synthetic(env)
     assert _reason(env, _ns(["split_lock_nope"])) == "split_lock_missing"
     # A lock whose stored members were altered after locking no longer reproduces its digest.
     altered = _lock(env, _fold(embargo=6))
@@ -229,7 +229,7 @@ def test_missing_or_malformed_evidence_fails_closed(tmp_path):
 
 def test_train_test_overlap_is_refused(tmp_path):
     env = _world(tmp_path).env
-    _enable_trading(env)
+    _enable_synthetic(env)
     fold = _fold()
     leaked = fold | {"train": sorted(fold["train"] + fold["test"][:2])}
     assert _reason(env, _ns([_lock(env, leaked)])) == "train_test_overlap"
@@ -250,7 +250,7 @@ def test_train_test_overlap_is_refused(tmp_path):
 
 def test_an_embargo_shorter_than_the_declared_horizon_is_refused(tmp_path):
     env = _world(tmp_path).env
-    _enable_trading(env)
+    _enable_synthetic(env)
     assert _reason(env, _ns([_lock(env, _fold(embargo=2))])) == "embargo_too_short"
     assert _reason(env, _ns([_lock(env, _fold(embargo=0, horizon=0))])) == "embargo_too_short"
 
@@ -258,14 +258,14 @@ def test_an_embargo_shorter_than_the_declared_horizon_is_refused(tmp_path):
 def test_the_declared_horizon_comes_from_the_module_plan(tmp_path):
     """A plan declaring a longer horizon refuses the lock that passed under the shorter one."""
     env = _world(tmp_path).env
-    _enable_trading(env, label_horizon_sessions=5, embargo_sessions=5)
+    _enable_synthetic(env, label_horizon_sessions=5, embargo_sessions=5)
     assert _reason(env, _ns([_lock(env, _fold())])) == "embargo_too_short"
     _passes(env, _ns([_lock(env, _fold(embargo=5, horizon=5))]))
 
 
 def test_a_holdout_inside_or_overlapping_the_fold_is_a_leak(tmp_path):
     env = _world(tmp_path).env
-    _enable_trading(env)
+    _enable_synthetic(env)
     fold = _fold()
     shared = fold | {"holdout": fold["test"][-3:]}
     assert _reason(env, _ns([_lock(env, shared)])) == "holdout_leak"
@@ -275,11 +275,11 @@ def test_a_holdout_inside_or_overlapping_the_fold_is_a_leak(tmp_path):
     assert _reason(env, _ns([_lock(env, inside_embargo)])) == "holdout_leak"
 
 
-def test_a_trading_campaign_meeting_every_required_check_is_admitted(tmp_path, monkeypatch):
+def test_a_synthetic_campaign_meeting_every_required_check_is_admitted(tmp_path, monkeypatch):
     """End to end: module pin, as-of, locked plan with kill conditions, a gate whose criteria
     are measured, and a purged walk-forward split lock: the campaign is admitted."""
     env = _world(tmp_path).env
-    recorded, config_digest, (plan, plan_digest) = _enable_trading(env)
+    recorded, config_digest, (plan, plan_digest) = _enable_synthetic(env)
     criteria = [
         {"metric": "lift_vs_baseline", "comparison": "gt", "threshold": 0, "stage_key": "score"},
         {"metric": "lift_vs_null", "comparison": "gt", "threshold": 0},
@@ -301,7 +301,7 @@ def test_a_trading_campaign_meeting_every_required_check_is_admitted(tmp_path, m
         },
     )
     spec = _spec(env, stage) | {
-        "module_id": "tessera.trading",
+        "module_id": "tessera.synthetic",
         "module_digest": recorded.digest,
         "config_digest": config_digest,
         "as_of": "2025-01-01T00:00:00Z",

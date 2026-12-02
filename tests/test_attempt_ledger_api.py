@@ -7,7 +7,7 @@ import asyncio
 import pytest
 from campaign_fixture import Env
 from fastapi.testclient import TestClient
-from trading_package import install_trading
+from synthetic_module_fixture import install_synthetic
 
 from tessera_control.api import create_app
 from tessera_control.approval_trust import DESKTOP_OWNER_LABEL
@@ -28,7 +28,7 @@ TERMS_DIGEST_WITHOUT_RULES = "8552e5dbf08477a71dce30d0364519bf21c078840e0b6bdc85
 def _clean_modules(monkeypatch):
     reset_modules()
     reset_metric_categories()
-    install_trading(monkeypatch)
+    install_synthetic(monkeypatch)
     yield
     reset_modules()
     reset_metric_categories()
@@ -175,9 +175,7 @@ def test_owner_creates_enrolls_spends_and_reads_budget(tmp_path):
 
 def test_agent_proposes_enrollment_and_cannot_spend_or_enroll(tmp_path):
     env, client, owner, human = _world(tmp_path)
-    experiment_id = _post(
-        client, "/experiments", {"content": _content()}, owner, "e1"
-    ).json()["id"]
+    experiment_id = _post(client, "/experiments", {"content": _content()}, owner, "e1").json()["id"]
     program_id = _post(client, "/attempt-programs", {"name": "alpha"}, owner, "p1").json()["id"]
     proposer = _agent(env, ["experiments:propose", "experiments:read"], "proposer")
     reader = _agent(env, ["experiments:read"], "reader")
@@ -294,9 +292,7 @@ def test_mcp_registers_read_and_propose_tools_and_no_spend_tool():
     assert "tessera_attempt_enroll_propose" in names
     assert "tessera_attempt_score_propose" in names
     spendish = {
-        name
-        for name in names
-        if "spend" in name or name.endswith("_lock") or "exclude" in name
+        name for name in names if "spend" in name or name.endswith("_lock") or "exclude" in name
     }
     assert not (spendish & ours)
     read_only = {

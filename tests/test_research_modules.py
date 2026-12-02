@@ -311,7 +311,7 @@ def test_enforcement_suite_a_register_hook_cannot_widen_policy(kind, monkeypatch
 def test_enforcement_suite_over_every_installed_module(monkeypatch):
     """Every installed module registers only its own declared vocabulary
     and leaves every core registry unchanged; unregistering removes all it added."""
-    from trading_package import install_trading
+    from synthetic_module_fixture import install_synthetic
 
     from tessera_control.evaluation_models import registered_metric_categories
     from tessera_control.research_modules import (
@@ -320,9 +320,9 @@ def test_enforcement_suite_over_every_installed_module(monkeypatch):
         module_namespace,
     )
 
-    install_trading(monkeypatch)
+    install_synthetic(monkeypatch)
     installed = discover_installed()
-    assert any(item["manifest"].module_id == "tessera.trading" for item in installed)
+    assert any(item["manifest"].module_id == "tessera.synthetic" for item in installed)
     for item in installed:
         before_categories = registered_metric_categories()
         guard = _guard_snapshot()
@@ -342,20 +342,20 @@ def test_enforcement_suite_over_every_installed_module(monkeypatch):
 def test_discovery_isolates_a_broken_entry_point_and_is_cached(monkeypatch):
     from importlib.metadata import EntryPoint
 
-    from trading_package import install_trading
+    from synthetic_module_fixture import install_synthetic
 
     from tessera_control import research_modules
 
     broken = EntryPoint(
         name="broken", value="tessera_no_such_module_xyz", group="tessera.research_modules"
     )
-    install_trading(monkeypatch, broken)
+    install_synthetic(monkeypatch, broken)
     found = research_modules.discover_all()
     by_name = {item["plugin_name"]: item for item in found}
     assert by_name["broken"]["broken"]
-    assert by_name["trading"]["broken"] is None
+    assert by_name["synthetic"]["broken"] is None
     assert [i["manifest"].module_id for i in research_modules.discover_installed()] == [
-        "tessera.trading"
+        "tessera.synthetic"
     ]
     calls: list[str] = []
 
@@ -391,3 +391,14 @@ def test_a_split_policy_module_must_parameterise_a_base_split_kind():
 
     with pytest.raises(ValueError, match="base split kind"):
         effective_manifest(_OwnKind())
+
+
+def test_the_synthetic_module_is_a_test_fixture_and_never_shipped():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    assert (root / "tests" / "synthetic_research_module" / "__init__.py").is_file()
+    for shipped in (root / "src", root / "packages"):
+        for path in shipped.rglob("*"):
+            if path.suffix in {".py", ".toml", ".json", ".cfg"} and path.is_file():
+                assert "synthetic_research_module" not in path.read_text(errors="ignore"), path

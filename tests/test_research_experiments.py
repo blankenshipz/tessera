@@ -8,8 +8,8 @@ import sqlite3
 import pytest
 from campaign_fixture import Env
 from fastapi.testclient import TestClient
+from synthetic_module_fixture import install_synthetic
 from test_approval_delegations import later, terms
-from trading_package import install_trading
 
 from tessera_control.api import create_app
 from tessera_control.approval_trust import DESKTOP_OWNER_LABEL
@@ -31,7 +31,7 @@ TERMS_DIGEST_WITHOUT_RULES = "8552e5dbf08477a71dce30d0364519bf21c078840e0b6bdc85
 def _clean_modules(monkeypatch):
     reset_modules()
     reset_metric_categories()
-    install_trading(monkeypatch)
+    install_synthetic(monkeypatch)
     yield
     reset_modules()
     reset_metric_categories()
@@ -135,7 +135,7 @@ def test_content_digest_is_canonical_and_order_independent():
             "within",
         ),
         ({"dates": {"start": "2026-02-30", "end": "2026-12-31"}}, "real day"),
-        ({"metric_categories": ["trading.rank_ic"]}, "category"),
+        ({"metric_categories": ["synthetic.rank_ic"]}, "category"),
         ({"extensions": {"nobody": {}}}, "no active module"),
         ({"unknown_field": 1}, "Extra"),
         ({"what_a_pass_would_not_show": ""}, "what_a_pass_would_not_show"),
@@ -471,13 +471,13 @@ def test_binding_states(tmp_path):
         connection.close()
 
 
-# -- module extension and the Trading experiment ref ---------------------------------------------
+# -- module extension and the Synthetic experiment ref ---------------------------------------------
 
 
-def _trading_experiment(**changes):
-    from trading_package import trading
+def _synthetic_experiment(**changes):
+    from synthetic_module_fixture import synthetic
 
-    return trading().example_experiment() | {
+    return synthetic().example_experiment() | {
         "status": "DRAFT",
         "status_note": "Synthetic test experiment.",
         "embargo_sessions": 9,
@@ -486,34 +486,34 @@ def _trading_experiment(**changes):
 
 
 def test_an_extension_needs_its_module_active_and_validates_against_it():
-    from trading_package import trading
+    from synthetic_module_fixture import synthetic
 
     from tessera_control.research_modules import register_module
 
     with pytest.raises(ValueError, match="no active module"):
-        validate_experiment_content(content(extensions={"trading": _trading_experiment()}))
-    register_module(trading())
+        validate_experiment_content(content(extensions={"synthetic": _synthetic_experiment()}))
+    register_module(synthetic())
     value, _ = validate_experiment_content(
         content(
-            extensions={"trading": _trading_experiment()},
-            metric_categories=["calibration", "trading.rank_ic"],
+            extensions={"synthetic": _synthetic_experiment()},
+            metric_categories=["calibration", "synthetic.rank_ic"],
         )
     )
-    assert value["extensions"]["trading"]["embargo_sessions"] == 9
+    assert value["extensions"]["synthetic"]["embargo_sessions"] == 9
     with pytest.raises(ValueError):
-        validate_experiment_content(content(extensions={"trading": {"embargo_sessions": 1}}))
+        validate_experiment_content(content(extensions={"synthetic": {"embargo_sessions": 1}}))
 
 
-def test_trading_reads_its_experiment_from_a_locked_experiment_ref(tmp_path):
-    from trading_package import trading
+def test_synthetic_reads_its_experiment_from_a_locked_experiment_ref(tmp_path):
+    from synthetic_module_fixture import synthetic
 
     from tessera_control.research_experiments import experiment_resolver
     from tessera_control.research_modules import register_module
 
-    module = trading()
+    module = synthetic()
     register_module(module)
     env, client, owner, human = _world(tmp_path)
-    experiment = _created(client, human, "t1", extensions={"trading": _trading_experiment()})
+    experiment = _created(client, human, "t1", extensions={"synthetic": _synthetic_experiment()})
     v1 = experiment["version"]
     resolve = experiment_resolver(env.state / "tessera.sqlite3")
     config = {"experiment_ref": f"{experiment['id']}@{v1['content_digest']}"}
@@ -528,7 +528,9 @@ def test_trading_reads_its_experiment_from_a_locked_experiment_ref(tmp_path):
         client,
         f"/experiments/{experiment['id']}/versions",
         {
-            "content": content(extensions={"trading": _trading_experiment(embargo_sessions=11)}),
+            "content": content(
+                extensions={"synthetic": _synthetic_experiment(embargo_sessions=11)}
+            ),
             "reason": "a longer embargo after review",
         },
         human,
@@ -541,19 +543,21 @@ def test_trading_reads_its_experiment_from_a_locked_experiment_ref(tmp_path):
     assert module.load_experiment(newer, resolve=resolve)["embargo_sessions"] == 11
     with pytest.raises(ValueError):
         # D-4: a file path or hash is no longer a config option; only the locked ref is.
-        module.TradingModuleConfig.model_validate(newer | {"experiment_sha256": "0" * 64})
+        module.SyntheticModuleConfig.model_validate(newer | {"experiment_sha256": "0" * 64})
 
 
-def test_an_example_trading_experiment_cannot_be_referenced(tmp_path):
-    from trading_package import trading
+def test_an_example_synthetic_experiment_cannot_be_referenced(tmp_path):
+    from synthetic_module_fixture import synthetic
 
     from tessera_control.research_experiments import experiment_resolver
     from tessera_control.research_modules import register_module
 
-    module = trading()
+    module = synthetic()
     register_module(module)
     env, client, owner, human = _world(tmp_path)
-    experiment = _created(client, human, "x1", extensions={"trading": module.example_experiment()})
+    experiment = _created(
+        client, human, "x1", extensions={"synthetic": module.example_experiment()}
+    )
     _lock(client, experiment["version"], owner, "x1-l")
     config = {"experiment_ref": f"{experiment['id']}@{experiment['version']['content_digest']}"}
     resolve = experiment_resolver(env.state / "tessera.sqlite3")
@@ -695,24 +699,24 @@ def test_mcp_list_tool_accepts_an_optional_type():
     assert "type" not in results.get("properties", {})
 
 
-# -- H-4 / D-4: Trading is enabled only on the current locked plan; a superseding lock stops it --
+# -- H-4 / D-4: Synthetic is enabled only on the current locked plan; a superseding lock stops it --
 
 
-def test_trading_needs_the_current_locked_plan_and_a_superseding_lock_deactivates_it(tmp_path):
-    from trading_package import insert_locked_trading_plan
+def test_synthetic_needs_the_current_locked_plan_and_a_superseding_lock_deactivates_it(tmp_path):
+    from synthetic_module_fixture import insert_locked_synthetic_plan
 
     from tessera_control.research_modules import module_ids
 
     env, client, owner, human = _world(tmp_path)
     database = env.state / "tessera.sqlite3"
-    bare = _post(client, "/modules/tessera.trading/enable", {}, human, "h4-0")
+    bare = _post(client, "/modules/tessera.synthetic/enable", {}, human, "h4-0")
     assert bare.status_code == 400, bare.text  # no experiment_ref: no EXAMPLE fallback
     missing = {"experiment_ref": "rexp_" + "0" * 32 + "@" + "0" * 64}
-    refused = _post(client, "/modules/tessera.trading/enable", {"config": missing}, human, "h4-1")
+    refused = _post(client, "/modules/tessera.synthetic/enable", {"config": missing}, human, "h4-1")
     assert refused.status_code == 409
     assert "module_config_refused: config_refused:experiment_missing" in refused.text
-    seed = {"experiment_ref": insert_locked_trading_plan(database)}
-    enable = _post(client, "/modules/tessera.trading/enable", {"config": seed}, human, "h4-2")
+    seed = {"experiment_ref": insert_locked_synthetic_plan(database)}
+    enable = _post(client, "/modules/tessera.synthetic/enable", {"config": seed}, human, "h4-2")
     assert enable.status_code == 201, enable.text
     approved = _post(
         client,
@@ -722,12 +726,14 @@ def test_trading_needs_the_current_locked_plan_and_a_superseding_lock_deactivate
         "h4-3",
     )
     assert approved.status_code == 200, approved.text
-    assert approved.json()["active"] is True and "tessera.trading" in module_ids()
-    # A governed plan with a trading extension, locked by the owner, becomes the config.
-    plan = _created(client, human, "h4-4", extensions={"trading": _trading_experiment()})
+    assert approved.json()["active"] is True and "tessera.synthetic" in module_ids()
+    # A governed plan with a synthetic extension, locked by the owner, becomes the config.
+    plan = _created(client, human, "h4-4", extensions={"synthetic": _synthetic_experiment()})
     assert _lock(client, plan["version"], owner, "h4-5").status_code == 200
     ref = {"experiment_ref": f"{plan['id']}@{plan['version']['content_digest']}"}
-    configure = _post(client, "/modules/tessera.trading/configure", {"config": ref}, human, "h4-6")
+    configure = _post(
+        client, "/modules/tessera.synthetic/configure", {"config": ref}, human, "h4-6"
+    )
     assert configure.status_code == 201, configure.text
     assert (
         _post(
@@ -744,7 +750,9 @@ def test_trading_needs_the_current_locked_plan_and_a_superseding_lock_deactivate
         client,
         f"/experiments/{plan['id']}/versions",
         {
-            "content": content(extensions={"trading": _trading_experiment(embargo_sessions=12)}),
+            "content": content(
+                extensions={"synthetic": _synthetic_experiment(embargo_sessions=12)}
+            ),
             "reason": "a longer embargo after review",
         },
         human,
@@ -753,12 +761,12 @@ def test_trading_needs_the_current_locked_plan_and_a_superseding_lock_deactivate
     locked = _lock(client, amended, owner, "h4-9")
     assert locked.status_code == 200, locked.text
     assert {
-        "module_id": "tessera.trading",
+        "module_id": "tessera.synthetic",
         "active": False,
         "activation_problem": "config_refused:experiment_superseded",
     } in locked.json()["modules"]
-    assert "tessera.trading" not in module_ids()
-    listed = client.get("/modules/tessera.trading", headers=human).json()
+    assert "tessera.synthetic" not in module_ids()
+    listed = client.get("/modules/tessera.synthetic", headers=human).json()
     assert listed["enabled"] is True and listed["active"] is False
     assert listed["activation_problem"] == "config_refused:experiment_superseded"
     assert listed["required_check_status"]["lookahead_reidentification"] == "verifiable"
@@ -771,14 +779,14 @@ def test_trading_needs_the_current_locked_plan_and_a_superseding_lock_deactivate
 
 
 def test_an_experiment_with_a_module_extension_is_owner_only(tmp_path):
-    from trading_package import trading
+    from synthetic_module_fixture import synthetic
 
     from tessera_control.research_modules import register_module
 
-    register_module(trading())
+    register_module(synthetic())
     env, client, owner, human = _world(tmp_path)
     plain = _created(client, human, "d6-1")
-    private = _created(client, human, "d6-2", extensions={"trading": _trading_experiment()})
+    private = _created(client, human, "d6-2", extensions={"synthetic": _synthetic_experiment()})
     reader = _agent(env, ["experiments:read"], "d6reader")
     listed = client.get("/experiments", params={"type": "plan"}, headers=reader).json()
     ids = {item["id"] for item in listed["experiments"]}
@@ -857,7 +865,7 @@ def _cli(client, argv, capsys):
 
 
 def test_owner_cli_lists_reads_locks_and_approves(tmp_path, capsys):
-    from trading_package import insert_locked_trading_plan
+    from synthetic_module_fixture import insert_locked_synthetic_plan
 
     env, client, owner, human = _world(tmp_path)
     header = ["--owner-header", str(env.state / "owner.header")]
@@ -890,9 +898,9 @@ def test_owner_cli_lists_reads_locks_and_approves(tmp_path, capsys):
     assert locked["status"] == "locked"
     assert locked["approval_class"] == "owner_automation_labelled"
     # Module approvals (H-6) through the same CLI.
-    config = {"experiment_ref": insert_locked_trading_plan(env.state / "tessera.sqlite3")}
+    config = {"experiment_ref": insert_locked_synthetic_plan(env.state / "tessera.sqlite3")}
     proposal = _post(
-        client, "/modules/tessera.trading/enable", {"config": config}, human, "cli-2"
+        client, "/modules/tessera.synthetic/enable", {"config": config}, human, "cli-2"
     ).json()
     code, read = _cli(client, ["modules", "proposal", proposal["id"], *header], capsys)
     assert code == 0 and read["impact"]["stops_campaigns"] == 0
@@ -993,13 +1001,15 @@ def test_judge_names_the_locked_version_and_evaluates_its_bars(tmp_path):
         client,
         owner,
         "judge-plan",
-        kill_conditions=[{"metric": "trading.net_sharpe", "comparison": "le", "threshold": 0}],
+        kill_conditions=[{"metric": "synthetic.net_sharpe", "comparison": "le", "threshold": 0}],
     )
     assert _lock(client, plan["version"], owner, "judge-plan-lock").status_code == 200
     plan_path = f"/experiment-definitions/{plan['id']}/judge"
-    killed = client.post(plan_path, headers=reader, json={"metrics": {"trading.net_sharpe": -0.2}})
+    killed = client.post(
+        plan_path, headers=reader, json={"metrics": {"synthetic.net_sharpe": -0.2}}
+    )
     assert killed.json()["outcome"] == "killed"
-    alive = client.post(plan_path, headers=reader, json={"metrics": {"trading.net_sharpe": 0.8}})
+    alive = client.post(plan_path, headers=reader, json={"metrics": {"synthetic.net_sharpe": 0.8}})
     assert alive.json()["outcome"] == "continue"
     text_only = _created(client, owner, "judge-text")
     assert _lock(client, text_only["version"], owner, "judge-text-lock").status_code == 200
@@ -1031,7 +1041,7 @@ def test_experiment_rule_scopes_are_optional_and_checked():
             "experiment_rule": {
                 "kinds": ["plan"],
                 "experiment_ids": ["rexp_" + "a" * 32],
-                "namespaces": ["trading"],
+                "namespaces": ["synthetic"],
             },
         }
     )

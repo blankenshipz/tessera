@@ -8,8 +8,8 @@ import sqlite3
 import pytest
 import research_module_plugin
 from campaign_runner_harness import World
+from synthetic_module_fixture import synthetic
 from test_campaign_code_receipts import _grants_to, _receipt, _spec, _stage
-from trading_package import trading
 
 from tessera_control import availability
 from tessera_control.availability import (
@@ -192,7 +192,7 @@ def _spec_with(env, snapshot_id, **extra):
     return parse_spec(_spec(env, stage) | extra)
 
 
-def test_as_of_refuses_an_input_not_yet_available_and_trading_requires_both(tmp_path):
+def test_as_of_refuses_an_input_not_yet_available_and_synthetic_requires_both(tmp_path):
     env = _world(tmp_path).env
     connection = _snapshots(snap_early="2020-01-02T23:00:00Z", snap_none=None)
     early = _spec_with(env, "snap_early", as_of="2020-01-03T00:00:00Z")
@@ -212,7 +212,7 @@ def test_as_of_refuses_an_input_not_yet_available_and_trading_requires_both(tmp_
     with pytest.raises(AvailabilityRefused) as missing:
         check_spec_availability(connection, unknown, strict)
     assert missing.value.code == AVAILABLE_AT_REQUIRED
-    assert "lookahead_reidentification" in trading().REQUIRED_CHECKS
+    assert "lookahead_reidentification" in synthetic().REQUIRED_CHECKS
 
 
 def test_submit_runs_the_as_of_check(tmp_path, monkeypatch):
@@ -229,21 +229,21 @@ def test_submit_runs_the_as_of_check(tmp_path, monkeypatch):
     assert submitted["status"] == "submitted"
 
 
-def test_a_trading_pinned_submit_needs_as_of_and_declared_availability(tmp_path):
+def test_a_synthetic_pinned_submit_needs_as_of_and_declared_availability(tmp_path):
     from tessera_control.research_module_state import validate_module_config
 
     env = _world(tmp_path).env
-    module = trading()
+    module = synthetic()
     recorded = register_module(module)
-    # Trading has instance config (where its card lives), so a pin names the config too.
+    # Synthetic has instance config (where its card lives), so a pin names the config too.
     with pytest.raises(ModulePinRefused) as no_config:
-        env.submit(spec=_pinned(env, recorded.digest, module_id="tessera.trading"))
+        env.submit(spec=_pinned(env, recorded.digest, module_id="tessera.synthetic"))
     assert no_config.value.code == MODULE_CONFIG_DIGEST_REQUIRED
     _, config_digest = validate_module_config(
         module.config_model(), {"experiment_ref": "rexp_" + "0" * 32 + "@" + "0" * 64}
     )
-    stamp_registered_config("tessera.trading", config_digest)
-    pin = {"module_id": "tessera.trading", "config_digest": config_digest}
+    stamp_registered_config("tessera.synthetic", config_digest)
+    pin = {"module_id": "tessera.synthetic", "config_digest": config_digest}
     with pytest.raises(AvailabilityRefused) as no_as_of:
         env.submit(spec=_pinned(env, recorded.digest, **pin))
     assert no_as_of.value.code == AS_OF_REQUIRED
@@ -301,9 +301,9 @@ def test_required_checks_fail_closed():
     assert verifiers["purged_walk_forward"] is verify_purged_walk_forward
     check_required_checks(None, None, ())
     check_required_checks(None, None, ("lookahead_reidentification",))
-    # Every Trading check now has a verifier; with no evidence at all the first one fails.
+    # Every required check now has a verifier; with no evidence at all the first one fails.
     with pytest.raises(RequiredCheckRefused) as failed:
-        check_required_checks(None, None, tuple(trading().REQUIRED_CHECKS))
+        check_required_checks(None, None, tuple(synthetic().REQUIRED_CHECKS))
     assert failed.value.code == REQUIRED_CHECK_FAILED
     assert failed.value.check == "purged_walk_forward"
     # A known check without a verifier is still refused as unverifiable.
@@ -337,25 +337,27 @@ def test_a_module_naming_an_unknown_required_check_is_not_registered():
         register_module(Odd())
 
 
-def test_trading_pinned_admission_is_refused_until_every_check_is_verifiable(tmp_path, monkeypatch):
-    """D-2: with as-of satisfied, the remaining Trading checks still refuse the campaign (a
+def test_synthetic_pinned_admission_is_refused_until_every_check_is_verifiable(
+    tmp_path, monkeypatch
+):
+    """D-2: with as-of satisfied, the remaining Synthetic checks still refuse the campaign (a
     spec without split-lock evidence fails purged_walk_forward; the admitted case is in
     test_research_split_checks)."""
     from tessera_control.research_checks import REQUIRED_CHECK_FAILED, RequiredCheckRefused
     from tessera_control.research_module_state import validate_module_config
 
     env = _world(tmp_path).env
-    module = trading()
+    module = synthetic()
     recorded = register_module(module)
     _, config_digest = validate_module_config(
         module.config_model(), {"experiment_ref": "rexp_" + "0" * 32 + "@" + "0" * 64}
     )
-    stamp_registered_config("tessera.trading", config_digest)
+    stamp_registered_config("tessera.synthetic", config_digest)
     monkeypatch.setattr(availability, "check_spec_availability", lambda *a, **k: None)
     from tessera_control import campaign_store
 
     monkeypatch.setattr(campaign_store, "check_spec_availability", lambda *a, **k: None)
-    pin = {"module_id": "tessera.trading", "config_digest": config_digest}
+    pin = {"module_id": "tessera.synthetic", "config_digest": config_digest}
     with pytest.raises(RequiredCheckRefused) as refused:
         env.submit(spec=_pinned(env, recorded.digest, as_of="2025-01-01T00:00:00Z", **pin))
     assert (refused.value.code, refused.value.check) == (

@@ -8,7 +8,7 @@ import sqlite3
 import pytest
 from campaign_fixture import Env
 from fastapi.testclient import TestClient
-from trading_package import install_trading
+from synthetic_module_fixture import install_synthetic
 
 from tessera_control.api import create_app
 from tessera_control.approval_trust import AUTOMATION_KEY, DESKTOP_OWNER_LABEL
@@ -63,21 +63,22 @@ def _memory():
     return connection
 
 
-
 def _seed_owner(connection):
     now = "2026-01-01T00:00:00Z"
-    if connection.execute(
-        "SELECT 1 FROM organizations WHERE id=?", (LOCAL_ORG_ID,)
-    ).fetchone() is None:
+    if (
+        connection.execute("SELECT 1 FROM organizations WHERE id=?", (LOCAL_ORG_ID,)).fetchone()
+        is None
+    ):
         connection.execute(
             "INSERT INTO organizations (id, name, created_at) VALUES (?, ?, ?)",
             (LOCAL_ORG_ID, "Local personal organization", now),
         )
     principal_id = "prin_owner_test"
     credential_id = "cred_owner_test"
-    if connection.execute(
-        "SELECT 1 FROM principals WHERE id=?", (principal_id,)
-    ).fetchone() is None:
+    if (
+        connection.execute("SELECT 1 FROM principals WHERE id=?", (principal_id,)).fetchone()
+        is None
+    ):
         connection.execute(
             """INSERT INTO principals (id, org_id, role, token_hash, revoked_at, created_at)
                VALUES (?, ?, 'human', ?, NULL, ?)""",
@@ -495,7 +496,7 @@ def test_sync_is_idempotent_when_locks_are_already_recorded():
 def _clean_modules(monkeypatch):
     reset_modules()
     reset_metric_categories()
-    install_trading(monkeypatch)
+    install_synthetic(monkeypatch)
     yield
     reset_modules()
     reset_metric_categories()
@@ -649,9 +650,7 @@ def test_owner_exclusion_requires_a_reason_and_lowers_family_n():
         assert excluded.reason == "planted typo in the gate sheet"
         assert n_trials(connection, program.id) == 0
         with pytest.raises(AttemptLedgerRefused) as again:
-            exclude_attempt(
-                connection, program.id, actor=owner, reason="again", entry_id=spent.id
-            )
+            exclude_attempt(connection, program.id, actor=owner, reason="again", entry_id=spent.id)
         assert again.value.code == ALREADY_EXCLUDED
         with pytest.raises(AttemptLedgerRefused) as missing_entry:
             exclude_attempt(
@@ -767,4 +766,3 @@ def test_record_run_attempt_counts_matching_programs_and_requires_a_caller():
         assert n_trials(connection, enrolled.id) == 4
     finally:
         connection.close()
-
