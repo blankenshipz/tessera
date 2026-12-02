@@ -1,7 +1,8 @@
-# Trading module v1 (research and paper only)
+# Trading module v1 (research and backtest only)
 
-The Trading module is an optional research module (ADR 0192). v1 is **research and paper
-only: it places no orders and ships no broker connector.** It adds no money-moving path.
+The Trading module is an optional research module (ADR 0192). v1 is **research and
+backtest only: it places no orders, has no paper-trading engine and ships no broker
+connector.** It adds no money-moving path.
 
 ## What ships
 
@@ -10,7 +11,8 @@ only: it places no orders and ships no broker connector.** It adds no money-movi
 | Research modules, manifest v2 | core (ADR 0192) |
 | Experiments, attempt ledger, `tessera_stats` | core and `packages/` (ADR 0194, 0201) |
 | Connector kit, dated rows, data API | core (ADR 0199) |
-| Plan experiment format, walk-forward and leakage checks | `packages/tessera-trading` |
+| Plan experiment format and split policy (the module) | `packages/tessera-trading` |
+| Purged walk-forward, as-of and leakage checks, score binding, sealed-holdout checks | core (`research_split_checks`, `availability`, `score_terms`) |
 | HistoricalData.net wrappers and archive layout | `packages/tessera-trading-historicaldata` |
 | Security master (**experimental**, gated; see below) | `packages/tessera-trading-securitymaster` |
 | Pluggable research-data storage, R2 provider | core, `packages/tessera-storage-cloudflare-r2` |
