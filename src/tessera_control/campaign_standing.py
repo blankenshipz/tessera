@@ -35,6 +35,7 @@ from .campaign_models import (
     stage_provider,
     topological_order,
 )
+from .research_modules import MODULE_PIN_CODES
 from .store import Conflict, Forbidden, NotFound, Store, _parse_utc, _utc_string
 
 log = logging.getLogger("tessera.campaign_standing")
@@ -316,6 +317,11 @@ def _check(runner, connection, row, now) -> tuple[str | None, Any]:
         return "project_spend_headroom", None
     try:
         spec = parse_spec_json(row["spec_json"], providers=True)
+    except ValueError as error:
+        # ADR 0192: a standing start binds the module pin next to spec_digest.
+        if str(error) in MODULE_PIN_CODES:
+            raise _Permanent(str(error)) from error
+        raise _Permanent("spec_invalid") from error
     except Exception as error:  # noqa: BLE001 - any parse failure is a permanent invalid spec
         raise _Permanent("spec_invalid") from error
     if spec_digest(spec) != row["spec_digest"]:

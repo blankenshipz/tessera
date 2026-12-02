@@ -14,13 +14,16 @@ from mcp.types import ToolAnnotations
 from pydantic import TypeAdapter
 
 from tessera_control.campaign_models import TERMINAL_CAMPAIGN, AnyCampaignSpec
+from tessera_control.evaluation_models import stored_metric_categories
 from tessera_control.models import ExecutionSpec
 from tessera_mcp.agent_loop_tools import register_agent_loop_tools
 from tessera_mcp.client import ControlClient, ControlError
 from tessera_mcp.config import Config
 from tessera_mcp.credential_reenroll import register_credential_reenroll_tool
+from tessera_mcp.experiment_tools import EXPERIMENT_TOOL_SCOPES, register_experiment_tools
 from tessera_mcp.generated_outputs import register_generated_output_tools
 from tessera_mcp.mcp_workflow import register_workflow
+from tessera_mcp.module_tools import MODULE_TOOL_SCOPES, register_module_tools
 from tessera_mcp.people_tools import register_person_enrollment_tools
 from tessera_mcp.results import register_result_tools
 from tessera_mcp.review_tools import (
@@ -110,7 +113,10 @@ def _render_and_parse(template: str | dict[str, Any], values: dict[str, str]) ->
         spec = render_spec(template, values)
     except TemplateError as error:
         raise ValueError(str(error)) from None
-    return _SPEC_ADAPTER.validate_python(spec).model_dump(mode="json")
+    # ADR 0192: this process never loads research modules, so a namespaced metric category
+    # is checked structurally here; the control API still requires it registered at submit.
+    with stored_metric_categories():
+        return _SPEC_ADAPTER.validate_python(spec).model_dump(mode="json")
 
 
 def register_approval_tool(server: FastMCP, client: ControlClient) -> None:
@@ -1231,6 +1237,8 @@ def create_server(
     model_spend_resolve_tool: bool = False,
     retention_actions: frozenset[str] | None = None,
     reasoning_grant_tool: bool = False,
+    module_actions: frozenset[str] | None = None,
+    experiment_actions: frozenset[str] | None = None,
 ) -> FastMCP:
     server = FastMCP(
         "Tessera research bench",
@@ -1361,6 +1369,12 @@ def create_server(
     if model_spend_tools:
         # Registered only when the credential's live scopes include model_spend:read.
         register_model_spend_tools(server, client)
+    if module_actions:
+        # Registered only when the credential's live scopes include modules:read/propose.
+        register_module_tools(server, client, module_actions)
+    if experiment_actions:
+        # Registered only when the credential's live scopes include experiments:read/propose.
+        register_experiment_tools(server, client, experiment_actions)
     return server
 
 
@@ -1605,6 +1619,12 @@ def main(argv=None):
     live_retention = held & frozenset(RETENTION_TOOL_SCOPES.values())
     if live_retention:
         extra["retention_actions"] = live_retention
+    live_modules = held & frozenset(MODULE_TOOL_SCOPES.values())
+    if live_modules:
+        extra["module_actions"] = live_modules
+    live_experiments = held & frozenset(EXPERIMENT_TOOL_SCOPES.values())
+    if live_experiments:
+        extra["experiment_actions"] = live_experiments
     create_server(client, campaign_tools=campaign_tools, **extra).run(transport="stdio")
     return 0
 

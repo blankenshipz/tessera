@@ -8,8 +8,11 @@ from pydantic import (
     Field,
     StringConstraints,
     field_validator,
+    model_serializer,
     model_validator,
 )
+
+from .availability import AvailableAt, parse_available_at
 
 MAX_DATA_BYTES = 4 * 1024 * 1024
 MAX_DATA_ROWS = 10_000
@@ -39,6 +42,27 @@ class DatasetDeclaration(ClosedModel):
     profile: Literal["bounded-tabular-regression-v1"]
     columns: Annotated[tuple[DatasetColumn, ...], Field(min_length=4, max_length=35)]
     source: DatasetSource
+    # Earliest UTC instant these bytes could have been known. Omitted when absent
+    # so existing declaration and manifest digests stay unchanged.
+    available_at: AvailableAt | None = None
+
+    @field_validator("available_at")
+    @classmethod
+    def _real_available_at(cls, value: str | None) -> str | None:
+        try:
+            parse_available_at(value)
+        except ValueError:
+            raise ValueError(
+                "available_at must be a real UTC time like 2020-01-02T23:00:00Z"
+            ) from None
+        return value
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_available_at(self, handler):
+        payload = handler(self)
+        if self.available_at is None:
+            payload.pop("available_at", None)
+        return payload
 
     @field_validator("columns", mode="before")
     @classmethod

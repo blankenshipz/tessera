@@ -635,3 +635,31 @@ test('owner-connected decisions carry the automation label; other identities nev
     assert.equal(get.label, undefined);
   }
 });
+
+test('plan and gate experiment reads and owner decisions use typed routes (review 2, H-6)', async () => {
+  const calls = [];
+  const connection = new ControlConnection(async (url, options) => {
+    calls.push({ url, body: options?.body ? JSON.parse(options.body) : null });
+    return json(url.endsWith('/me') ? { principal_id: 'human', org_id: 'org', role: 'human' } : {});
+  });
+  await connection.connect(config());
+  const experimentId = `rexp_${'a'.repeat(32)}`, versionId = `rexver_${'b'.repeat(32)}`, digest = 'c'.repeat(64);
+  await connection.listExperimentDefinitions('plan');
+  await connection.experimentDefinition(experimentId);
+  await connection.lockExperimentVersion(versionId, { expected_content_digest: digest, accept_impact: true }, 'k1');
+  await connection.rejectExperimentVersion(versionId, { expected_content_digest: digest, accept_impact: true }, 'k2');
+  await connection.approveModuleProposal(`modprop_${'d'.repeat(32)}`, { expected_proposal_digest: digest, accept_impact: true }, 'k3');
+  const routes = calls.slice(1).map(call => new URL(call.url).pathname + new URL(call.url).search);
+  assert.deepEqual(routes, [
+    '/experiment-definitions?kind=plan', `/experiment-definitions/${experimentId}`,
+    `/experiment-definitions/versions/${versionId}/lock`, `/experiment-definitions/versions/${versionId}/reject`,
+    `/modules/proposals/modprop_${'d'.repeat(32)}/approve`,
+  ]);
+  assert.deepEqual(calls[3].body, { expected_content_digest: digest, accept_impact: true });
+  assert.deepEqual(calls[4].body, { expected_content_digest: digest });
+  assert.equal(calls[5].body.accept_impact, true);
+  assert.throws(() => connection.experimentDefinition('../x'), /Invalid experiment identifier/);
+  assert.throws(() => connection.lockExperimentVersion(versionId, { expected_content_digest: 'x' }, 'k'), /digest/);
+  assert.throws(() => connection.listExperimentDefinitions('run'), /kind/);
+  assert.throws(() => connection.moduleStatus('trading'), /module identifier/);
+});

@@ -27,15 +27,17 @@ from pydantic import (
 )
 
 from .artifact_limits import ABSOLUTE_MAX_ARTIFACT_BYTES
+from .availability import AvailableAt, parse_available_at
 from .campaign_providers import TrustClass
 from .campaign_seals import validate_seals
 from .data_class import OUTPUT_DATA_CLASS, PRIVATE_DERIVED, PUBLIC, DataClass
 from .egress_models import EgressPolicy
-from .evaluation_models import MetricCategory
+from .evaluation_models import MetricCategory, stored_metric_categories
 from .gate_evidence_models import OutcomeId
 from .models import RawString4000, Sha256Digest, StrictDuration
 from .public_fetch_models import canonical_public_host, public_fetch_host
 from .research_models import NonBlank200, NonBlank4000
+from .research_modules import ModuleId, check_spec_module
 from .salad_workload_contract import WorkloadContractV1
 from .store import canonical_digest
 
@@ -1120,6 +1122,17 @@ class CampaignSpecV2(_Strict):
     # ADR 0234: ``continue`` (the default when absent): a failed or unknown stage holds only its
     # transitive dependants; ``stop``: the fail-fast stop of ADR 0038. Absent keeps the digest.
     on_stage_failure: StageFailurePolicy | None = None
+    # ADR 0192: optional research-module pin. Omitted when absent, so existing digests stay.
+    # Approval binds the pin next to spec_digest: a change of either field changes the digest,
+    # and submit/approve (providers=True) also checks the live registry.
+    module_id: ModuleId | None = None
+    module_digest: Sha256Digest | None = None
+    # Optional instance config pin; omitted when absent so existing digests stay.
+    config_digest: Sha256Digest | None = None
+    # ADR 0192: the point in time this campaign reasons as of (``YYYY-MM-DDTHH:MM:SSZ``).
+    # Admission refuses a dataset snapshot input declared available after it. Omitted when
+    # absent so existing digests stay.
+    as_of: AvailableAt | None = None
 
     @field_validator("not_before")
     @classmethod
@@ -1132,19 +1145,40 @@ class CampaignSpecV2(_Strict):
             ) from None
         return value
 
+    @field_validator("as_of")
+    @classmethod
+    def _real_as_of(cls, value: str | None) -> str | None:
+        try:
+            parse_available_at(value)
+        except ValueError:
+            raise ValueError("as_of must be a real UTC time like 2026-12-01T09:00:00Z") from None
+        return value
+
     @model_serializer(mode="wrap")
     def _omit_absent_not_before(self, handler):
         value = handler(self)
+        if self.as_of is None:
+            value.pop("as_of", None)
         if self.not_before is None:
             value.pop("not_before", None)
         if self.seals is None:
             value.pop("seals", None)
         if self.on_stage_failure is None:
             value.pop("on_stage_failure", None)
+        if self.module_id is None:
+            value.pop("module_id", None)
+        if self.module_digest is None:
+            value.pop("module_digest", None)
+        if self.config_digest is None:
+            value.pop("config_digest", None)
         return value
 
     @model_validator(mode="after")
     def _structure(self) -> CampaignSpecV2:
+        if (self.module_id is None) != (self.module_digest is None):
+            raise ValueError("module_id and module_digest must be set together")
+        if self.config_digest is not None and self.module_id is None:
+            raise ValueError("config_digest requires module_id and module_digest")
         encoded = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
         if len(encoded.encode()) > MAX_SPEC_BYTES_V2:
             raise ValueError("Campaign spec exceeds 1 MiB of canonical JSON")
@@ -1173,7 +1207,13 @@ def parse_spec_json(text: str, *, providers: bool = False) -> CampaignSpec | Cam
     """Parse a stored spec. Structural only unless ``providers`` (submit and approve)."""
     token = _PROVIDER_CHECKS.set(providers)
     try:
-        spec = _SPEC_ADAPTER.validate_json(text)
+        if providers:
+            spec = _SPEC_ADAPTER.validate_json(text)
+        else:
+            # ADR 0192: a stored spec re-reads its namespaced metric categories
+            # structurally, so a disabled module never makes it unreadable.
+            with stored_metric_categories():
+                spec = _SPEC_ADAPTER.validate_json(text)
     finally:
         _PROVIDER_CHECKS.reset(token)
     if isinstance(spec, CampaignSpecV2) and any(
@@ -1184,6 +1224,8 @@ def parse_spec_json(text: str, *, providers: bool = False) -> CampaignSpec | Cam
         stage.image_from is not None or stage.image is None for stage in spec.stages
     ):
         raise ValueError("A stored spec cannot hold an unresolved image_from reference.")
+    if providers:
+        check_spec_module(spec)
     return spec
 
 
@@ -1412,6 +1454,10 @@ class NormalSpec:
         """The ``on_stage_failure`` that governs a failure (or unknown outcome) of ``key``."""
         own = self.stage(key).on_stage_failure
         return own if own is not None else self.on_stage_failure
+    # ADR 0192: optional research-module pin; None when the spec declares none.
+    module_id: str | None = None
+    module_digest: str | None = None
+    config_digest: str | None = None
 
     def stage(self, key: str) -> NormalStage:
         return next(item for item in self.stages if item.key == key)
@@ -1625,6 +1671,9 @@ def _normalize_v2(spec: CampaignSpecV2) -> NormalSpec:
         spec.not_before,
         tuple(spec.seals or ()),
         spec.on_stage_failure or STAGE_FAILURE_CONTINUE,
+        spec.module_id,
+        spec.module_digest,
+        spec.config_digest,
     )
 
 

@@ -1,0 +1,233 @@
+"""Trading module: a separate distribution, its manifest, categories, and the experiment format.
+
+These tests use the experiment schema and the shipped EXAMPLE experiment only. An instance's real
+experiment is private to the instance and never appears here."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import re
+import shutil
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+from trading_package import TRADING_SRC, install_trading, trading
+
+from tessera_control import research_modules
+from tessera_control.evaluation_models import MetricGate, reset_metric_categories
+from tessera_control.research_modules import (
+    discover_all,
+    effective_manifest,
+    load_plugin,
+    manifest_digest,
+    reset_modules,
+)
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _clean():
+    reset_modules()
+    reset_metric_categories()
+    yield
+    reset_modules()
+    reset_metric_categories()
+
+
+def _gate(category: str) -> MetricGate:
+    return MetricGate(
+        id="g",
+        category=category,
+        variant_id="v",
+        metric="synthetic_score",
+        unit="fraction",
+        split_digest="d" * 64,
+        procedure="Synthetic fixture; no scientific measurement",
+        comparison="ge",
+        threshold=0.5,
+        minimum_samples=2,
+    )
+
+
+def test_trading_plugin_registers_namespaced_categories_and_ships_the_card(monkeypatch):
+    tessera_trading = install_trading(monkeypatch)
+    recorded = load_plugin("trading")
+    assert recorded.manifest.module_id == tessera_trading.MODULE_ID
+    assert recorded.digest
+    for name in tessera_trading.TRADING_METRIC_CATEGORIES:
+        assert _gate(name).category == name
+    experiment = tessera_trading.example_experiment()
+    assert experiment["module_id"] == tessera_trading.MODULE_ID
+    assert experiment["status"] == "EXAMPLE"
+    assert experiment["metric_categories"] == list(tessera_trading.TRADING_METRIC_CATEGORIES)
+
+
+def test_trading_categories_are_refused_until_the_module_is_loaded():
+    with pytest.raises(ValidationError):
+        _gate("trading.rank_ic")
+
+
+# -- M-5: Trading is its own distribution; the default install does not list it ----------
+
+
+def test_default_install_does_not_ship_or_list_trading():
+    main = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "tessera.research_modules" not in main["project"].get("entry-points", {})
+    assert "tessera_trading" not in main.get("tool", {}).get("setuptools", {}).get(
+        "package-data", {}
+    )
+    assert not (REPO / "src" / "tessera_trading").exists()
+    reset_modules()
+    names = [item.get("plugin_name") for item in discover_all()]
+    assert "trading" not in names
+    package = tomllib.loads(
+        (REPO / "packages" / "tessera-trading" / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    assert package["project"]["name"] == "tessera-trading"
+    assert package["project"]["entry-points"]["tessera.research_modules"] == {
+        "trading": "tessera_trading"
+    }
+
+
+# -- M-12 / privacy: the package ships the experiment format and an EXAMPLE,
+# never a real experiment ----
+
+
+PACKAGE = TRADING_SRC / "tessera_trading"
+
+
+def test_the_shipped_schema_is_the_card_model_schema():
+    shipped = json.loads((PACKAGE / "experiment.schema.json").read_text("utf-8"))
+    assert shipped == trading().experiment_json_schema()
+    required = set(shipped["required"])
+    for key in ("status", "walk_forward", "embargo_sessions", "portfolio", "features", "kill_rule"):
+        assert key in required, key
+
+
+def test_only_the_example_experiment_ships_and_it_is_plainly_illustrative():
+    shipped = sorted(p.name for p in PACKAGE.iterdir() if p.suffix == ".json")
+    assert shipped == ["example_experiment.json", "experiment.schema.json"]
+    experiment = trading().example_experiment()
+    assert experiment["status"] == "EXAMPLE"
+    assert experiment["status_note"].startswith("EXAMPLE ONLY")
+    assert all(re.fullmatch(r"example_feature_\d+", name) for name in experiment["features"])
+    assert experiment["walk_forward"]["start"].endswith("-01-01")
+    assert experiment["walk_forward"]["end"].endswith("-12-31")
+    assert experiment["required_checks"] == list(trading().REQUIRED_CHECKS)
+    assert "frozen" not in trading().load_experiment.__doc__.lower()
+
+
+def test_without_a_locked_plan_there_is_no_experiment_and_no_example_fallback():
+    """D-4 / H-4: Trading never falls back to the EXAMPLE; it needs a locked experiment_ref."""
+    module = trading()
+    with pytest.raises(ValueError, match="needs a locked plan"):
+        module.load_experiment(None, resolve=None)
+    with pytest.raises(ValidationError):
+        module.load_experiment({}, resolve=lambda *a: {})
+    with pytest.raises(ValidationError):
+        module.TradingModuleConfig.model_validate({})
+    with pytest.raises(ValueError, match="needs a locked plan"):
+        module.split_policy()
+    with pytest.raises(ValidationError):
+        # A file path is not a module config any more.
+        module.TradingModuleConfig.model_validate({"experiment_path": "/srv/x.json"})
+    assert module.split_policy_kind() == "purged_walk_forward"
+
+
+def _instance_experiment(tmp_path: Path, **changes) -> tuple[Path, dict]:
+    experiment = trading().example_experiment() | {
+        "status": "DRAFT",
+        "status_note": "Synthetic test experiment.",
+        "embargo_sessions": 7,
+        **changes,
+    }
+    path = tmp_path / "experiment.json"
+    path.write_text(json.dumps(experiment), encoding="utf-8")
+    return path, experiment
+
+
+def test_a_private_file_is_read_only_to_propose_it_as_a_governed_plan(tmp_path):
+    module = trading()
+    path, experiment = _instance_experiment(tmp_path)
+    assert module.read_experiment_file(path) == module.validate_experiment(experiment)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert module.read_experiment_file(path, digest)["embargo_sessions"] == 7
+    with pytest.raises(ValueError, match="does not match"):
+        module.read_experiment_file(path, "0" * 64)
+    with pytest.raises(ValueError, match="unreadable"):
+        module.read_experiment_file("/nonexistent/experiment.json")
+
+
+def test_a_private_file_must_match_the_schema_and_not_be_the_example(tmp_path):
+    module = trading()
+    path, _ = _instance_experiment(tmp_path, status="EXAMPLE")
+    with pytest.raises(ValueError, match="must not be the EXAMPLE"):
+        module.read_experiment_file(path)
+    path, _ = _instance_experiment(tmp_path, embargo_sessions=-1)
+    with pytest.raises(ValidationError):
+        module.read_experiment_file(path)
+    path, _ = _instance_experiment(tmp_path, unknown_field=1)
+    with pytest.raises(ValidationError):
+        module.read_experiment_file(path)
+
+
+# -- H-9: the module digest covers package bytes, the config schema, and the experiment ------------
+
+
+def _copied_trading(tmp_path: Path, name: str):
+    target = tmp_path / name
+    shutil.copytree(
+        TRADING_SRC / "tessera_trading",
+        target,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    spec = importlib.util.spec_from_file_location(
+        name, target / "__init__.py", submodule_search_locations=[str(target)]
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module, target
+
+
+def test_module_digest_binds_experiment_bytes_code_and_config_schema(tmp_path, monkeypatch):
+    original, _ = effective_manifest(trading())
+    assert "example_experiment.json" in original.content_pins
+    assert "experiment.schema.json" in original.content_pins
+    assert "__init__.py" in original.content_pins
+    copy, root = _copied_trading(tmp_path, "trading_copy_a")
+    try:
+        same, _ = effective_manifest(copy)
+        assert manifest_digest(same) == manifest_digest(original)
+        experiment = root / "example_experiment.json"
+        experiment.write_text(
+            experiment.read_text(encoding="utf-8").replace("example_feature_3", "example_x")
+        )
+        changed, _ = effective_manifest(copy)
+        assert manifest_digest(changed) != manifest_digest(original)
+        # Declared pins must match the installed files.
+        declared = original.model_copy(update={"content_pins": original.content_pins})
+        monkeypatch.setattr(copy, "manifest", lambda: declared)
+        with pytest.raises(ValueError, match="module_content_mismatch"):
+            effective_manifest(copy)
+    finally:
+        sys.modules.pop("trading_copy_a", None)
+
+    class Widened(trading().TradingModuleConfig):
+        lookback_sessions: int = 100
+
+    copy_b, _ = _copied_trading(tmp_path, "trading_copy_b")
+    try:
+        monkeypatch.setattr(copy_b, "config_model", lambda: Widened)
+        widened, _ = effective_manifest(copy_b)
+        assert widened.config_schema is not None
+        assert manifest_digest(widened) != manifest_digest(original)
+    finally:
+        sys.modules.pop("trading_copy_b", None)
+    assert research_modules.MAX_PINNED_FILES >= 2

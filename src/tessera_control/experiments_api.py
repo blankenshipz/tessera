@@ -1,6 +1,6 @@
 """Authenticated goal-to-decision record routes."""
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
@@ -84,12 +84,19 @@ def resolve_budget_bounds(
 @router.get("/projects/{project_id}/experiments")
 def list_experiments(
     project_id: str,
+    request: Request,
     actor: Actor,
     records: Experiments,
     offset: int = Query(default=0, ge=0, le=2**63 - 1),
     limit: int = Query(default=100, ge=1, le=200),
+    experiment_type: Literal["run", "plan", "gate"] | None = Query(default=None, alias="type"),
 ) -> dict[str, Any]:
-    return {"experiments": records.list_experiments(actor, project_id, offset, limit)}
+    """List this project's run experiments by default. ``type`` defaults to ``run`` so
+    the default JSON is identical to today's. Plan and gate lists are org-scoped."""
+    chosen = experiment_type or "run"
+    if chosen == "run":
+        return {"experiments": records.list_experiments(actor, project_id, offset, limit)}
+    return request.app.state.experiment_definitions.list_experiments(actor, kind=chosen)
 
 
 @router.post("/projects/{project_id}/experiments")
@@ -265,7 +272,6 @@ def amend(
     )
 
 
-@router.get("/experiments/{experiment_id}")
 @router.get("/experiments/{experiment_id}/export")
 def export(
     experiment_id: str,

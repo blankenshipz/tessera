@@ -45,6 +45,11 @@ def segment(value: str) -> str:
     return quote(value, safe="")
 
 
+def _as_of(as_of_cursor) -> str:
+    """The ``as_of_cursor`` query suffix of a pinned research read."""
+    return "" if as_of_cursor is None else "?" + urlencode({"as_of_cursor": as_of_cursor})
+
+
 class ControlClient:
     def __init__(self, config: Config, transport=None):
         self.config = config
@@ -633,6 +638,146 @@ class ControlClient:
         if not 0 <= offset or not 1 <= limit <= 100:
             raise ControlError("Pagination requires offset >= 0 and limit 1–100")
         return f"/projects/{segment(self.config.project_id)}/{name}?offset={offset}&limit={limit}"
+
+    async def list_modules(self):
+        return await self._request("GET", "/modules")
+
+    async def module_status(self, module_id):
+        return await self._request("GET", "/modules/" + segment(module_id))
+
+    async def list_module_proposals(self, status=None):
+        query = f"?status={segment(status)}" if status else ""
+        return await self._request("GET", "/modules/proposals" + query)
+
+    async def propose_module_enable(self, module_id, config, expected_revision, idempotency_key):
+        body = {"config": config, "expected_revision": expected_revision}
+        return await self._request(
+            "POST",
+            f"/modules/{segment(module_id)}/enable",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def propose_module_configure(self, module_id, config, expected_revision, idempotency_key):
+        body = {"config": config, "expected_revision": expected_revision}
+        return await self._request(
+            "POST",
+            f"/modules/{segment(module_id)}/configure",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def propose_module_disable(self, module_id, expected_revision, idempotency_key):
+        body = {"expected_revision": expected_revision}
+        return await self._request(
+            "POST",
+            f"/modules/{segment(module_id)}/disable",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def get_module_proposal(self, proposal_id):
+        return await self._request("GET", "/modules/proposals/" + segment(proposal_id))
+
+    async def withdraw_module_proposal(
+        self, proposal_id, expected_proposal_digest, reason, idempotency_key
+    ):
+        body = {"expected_proposal_digest": expected_proposal_digest}
+        if reason is not None:
+            body["reason"] = reason
+        return await self._request(
+            "POST",
+            f"/modules/proposals/{segment(proposal_id)}/withdraw",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def module_delegated_decision(
+        self,
+        proposal_id,
+        delegation_id,
+        decision,
+        expected_proposal_digest,
+        rationale,
+        idempotency_key,
+    ):
+        body = {
+            "delegation_id": delegation_id,
+            "decision": decision,
+            "expected_proposal_digest": expected_proposal_digest,
+        }
+        if rationale is not None:
+            body["rationale"] = rationale
+        return await self._request(
+            "POST",
+            f"/modules/proposals/{segment(proposal_id)}/delegated-decision",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def experiment_version(self, version_id, as_of_cursor=None):
+        return await self._request(
+            "GET", "/experiments/versions/" + segment(version_id) + _as_of(as_of_cursor)
+        )
+
+    async def judge_experiment(self, experiment_id, metrics, version=None):
+        body = {"metrics": metrics}
+        if version is not None:
+            body["version"] = version
+        return await self._request(
+            "POST", f"/experiment-definitions/{segment(experiment_id)}/judge", body=body
+        )
+
+    async def withdraw_experiment_version(
+        self, version_id, expected_content_digest, reason, idempotency_key
+    ):
+        body = {"expected_content_digest": expected_content_digest}
+        if reason is not None:
+            body["reason"] = reason
+        return await self._request(
+            "POST",
+            f"/experiments/versions/{segment(version_id)}/withdraw",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def list_experiments(self, type=None, kind=None, project_id=None, as_of_cursor=None):
+        """List experiments. ``type`` is run, plan, gate or all (the default: one typed read
+        of every type the caller can see). ``kind`` is a plan/gate alias kept for the
+        compatibility list. ``project_id`` scopes runs and defaults to this client's project."""
+        chosen = type or kind or "all"
+        query: dict[str, str] = {"type": chosen}
+        pid = project_id or self.config.project_id
+        if chosen in {"run", "all"} and pid:
+            query["project_id"] = pid
+        if as_of_cursor is not None:
+            query["as_of_cursor"] = as_of_cursor
+        return await self._request("GET", "/experiments?" + urlencode(query))
+
+    async def experiment_status(self, experiment_id, as_of_cursor=None):
+        return await self._request(
+            "GET", "/experiments/" + segment(experiment_id) + _as_of(as_of_cursor)
+        )
+
+    async def propose_experiment(self, content, idempotency_key):
+        return await self._request(
+            "POST", "/experiments", body={"content": content}, key=idempotency_key
+        )
+
+    async def propose_experiment_version(
+        self, experiment_id, content, reason, expected_current_version, idempotency_key
+    ):
+        body = {"content": content}
+        if reason is not None:
+            body["reason"] = reason
+        if expected_current_version is not None:
+            body["expected_current_version"] = expected_current_version
+        return await self._request(
+            "POST",
+            f"/experiments/{segment(experiment_id)}/versions",
+            body=body,
+            key=idempotency_key,
+        )
 
 
 class SubmissionActionClient:

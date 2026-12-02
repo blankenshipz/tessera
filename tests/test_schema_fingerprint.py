@@ -35,6 +35,9 @@ FRESH_SCHEMA_FINGERPRINTS: dict[int, str] = {
     90: "b85a81a281bf8aa8a3b38813994c82bb8297d5378122740a462597c6326291a1",
     91: "472cfe6261d136103816f2a0a049eb9367083d9a60d0372a5802d1673aecacff",
     92: "483fa9531c143b634bb244d92f0cc01cce52a3d56500edc83939adcf5cd89fe5",
+    # 93 belongs to q-2772 (ADR 0236); it records its own fingerprint. 94 is the research-module
+    # state (ADR 0192) on a main that has not yet taken 93: recompute it when q-2772 lands.
+    94: "efc71d4c6d53f68f4a552f17b6b216cced1b174fe060bcad49e376d181a59542",
 }
 
 

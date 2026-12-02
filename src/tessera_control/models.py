@@ -233,9 +233,14 @@ class ExternalAgentScope(StrictRequest):
                 "model_spend:record",
                 "retention:read",
                 "retention:apply",
+                "modules:read",
+                "modules:propose",
+                "modules:decide_delegated",
+                "experiments:read",
+                "experiments:propose",
             ]
         ],
-        Field(min_length=1, max_length=28),
+        Field(min_length=1, max_length=33),
     ]
     destination: NonBlank200
 

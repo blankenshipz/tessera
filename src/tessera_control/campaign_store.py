@@ -31,6 +31,7 @@ from . import (
 )
 from .approval_trust import decision_provenance, require_decision_actor
 from .campaign_bookkeeping_hold import BookkeepingReplay
+from .availability import check_spec_availability
 from .campaign_comparison import ComparisonRefused, compare_arms
 from .campaign_completion_cancel import CompletionCancelRecovery
 from .campaign_gates import (
@@ -94,6 +95,8 @@ from .data_class import DataClassRefused, snapshot_data_class
 from .execution import ExecutionStore
 from .external_agents import ExternalAgentStore
 from .receipt_agent_view import agent_receipt_response
+from .research_checks import check_required_checks
+from .research_modules import check_spec_module, pinned_required_checks
 from .snapshots import SnapshotStore
 from .store import (
     Conflict,
@@ -521,6 +524,13 @@ class CampaignStore(
         spec: Any,
         campaign_id: str | None = None,
     ) -> None:
+        # ADR 0192: a module pin must match the live registry (submit, approve, delegated
+        # approve and standing start all pass here) and the as-of check must hold.
+        check_spec_module(spec)
+        required = pinned_required_checks(spec)
+        check_spec_availability(connection, spec, required)
+        # Fail closed on every other required check (unknown or unverifiable refuses).
+        check_required_checks(connection, spec, required)
         normal = normalize(spec)
         # ADR 0060: every approved candidate passes the checks the stage's own provider does,
         # here and again whenever the runner places the stage.

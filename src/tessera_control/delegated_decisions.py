@@ -32,11 +32,15 @@ from .approval_trust import (
     OWNER_DELEGATION_KEY,
     require_decision_actor,
 )
+from .availability import AvailabilityRefused
 from .campaign_models import parse_spec_json, spec_digest
-from .campaign_read_scope import own_decision_clause
+from .campaign_read_scope import own_decision_clause, reads_every_campaign
 from .delegation_receipts import delegation_receipt_section  # noqa: F401 - re-exported
 from .delegation_rules import evaluate_approval, evaluate_gate
 from .delegation_terms import Identifier, Slug, _Strict
+from .research_checks import RequiredCheckRefused
+from .research_module_state import module_decision_rows
+from .research_modules import ModulePinRefused
 from .store import (
     Conflict,
     Forbidden,
@@ -133,6 +137,8 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
                 spec = parse_spec_json(campaign["spec_json"], providers=True)
                 if spec_digest(spec) != campaign["spec_digest"]:
                     raise ValueError("digest")
+            except ModulePinRefused as error:  # ADR 0192: keep the module reason
+                raise refuse([error.code]) from None
             except Exception:  # noqa: BLE001 - an unparseable stored spec is a refusal
                 raise refuse(["spec_invalid"]) from None
             creator = _creator(connection, delegation)
@@ -147,6 +153,8 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
                     )
                 except sqlite3.OperationalError:
                     raise  # transient storage trouble is not a refusal
+                except (ModulePinRefused, AvailabilityRefused, RequiredCheckRefused) as error:
+                    reasons.append(error.code)
                 except Exception:  # noqa: BLE001 - trust, data-class and reference refusals
                     reasons.append("spec_references_invalid")
                 admission = program_budget.check_admission(
@@ -445,22 +453,52 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
             rows = connection.execute(
                 f"""SELECT d.* FROM delegated_decisions d WHERE d.project_id=? AND d.org_id=?
                 AND d.outcome='escalated'{clause} ORDER BY d.created_at DESC, d.id
-                LIMIT ? OFFSET ?""",
-                (project_id, actor["org_id"], *args, limit, offset),
+                LIMIT ?""",
+                (project_id, actor["org_id"], *args, offset + limit),
             ).fetchall()
-            return {
-                "escalations": [
-                    {
-                        "id": row["id"],
-                        "delegation_id": row["delegation_id"],
-                        "campaign_id": row["campaign_id"],
-                        "kind": row["kind"],
-                        "reasons": (row["reason"] or "").split(","),
-                        "created_at": row["created_at"],
-                    }
-                    for row in rows
-                ]
-            }
+            escalations = [
+                {
+                    "id": row["id"],
+                    "delegation_id": row["delegation_id"],
+                    "subject_kind": "campaign",
+                    "subject_id": row["campaign_id"],
+                    "campaign_id": row["campaign_id"],
+                    "kind": row["kind"],
+                    "reasons": (row["reason"] or "").split(","),
+                    "created_at": row["created_at"],
+                }
+                for row in rows
+            ]
+            # Review 2, H-7: module escalations reach the same owner list. An agent sees only
+            # the ones it triggered, like campaign decisions.
+            modules = module_decision_rows(
+                connection,
+                project_id=project_id,
+                org_id=actor["org_id"],
+                escalated_only=True,
+                actor_id=None if reads_every_campaign(actor) else actor["id"],
+                limit=offset + limit,
+            )
+            escalations += [
+                {
+                    key: item[key]
+                    for key in (
+                        "id",
+                        "delegation_id",
+                        "subject_kind",
+                        "subject_id",
+                        "campaign_id",
+                        "kind",
+                        "module_id",
+                        "action",
+                        "reasons",
+                        "created_at",
+                    )
+                }
+                for item in modules
+            ]
+            escalations.sort(key=lambda item: (item["created_at"], item["id"]), reverse=True)
+            return {"escalations": escalations[offset : offset + limit]}
         finally:
             connection.close()
 

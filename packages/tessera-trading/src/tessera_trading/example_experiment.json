@@ -1,0 +1,65 @@
+{
+  "status": "EXAMPLE",
+  "status_note": "EXAMPLE ONLY. Every value is an illustrative placeholder that shows the experiment format; none is a recommendation or anyone's real pre-registration. An instance supplies its own experiment through the module config (experiment_path), and the instance owner locks it before any model runs.",
+  "program": "Example trading program",
+  "module_id": "tessera.trading",
+  "calendar": "example exchange regular-session calendar",
+  "period": "session",
+  "walk_forward": {
+    "start": "2000-01-01",
+    "end": "2009-12-31",
+    "folds": "EXAMPLE: expanding annual test blocks; each fold trains only on sessions strictly before its test year, after purge and embargo",
+    "test_years": [2005, 2006, 2007, 2008, 2009],
+    "keying": "trading day, never (day, entity)",
+    "one_split_lock_per_fold": true
+  },
+  "purge": "EXAMPLE: drop any training observation whose label interval overlaps the test block; the purge is at least as long as the longest label used in that fold.",
+  "embargo_sessions": 3,
+  "label_horizon_sessions": 1,
+  "sealed_holdout": "EXAMPLE: the sessions after the walk-forward end through the data-cut date, cut out at ingest and claimed at most once after the experiment is locked.",
+  "universe": "EXAMPLE: rebuilt each session from that session's data only, including names that later delist.",
+  "delisting": "EXAMPLE: state how a delisted name's final return is set from information known as of the delisting session.",
+  "labels": {
+    "primary": "EXAMPLE: next-session residual return",
+    "diagnostic": "EXAMPLE: an alternative label reported as a diagnostic only"
+  },
+  "honest_evaluation": "EXAMPLE: name the one headline evaluation (weighting, universe, cost) and list every other figure as a diagnostic.",
+  "models": {
+    "baseline": "EXAMPLE: a simple baseline model on the locked features",
+    "normalization": "EXAMPLE: trailing-only normalization fitted on the training side of each fold",
+    "excluded_inputs": ["example_excluded_input"]
+  },
+  "portfolio": {
+    "side": "EXAMPLE: state the side rule",
+    "selection": "EXAMPLE: a rank rule on the prediction",
+    "weighting": "EXAMPLE: equal-weighted",
+    "gross_exposure": 1.0,
+    "single_name_cap": 0.1,
+    "no_trade_band_bps": 0,
+    "turnover_definition": "EXAMPLE: one half of the sum of absolute weight changes"
+  },
+  "cost_model": "EXAMPLE: a fixed cost per unit of turnover, stated in basis points.",
+  "deflated_sharpe": {
+    "method": "EXAMPLE: Bailey and Lopez de Prado (2014)",
+    "attempt_counting": "EXAMPLE: count every attempt tried, diagnostics included.",
+    "non_normality": "EXAMPLE: estimate skew and kurtosis out of sample."
+  },
+  "error_budget": "EXAMPLE: state the total false-promotion budget and how many confirmatory tests share it.",
+  "planted_signal_and_null": "EXAMPLE: a planted signal must be recovered and a shuffled label must not pass the kill rule.",
+  "required_checks": [
+    "purged_walk_forward",
+    "lookahead_reidentification",
+    "beat_baseline_and_null",
+    "kill_rule"
+  ],
+  "features": ["example_feature_1", "example_feature_2", "example_feature_3"],
+  "kill_rule": "EXAMPLE: stop when the baseline does not beat zero after costs; a failed kill rule is a recorded null.",
+  "metric_categories": [
+    "trading.rank_ic",
+    "trading.net_sharpe",
+    "trading.deflated_sharpe",
+    "trading.turnover",
+    "trading.drawdown",
+    "trading.factor_residual"
+  ]
+}

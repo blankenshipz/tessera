@@ -506,7 +506,8 @@ def test_routes_round_trip(dele):
     human_detail = client.get(f"/approval-delegations/{record['id']}", headers=human).json()
     assert human_detail["usage"] == {"committed_cents": 0, "approvals": 0}
     decisions = client.get(f"/approval-delegations/{record['id']}/decisions", headers=agent)
-    assert decisions.json() == {"decisions": []}
+    # Review 2 (H-7): module decisions under the delegation are listed next to campaign ones.
+    assert decisions.json() == {"decisions": [], "module_decisions": []}
     assert (
         client.get(
             f"/approval-delegations/{record['id']}/decisions?limit=201", headers=agent

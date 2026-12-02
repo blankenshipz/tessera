@@ -10,9 +10,9 @@ from test_program_interactions import ProgramJourney
 
 from tessera_control.api import create_app
 from tessera_control.evaluation_models import (
+    CoreMetricCategory,
     EvaluationProtocol,
     EvaluationRecord,
-    MetricCategory,
     evaluate_record,
 )
 from tessera_control.store import canonical_digest
@@ -40,7 +40,7 @@ def protocol(variant_id="fixture-variant"):
                 "threshold": 0.5,
                 "minimum_samples": 2,
             }
-            for category in get_args(MetricCategory)
+            for category in get_args(CoreMetricCategory)
         ],
     }
 

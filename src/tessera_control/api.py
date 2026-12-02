@@ -264,6 +264,16 @@ def create_app(
     app.state.admin = AdminStore(state_dir)
     app.include_router(admin_router)
     app.include_router(provider_registration_router)
+    from .research_module_api import router as research_module_router
+    from .research_module_commands import ResearchModuleStore
+
+    app.state.research_modules = ResearchModuleStore(state_dir)
+    app.include_router(research_module_router)
+    from .research_experiment_api import router as experiment_router
+    from .research_experiment_commands import ResearchExperimentStore
+
+    app.state.experiment_definitions = ResearchExperimentStore(state_dir)
+    app.include_router(experiment_router)
     from .license_labels_api import router as license_labels_router
 
     app.include_router(license_labels_router)

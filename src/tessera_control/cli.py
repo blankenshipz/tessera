@@ -638,6 +638,9 @@ def parser() -> argparse.ArgumentParser:
 
     add_agent_proposal_commands(subcommands)
     _add_campaign_commands(subcommands)
+    from .research_owner_cli import add_research_owner_commands
+
+    add_research_owner_commands(subcommands)
     from .authority_cli import add_authority_commands
 
     add_authority_commands(subcommands)
@@ -1465,6 +1468,10 @@ def _serve_startup(arguments: argparse.Namespace, *, check_only: bool) -> _Serve
         configure_providers(provider_config or None)
         from . import program_budget
         from .campaign_gates import configure_go_authority
+        from .research_modules import configure_modules
+        from .store import _database_path
+
+        configure_modules(database_path=_database_path(arguments.state_dir))
 
         configure_go_authority(accept_automation_labelled=bool(arguments.accept_automation_gate_go))
         program_budget.configure(
@@ -1602,6 +1609,10 @@ def main(argv: list[str] | None = None) -> int:
         return run_agent_proposal(arguments)
     if arguments.command == "campaign":
         return run_campaign(arguments)
+    if arguments.command in {"modules", "experiments"}:
+        from .research_owner_cli import run_research_owner
+
+        return run_research_owner(arguments)
     if arguments.command == "authority":
         from .authority_cli import run_authority
 

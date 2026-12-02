@@ -201,7 +201,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
             schema_version INTEGER NOT NULL
         );
-        INSERT INTO schema_meta (singleton, schema_version) VALUES (1, 92);
+        INSERT INTO schema_meta (singleton, schema_version) VALUES (1, 94);
 
         CREATE TABLE organizations (
             id TEXT PRIMARY KEY,
@@ -474,6 +474,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
 
     create_smoke_credential_schema(connection)
     from .approval_delegations import create_delegation_schema
+    from .research_module_state import create_research_module_state_schema
 
     create_delegation_schema(connection)
     from .grant_model_spend import create_grant_model_spend_schema
@@ -482,6 +483,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
     from .license_labels import create_output_license_schema
 
     create_output_license_schema(connection)
+    create_research_module_state_schema(connection)
     from .output_lookup_indexes import create_output_lookup_indexes
 
     create_output_lookup_indexes(connection)

@@ -1,0 +1,417 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "DeflatedSharpe": {
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Method",
+          "type": "string"
+        },
+        "attempt_counting": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Attempt Counting",
+          "type": "string"
+        },
+        "non_normality": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Non Normality",
+          "type": "string"
+        }
+      },
+      "required": [
+        "method",
+        "attempt_counting",
+        "non_normality"
+      ],
+      "title": "DeflatedSharpe",
+      "type": "object"
+    },
+    "Labels": {
+      "additionalProperties": false,
+      "properties": {
+        "primary": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Primary",
+          "type": "string"
+        },
+        "residualization": {
+          "anyOf": [
+            {
+              "maxLength": 4000,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Residualization"
+        },
+        "diagnostic": {
+          "anyOf": [
+            {
+              "maxLength": 4000,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Diagnostic"
+        }
+      },
+      "required": [
+        "primary"
+      ],
+      "title": "Labels",
+      "type": "object"
+    },
+    "Models": {
+      "additionalProperties": false,
+      "properties": {
+        "baseline": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Baseline",
+          "type": "string"
+        },
+        "second_baseline": {
+          "anyOf": [
+            {
+              "maxLength": 4000,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Second Baseline"
+        },
+        "normalization": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Normalization",
+          "type": "string"
+        },
+        "excluded_inputs": {
+          "default": [],
+          "items": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Excluded Inputs",
+          "type": "array"
+        }
+      },
+      "required": [
+        "baseline",
+        "normalization"
+      ],
+      "title": "Models",
+      "type": "object"
+    },
+    "Portfolio": {
+      "additionalProperties": false,
+      "properties": {
+        "side": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Side",
+          "type": "string"
+        },
+        "selection": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Selection",
+          "type": "string"
+        },
+        "weighting": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Weighting",
+          "type": "string"
+        },
+        "gross_exposure": {
+          "exclusiveMinimum": 0,
+          "title": "Gross Exposure",
+          "type": "number"
+        },
+        "single_name_cap": {
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "title": "Single Name Cap",
+          "type": "number"
+        },
+        "no_trade_band_bps": {
+          "minimum": 0,
+          "title": "No Trade Band Bps",
+          "type": "number"
+        },
+        "turnover_definition": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Turnover Definition",
+          "type": "string"
+        }
+      },
+      "required": [
+        "side",
+        "selection",
+        "weighting",
+        "gross_exposure",
+        "single_name_cap",
+        "no_trade_band_bps",
+        "turnover_definition"
+      ],
+      "title": "Portfolio",
+      "type": "object"
+    },
+    "WalkForward": {
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "Start",
+          "type": "string"
+        },
+        "end": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "End",
+          "type": "string"
+        },
+        "folds": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Folds",
+          "type": "string"
+        },
+        "test_years": {
+          "items": {
+            "type": "integer"
+          },
+          "maxItems": 200,
+          "minItems": 1,
+          "title": "Test Years",
+          "type": "array"
+        },
+        "keying": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Keying",
+          "type": "string"
+        },
+        "one_split_lock_per_fold": {
+          "title": "One Split Lock Per Fold",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "folds",
+        "test_years",
+        "keying",
+        "one_split_lock_per_fold"
+      ],
+      "title": "WalkForward",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "The format of a Trading plan experiment. Values belong to the instance.",
+  "properties": {
+    "status": {
+      "enum": [
+        "EXAMPLE",
+        "DRAFT",
+        "LOCKED"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "status_note": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Status Note",
+      "type": "string"
+    },
+    "program": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Program",
+      "type": "string"
+    },
+    "module_id": {
+      "const": "tessera.trading",
+      "title": "Module Id",
+      "type": "string"
+    },
+    "calendar": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Calendar",
+      "type": "string"
+    },
+    "period": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Period",
+      "type": "string"
+    },
+    "walk_forward": {
+      "$ref": "#/$defs/WalkForward"
+    },
+    "purge": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Purge",
+      "type": "string"
+    },
+    "embargo_sessions": {
+      "maximum": 10000,
+      "minimum": 0,
+      "title": "Embargo Sessions",
+      "type": "integer"
+    },
+    "label_horizon_sessions": {
+      "maximum": 10000,
+      "minimum": 1,
+      "title": "Label Horizon Sessions",
+      "type": "integer"
+    },
+    "sealed_holdout": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Sealed Holdout",
+      "type": "string"
+    },
+    "universe": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Universe",
+      "type": "string"
+    },
+    "delisting": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Delisting",
+      "type": "string"
+    },
+    "labels": {
+      "$ref": "#/$defs/Labels"
+    },
+    "honest_evaluation": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Honest Evaluation",
+      "type": "string"
+    },
+    "models": {
+      "$ref": "#/$defs/Models"
+    },
+    "portfolio": {
+      "$ref": "#/$defs/Portfolio"
+    },
+    "cost_model": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Cost Model",
+      "type": "string"
+    },
+    "deflated_sharpe": {
+      "$ref": "#/$defs/DeflatedSharpe"
+    },
+    "error_budget": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Error Budget",
+      "type": "string"
+    },
+    "planted_signal_and_null": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Planted Signal And Null",
+      "type": "string"
+    },
+    "required_checks": {
+      "items": {
+        "enum": [
+          "purged_walk_forward",
+          "lookahead_reidentification",
+          "beat_baseline_and_null",
+          "kill_rule"
+        ],
+        "type": "string"
+      },
+      "title": "Required Checks",
+      "type": "array"
+    },
+    "features": {
+      "items": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "type": "string"
+      },
+      "maxItems": 10000,
+      "minItems": 1,
+      "title": "Features",
+      "type": "array"
+    },
+    "kill_rule": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Kill Rule",
+      "type": "string"
+    },
+    "metric_categories": {
+      "items": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Metric Categories",
+      "type": "array"
+    }
+  },
+  "required": [
+    "status",
+    "status_note",
+    "program",
+    "module_id",
+    "calendar",
+    "period",
+    "walk_forward",
+    "purge",
+    "embargo_sessions",
+    "label_horizon_sessions",
+    "sealed_holdout",
+    "universe",
+    "delisting",
+    "labels",
+    "honest_evaluation",
+    "models",
+    "portfolio",
+    "cost_model",
+    "deflated_sharpe",
+    "error_budget",
+    "planted_signal_and_null",
+    "required_checks",
+    "features",
+    "kill_rule",
+    "metric_categories"
+  ],
+  "title": "TradingExperiment",
+  "type": "object"
+}

@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 CAMPAIGN_SUBMISSIONS_SCHEMA_VERSION = 76
-# Literal: must equal the highest registered constant (OUTPUT_LOOKUP_INDEXES_SCHEMA_VERSION, below).
-LATEST_SCHEMA_VERSION = 92
+# Literal: must equal the highest registered constant (RESEARCH_MODULES_SCHEMA_VERSION, below).
+LATEST_SCHEMA_VERSION = 94
 LOCAL_ORG_ID = "org_local"
 
 
@@ -2139,3 +2139,45 @@ def migrate_output_lookup_indexes(connection: sqlite3.Connection) -> None:
 
 
 MIGRATIONS.setdefault(OUTPUT_LOOKUP_INDEXES_SCHEMA_VERSION - 1, migrate_output_lookup_indexes)
+
+# Research-module instance state (ADR 0192, schema 94): enabled/disabled rows, validated
+# config and config digest, governed change proposals (kept once decided), and the
+# append-only delegated module-decision ledger. Additive and idempotent. It was reserved as
+# schema 93 on its branch and renumbered to 94 at the rebase, because the platform's schema 93
+# belongs to ADR 0236 (attempt number range, q-2772). The migration from 93 therefore needs that
+# change to land first: a database still at 92 has no registered step to 93 until it does. If
+# another change owns 94 when branches merge, raise RESEARCH_MODULES_SCHEMA_VERSION,
+# LATEST_SCHEMA_VERSION (the literal near the top) and the fresh-database INSERT in store.py.
+RESEARCH_MODULES_SCHEMA_VERSION = 94
+
+
+def migrate_research_modules_schema(connection: sqlite3.Connection) -> None:
+    from .research_module_state import create_research_module_state_schema
+
+    create_research_module_state_schema(connection)
+    connection.execute(
+        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
+        WHERE singleton=1 AND EXISTS (
+            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
+        )"""
+    )
+    connection.execute(
+        "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
+        (RESEARCH_MODULES_SCHEMA_VERSION,),
+    )
+
+
+def claim_schema_version(key: int, migration) -> None:
+    """Register a migration from ``key`` to ``key + 1``, refusing a key already claimed.
+
+    Not ``setdefault``: a silent no-op on a merge collision would stamp the version without
+    the second change's tables. Two changes claiming the same version fail loudly at import.
+    """
+    if key in MIGRATIONS:
+        raise RuntimeError(
+            f"schema version {key + 1} is already claimed; renumber the later migration"
+        )
+    MIGRATIONS[key] = migration
+
+
+claim_schema_version(RESEARCH_MODULES_SCHEMA_VERSION - 1, migrate_research_modules_schema)

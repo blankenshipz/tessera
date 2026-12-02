@@ -48,6 +48,10 @@ categories, not interchangeable evidence. Represent each few-shot training size,
 variant, split or replicate by a distinct gate ID. There is no curve interpolation,
 inferred holdout performance, or implicit leakage pass. Protocol authors choose
 the applicable metrics; support for a category does not mean it was evaluated.
+These core names never change. An enabled research module may add namespaced
+categories (for example `trading.rank_ic`, ADR 0192) that new gates may use;
+stored reviews and plans that name one stay readable after the module is
+disabled. The published JSON Schemas list only the core names.
 
 Thresholds are declared in an immutable plan scope. Changing a threshold, split,
 variant or identity requires a replacement plan and new evaluation record. A plan

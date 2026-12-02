@@ -17,6 +17,77 @@ export function normalizeEndpoint(value) {
   return url.origin;
 }
 
+function moduleResourceId(value) {
+  if (typeof value !== 'string' || value.length > 200
+      || !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(value)) {
+    throw new ConnectionError('Invalid module identifier.');
+  }
+  return encodeURIComponent(value);
+}
+function moduleProposalId(value) {
+  if (typeof value !== 'string' || !/^modprop_[0-9a-f]{32}$/.test(value)) {
+    throw new ConnectionError('Invalid module proposal identifier.');
+  }
+  return encodeURIComponent(value);
+}
+function moduleDecisionBody(body) {
+  const digest = body?.expected_proposal_digest;
+  if (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) {
+    throw new ConnectionError('Invalid module proposal digest.');
+  }
+  const payload = { expected_proposal_digest: digest };
+  if (body?.accept_impact != null) {
+    if (typeof body.accept_impact !== 'boolean') throw new ConnectionError('Invalid impact confirmation.');
+    payload.accept_impact = body.accept_impact;
+  }
+  if (body?.rationale != null) {
+    if (typeof body.rationale !== 'string' || !body.rationale.trim() || body.rationale.length > 500) {
+      throw new ConnectionError('Invalid module decision rationale.');
+    }
+    payload.rationale = body.rationale;
+  }
+  return payload;
+}
+function experimentDefinitionId(value) {
+  if (typeof value !== 'string' || !/^rexp_[0-9a-f]{32}$/.test(value)) {
+    throw new ConnectionError('Invalid experiment identifier.');
+  }
+  return encodeURIComponent(value);
+}
+function experimentVersionId(value) {
+  if (typeof value !== 'string' || !/^rexver_[0-9a-f]{32}$/.test(value)) {
+    throw new ConnectionError('Invalid experiment version identifier.');
+  }
+  return encodeURIComponent(value);
+}
+function experimentDecisionBody(body) {
+  const digest = body?.expected_content_digest;
+  if (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) {
+    throw new ConnectionError('Invalid experiment content digest.');
+  }
+  const payload = { expected_content_digest: digest };
+  if (body?.accept_impact != null) {
+    if (typeof body.accept_impact !== 'boolean') throw new ConnectionError('Invalid impact confirmation.');
+    payload.accept_impact = body.accept_impact;
+  }
+  if (body?.rationale != null) {
+    if (typeof body.rationale !== 'string' || !body.rationale.trim() || body.rationale.length > 500) {
+      throw new ConnectionError('Invalid experiment decision rationale.');
+    }
+    payload.rationale = body.rationale;
+  }
+  return payload;
+}
+function moduleConfig(value) {
+  if (value == null) return undefined;
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new ConnectionError('Invalid module config.');
+  }
+  if (JSON.stringify(value).length > 16 * 1024) {
+    throw new ConnectionError('Module config is too large.');
+  }
+  return value;
+}
 function resourceId(value) {
   if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(value)) {
     throw new ConnectionError('Invalid resource identifier.');
@@ -349,6 +420,55 @@ export class ControlConnection {
   }
   adminCreate(projectId, body, key) { validateAdminCreate(body); return this.#request(`/admin/projects/${resourceId(projectId)}/records`, body, key); }
   adminCommand(projectId, recordId, body, key) { validateAdminCommand(body); return this.#request(`/admin/projects/${resourceId(projectId)}/records/${resourceId(recordId)}/commands`, body, key); }
+  listModules() { return this.#request('/modules'); }
+  moduleStatus(moduleId) { return this.#request(`/modules/${moduleResourceId(moduleId)}`); }
+  listModuleProposals(status) {
+    if (status != null && !['proposed', 'approved', 'rejected'].includes(status)) {
+      throw new ConnectionError('Invalid module proposal status.');
+    }
+    const query = status ? `?status=${encodeURIComponent(status)}` : '';
+    return this.#request(`/modules/proposals${query}`);
+  }
+  proposeModuleEnable(moduleId, body, key) {
+    return this.#request(`/modules/${moduleResourceId(moduleId)}/enable`, {
+      config: moduleConfig(body?.config), expected_revision: body?.expected_revision ?? null,
+    }, key);
+  }
+  proposeModuleConfigure(moduleId, body, key) {
+    if (!body || body.config == null) throw new ConnectionError('Module config is required.');
+    return this.#request(`/modules/${moduleResourceId(moduleId)}/configure`, {
+      config: moduleConfig(body.config), expected_revision: body?.expected_revision ?? null,
+    }, key);
+  }
+  proposeModuleDisable(moduleId, body, key) {
+    return this.#request(`/modules/${moduleResourceId(moduleId)}/disable`, {
+      expected_revision: body?.expected_revision ?? null,
+    }, key);
+  }
+  approveModuleProposal(proposalId, body, key) {
+    return this.#request(`/modules/proposals/${moduleProposalId(proposalId)}/approve`, moduleDecisionBody(body), key);
+  }
+  rejectModuleProposal(proposalId, body, key) {
+    return this.#request(`/modules/proposals/${moduleProposalId(proposalId)}/reject`, moduleDecisionBody(body), key);
+  }
+  // Governed plan and gate experiments (ADR 0194); run experiments keep experiments().
+  listExperimentDefinitions(kind) {
+    if (kind != null && !['plan', 'gate'].includes(kind)) {
+      throw new ConnectionError('Invalid experiment kind.');
+    }
+    return this.#request(`/experiment-definitions${kind ? `?kind=${kind}` : ''}`);
+  }
+  experimentDefinition(experimentId) {
+    return this.#request(`/experiment-definitions/${experimentDefinitionId(experimentId)}`);
+  }
+  lockExperimentVersion(versionId, body, key) {
+    return this.#request(`/experiment-definitions/versions/${experimentVersionId(versionId)}/lock`, experimentDecisionBody(body), key);
+  }
+  rejectExperimentVersion(versionId, body, key) {
+    const payload = experimentDecisionBody(body);
+    delete payload.accept_impact;
+    return this.#request(`/experiment-definitions/versions/${experimentVersionId(versionId)}/reject`, payload, key);
+  }
   adminAudit(projectId, after = 0) {
     if (!Number.isSafeInteger(after) || after < 0) throw new ConnectionError('Invalid audit cursor.');
     return this.#request(`/admin/projects/${resourceId(projectId)}/audit?after=${after}&limit=100`);

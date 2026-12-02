@@ -95,6 +95,53 @@ class ReviewRule(_Strict):
         return value
 
 
+MAX_MODULE_ACTIONS = 3
+MAX_MODULE_IDS = 32
+MAX_MODULE_CONFIGS = 32
+ConfigDigestTerm = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+ModuleIdTerm = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True,
+        min_length=1,
+        max_length=200,
+        pattern=r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$",
+    ),
+]
+
+
+class ModuleRule(_Strict):
+    """Written rule for research-module enable, disable, or configure (ADR 0192).
+
+    Optional; absent, a delegation covers no module change and fails closed.
+    """
+
+    actions: Annotated[
+        list[Literal["enable", "disable", "configure"]],
+        Field(min_length=1, max_length=MAX_MODULE_ACTIONS),
+    ]
+    module_ids: Annotated[list[ModuleIdTerm], Field(min_length=1, max_length=MAX_MODULE_IDS)]
+    # Review 2, M-10: when set, an enable or configure may install only one of these config
+    # digests (disable is unaffected). Omitted when absent, so existing rule digests hold.
+    config_digests: (
+        Annotated[list[ConfigDigestTerm], Field(min_length=1, max_length=MAX_MODULE_CONFIGS)] | None
+    ) = None
+
+    @field_validator("actions", "module_ids", "config_digests")
+    @classmethod
+    def unique_module_rule_entries(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None and len(set(value)) != len(value):
+            raise ValueError("module rule entries must be unique")
+        return value
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_config_digests(self, handler):
+        value = handler(self)
+        if self.config_digests is None:
+            value.pop("config_digests", None)
+        return value
+
+
 class DelegationTerms(_Strict):
     version: Literal[1] = TERMS_VERSION
     # A program the operator configured (program budgets); when set, the campaign's project must
@@ -112,12 +159,17 @@ class DelegationTerms(_Strict):
     # ADR 0150: the per-run Salad reviews this delegation may resolve. Absent from the
     # canonical form (and so from the terms digest) when unset: existing digests are unchanged.
     review_rule: ReviewRule | None = None
+    # ADR 0192: module enable/disable/configure this delegation may decide.
+    # Absent from the canonical form (and so from the terms digest) when unset.
+    module_rule: ModuleRule | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent_review_rule(self, handler):
         value = handler(self)
         if self.review_rule is None:
             value.pop("review_rule", None)
+        if self.module_rule is None:
+            value.pop("module_rule", None)
         return value
 
     @field_validator("allowed_providers")

@@ -184,6 +184,7 @@ from .grant_release import campaign_actor, release_expired_terminal_grants
 from .image_provenance import IMAGE_PROVENANCE_EVENT, image_provenance
 from .provider_fetch_record import OUTPUT_NAME as PROVIDER_FETCH_OUTPUT
 from .remote_execution_models import TargetPolicy
+from .research_modules import ModulePinRefused, check_spec_module
 from .snapshot_composition import composed_inventory
 from .store import Conflict, Forbidden, NotFound, _parse_utc, _utc_string, canonical_digest
 from .workspace import inventory_digest
@@ -768,6 +769,14 @@ class CampaignRunner:
             assert verdict.reason is not None
             self._block_stored_spec(campaign["id"], verdict.reason, verdict.detail)
             return None
+        if getattr(verdict.spec, "module_id", None) is not None:
+            # ADR 0192: a pinned module must still be live and unchanged while the campaign
+            # runs; a disabled or upgraded module fails it with the module code.
+            try:
+                check_spec_module(verdict.spec)
+            except ModulePinRefused as error:
+                self._finish(campaign, "failed", reason=error.code)
+                return None
         return _Ctx(
             campaign, verdict.spec, None if approval is None else dict(approval), max(count - 1, 0)
         )

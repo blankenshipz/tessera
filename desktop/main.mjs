@@ -146,6 +146,18 @@ const handlers = {
   adminCreate: (projectId, body, key) => connection.adminCreate(projectId, body, key),
   adminCommand: (projectId, recordId, body, key) => connection.adminCommand(projectId, recordId, body, key),
   adminAudit: (projectId, after) => connection.adminAudit(projectId, after),
+  listModules: () => connection.listModules(),
+  moduleStatus: moduleId => connection.moduleStatus(moduleId),
+  listModuleProposals: status => connection.listModuleProposals(status),
+  proposeModuleEnable: (moduleId, body, key) => connection.proposeModuleEnable(moduleId, body, key),
+  proposeModuleConfigure: (moduleId, body, key) => connection.proposeModuleConfigure(moduleId, body, key),
+  proposeModuleDisable: (moduleId, body, key) => connection.proposeModuleDisable(moduleId, body, key),
+  approveModuleProposal: (proposalId, body, key) => connection.approveModuleProposal(proposalId, body, key),
+  rejectModuleProposal: (proposalId, body, key) => connection.rejectModuleProposal(proposalId, body, key),
+  listExperimentDefinitions: kind => connection.listExperimentDefinitions(kind),
+  experimentDefinition: experimentId => connection.experimentDefinition(experimentId),
+  lockExperimentVersion: (versionId, body, key) => connection.lockExperimentVersion(versionId, body, key),
+  rejectExperimentVersion: (versionId, body, key) => connection.rejectExperimentVersion(versionId, body, key),
   secretContext: projectId => {
     if (projectId !== null && (typeof projectId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(projectId))) throw new Error('Invalid project context.');
     connection.cancelProtectedSecrets();

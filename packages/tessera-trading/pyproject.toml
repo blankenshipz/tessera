@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading"
+version = "0.1.0"
+description = "Tessera Trading: a secondary research module (vocabulary, split policy, plan experiment format). No vendor, broker, or order code."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# The control plane is a peer install; this package never pins or vendors it.
+dependencies = ["tessera-control"]
+
+# ADR 0192: installing this distribution makes the module discoverable on an instance.
+# It is not active until an approved enable proposal exists for that instance.
+[project.entry-points."tessera.research_modules"]
+trading = "tessera_trading"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading"]
+namespaces = false
+
+[tool.setuptools.package-data]
+tessera_trading = ["example_experiment.json", "experiment.schema.json"]

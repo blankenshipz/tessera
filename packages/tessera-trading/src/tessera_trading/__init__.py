@@ -1,0 +1,266 @@
+"""Trading secondary research module: vocabulary, split policy, and the experiment format.
+
+This package does not fetch, purchase, or connect to a vendor or broker. Installing
+it only makes the module discoverable; it is active on an instance only after an
+approved enable proposal (ADR 0192). Vocabulary is declared as manifest data; there
+is no ``register()`` hook.
+
+The package ships the plan experiment *format* (a JSON Schema) and a clearly
+labelled EXAMPLE experiment with illustrative values. An instance's real experiment is private
+to that instance and governed: the instance config names a locked plan experiment
+(``experiment_ref``, ADR 0194) whose ``trading`` extension is the experiment. The module
+cannot be enabled, configured or activated without one, and it never falls back to the EXAMPLE
+(maintainer, decision D-4, 2026-11-25).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Callable
+from importlib.resources import files
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+)
+
+from tessera_control.research_models import StrictResearchRequest
+from tessera_control.research_modules import MetricVocabularyEntry, ResearchModuleManifest
+
+MODULE_ID = "tessera.trading"
+TRADING_METRIC_CATEGORIES: dict[str, tuple[str, str]] = {
+    "trading.rank_ic": ("Rank IC", "correlation"),
+    "trading.net_sharpe": ("Net Sharpe", "annualized ratio"),
+    "trading.deflated_sharpe": ("Deflated Sharpe", "probability"),
+    "trading.turnover": ("Turnover", "fraction per session"),
+    "trading.drawdown": ("Drawdown", "fraction"),
+    "trading.factor_residual": ("Factor residual", "return"),
+}
+# Check ids a campaign that pins this module may not skip.
+REQUIRED_CHECKS = (
+    "purged_walk_forward",
+    "lookahead_reidentification",
+    "beat_baseline_and_null",
+    "kill_rule",
+)
+EXAMPLE_EXPERIMENT_FILE = "example_experiment.json"
+EXPERIMENT_SCHEMA_FILE = "experiment.schema.json"
+MAX_EXPERIMENT_BYTES = 1_000_000
+
+Text = Annotated[str, StringConstraints(min_length=1, max_length=4000)]
+Day = Annotated[str, StringConstraints(pattern=r"^\d{4}-\d{2}-\d{2}$")]
+Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+# ADR 0194: ``rexp_<32 hex>@<content sha256>`` names a locked experiment version.
+ExperimentRef = Annotated[str, StringConstraints(pattern=r"^rexp_[0-9a-f]{32}@[0-9a-f]{64}$")]
+EXPERIMENT_EXTENSION_NAMESPACE = "trading"
+
+
+class _Card(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class WalkForward(_Card):
+    start: Day
+    end: Day
+    folds: Text
+    test_years: Annotated[list[int], Field(min_length=1, max_length=200)]
+    keying: Text
+    one_split_lock_per_fold: bool
+
+
+class Labels(_Card):
+    primary: Text
+    residualization: Text | None = None
+    diagnostic: Text | None = None
+
+
+class Models(_Card):
+    baseline: Text
+    second_baseline: Text | None = None
+    normalization: Text
+    excluded_inputs: list[Text] = []
+
+
+class Portfolio(_Card):
+    side: Text
+    selection: Text
+    weighting: Text
+    gross_exposure: Annotated[float, Field(gt=0)]
+    single_name_cap: Annotated[float, Field(gt=0, le=1)]
+    no_trade_band_bps: Annotated[float, Field(ge=0)]
+    turnover_definition: Text
+
+
+class DeflatedSharpe(_Card):
+    method: Text
+    attempt_counting: Text
+    non_normality: Text
+
+
+class TradingExperiment(_Card):
+    """The format of a Trading plan experiment. Values belong to the instance."""
+
+    status: Literal["EXAMPLE", "DRAFT", "LOCKED"]
+    status_note: Text
+    program: Text
+    module_id: Literal["tessera.trading"]
+    calendar: Text
+    period: Text
+    walk_forward: WalkForward
+    purge: Text
+    embargo_sessions: Annotated[int, Field(ge=0, le=10_000)]
+    label_horizon_sessions: Annotated[int, Field(ge=1, le=10_000)]
+    sealed_holdout: Text
+    universe: Text
+    delisting: Text
+    labels: Labels
+    honest_evaluation: Text
+    models: Models
+    portfolio: Portfolio
+    cost_model: Text
+    deflated_sharpe: DeflatedSharpe
+    error_budget: Text
+    planted_signal_and_null: Text
+    required_checks: list[Literal[REQUIRED_CHECKS]]  # type: ignore[valid-type]
+    features: Annotated[list[Text], Field(min_length=1, max_length=10_000)]
+    kill_rule: Text
+    metric_categories: list[Text]
+
+
+def experiment_json_schema() -> dict[str, Any]:
+    """The JSON Schema shipped as ``experiment.schema.json``."""
+    schema = TradingExperiment.model_json_schema()
+    return {"$schema": "https://json-schema.org/draft/2020-12/schema", **schema}
+
+
+class TradingModuleConfig(StrictResearchRequest):
+    """Instance settings: the locked plan experiment the module reads (ADR 0194).
+
+    ``experiment_ref`` is ``rexp_<id>@<content digest>``. It must name the experiment's
+    current locked version, whose ``trading`` extension is the experiment. The value is a
+    reference; the experiment itself stays on the instance and is owner-only to read.
+    """
+
+    experiment_ref: ExperimentRef
+
+
+def config_model() -> type[TradingModuleConfig]:
+    return TradingModuleConfig
+
+
+def experiment_extension_model() -> type[TradingExperiment]:
+    """ADR 0194: the ``trading`` extension of a governed experiment is this experiment format."""
+    return TradingExperiment
+
+
+def manifest() -> ResearchModuleManifest:
+    return ResearchModuleManifest(
+        module_id=MODULE_ID,
+        module_version="0.1.0",
+        contract_version="1",
+        display_name="Trading",
+        domain="trading",
+        interfaces=["MetricVocabulary", "SplitPolicy"],
+        required_checks=list(REQUIRED_CHECKS),
+        metric_vocabulary=[
+            MetricVocabularyEntry(name=name, display_name=label, unit=unit)
+            for name, (label, unit) in TRADING_METRIC_CATEGORIES.items()
+        ],
+    )
+
+
+def _package_text(name: str) -> str:
+    return files("tessera_trading").joinpath(name).read_text(encoding="utf-8")
+
+
+def validate_experiment(data: Any) -> dict[str, Any]:
+    """Validate an experiment against the format; returns the canonical JSON form."""
+    return TradingExperiment.model_validate(data).model_dump(mode="json")
+
+
+def example_experiment() -> dict[str, Any]:
+    """The EXAMPLE experiment shipped with the package (illustrative values only)."""
+    return validate_experiment(json.loads(_package_text(EXAMPLE_EXPERIMENT_FILE)))
+
+
+ExperimentResolver = Callable[[str, str, str], dict[str, Any]]
+
+
+def read_experiment_file(path: str | Path, expected_sha256: str | None = None) -> dict[str, Any]:
+    """Read and validate a private experiment file, to propose it as a governed experiment's
+    ``trading`` extension. A file is never a module config on its own."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as error:
+        raise ValueError(f"plan experiment is unreadable: {error.strerror}") from None
+    if len(raw) > MAX_EXPERIMENT_BYTES:
+        raise ValueError("plan experiment is too large")
+    if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise ValueError("plan experiment does not match the expected sha256")
+    experiment = validate_experiment(json.loads(raw))
+    if experiment["status"] == "EXAMPLE":
+        raise ValueError("a configured plan experiment must not be the EXAMPLE")
+    return experiment
+
+
+def load_experiment(
+    config: TradingModuleConfig | dict | None, *, resolve: ExperimentResolver | None = None
+) -> dict[str, Any]:
+    """The instance's experiment: the ``trading`` extension of the locked plan the config names.
+
+    ``resolve(experiment_id, content_digest, namespace)`` returns the extension of the
+    experiment's current locked version
+    (``tessera_control.research_experiments.experiment_resolver``) and refuses a missing,
+    unlocked or superseded experiment. There is no default: no config, or no resolver, refuses.
+    """
+    if config is None:
+        raise ValueError("Trading needs a locked plan experiment (experiment_ref); none is set")
+    if not isinstance(config, TradingModuleConfig):
+        config = TradingModuleConfig.model_validate(config)
+    if resolve is None:
+        raise ValueError("experiment_ref needs an experiment resolver")
+    experiment_id, digest = config.experiment_ref.split("@", 1)
+    experiment = validate_experiment(resolve(experiment_id, digest, EXPERIMENT_EXTENSION_NAMESPACE))
+    if experiment["status"] == "EXAMPLE":
+        raise ValueError("a configured plan experiment must not be the EXAMPLE")
+    return experiment
+
+
+def validate_instance_config(config: dict[str, Any], *, resolve: ExperimentResolver) -> None:
+    """Instance-config hook (ADR 0192): run on propose, approve and every activation.
+
+    Refuses unless ``experiment_ref`` names the current locked version of a plan experiment
+    with a valid, non-EXAMPLE ``trading`` extension.
+    """
+    load_experiment(config, resolve=resolve)
+
+
+def split_policy_kind() -> str:
+    """The Research-base split kind this module parameterises (checked at registration)."""
+    return "purged_walk_forward"
+
+
+def split_policy(
+    config: TradingModuleConfig | dict | None = None, *, resolve: ExperimentResolver | None = None
+) -> dict:
+    """SplitPolicy interface: the experiment's purged walk-forward parameters.
+
+    The Research base builds day-keyed folds with
+    ``tessera_control.split_policy.purged_walk_forward`` from these values.
+    """
+    experiment = load_experiment(config, resolve=resolve)
+    walk = experiment["walk_forward"]
+    return {
+        "kind": "purged_walk_forward",
+        "key": "trading_day",
+        "embargo_sessions": experiment["embargo_sessions"],
+        "label_horizon_sessions": experiment["label_horizon_sessions"],
+        "start": walk["start"],
+        "end": walk["end"],
+        "test_years": walk["test_years"],
+    }

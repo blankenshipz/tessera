@@ -1,4 +1,4 @@
-"""Metadata-only, reviewable dataset provenance for research programs (Outcome 0/1 style).
+"""Metadata-only, reviewable dataset provenance for research programs.
 
 This service records caller-supplied snapshot claims.  It never fetches bytes,
 contacts a source, checks a license, or validates a dataset's contents.
