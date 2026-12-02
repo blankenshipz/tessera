@@ -91,9 +91,13 @@ by sha256 of canonical JSON (`policy_id@digest`).
 | `voluntary_return` | -0.30 | voluntary delisting |
 | `unknown_return` | -0.30 | unknown reason |
 | `acquired_terms_unknown_return` | 0.0 | acquired, terms unknown or not confident |
-| `require_high_confidence_terms` | true | medium terms fall back to the assumption |
+| `require_high_confidence_terms` | true (cannot be false) | medium terms fall back to the assumption |
 | `acquirer_price` | `close_on_effective_date` | for stock and mixed deals |
 | `match_days_before/after` | 180 / 60 | filing match window |
+
+`final_return` requires an explicit pinned `policy_ref` (no default, no "latest approved"), and
+withholds an `assumed` value (no number, status `needs_review`) unless the caller sets
+`accept_assumed`, which only a plan with `delisting_policy_ref.accept_assumed` justifies.
 
 `DEFAULT_POLICY` is `textbook-default@1d304c7d…a36b`; `CONSERVATIVE_POLICY`
 (`conservative-total-loss`) sets every assumption to -1.0. `final_return(security, as_of,

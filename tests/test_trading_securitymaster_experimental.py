@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from secmaster_fixture import FILERS
+from tessera_trading_securitymaster import DEFAULT_POLICY
 from tessera_trading_securitymaster.api import PREFIX
 from tessera_trading_securitymaster.service import EXPERIMENTAL_NOTE, flagged
 from test_trading_securitymaster_api import _agent, _post, _world, trading  # noqa: F401
@@ -36,7 +37,8 @@ def test_every_route_response_says_experimental(tmp_path, monkeypatch, trading):
         f"/securities/{sid}/final-return",
     ]
     for path in reads:
-        response = client.get(PREFIX + path, headers=reader)
+        params = {"policy_ref": DEFAULT_POLICY.ref} if path.endswith("final-return") else {}
+        response = client.get(PREFIX + path, headers=reader, params=params)
         assert response.status_code == 200, (path, response.text)
         assert response.json()["experimental"] is True, path
     universe = client.get(PREFIX + "/universe", params={"on": "2010-01-04"}, headers=reader)

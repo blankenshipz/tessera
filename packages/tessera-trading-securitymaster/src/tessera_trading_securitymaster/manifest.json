@@ -334,6 +334,11 @@
    "idempotent": true,
    "input_schema": {
     "properties": {
+     "accept_assumed": {
+      "default": false,
+      "title": "Accept Assumed",
+      "type": "boolean"
+     },
      "as_of": {
       "anyOf": [
        {
@@ -400,6 +405,7 @@
     "invalid_request",
     "not_found",
     "policy_digest_mismatch",
+    "policy_ref_required",
     "policy_unknown",
     "security_unknown",
     "trading_module_disabled"

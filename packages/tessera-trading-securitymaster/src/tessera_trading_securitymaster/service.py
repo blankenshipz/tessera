@@ -350,14 +350,40 @@ class SecmasterService:
         }
 
     def final_return(
-        self, sid: str, as_of: str | None = None, policy_ref: str | None = None
+        self,
+        sid: str,
+        as_of: str | None = None,
+        policy_ref: str | None = None,
+        accept_assumed: bool = False,
     ) -> dict[str, Any]:
+        """The final return under the policy the plan pins (``policy_ref`` is required).
+
+        No default policy and no "latest approved" fallback: a delisting return is a
+        pre-registered choice, so the caller names the exact digest-pinned policy. An
+        ``assumed`` value (a policy number standing in for unknown terms or a missing price) is
+        withheld, with status ``needs_review``, unless ``accept_assumed`` is set; the plan's
+        ``delisting_policy_ref.accept_assumed`` is what justifies setting it.
+        """
+        if not policy_ref:
+            raise SecmasterError(
+                "policy_ref_required",
+                "name the delisting policy the plan pins (name@digest); there is no default",
+            )
         policy = self.policy(policy_ref, as_of)
         master = self.master(as_of, policy)
         if sid not in master.securities:
             raise NotFoundError("security_unknown", f"no security {sid} as of {as_of or 'now'}")
         prices = HistoricalDataPrices(self._maybe(HISTORICALDATA_ARCHIVE_ID))
-        return final_return(master, sid, policy=policy, prices=prices)
+        result = final_return(master, sid, policy=policy, prices=prices)
+        if result.get("status") == "assumed" and not accept_assumed:
+            return result | {
+                "status": "needs_review",
+                "needs_review": True,
+                "final_return": None,
+                "withheld_assumed_return": result["final_return"],
+                "notes": [*result.get("notes", []), "assumed_value_withheld"],
+            }
+        return result
 
     def audit(self, as_of: str | None = None) -> dict[str, Any]:
         report = self.master(as_of).audit()

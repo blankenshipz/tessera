@@ -198,7 +198,7 @@ def test_cash_merger(built):
     [merger] = _events(service, sid, "merger")
     assert merger["details"]["consideration"] == "cash"
     assert merger["details"]["cash_per_share"] == 54.0 and not merger["needs_review"]
-    result = service.final_return(sid)
+    result = _final(service, sid)
     assert result["basis"] == "deal_cash" and result["final_return"] == pytest.approx(0.08)
     assert "sec:0001000001-15-000010:8-K" in result["cites"]
 
@@ -210,7 +210,7 @@ def test_stock_merger_converts_into_the_acquirer(built):
     [merger] = _events(service, sid, "merger")
     assert merger["details"]["exchange_ratio"] == 0.5
     assert merger["details"]["acquirer_security"] == acquirer
-    result = service.final_return(sid)
+    result = _final(service, sid)
     assert result["basis"] == "deal_stock" and result["acquirer_close"] == 44.0
     assert result["final_return"] == pytest.approx(0.5 * 44.0 / 20.0 - 1.0)
 
@@ -219,7 +219,7 @@ def test_stock_merger_without_an_acquirer_price_is_flagged_not_guessed(built):
     service, _ = built
     service.storage.log("trading.historicaldata.archive").path.unlink()
     sid = _by_symbol(service, "STKT", "2010-01-04")
-    result = service.final_return(sid)
+    result = _final(service, sid)
     assert result["final_return"] is None and result["status"] == "needs_review"
 
 
@@ -238,6 +238,32 @@ def test_ticker_change(built):
     assert detail["cik"] == "0001000004"  # linked through company_tickers (active)
 
 
+def _final(service, sid, policy_ref=DEFAULT_POLICY.ref, accept_assumed=True, **kwargs):
+    """The plan-pinned policy is explicit; most tests here read the value an assumption gives."""
+    return service.final_return(sid, policy_ref=policy_ref, accept_assumed=accept_assumed, **kwargs)
+
+
+def test_final_return_needs_the_plans_pinned_policy_and_withholds_assumed_values(built):
+    service, _ = built
+    sid = _by_symbol(service, "BKRP", "2008-01-02")
+    with pytest.raises(SecmasterError, match="policy_ref_required"):
+        service.final_return(sid)
+    with pytest.raises(SecmasterError, match="policy_ref_required"):
+        service.final_return(sid, accept_assumed=True)
+    withheld = service.final_return(sid, policy_ref=DEFAULT_POLICY.ref)
+    assert withheld["final_return"] is None and withheld["status"] == "needs_review"
+    assert withheld["needs_review"] is True and withheld["withheld_assumed_return"] == -0.30
+    assert "assumed_value_withheld" in withheld["notes"]
+    accepted = service.final_return(sid, policy_ref=DEFAULT_POLICY.ref, accept_assumed=True)
+    assert accepted["final_return"] == -0.30 and accepted["status"] == "assumed"
+
+
+def test_a_policy_cannot_switch_off_the_high_confidence_terms_rule():
+    with pytest.raises(ValueError):
+        FinalReturnPolicy(require_high_confidence_terms=False)
+    assert FinalReturnPolicy().require_high_confidence_terms is True
+
+
 def test_bankruptcy_delisting_uses_the_policy_return(built):
     service, _ = built
     sid = _by_symbol(service, "BKRP", "2008-01-02")
@@ -245,10 +271,10 @@ def test_bankruptcy_delisting_uses_the_policy_return(built):
     assert delisting["details"]["reason"] == "bankruptcy_or_for_cause"
     assert delisting["confidence"] == "high"
     assert _events(service, sid, "bankruptcy")
-    result = service.final_return(sid)
+    result = _final(service, sid)
     assert result["basis"] == "assumed_performance" and result["final_return"] == -0.30
     assert result["policy_ref"] == DEFAULT_POLICY.ref
-    conservative = service.final_return(sid, policy_ref=CONSERVATIVE_POLICY.ref)
+    conservative = _final(service, sid, policy_ref=CONSERVATIVE_POLICY.ref)
     assert conservative["final_return"] == -1.0
 
 
@@ -272,7 +298,7 @@ def test_unknown_reason_is_flagged_and_listed_as_unmatched(built):
     assert delisting["details"]["reason"] == "unknown" and delisting["needs_review"]
     audit = service.audit()
     assert {u["security_id"] for u in audit["unmatched"]} == {sid}
-    result = service.final_return(sid)
+    result = _final(service, sid)
     assert result["basis"] == "assumed_unknown" and result["final_return"] == -0.30
     assert result["needs_review"]
 
@@ -313,14 +339,14 @@ def test_universe_includes_names_that_later_died(built):
 def test_known_at_leak_check_never_uses_later_information(built):
     service, clock = built
     sid = _by_symbol(service, "RCNT", "2025-01-02")
-    before = service.final_return(sid, as_of="2026-11-21T12:00:00Z")
+    before = _final(service, sid, as_of="2026-11-21T12:00:00Z")
     assert before["reason"] == "unknown" and before["basis"] == "assumed_unknown"
     assert before["inputs_known_at"] <= "2026-11-21T12:00:00Z"
-    after = service.final_return(sid, as_of="2026-11-22T05:00:00Z")
+    after = _final(service, sid, as_of="2026-11-22T05:00:00Z")
     assert after["reason"] == "acquired" and after["final_return"] == pytest.approx(0.2)
     # Before the vendor download, the security is not knowable at all.
     with pytest.raises(SecmasterError, match="security_unknown"):
-        service.final_return(sid, as_of="2026-11-20T22:59:59Z")
+        _final(service, sid, as_of="2026-11-20T22:59:59Z")
     # An owner decision recorded later never changes an earlier answer.
     unknown = _by_symbol(service, "UNKN", "2010-01-04")
     [delisting] = _events(service, unknown, "delisting")
@@ -331,9 +357,9 @@ def test_known_at_leak_check_never_uses_later_information(built):
         values={"reason": "bankruptcy_or_for_cause", "final_price": 0.1},
         rationale="synthetic",
     )
-    earlier = service.final_return(unknown, as_of="2026-11-26T14:59:59Z")
+    earlier = _final(service, unknown, as_of="2026-11-26T14:59:59Z")
     assert earlier["basis"] == "assumed_unknown"
-    later = service.final_return(unknown)
+    later = _final(service, unknown)
     assert later["basis"] == "owner_final_price"
     assert later["final_return"] == pytest.approx(0.1 / 2.0 - 1.0)
     assert later["inputs_known_at"] == "2026-11-26T15:00:00Z"
@@ -383,8 +409,11 @@ def test_owner_approves_a_policy_and_it_becomes_current(built):
     approved = service.approve_policy(by="owner", proposal=(proposal["id"], proposal["digest"]))
     assert service.policies()["current_ref"] == approved["policy_ref"]
     sid = _by_symbol(service, "BKRP", "2008-01-02")  # a Nasdaq name
-    assert service.final_return(sid)["final_return"] == -0.55
-    assert service.final_return(sid, as_of="2026-11-26T09:00:00Z")["final_return"] == -0.30
+    assert _final(service, sid, policy_ref=approved["policy_ref"])["final_return"] == -0.55
+    assert _final(service, sid, as_of="2026-11-26T09:00:00Z")["final_return"] == -0.30
+    # Approving a policy does not make it the silent default: the plan names it.
+    with pytest.raises(SecmasterError, match="policy_ref_required"):
+        service.final_return(sid)
     with pytest.raises(SecmasterError, match="proposal_not_pending"):
         service.approve_policy(by="owner", proposal=(proposal["id"], proposal["digest"]))
 

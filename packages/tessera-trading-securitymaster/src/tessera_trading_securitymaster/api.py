@@ -55,6 +55,7 @@ CONFLICT_CODES: dict[str, str] = {
     "connector_not_configured": "the operator config does not list a secmaster connector",
     "policy_unknown": "no built-in or approved policy has that ref",
     "policy_digest_mismatch": "the ref's digest does not match the policy content",
+    "policy_ref_required": "final-return needs the plan's pinned policy ref; there is no default",
     "proposal_invalid": "the proposal body does not validate",
     "proposal_not_pending": "the proposal was already decided or withdrawn",
     "proposal_digest_stale": "expected_digest does not match the proposal",
@@ -260,6 +261,7 @@ def build_router() -> APIRouter:
             "data_not_configured",
             "policy_unknown",
             "policy_digest_mismatch",
+            "policy_ref_required",
             CURSOR_MOVED,
             CURSOR_UNSTABLE,
         ),
@@ -270,11 +272,16 @@ def build_router() -> APIRouter:
         store: Store,
         as_of: Instant | None = None,
         policy_ref: PolicyRef | None = None,
+        accept_assumed: bool = False,
         as_of_cursor: AsOfCursor = None,
     ):
-        """The final return under a pinned policy, from facts known at ``as_of`` only."""
+        """The final return under the plan's pinned policy, from facts known at ``as_of`` only.
+        ``policy_ref`` is required; an assumed value is withheld unless ``accept_assumed``."""
         return _read(
-            store, actor, lambda s: s.final_return(security_id, as_of, policy_ref), as_of_cursor
+            store,
+            actor,
+            lambda s: s.final_return(security_id, as_of, policy_ref, accept_assumed),
+            as_of_cursor,
         )
 
     @router.get("/audit", response_model=ReadOut, responses=_READS)

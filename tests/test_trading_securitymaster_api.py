@@ -16,6 +16,7 @@ from campaign_fixture import Env
 from fastapi.testclient import TestClient
 from secmaster_fixture import FILERS, USER_AGENT, Clock, edgar_transport, write_library
 from tessera_trading_securitymaster import (
+    DEFAULT_POLICY,
     EDGAR_CONNECTOR_ID,
     VENDOR_CONNECTOR_ID,
     EdgarFilingsConnector,
@@ -118,7 +119,13 @@ def test_agents_read_and_propose_only_the_owner_builds_and_decides(tmp_path, mon
         PREFIX + "/resolve", headers=reader, params={"ticker": "CASHT", "on": "2010-01-04"}
     ).json()
     sid = resolved["matches"][0]["security_id"]
-    final = client.get(f"{PREFIX}/securities/{sid}/final-return", headers=reader).json()
+    no_ref = client.get(f"{PREFIX}/securities/{sid}/final-return", headers=reader)
+    assert no_ref.status_code == 409 and no_ref.json()["code"] == "policy_ref_required"
+    final = client.get(
+        f"{PREFIX}/securities/{sid}/final-return",
+        headers=reader,
+        params={"policy_ref": DEFAULT_POLICY.ref},
+    ).json()
     assert final["basis"] == "deal_cash" and final["final_return"] == pytest.approx(0.08)
     bad = client.get(
         f"{PREFIX}/securities/{sid}/final-return",

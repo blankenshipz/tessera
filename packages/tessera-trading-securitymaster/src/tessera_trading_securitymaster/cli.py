@@ -56,7 +56,10 @@ def add_parser(subcommands) -> argparse.ArgumentParser:
     final = actions.add_parser("final-return", help="final return under a pinned policy")
     final.add_argument("security_id")
     final.add_argument("--as-of")
-    final.add_argument("--policy-ref")
+    final.add_argument("--policy-ref", help="required: the plan's pinned name@digest")
+    final.add_argument(
+        "--accept-assumed", action="store_true", help="return assumed values (the plan accepts)"
+    )
     audit = actions.add_parser("audit", help="coverage audit report")
     audit.add_argument("--as-of")
     review = actions.add_parser("review", help="the needs_review queue and owner resolutions")
@@ -138,7 +141,9 @@ def run(arguments: argparse.Namespace) -> int:
         else:
             raise SystemExit("events needs a security id, or --ticker and --on")
     elif action == "final-return":
-        result = service.final_return(arguments.security_id, arguments.as_of, arguments.policy_ref)
+        result = service.final_return(
+            arguments.security_id, arguments.as_of, arguments.policy_ref, arguments.accept_assumed
+        )
     elif action == "audit":
         result = service.audit(arguments.as_of)
     elif action == "review":

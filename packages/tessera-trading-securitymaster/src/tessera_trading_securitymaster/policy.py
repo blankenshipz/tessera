@@ -62,8 +62,9 @@ class FinalReturnPolicy(BaseModel):
     acquired_terms_unknown_return: Return = 0.0
     # Price used for the acquirer leg of a stock deal: its close on the effective date.
     acquirer_price: Literal["close_on_effective_date"] = "close_on_effective_date"
-    # A parsed deal term below this confidence is used only after an owner resolution.
-    require_high_confidence_terms: bool = True
+    # A parsed deal term below this confidence is used only after an owner resolution. It
+    # cannot be switched off: a policy that says false does not validate (review F-M3).
+    require_high_confidence_terms: Literal[True] = True
     # How far from the vendor delisting date an EDGAR filing may be to explain it.
     match_days_before: Annotated[int, Field(ge=0, le=730)] = 180
     match_days_after: Annotated[int, Field(ge=0, le=365)] = 60
