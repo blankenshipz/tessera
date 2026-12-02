@@ -1,0 +1,698 @@
+"""The security master service: build, read, propose and owner decisions over dated rows.
+
+Storage is the platform's ``DatedDataStorage`` (one hash-chained log and one raw custody per
+connector id), so the hash chain, releases and cuts apply to every fact:
+
+* ``trading.secmaster.vendor``: vendor lifecycle facts (``vendor.py``);
+* ``trading.secmaster.edgar``: EDGAR filer history and parsed deal terms (``edgar.py``);
+* ``trading.secmaster.review``: owner decisions (resolutions, policy approvals), each a
+  dated row whose ``known_at`` is the decision time, with the decision JSON in custody;
+* ``trading.secmaster.master``: the materialized master written by a build (cut-able).
+
+Agents read and propose; proposals go to an append-only ``proposals.jsonl`` in the review
+connector's custody directory. Only the owner runs a build, approves a policy, resolves a
+review item or rejects a proposal. This module does not authenticate: the API layer does,
+with the platform's data scopes and owner rule.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
+from typing import Any, ClassVar, Literal
+
+from tessera_control.connector_kit import (
+    Connector,
+    ConnectorError,
+    FetchContext,
+    Observation,
+    RawPayload,
+    ingest,
+    utc_now,
+)
+
+from ._scope import (
+    DATA_CLASS,
+    EDGAR_CONNECTOR_ID,
+    LICENCE_LABEL,
+    MASTER_CONNECTOR_ID,
+    MODULE_SCOPE,
+    REVIEW_CONNECTOR_ID,
+    VENDOR_CONNECTOR_ID,
+    canonical,
+    day_time,
+    digest,
+    require_trading_scope,
+)
+from .edgar import EdgarFilingsConnector
+from .master import SecurityMaster
+from .policy import BUILTIN_POLICIES, DEFAULT_POLICY, FinalReturnPolicy, policy_from, resolve_policy
+from .returns import HistoricalDataPrices, final_return
+from .vendor import VendorLifecycleConnector
+
+PROPOSALS = "proposals.jsonl"
+PROPOSAL_KINDS = ("build", "resolution", "policy")
+HISTORICALDATA_ARCHIVE_ID = "trading.historicaldata.archive"
+RESOLUTION_KEYS = frozenset(
+    {
+        "reason",
+        "consideration",
+        "cash_per_share",
+        "exchange_ratio",
+        "acquirer_security",
+        "final_price",
+        "distribution_ratio",
+        "accepted",
+    }
+)
+
+
+class SecmasterError(ValueError):
+    """A refusal with a machine code prefix (``code: detail``)."""
+
+    def __init__(self, code: str, detail: str):
+        super().__init__(f"{code}: {detail}")
+        self.code = code
+
+
+class NotFoundError(SecmasterError):
+    pass
+
+
+# -- internal connectors (not entry points) ------------------------------------------------
+
+
+class _JsonPayloadConnector(Connector):
+    """Feeds one prepared JSON document through the kit (custody, chain, releases)."""
+
+    known_at_basis = "source"
+    licence_label = LICENCE_LABEL
+    module_scope: ClassVar[str] = MODULE_SCOPE
+    data_class: ClassVar[str] = DATA_CLASS
+    reference_scheme: ClassVar[str] = ""
+
+    def __init__(self, document: Mapping[str, Any], reference: str):
+        self._content = canonical(document).encode("ascii")
+        self._reference = f"{self.reference_scheme}{reference}"
+
+    def fetch(self, request: Mapping[str, Any], context: FetchContext) -> Iterable[RawPayload]:
+        yield RawPayload(self._reference, self._content, context.now(), "application/json")
+
+    def public_config(self) -> Mapping[str, Any]:
+        return {"data_class": DATA_CLASS, "module_scope": MODULE_SCOPE}
+
+
+class ReviewConnector(_JsonPayloadConnector):
+    """An owner decision. ``known_at`` is the decision time (the payload download)."""
+
+    connector_id = REVIEW_CONNECTOR_ID
+    connector_version = "1"
+    known_at_basis = "retrieved"
+    reference_scheme = "secmaster-review:"
+
+    def normalize(self, payload: RawPayload) -> Iterable[Observation]:
+        document = json.loads(payload.content)
+        attrs = tuple(
+            sorted(
+                {
+                    "decided_by": str(document.get("decided_by", ""))[:256],
+                    "rationale": str(document.get("rationale") or "")[:256],
+                    "proposal_id": str(document.get("proposal_id") or ""),
+                }.items()
+            )
+        )
+        attrs = tuple((k, v) for k, v in attrs if v)
+        if document["kind"] == "resolution":
+            yield Observation(
+                f"secmaster:{document['security_id']}",
+                "review.resolution",
+                day_time(document["date"]),
+                canonical({"kind": document["item_kind"], **document["values"]}),
+                dimension=document["item_id"],
+                attributes=attrs,
+            )
+        elif document["kind"] == "policy":
+            yield Observation(
+                "secmaster:policy",
+                "policy.approved",
+                day_time(payload.retrieved_at[:10]),
+                canonical(document["policy"]),
+                dimension=document["policy_digest"],
+                attributes=attrs,
+            )
+        else:
+            raise ConnectorError("unknown review decision kind")
+
+
+class MasterConnector(_JsonPayloadConnector):
+    """A build's materialized master: one row per derived fact, at its evidence time."""
+
+    connector_id = MASTER_CONNECTOR_ID
+    connector_version = "1"
+    reference_scheme = "secmaster-build:"
+
+    def normalize(self, payload: RawPayload) -> Iterable[Observation]:
+        document = json.loads(payload.content)
+        for security in document["securities"]:
+            entity = f"secmaster:{security['security_id']}"
+            known = security["known_at"]
+            yield Observation(
+                entity,
+                "security.anchor",
+                day_time(security["listing"]["start"]),
+                security["anchor"],
+                source_known_at=known,
+                attributes=(("confidence", "high"),),
+            )
+            if security["cik"]:
+                yield Observation(
+                    entity,
+                    "security.cik",
+                    day_time(security["listing"]["start"]),
+                    security["cik"],
+                    source_known_at=known,
+                    attributes=(("confidence", security["cik_confidence"]),),
+                )
+            for interval in security["tickers"]:
+                yield Observation(
+                    entity,
+                    "security.ticker",
+                    day_time(interval["start"]),
+                    interval["end"] or "",
+                    dimension=interval["symbol"],
+                    source_known_at=interval["known_at"],
+                    attributes=(
+                        ("cite", interval["cite"][:256]),
+                        ("confidence", interval["confidence"]),
+                    ),
+                )
+            for event in security["events"]:
+                yield Observation(
+                    entity,
+                    f"event.{event['kind']}",
+                    day_time(event["date"]),
+                    canonical(event["details"])[:4096],
+                    dimension=event["item_id"],
+                    source_known_at=event["known_at"],
+                    attributes=tuple(
+                        sorted(
+                            {
+                                "cite": (event["cites"][0] if event["cites"] else "")[:256],
+                                "confidence": event["confidence"],
+                                "needs_review": "true" if event["needs_review"] else "false",
+                            }.items()
+                        )
+                    ),
+                )
+
+
+# -- the service ---------------------------------------------------------------------------
+
+
+class SecmasterService:
+    def __init__(
+        self,
+        storage: Any,
+        *,
+        settings: Callable[[str], Mapping[str, Any] | None] = lambda _cid: None,
+        clock: Callable[[], str] = utc_now,
+        connector_factory: Callable[[str, Mapping[str, Any]], Connector] | None = None,
+    ):
+        require_trading_scope()
+        self.storage = storage
+        self._settings = settings
+        self.clock = clock
+        self._factory = connector_factory or _default_factory
+
+    # -- logs --------------------------------------------------------------------------------
+
+    def log(self, connector_id: str):
+        return self.storage.log(connector_id)
+
+    def _maybe(self, connector_id: str):
+        has = getattr(self.storage, "has_log", None)
+        if has is not None and not has(connector_id):
+            return None
+        return self.storage.log(connector_id)
+
+    def revision(self) -> str:
+        heads = {
+            cid: (log.head_digest if (log := self._maybe(cid)) is not None else None)
+            for cid in (
+                VENDOR_CONNECTOR_ID,
+                EDGAR_CONNECTOR_ID,
+                REVIEW_CONNECTOR_ID,
+                MASTER_CONNECTOR_ID,
+                HISTORICALDATA_ARCHIVE_ID,
+            )
+        }
+        heads["proposals"] = digest(self._journal())
+        return "rev_" + digest(heads)[:32]
+
+    # -- policies ----------------------------------------------------------------------------
+
+    def approved_policies(self, as_of: str | None = None) -> list[dict[str, Any]]:
+        review = self._maybe(REVIEW_CONNECTOR_ID)
+        if review is None:
+            return []
+        out = []
+        for view in review.as_of(as_of or "2999-12-31T23:59:59Z", fields=["policy.approved"]):
+            policy = policy_from(json.loads(str(view.row.value)))
+            out.append(
+                {
+                    "policy_ref": policy.ref,
+                    "approved_known_at": view.row.known_at,
+                    "policy": policy.content(),
+                }
+            )
+        return sorted(out, key=lambda item: item["approved_known_at"])
+
+    def policy(self, ref: str | None, as_of: str | None = None) -> FinalReturnPolicy:
+        known = {p["policy_ref"]: policy_from(p["policy"]) for p in self.approved_policies(as_of)}
+        if ref is None:
+            if not known:
+                return DEFAULT_POLICY
+            return policy_from(self.approved_policies(as_of)[-1]["policy"])
+        try:
+            return resolve_policy(ref, known)
+        except ValueError as error:
+            code, _, detail = str(error).partition(": ")
+            raise SecmasterError(code, detail) from None
+
+    def policies(self) -> dict[str, Any]:
+        approved = self.approved_policies()
+        return {
+            "default_ref": DEFAULT_POLICY.ref,
+            "builtin": [
+                {"policy_ref": ref, "policy": p.content()}
+                for ref, p in sorted(BUILTIN_POLICIES.items())
+            ],
+            "approved": approved,
+            "current_ref": approved[-1]["policy_ref"] if approved else None,
+            "proposed": [p for p in self.proposals(kind="policy") if p["status"] == "proposed"],
+        }
+
+    # -- reads -------------------------------------------------------------------------------
+
+    def master(self, as_of: str | None = None, policy: FinalReturnPolicy | None = None):
+        return SecurityMaster.from_logs(
+            vendor=self._maybe(VENDOR_CONNECTOR_ID),
+            edgar=self._maybe(EDGAR_CONNECTOR_ID),
+            review=self._maybe(REVIEW_CONNECTOR_ID),
+            as_of=as_of,
+            policy=policy or self.policy(None, as_of),
+        )
+
+    def universe(self, on: str, as_of: str | None = None) -> dict[str, Any]:
+        master = self.master(as_of)
+        members = master.universe(on)
+        return {
+            "on": on,
+            "as_of": as_of,
+            "count": len(members),
+            "securities": [
+                {
+                    "security_id": s.security_id,
+                    "ticker": s.ticker_on(on),
+                    "name": s.name,
+                    "exchange": s.exchange,
+                    "listing": {"start": s.start, "end": s.end},
+                    "status_on_date": "listed",
+                }
+                for s in members
+            ],
+        }
+
+    def resolve(self, ticker: str, on: str, as_of: str | None = None) -> dict[str, Any]:
+        found = self.master(as_of).resolve(ticker, on)
+        return {
+            "ticker": ticker.upper(),
+            "on": on,
+            "as_of": as_of,
+            "matches": [s.summary() for s in found],
+            "ambiguous": len(found) > 1,
+        }
+
+    def security(self, sid: str, as_of: str | None = None) -> dict[str, Any]:
+        master = self.master(as_of)
+        try:
+            security = master.get(sid)
+        except KeyError as error:
+            raise NotFoundError("security_unknown", str(error)) from None
+        return {
+            "as_of": as_of,
+            **security.summary(),
+            "events": [e.to_json() for e in sorted(security.events, key=lambda e: (e.day, e.kind))],
+        }
+
+    def final_return(
+        self, sid: str, as_of: str | None = None, policy_ref: str | None = None
+    ) -> dict[str, Any]:
+        policy = self.policy(policy_ref, as_of)
+        master = self.master(as_of, policy)
+        if sid not in master.securities:
+            raise NotFoundError("security_unknown", f"no security {sid} as of {as_of or 'now'}")
+        prices = HistoricalDataPrices(self._maybe(HISTORICALDATA_ARCHIVE_ID))
+        return final_return(master, sid, policy=policy, prices=prices)
+
+    def audit(self, as_of: str | None = None) -> dict[str, Any]:
+        report = self.master(as_of).audit()
+        report.pop("review_queue")
+        return report
+
+    def review_queue(self, as_of: str | None = None) -> dict[str, Any]:
+        queue = self.master(as_of).review_queue()
+        return {"as_of": as_of, "count": len(queue), "items": queue}
+
+    def status(self) -> dict[str, Any]:
+        logs = {}
+        for cid in (
+            VENDOR_CONNECTOR_ID,
+            EDGAR_CONNECTOR_ID,
+            REVIEW_CONNECTOR_ID,
+            MASTER_CONNECTOR_ID,
+        ):
+            log = self._maybe(cid)
+            logs[cid] = (
+                None
+                if log is None
+                else {
+                    "rows": len(log),
+                    "head": log.head_digest,
+                    "knowable_through": log.knowable_through(),
+                    "last_ingest": next(iter(reversed(self.storage.custody(cid).ingests())), None),
+                }
+            )
+        audit = self.audit()
+        return {
+            "logs": logs,
+            "policy": {
+                "current_ref": self.policies()["current_ref"],
+                "default_ref": DEFAULT_POLICY.ref,
+            },
+            "coverage": {
+                k: audit[k]
+                for k in (
+                    "securities",
+                    "listed",
+                    "delistings",
+                    "delistings_classified_share",
+                    "mergers",
+                    "mergers_with_terms_share",
+                    "needs_review",
+                )
+            },
+            "pending_proposals": sum(1 for p in self.proposals() if p["status"] == "proposed"),
+        }
+
+    # -- proposals ---------------------------------------------------------------------------
+
+    def _journal_path(self) -> Path:
+        root = Path(self.storage.custody(REVIEW_CONNECTOR_ID).root)
+        root.mkdir(parents=True, exist_ok=True)
+        return root / PROPOSALS
+
+    def _journal(self) -> list[dict[str, Any]]:
+        path = self._journal_path()
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text("utf-8").splitlines() if line]
+
+    def _append(self, entry: Mapping[str, Any]) -> None:
+        with self._journal_path().open("a", encoding="utf-8") as handle:
+            handle.write(canonical(entry) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def proposals(self, kind: str | None = None) -> list[dict[str, Any]]:
+        found: dict[str, dict[str, Any]] = {}
+        for entry in self._journal():
+            if entry["event"] == "proposed":
+                found[entry["id"]] = {**entry["proposal"], "status": "proposed"}
+            elif entry["id"] in found:
+                found[entry["id"]] |= {
+                    "status": entry["status"],
+                    "decided_at": entry["at"],
+                    "decided_by": entry["by"],
+                    "result": entry.get("result"),
+                }
+        items = list(found.values())
+        return [p for p in items if kind is None or p["kind"] == kind]
+
+    def proposal(self, proposal_id: str) -> dict[str, Any]:
+        for item in self.proposals():
+            if item["id"] == proposal_id:
+                return item
+        raise NotFoundError("proposal_unknown", f"no proposal {proposal_id}")
+
+    def propose(
+        self,
+        kind: Literal["build", "resolution", "policy"],
+        body: Mapping[str, Any],
+        *,
+        by: str,
+        rationale: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        if kind not in PROPOSAL_KINDS:
+            raise SecmasterError("proposal_invalid", f"kind must be one of {PROPOSAL_KINDS}")
+        try:
+            content = self._check_proposal(kind, dict(body))
+        except SecmasterError:
+            raise
+        except ValueError as error:
+            raise SecmasterError("proposal_invalid", str(error).splitlines()[0]) from None
+        wanted = digest({"kind": kind, "body": content})
+        if idempotency_key is not None:
+            for item in self.proposals():
+                if item.get("idempotency_key") == idempotency_key and item["proposed_by"] == by:
+                    if item["digest"] != wanted:
+                        raise SecmasterError(
+                            "idempotency_key_reused", "that key was used for a different proposal"
+                        )
+                    return item
+        proposal = {
+            "idempotency_key": idempotency_key,
+            "id": "smp_" + uuid.uuid4().hex,
+            "kind": kind,
+            "body": content,
+            "digest": wanted,
+            "proposed_by": by,
+            "proposed_at": self.clock(),
+            "rationale": rationale,
+        }
+        self._append({"event": "proposed", "id": proposal["id"], "proposal": proposal})
+        return {**proposal, "status": "proposed"}
+
+    def _check_proposal(self, kind: str, body: dict[str, Any]) -> dict[str, Any]:
+        if kind == "build":
+            unknown = set(body) - {"vendor", "edgar"}
+            if unknown or not body:
+                raise SecmasterError("proposal_invalid", "a build names vendor and/or edgar")
+            if "vendor" in body:
+                VendorLifecycleConnector.request_model.model_validate(body["vendor"])
+            if "edgar" in body:
+                EdgarFilingsConnector.request_model.model_validate(body["edgar"])
+            return body
+        if kind == "policy":
+            return policy_from(body.get("policy", body)).content()
+        item_id, values = body.get("item_id"), body.get("values")
+        if not isinstance(item_id, str) or not isinstance(values, dict) or not values:
+            raise SecmasterError("proposal_invalid", "a resolution names item_id and values")
+        bad = set(values) - RESOLUTION_KEYS
+        if bad:
+            raise SecmasterError("proposal_invalid", f"unknown resolution keys {sorted(bad)}")
+        return {"item_id": item_id, "values": values}
+
+    def _decide(
+        self, proposal_id: str, expected_digest: str, *, by: str, status: str, result: Any = None
+    ) -> None:
+        self._append(
+            {
+                "event": "decided",
+                "id": proposal_id,
+                "status": status,
+                "by": by,
+                "at": self.clock(),
+                "digest": expected_digest,
+                "result": result,
+            }
+        )
+
+    def _pending(self, proposal_id: str, expected_digest: str, kind: str | None = None):
+        proposal = self.proposal(proposal_id)
+        if proposal["status"] != "proposed":
+            raise SecmasterError("proposal_not_pending", f"{proposal_id} is {proposal['status']}")
+        if proposal["digest"] != expected_digest:
+            raise SecmasterError("proposal_digest_stale", "expected_digest does not match")
+        if kind is not None and proposal["kind"] != kind:
+            raise SecmasterError("proposal_kind_mismatch", f"{proposal_id} is a {proposal['kind']}")
+        return proposal
+
+    def withdraw(self, proposal_id: str, expected_digest: str, *, by: str) -> dict[str, Any]:
+        proposal = self._pending(proposal_id, expected_digest)
+        if proposal["proposed_by"] != by:
+            raise SecmasterError("proposal_not_yours", "only the proposer withdraws")
+        self._decide(proposal_id, expected_digest, by=by, status="withdrawn")
+        return self.proposal(proposal_id)
+
+    # -- owner decisions ---------------------------------------------------------------------
+
+    def reject(self, proposal_id: str, expected_digest: str, *, by: str) -> dict[str, Any]:
+        self._pending(proposal_id, expected_digest)
+        self._decide(proposal_id, expected_digest, by=by, status="rejected")
+        return self.proposal(proposal_id)
+
+    def run_build(
+        self, body: Mapping[str, Any], *, by: str, proposal: tuple[str, str] | None = None
+    ) -> dict[str, Any]:
+        """Owner: ingest the named sources, then materialize the master."""
+        if proposal is not None:
+            body = self._pending(*proposal, kind="build")["body"]
+        else:
+            body = self._check_proposal("build", dict(body))
+        reports = {}
+        for key, cid in (("vendor", VENDOR_CONNECTOR_ID), ("edgar", EDGAR_CONNECTOR_ID)):
+            if key not in body:
+                continue
+            settings = self._settings(cid)
+            if settings is None:
+                raise SecmasterError(
+                    "connector_not_configured", f"the operator config does not list {cid}"
+                )
+            connector = self._factory(cid, settings)
+            report = ingest(
+                connector,
+                body[key],
+                log=self.log(cid),
+                custody=self.storage.custody(cid),
+                clock=self.clock,
+                full_file=(key == "vendor"),
+            )
+            reports[cid] = report.to_json()
+        reports[MASTER_CONNECTOR_ID] = self.materialize()
+        status = (
+            "failed" if any(r.get("status") == "halted" for r in reports.values()) else "succeeded"
+        )
+        if proposal is not None:
+            self._decide(
+                proposal[0],
+                proposal[1],
+                by=by,
+                status=status,
+                result={k: v.get("status") for k, v in reports.items()},
+            )
+        return {"status": status, "reports": reports}
+
+    def materialize(self) -> dict[str, Any]:
+        master = self.master(None)
+        heads = {
+            cid: (log.head_digest if (log := self._maybe(cid)) else None)
+            for cid in (VENDOR_CONNECTOR_ID, EDGAR_CONNECTOR_ID, REVIEW_CONNECTOR_ID)
+        }
+        document = {
+            "version": "secmaster-build-v1",
+            "inputs": heads,
+            "policy_ref": master.policy.ref,
+            "securities": [
+                {**s.summary(), "events": [e.to_json() for e in s.events]}
+                for _, s in sorted(master.securities.items())
+            ],
+        }
+        connector = MasterConnector(document, digest(heads)[:16])
+        report = ingest(
+            connector,
+            {},
+            log=self.log(MASTER_CONNECTOR_ID),
+            custody=self.storage.custody(MASTER_CONNECTOR_ID),
+            clock=self.clock,
+        )
+        return report.to_json()
+
+    def approve_policy(
+        self,
+        *,
+        by: str,
+        proposal: tuple[str, str] | None = None,
+        content: Mapping[str, Any] | None = None,
+        rationale: str | None = None,
+    ) -> dict[str, Any]:
+        if proposal is not None:
+            content = self._pending(*proposal, kind="policy")["body"]
+        policy = policy_from(dict(content or DEFAULT_POLICY.content()))
+        report = self._review(
+            {
+                "kind": "policy",
+                "policy": policy.content(),
+                "policy_digest": policy.digest,
+                "decided_by": by,
+                "rationale": rationale,
+                "proposal_id": proposal[0] if proposal else None,
+            }
+        )
+        if proposal is not None:
+            self._decide(*proposal, by=by, status="approved", result={"policy_ref": policy.ref})
+        return {"policy_ref": policy.ref, "report": report}
+
+    def resolve_item(
+        self,
+        *,
+        by: str,
+        item_id: str | None = None,
+        values: Mapping[str, Any] | None = None,
+        proposal: tuple[str, str] | None = None,
+        rationale: str | None = None,
+    ) -> dict[str, Any]:
+        if proposal is not None:
+            body = self._pending(*proposal, kind="resolution")["body"]
+        else:
+            body = self._check_proposal("resolution", {"item_id": item_id, "values": values})
+        master = self.master(None)
+        target = None
+        for security in master.securities.values():
+            for event in security.events:
+                if event.item_id == body["item_id"]:
+                    target = (security, event)
+        if target is None:
+            raise NotFoundError("review_item_unknown", f"no review item {body['item_id']}")
+        security, event = target
+        report = self._review(
+            {
+                "kind": "resolution",
+                "security_id": security.security_id,
+                "item_id": event.item_id,
+                "item_kind": event.kind,
+                "date": event.day,
+                "values": body["values"],
+                "decided_by": by,
+                "rationale": rationale,
+                "proposal_id": proposal[0] if proposal else None,
+            }
+        )
+        if proposal is not None:
+            self._decide(*proposal, by=by, status="approved", result={"item_id": event.item_id})
+        return {"item_id": event.item_id, "security_id": security.security_id, "report": report}
+
+    def _review(self, document: Mapping[str, Any]) -> dict[str, Any]:
+        connector = ReviewConnector(document, digest(document)[:16])
+        report = ingest(
+            connector,
+            {},
+            log=self.log(REVIEW_CONNECTOR_ID),
+            custody=self.storage.custody(REVIEW_CONNECTOR_ID),
+            clock=self.clock,
+        )
+        if report.status == "halted":
+            raise SecmasterError("review_not_recorded", report.error or "halted")
+        return report.to_json()
+
+
+def _default_factory(connector_id: str, settings: Mapping[str, Any]) -> Connector:
+    if connector_id == VENDOR_CONNECTOR_ID:
+        return VendorLifecycleConnector.from_operator(settings, {})
+    if connector_id == EDGAR_CONNECTOR_ID:
+        return EdgarFilingsConnector.from_operator(settings, {})
+    raise SecmasterError("connector_unknown", connector_id)

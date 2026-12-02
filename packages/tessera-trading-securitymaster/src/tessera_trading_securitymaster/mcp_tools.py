@@ -1,0 +1,204 @@
+"""MCP tools for the security master: agents read and propose; nothing here decides.
+
+``register_secmaster_tools(server, client, actions)`` is exposed through the
+``tessera.trading.mcp_tools`` entry point (core does not call it by itself). It registers
+nothing outside the trading platform scope. Owner actions (run a build, approve a policy,
+resolve an item, reject) have no tool. Read tools take ``as_of_cursor`` and echo ``cursor``.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import quote
+
+from ._scope import trading_scope_problem
+from .api import PREFIX
+
+SECMASTER_TOOL_SCOPES = {
+    "tessera_trading_secmaster_status": "data:read",
+    "tessera_trading_secmaster_universe": "data:read",
+    "tessera_trading_secmaster_resolve": "data:read",
+    "tessera_trading_secmaster_security": "data:read",
+    "tessera_trading_secmaster_final_return": "data:read",
+    "tessera_trading_secmaster_audit": "data:read",
+    "tessera_trading_secmaster_review": "data:read",
+    "tessera_trading_secmaster_policies": "data:read",
+    "tessera_trading_secmaster_proposals": "data:read",
+    "tessera_trading_secmaster_propose_build": "data:propose",
+    "tessera_trading_secmaster_propose_resolution": "data:propose",
+    "tessera_trading_secmaster_propose_policy": "data:propose",
+    "tessera_trading_secmaster_withdraw": "data:propose",
+}
+
+
+def _seg(value: str) -> str:
+    return quote(str(value), safe="")
+
+
+def register_secmaster_tools(server, client, actions: frozenset[str] | None = None) -> list[str]:
+    """Register the tools whose scope is held; returns their names (empty off-scope)."""
+    if trading_scope_problem() is not None:
+        return []
+    from mcp.types import ToolAnnotations
+
+    held = actions if actions is not None else frozenset(SECMASTER_TOOL_SCOPES.values())
+    read = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+    write = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+    names: list[str] = []
+
+    def has(name: str) -> bool:
+        ok = SECMASTER_TOOL_SCOPES[name] in held
+        if ok:
+            names.append(name)
+        return ok
+
+    async def get(path: str, as_of_cursor: str | None, **query: Any) -> dict[str, Any]:
+        return await client._data_get(PREFIX + path, as_of_cursor, query)
+
+    async def post(path: str, body: dict[str, Any], key: str) -> dict[str, Any]:
+        return await client._request("POST", PREFIX + path, body=body, key=key)
+
+    if has("tessera_trading_secmaster_status"):
+
+        @server.tool(annotations=read)
+        async def tessera_trading_secmaster_status(as_of_cursor: str | None = None) -> dict:
+            """Security master status: log heads, current final-return policy, coverage."""
+            return await get("/status", as_of_cursor)
+
+    if has("tessera_trading_secmaster_universe"):
+
+        @server.tool(annotations=read)
+        async def tessera_trading_secmaster_universe(
+            on: str, as_of: str | None = None, as_of_cursor: str | None = None
+        ) -> dict:
+            """Securities listed on day ``on`` (YYYY-MM-DD), dead ones included, using facts
+            known at ``as_of`` (UTC ...Z; default: everything recorded)."""
+            return await get("/universe", as_of_cursor, on=on, as_of=as_of)
+
+    if has("tessera_trading_secmaster_resolve"):
+
+        @server.tool(annotations=read)
+        async def tessera_trading_secmaster_resolve(
+            ticker: str, on: str, as_of: str | None = None, as_of_cursor: str | None = None
+        ) -> dict:
+            """Which security held ``ticker`` on day ``on``. Joins to filings or news must go
+            through this, never the raw ticker (tickers are recycled)."""
+            return await get("/resolve", as_of_cursor, ticker=ticker, on=on, as_of=as_of)
+
+    if has("tessera_trading_secmaster_security"):
+
+        @server.tool(annotations=read)
+        async def tessera_trading_secmaster_security(
+            security_id: str, as_of: str | None = None, as_of_cursor: str | None = None
+        ) -> dict:
+            """One security's ticker intervals, CIK link, listing and dated events."""
+            return await get(f"/securities/{_seg(security_id)}", as_of_cursor, as_of=as_of)
+
+    if has("tessera_trading_secmaster_final_return"):
+
+        @server.tool(annotations=read)
+        async def tessera_trading_secmaster_final_return(
+            security_id: str,
+            as_of: str | None = None,
+            policy_ref: str | None = None,
+            as_of_cursor: str | None = None,
+        ) -> dict:
+            """Final return of an ended security under a pinned policy (``policy_ref`` from
+            the experiment), using only facts known at ``as_of``."""
+            return await get(
+                f"/securities/{_seg(security_id)}/final-return",
+                as_of_cursor,
+                as_of=as_of,
+                policy_ref=policy_ref,
+            )
+
+    if has("tessera_trading_secmaster_audit"):
+
+        @server.tool(annotations=read)
+        async def tessera_trading_secmaster_audit(
+            as_of: str | None = None, as_of_cursor: str | None = None
+        ) -> dict:
+            """Coverage audit: classified delistings, mergers with terms, unmatched names."""
+            return await get("/audit", as_of_cursor, as_of=as_of)
+
+    if has("tessera_trading_secmaster_review"):
+
+        @server.tool(annotations=read)
+        async def tessera_trading_secmaster_review(
+            as_of: str | None = None, as_of_cursor: str | None = None
+        ) -> dict:
+            """The needs_review queue, each item with the item_id a resolution names."""
+            return await get("/review", as_of_cursor, as_of=as_of)
+
+    if has("tessera_trading_secmaster_policies"):
+
+        @server.tool(annotations=read)
+        async def tessera_trading_secmaster_policies(as_of_cursor: str | None = None) -> dict:
+            """Built-in, approved and proposed final-return policies and their refs."""
+            return await get("/policies", as_of_cursor)
+
+    if has("tessera_trading_secmaster_proposals"):
+
+        @server.tool(annotations=read)
+        async def tessera_trading_secmaster_proposals(
+            kind: str | None = None, as_of_cursor: str | None = None
+        ) -> dict:
+            """Build, resolution and policy proposals with their status and digest."""
+            return await get("/proposals", as_of_cursor, kind=kind)
+
+    if has("tessera_trading_secmaster_propose_build"):
+
+        @server.tool(annotations=write)
+        async def tessera_trading_secmaster_propose_build(
+            idempotency_key: str,
+            vendor: dict[str, Any] | None = None,
+            edgar: dict[str, Any] | None = None,
+            rationale: str | None = None,
+        ) -> dict:
+            """Propose a rebuild from the vendor library and/or EDGAR CIKs. Only the owner
+            runs it."""
+            body = {
+                k: v
+                for k, v in (("vendor", vendor), ("edgar", edgar), ("rationale", rationale))
+                if v is not None
+            }
+            return await post("/builds", body, idempotency_key)
+
+    if has("tessera_trading_secmaster_propose_resolution"):
+
+        @server.tool(annotations=write)
+        async def tessera_trading_secmaster_propose_resolution(
+            item_id: str,
+            values: dict[str, Any],
+            idempotency_key: str,
+            rationale: str | None = None,
+        ) -> dict:
+            """Propose a resolution for a needs_review item (reason, consideration,
+            cash_per_share, exchange_ratio, acquirer_security, final_price, accepted)."""
+            body = {"values": values} | ({"rationale": rationale} if rationale else {})
+            return await post(f"/review/{_seg(item_id)}/proposals", body, idempotency_key)
+
+    if has("tessera_trading_secmaster_propose_policy"):
+
+        @server.tool(annotations=write)
+        async def tessera_trading_secmaster_propose_policy(
+            policy: dict[str, Any], idempotency_key: str, rationale: str | None = None
+        ) -> dict:
+            """Propose a final-return policy version. Only the owner approves one."""
+            body = {"policy": policy} | ({"rationale": rationale} if rationale else {})
+            return await post("/policies", body, idempotency_key)
+
+    if has("tessera_trading_secmaster_withdraw"):
+
+        @server.tool(annotations=write)
+        async def tessera_trading_secmaster_withdraw(
+            proposal_id: str, expected_digest: str, idempotency_key: str
+        ) -> dict:
+            """Withdraw your own pending proposal."""
+            return await post(
+                f"/proposals/{_seg(proposal_id)}/withdraw",
+                {"expected_digest": expected_digest},
+                idempotency_key,
+            )
+
+    return names
