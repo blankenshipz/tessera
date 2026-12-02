@@ -428,12 +428,20 @@ class OperatorObservabilityStore(Store):
             if HOST_ALARM.active() is not None:
                 # The campaign runner paused on a host fault (disk full, read-only, I/O).
                 alerts.append({"code": "runner_host_fault", "severity": "critical"})
+            from . import attempt_ledger_alerts
+
+            # Platform patch 3: a completion the attempt ledger refused stays an alert until
+            # the owner repairs or acknowledges it.
+            attempt_ledger = attempt_ledger_alerts.health_section(connection, actor["org_id"])
+            if attempt_ledger["open_refusal_count"]:
+                alerts.append({"code": attempt_ledger_alerts.HEALTH_ALERT, "severity": "warning"})
             return {
                 "projection_at": utc_now(),
                 "alerts": alerts,
                 "credentials": credentials,
                 "worker_enrollments": worker_enrollments,
                 "database": database,
+                "attempt_ledger": attempt_ledger,
                 "workers": {
                     "stale_count": stale,
                     "unknown_freshness_count": unknown_worker_freshness,

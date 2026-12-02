@@ -7654,7 +7654,37 @@ class CampaignRunner:
                 "campaign.completed",
                 {"status": status, "receipt_digest": digest},
             )
+            self._record_run_attempts(connection, dict(current), stamp)
         self._actions.append(f"completed:{campaign['id']}:{status}")
+
+    def _record_run_attempts(
+        self, connection: sqlite3.Connection, campaign: dict[str, Any], stamp: str
+    ) -> None:
+        """Platform patch 3: count the run on the attempt ledger once its receipt verifies.
+
+        Runs in a savepoint inside the completion transaction. A ledger refusal (no verified
+        receipt, a broken hash chain) rolls back only the ledger writes and is recorded as a
+        ``campaign.attempt_ledger_refused`` event, so the terminal status and receipt stand.
+        That event keeps the ``attempt_ledger_refused`` health alert raised until the owner
+        repairs or acknowledges it (``attempt_ledger_alerts``).
+        """
+        from .attempt_ledger import record_campaign_run_attempts
+        from .attempt_ledger_alerts import REFUSED_EVENT
+
+        connection.execute("SAVEPOINT run_attempts")
+        try:
+            record_campaign_run_attempts(connection, campaign["id"], now=stamp)
+        except Exception as error:  # noqa: BLE001 - completion must not be wedged by the ledger
+            connection.execute("ROLLBACK TO run_attempts")
+            connection.execute("RELEASE run_attempts")
+            self.store.record_runner_event(
+                connection,
+                campaign,
+                REFUSED_EVENT,
+                {"code": getattr(error, "code", type(error).__name__)},
+            )
+            return
+        connection.execute("RELEASE run_attempts")
 
 
 _FAILURE_CLASSES = frozenset(FAILURE_CLASSES) | {"deadline_too_short"}

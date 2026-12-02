@@ -1066,10 +1066,14 @@ class ResearchExperimentStore(ExternalAgentStore):
             now,
         )
         if status == "locked":
-            # ADR 0201: no-op unless this experiment is enrolled in an attempt program.
+            # ADR 0201: no-op unless this experiment is enrolled in an attempt program. The
+            # lock is already authorized here (owner, delegation or a two-step lock commit), so
+            # an agent's lock is recorded too; the entry never counts toward N.
             from .attempt_ledger import record_enrolled_experiment_lock
 
-            record_enrolled_experiment_lock(connection, version, actor=live, now=now)
+            record_enrolled_experiment_lock(
+                connection, version, actor=live, now=now, authorized_lock=True
+            )
         return _version(self._version_row(connection, version["id"]))
 
     def _evaluate_delegation(self, connection, live, delegation, version, decision):

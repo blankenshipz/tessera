@@ -726,6 +726,114 @@ def enrolled_experiment_ids(connection: sqlite3.Connection, program_id: str) -> 
     return [row["experiment_id"] for row in rows]
 
 
+CAMPAIGN_RUNNER_ACTOR = "system:campaign_runner"
+
+
+def run_outcome(receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """``status`` and ``stages_run`` read from a verified receipt (never from mutable rows)."""
+    stages = receipt.get("stages") if isinstance(receipt.get("stages"), list) else []
+    return {
+        "status": receipt.get("status"),
+        "stages_run": sum(
+            1 for stage in stages if isinstance(stage, dict) and stage.get("attempts")
+        ),
+    }
+
+
+def record_campaign_run_attempts(
+    connection: sqlite3.Connection,
+    campaign_id: str,
+    *,
+    now: str | None = None,
+) -> list[AttemptEntry]:
+    """Platform patch 3 (ADR 0XXX, placeholder): count a completed campaign as an attempt.
+
+    Called by the campaign runner in its completion transaction, after the receipt row is
+    written. Like :func:`record_run_attempt` it appends one counting ``attempt`` entry on every
+    program that enrolls a bound experiment or names the pinned module, but:
+
+    * it is the runner's own path (``created_by`` is ``system:campaign_runner``), not an
+      owner or agent call;
+    * it records nothing unless ``load_verified_receipt`` returns the campaign's receipt
+      (a missing receipt refuses with ``receipt_missing``; a digest mismatch raises);
+    * every terminal outcome counts; the payload also carries the receipt's final ``status``
+      and ``stages_run`` (stages with at least one recorded attempt) so analysis can filter
+      later without the ledger dropping anything;
+    * it is idempotent per attempt: a program that already holds an ``attempt`` entry for
+      this ``(campaign_id, receipt_digest)`` is skipped, so a retried completion never
+      double-counts.
+    """
+    if not _has_table(connection, "research_attempt_programs"):
+        return []
+    row = connection.execute(
+        "SELECT spec_json FROM campaigns WHERE id=?", (campaign_id,)
+    ).fetchone()
+    if row is None:
+        raise AttemptLedgerRefused(RECEIPT_MISSING, f"campaign {campaign_id} was not found")
+    try:
+        spec = json.loads(row["spec_json"])
+    except (TypeError, ValueError):
+        spec = {}
+    spec = spec if isinstance(spec, dict) else {}
+    module_id = spec.get("module_id") if isinstance(spec.get("module_id"), str) else None
+    experiment_ids = [
+        binding["experiment_id"]
+        for binding in spec.get("experiments") or ()
+        if isinstance(binding, dict) and isinstance(binding.get("experiment_id"), str)
+    ]
+    if module_id is None and not experiment_ids:
+        return []
+    verified = load_verified_receipt(connection, campaign_id)
+    if verified is None:
+        raise AttemptLedgerRefused(
+            RECEIPT_MISSING, f"campaign {campaign_id} has no verified receipt"
+        )
+    outcome = run_outcome(verified.receipt)
+    targets: dict[str, str | None] = {}
+    for experiment_id in dict.fromkeys(experiment_ids):
+        for program_id in programs_for_experiment(connection, experiment_id):
+            targets.setdefault(program_id, experiment_id)
+    if module_id is not None:
+        for program in connection.execute(
+            "SELECT id FROM research_attempt_programs WHERE module_id=? ORDER BY id",
+            (module_id,),
+        ):
+            targets.setdefault(program["id"], None)
+    created = now or utc_now()
+    written: list[AttemptEntry] = []
+    for program_id, experiment_id in targets.items():
+        if (
+            connection.execute(
+                """SELECT 1 FROM research_attempt_entries WHERE program_id=? AND kind='attempt'
+                AND campaign_id=? AND receipt_digest=?""",
+                (program_id, campaign_id, verified.digest),
+            ).fetchone()
+            is not None
+        ):
+            continue
+        written.append(
+            _append(
+                connection,
+                get_program(connection, program_id),
+                kind="attempt",
+                counts_toward_n=True,
+                created_by=CAMPAIGN_RUNNER_ACTOR,
+                experiment_id=experiment_id,
+                campaign_id=campaign_id,
+                receipt_digest=verified.digest,
+                reason="campaign run",
+                payload={
+                    "source": "campaign_completion",
+                    "module_id": module_id,
+                    "campaign_id": campaign_id,
+                    **outcome,
+                },
+                now=created,
+            )
+        )
+    return written
+
+
 def programs_for_experiment(connection: sqlite3.Connection, experiment_id: str) -> list[str]:
     if not _has_table(connection, "research_attempt_program_experiments"):
         return []

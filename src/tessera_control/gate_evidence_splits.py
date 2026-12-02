@@ -80,6 +80,44 @@ def lock_audit_status(
     }
 
 
+def verified_lock_members(
+    connection: sqlite3.Connection, lock_id: str
+) -> dict[str, list[str]] | None:
+    """A lock's stored membership by partition, or ``None`` if the lock is missing or its
+    members no longer reproduce its recorded partition and membership digests.
+
+    Pure read with no tenant filter (callers scope it). The digests are recomputed exactly as
+    ``create_split_lock`` computed them, so a verifier never trusts a row it cannot re-derive.
+    """
+    lock = connection.execute(
+        "SELECT membership_digest, partitions_json FROM gate_split_locks WHERE id=?", (lock_id,)
+    ).fetchone()
+    if lock is None:
+        return None
+    members: dict[str, list[tuple[str, str | None]]] = {}
+    for row in connection.execute(
+        """SELECT partition, member_key, group_key FROM gate_split_lock_members
+        WHERE lock_id=? ORDER BY partition, member_key""",
+        (lock_id,),
+    ):
+        members.setdefault(row[0], []).append((row[1], row[2]))
+    try:
+        recorded = {part["name"]: part.get("digest") for part in json.loads(lock[1])}
+    except (TypeError, ValueError, KeyError):
+        return None
+    if set(recorded) != set(members):
+        return None
+    digests = {
+        name: canonical_digest({"partition": name, "members": [[k, g] for k, g in sorted(pairs)]})
+        for name, pairs in members.items()
+    }
+    if any(recorded[name] != digest for name, digest in digests.items()):
+        return None
+    if canonical_digest({"version": 1, "partitions": digests}) != lock[0]:
+        return None
+    return {name: [key for key, _ in sorted(pairs)] for name, pairs in members.items()}
+
+
 class SplitLockMixin:
     """Tenant-scoped, human-authored, immutable split locks and leakage audits."""
 

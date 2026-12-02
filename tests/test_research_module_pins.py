@@ -287,19 +287,33 @@ def test_a_standing_start_refuses_with_the_module_code(tmp_path, monkeypatch):
 
 
 def test_required_checks_fail_closed():
+    from tessera_control.research_checks import _VERIFIERS as verifiers
     from tessera_control.research_checks import (
+        REQUIRED_CHECK_FAILED,
         REQUIRED_CHECK_UNKNOWN,
         REQUIRED_CHECK_UNVERIFIABLE,
         RequiredCheckRefused,
         check_required_checks,
+        register_check_verifier,
     )
+    from tessera_control.research_split_checks import verify_purged_walk_forward
 
+    assert verifiers["purged_walk_forward"] is verify_purged_walk_forward
     check_required_checks(None, None, ())
     check_required_checks(None, None, ("lookahead_reidentification",))
-    with pytest.raises(RequiredCheckRefused) as unverifiable:
+    # Every Trading check now has a verifier; with no evidence at all the first one fails.
+    with pytest.raises(RequiredCheckRefused) as failed:
         check_required_checks(None, None, tuple(trading().REQUIRED_CHECKS))
-    assert unverifiable.value.code == REQUIRED_CHECK_UNVERIFIABLE
-    assert unverifiable.value.check == "purged_walk_forward"
+    assert failed.value.code == REQUIRED_CHECK_FAILED
+    assert failed.value.check == "purged_walk_forward"
+    # A known check without a verifier is still refused as unverifiable.
+    saved = verifiers.pop("purged_walk_forward")
+    try:
+        with pytest.raises(RequiredCheckRefused) as unverifiable:
+            check_required_checks(None, None, ("purged_walk_forward",))
+        assert unverifiable.value.code == REQUIRED_CHECK_UNVERIFIABLE
+    finally:
+        register_check_verifier("purged_walk_forward", saved)
     with pytest.raises(RequiredCheckRefused) as unknown:
         check_required_checks(None, None, ("made_up_check",))
     assert unknown.value.code == REQUIRED_CHECK_UNKNOWN
@@ -324,8 +338,10 @@ def test_a_module_naming_an_unknown_required_check_is_not_registered():
 
 
 def test_trading_pinned_admission_is_refused_until_every_check_is_verifiable(tmp_path, monkeypatch):
-    """D-2: with as-of satisfied, the remaining Trading checks still refuse the campaign."""
-    from tessera_control.research_checks import REQUIRED_CHECK_UNVERIFIABLE, RequiredCheckRefused
+    """D-2: with as-of satisfied, the remaining Trading checks still refuse the campaign (a
+    spec without split-lock evidence fails purged_walk_forward; the admitted case is in
+    test_research_split_checks)."""
+    from tessera_control.research_checks import REQUIRED_CHECK_FAILED, RequiredCheckRefused
     from tessera_control.research_module_state import validate_module_config
 
     env = _world(tmp_path).env
@@ -342,7 +358,10 @@ def test_trading_pinned_admission_is_refused_until_every_check_is_verifiable(tmp
     pin = {"module_id": "tessera.trading", "config_digest": config_digest}
     with pytest.raises(RequiredCheckRefused) as refused:
         env.submit(spec=_pinned(env, recorded.digest, as_of="2025-01-01T00:00:00Z", **pin))
-    assert refused.value.code == REQUIRED_CHECK_UNVERIFIABLE
+    assert (refused.value.code, refused.value.check) == (
+        REQUIRED_CHECK_FAILED,
+        "purged_walk_forward",
+    )
 
 
 def test_impact_lists_a_live_pinned_campaign(tmp_path):

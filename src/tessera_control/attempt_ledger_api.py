@@ -289,6 +289,7 @@ LEDGER_CONFLICT_CODES: dict[str, str] = {
     "score_result_changed": "the recomputed score differs from expected_result_digest",
     CURSOR_MOVED: "the ledger changed since as_of_cursor; read again without it",
     CURSOR_UNSTABLE: "the ledger kept changing during the read; retry",
+    "refusal_not_open": "the completion refusal was already repaired",
 }
 
 
@@ -552,3 +553,71 @@ def propose_score(
     """Record a score (recomputed here). With ``expected_result_digest`` from a compute, a
     different result is refused (``score_result_changed``). Does not spend a slice."""
     return _write(lambda: store.propose_score(actor, key, program_id, _payload(body)))
+
+
+# -- completion refusals (platform patch 3) ------------------------------------------------
+CampaignId = Annotated[str, StringConstraints(min_length=1, max_length=200)]
+
+
+class AcknowledgeRefusal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    note: Reason
+
+
+class CompletionRefusalOut(_Out):
+    """One campaign whose completion the ledger refused, projected from events."""
+
+    campaign_id: str
+    state: Literal["open", "repaired", "acknowledged"]
+    refusals: int
+    code: str | None = None
+    refused_at: str | None = None
+    updated_at: str
+    updated_by: str | None = None
+    note: str | None = None
+
+
+class CompletionRefusalListOut(_Out):
+    refusals: list[CompletionRefusalOut]
+
+
+_REFUSAL_CONFLICTS = _conflicts(
+    "refusal_not_open",
+    "budget_exhausted",
+    "slice_already_spent",
+    "receipt_missing",
+    "ledger_chain_broken",
+)
+
+
+@router.get("/operator/attempt-ledger-refusals", response_model=CompletionRefusalListOut)
+def list_completion_refusals(actor: Actor, store: Programs) -> dict[str, Any]:
+    """Campaign completions the attempt ledger refused, with their state (open, repaired,
+    acknowledged). Owner only; an open one raises the ``attempt_ledger_refused`` health alert."""
+    return store.list_completion_refusals(actor)
+
+
+@router.post(
+    "/operator/attempt-ledger-refusals/{campaign_id}/repair",
+    response_model=CompletionRefusalOut,
+    responses=_REFUSAL_CONFLICTS,
+)
+def repair_completion_refusal(
+    campaign_id: CampaignId, actor: Actor, key: Key, store: Programs
+) -> JSONResponse:
+    """Re-run the idempotent completion hook; 409 and still open when the ledger refuses
+    again. Owner only; no MCP tool."""
+    return _write(lambda: store.repair_completion_refusal(actor, key, campaign_id))
+
+
+@router.post(
+    "/operator/attempt-ledger-refusals/{campaign_id}/acknowledge",
+    response_model=CompletionRefusalOut,
+    responses=_conflicts("refusal_not_open"),
+)
+def acknowledge_completion_refusal(
+    campaign_id: CampaignId, body: AcknowledgeRefusal, actor: Actor, key: Key, store: Programs
+) -> JSONResponse:
+    """Close the alert without counting the attempt, with a recorded note. Owner only."""
+    return _write(lambda: store.acknowledge_completion_refusal(actor, key, campaign_id, body.note))

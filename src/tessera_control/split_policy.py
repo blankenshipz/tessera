@@ -235,3 +235,75 @@ def _label_overlaps_test(
         return False
     end = min(len(calendar), index + 1 + label_horizon)
     return any(calendar[position] in test_set for position in range(index + 1, end))
+
+
+HOLDOUT_PARTITION = "holdout"
+SPLIT_LOCK_MALFORMED = "split_lock_malformed"
+TRAIN_TEST_OVERLAP = "train_test_overlap"
+EMBARGO_TOO_SHORT = "embargo_too_short"
+HOLDOUT_LEAK = "holdout_leak"
+
+
+def walk_forward_lock_problem(
+    partitions: Mapping[str, Sequence[str]],
+    *,
+    required_embargo_sessions: int,
+    required_label_horizon: int,
+) -> tuple[str, str] | None:
+    """Why a stored lock is not valid purged walk-forward evidence, or ``None`` (fail closed).
+
+    Checks, in order: the policy record (``split_lock_malformed``); pairwise disjoint train,
+    test, embargo and purged sets with every train key before the test window
+    (``train_test_overlap``); an embargo and label horizon at least the declared ones
+    (``embargo_too_short``); an optional sealed ``holdout`` partition strictly after the test
+    window and its embargo and disjoint from everything else (``holdout_leak``); and finally
+    that the membership is exactly what the policy rebuilds over the lock's own calendar
+    (``split_lock_malformed``), which proves the purge.
+    """
+    keys = {name: list(values) for name, values in partitions.items()}
+    record: dict[str, str] = {}
+    for entry in keys.get(POLICY_PARTITION) or ():
+        name, sep, value = entry.partition("=")
+        if not sep:
+            return SPLIT_LOCK_MALFORMED, "the policy record is malformed"
+        record[name] = value
+    if record.get("kind") != KIND:
+        return SPLIT_LOCK_MALFORMED, "the lock was not built by the purged walk-forward policy"
+    try:
+        embargo_sessions = int(record["embargo_sessions"])
+        label_horizon = int(record["label_horizon"])
+        test_start, test_end = record["test_start"], record["test_end"]
+    except (KeyError, ValueError):
+        return SPLIT_LOCK_MALFORMED, "the policy record is incomplete"
+    allowed = {"train", "test", "embargo", "purged", POLICY_PARTITION, HOLDOUT_PARTITION}
+    if not {"train", "test"} <= set(keys) or set(keys) - allowed:
+        return SPLIT_LOCK_MALFORMED, "the lock must hold train and test and only policy sets"
+    sets = {name: set(keys.get(name, ())) for name in ("train", "test", "embargo", "purged")}
+    names = list(sets)
+    for index, first in enumerate(names):
+        for second in names[index + 1 :]:
+            if sets[first] & sets[second]:
+                return TRAIN_TEST_OVERLAP, f"{first} and {second} share sessions"
+    if any(key >= test_start for key in sets["train"]):
+        return TRAIN_TEST_OVERLAP, "a training session is not before the test window"
+    if embargo_sessions < max(required_embargo_sessions, required_label_horizon) or (
+        label_horizon < required_label_horizon
+    ):
+        return (
+            EMBARGO_TOO_SHORT,
+            f"embargo {embargo_sessions} / horizon {label_horizon} is below the declared "
+            f"embargo {required_embargo_sessions} / horizon {required_label_horizon}",
+        )
+    holdout = set(keys.get(HOLDOUT_PARTITION, ()))
+    if holdout:
+        used = set().union(*sets.values())
+        latest = max(sets["test"] | sets["embargo"] | {test_end})
+        if holdout & used or min(holdout) <= latest:
+            return HOLDOUT_LEAK, "the sealed holdout overlaps or precedes the walk-forward fold"
+    calendar = sorted(set().union(*sets.values()))
+    built = {name: values for name, values in keys.items() if name != HOLDOUT_PARTITION}
+    try:
+        verify_policy_partitions(built, calendar)
+    except ValueError as error:
+        return SPLIT_LOCK_MALFORMED, str(error)
+    return None

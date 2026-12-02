@@ -28,6 +28,7 @@ from . import (
     program_budget,
     provider_trust,
     research_experiment_checks,  # noqa: F401 - registers experiment check verifiers
+    research_split_checks,  # noqa: F401 - registers the purged_walk_forward verifier
     smoke_credentials,
 )
 from .approval_trust import decision_provenance, require_decision_actor

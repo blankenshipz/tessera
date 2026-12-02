@@ -582,6 +582,43 @@ def locked_experiment_extension(
     return extensions[namespace]
 
 
+def receipt_experiments_section(
+    connection: sqlite3.Connection, spec_json: str | None
+) -> dict[str, Any]:
+    """Platform patch 2: echo the spec's experiment bindings on the receipt.
+
+    ``{"experiments": [{experiment_id, content_digest, version, role}]}`` in spec order, with
+    ``version`` the version number whose content the binding named (``None`` if that row is
+    gone, which append-only storage should prevent). Returns ``{}`` when the spec binds no
+    experiments, so existing receipts keep their exact bytes and digest.
+    """
+    try:
+        payload = json.loads(spec_json or "")
+    except (TypeError, ValueError):
+        return {}
+    bindings = payload.get("experiments") if isinstance(payload, dict) else None
+    if not isinstance(bindings, list) or not bindings:
+        return {}
+    echoed = []
+    for binding in bindings:
+        if not isinstance(binding, dict):
+            continue
+        row = connection.execute(
+            """SELECT version FROM experiment_definition_versions
+            WHERE experiment_id=? AND content_digest=? ORDER BY version LIMIT 1""",
+            (binding.get("experiment_id"), binding.get("content_digest")),
+        ).fetchone()
+        echoed.append(
+            {
+                "experiment_id": binding.get("experiment_id"),
+                "content_digest": binding.get("content_digest"),
+                "version": None if row is None else row[0],
+                "role": binding.get("role"),
+            }
+        )
+    return {"experiments": echoed} if echoed else {}
+
+
 def experiment_resolver(database_path):
     """A ``resolve(experiment_id, content_digest, namespace)`` callable over the control database,
     for a module that reads its experiment from a locked experiment object (for example Trading)."""

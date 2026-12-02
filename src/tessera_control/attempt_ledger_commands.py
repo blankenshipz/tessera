@@ -543,5 +543,51 @@ class AttemptLedgerStore(ExternalAgentStore):
             command,
         )
 
+    # -- completion refusals (platform patch 3): owner repair or acknowledgement ------------
+
+    def list_completion_refusals(self, principal) -> dict[str, Any]:
+        from .attempt_ledger_alerts import LIST_LIMIT, refusal_states
+
+        connection = self._connect()
+        try:
+            live = self._actor(connection, principal)
+            self._require_owner(connection, live)
+            items = refusal_states(connection, live["org_id"])[:LIST_LIMIT]
+        finally:
+            connection.close()
+        return {"refusals": items}
+
+    def repair_completion_refusal(self, principal, key, campaign_id: str):
+        from .attempt_ledger_alerts import repair
+
+        def command(connection, live):
+            self._require_owner(connection, live)
+            return 200, repair(connection, live, campaign_id)
+
+        return self._mutate(
+            principal,
+            key,
+            "POST",
+            f"/operator/attempt-ledger-refusals/{campaign_id}/repair",
+            canonical_digest({"campaign_id": campaign_id}),
+            command,
+        )
+
+    def acknowledge_completion_refusal(self, principal, key, campaign_id: str, note: str):
+        from .attempt_ledger_alerts import acknowledge
+
+        def command(connection, live):
+            self._require_owner(connection, live)
+            return 200, acknowledge(connection, live, campaign_id, note)
+
+        return self._mutate(
+            principal,
+            key,
+            "POST",
+            f"/operator/attempt-ledger-refusals/{campaign_id}/acknowledge",
+            canonical_digest({"campaign_id": campaign_id, "note": note}),
+            command,
+        )
+
 
 __all__ = ["PROPOSE_SCOPE", "READ_SCOPE", "AttemptLedgerStore"]

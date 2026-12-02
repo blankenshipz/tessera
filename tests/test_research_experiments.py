@@ -762,9 +762,9 @@ def test_trading_needs_the_current_locked_plan_and_a_superseding_lock_deactivate
     assert listed["enabled"] is True and listed["active"] is False
     assert listed["activation_problem"] == "config_refused:experiment_superseded"
     assert listed["required_check_status"]["lookahead_reidentification"] == "verifiable"
-    # The linkage slice verifies kill_rule from bound plans; purged_walk_forward still has none.
+    # Linkage verifies kill_rule from bound plans; platform patch 1 verifies split locks.
     assert listed["required_check_status"]["kill_rule"] == "verifiable"
-    assert listed["required_check_status"]["purged_walk_forward"] == "unverifiable"
+    assert listed["required_check_status"]["purged_walk_forward"] == "verifiable"
 
 
 # -- review 2, M-14 / D-6: an experiment with a module extension is owner-only to read --------

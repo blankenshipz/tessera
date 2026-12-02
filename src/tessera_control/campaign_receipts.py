@@ -37,6 +37,7 @@ from .code_approval import input_classes, snapshot_code_approval
 from .delegation_receipts import delegation_receipt_section
 from .image_provenance import IMAGE_PROVENANCE_EVENT
 from .image_provenance import closed as image_provenance_closed
+from .research_experiments import receipt_experiments_section
 from .research_modules import receipt_module_fields
 from .stage_egress_allowlist import refused_transfers, stage_allowlist
 from .stage_watch import watch_receipt_section
@@ -1049,6 +1050,8 @@ def build_receipt(
             "project_id": current["project_id"],
             "spec_digest": current["spec_digest"],
             **receipt_module_fields(current["spec_json"]),
+            # Platform patch 2 (ADR 0194): the bound experiments; absent when none.
+            **receipt_experiments_section(connection, current["spec_json"]),
             "approval": None
             if approval is None
             else {
