@@ -1,0 +1,833 @@
+"""Governed data actions: connectors, ingests, the journal, log checks, cuts (ADR 0199).
+
+Agents and people *propose*; the instance owner *runs*.
+
+* Read (``data:read`` for agents, any human of the instance): list connectors with their
+  version, licence label, ``known_at`` basis, request schema and limits; read requests, the
+  ingest journal, a log's chain check, a cut's files and the availability admission would
+  derive.
+* Propose (``data:propose``): an ingest (connector, public request, window) or a cut
+  (connector, ``as_of`` or a full export). Proposing touches no network and no file.
+* Run (owner only, as for experiment locks: a ``human_session`` of the instance owner, or the
+  root owner credential labelled ``desktop-owner`` or ``tessera-cli:*``): run a proposed
+  ingest or execute a proposed cut. There is no agent tool for this; a delegated rule may
+  come later.
+
+A run is checked against the connector's declared limits, narrowed by the operator config
+(``research-data.json``): runs per day, window length, and declared cost against
+``daily_cost_cents_max``. A connector must be listed in the operator config to run at all.
+Vendor keys are named by secret ref there and resolved only at run time; they are never
+stored, logged, journaled or returned (the kit redacts them from errors).
+
+No SQLite write transaction is held while a connector downloads or a cut is written: a run
+is marked ``running`` in one short transaction, executed, then recorded in another. Rows,
+logs and cuts live in garage-local files behind ``DatedDataStorage`` (``dated_data_store``).
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+
+from .approval_trust import AUTOMATION_KEY, decision_class, require_decision_actor
+from .connector_fixture import LocalFileConnector
+from .connector_kit import (
+    Connector,
+    ConnectorError,
+    ConnectorLimits,
+    discover_connectors,
+    ingest,
+    interrupted_ingests,
+    provenance_of,
+)
+from .dated_data_store import DatedDataStorage, LocalDatedDataStorage
+from .dated_rows import (
+    CUT_MANIFEST,
+    CUT_ROWS,
+    DatedRowError,
+    LogTampered,
+    cut_available_at,
+    write_cut,
+    write_log_export,
+)
+from .external_agents import ExternalAgentStore
+from .research_data_config import (
+    CONFIG_FILE,
+    DataConfigError,
+    load_data_config,
+    resolve_secrets,
+)
+from .research_module_commands import _audit, _owner_rooted, owner_decision_label
+from .research_read_cursor import DATA_DOMAIN, domain_revision, files_revision
+from .store import LOCAL_ORG_ID, Conflict, Forbidden, NotFound, StoreError, _connect, utc_now
+from .store import canonical_digest as _digest
+
+READ_SCOPE = "data:read"
+PROPOSE_SCOPE = "data:propose"
+MAX_EXPORT_BYTES = 16 * 1024 * 1024
+BUILTIN_CONNECTORS: dict[str, type[Connector]] = {"local.files": LocalFileConnector}
+
+RESEARCH_DATA_REQUESTS_TABLE_SQL = """CREATE TABLE research_data_requests (
+    id TEXT PRIMARY KEY CHECK (id GLOB 'dreq_*'),
+    kind TEXT NOT NULL CHECK (kind IN ('ingest','cut')),
+    connector_id TEXT NOT NULL,
+    request_json TEXT NOT NULL,
+    request_digest TEXT NOT NULL CHECK (length(request_digest)=64),
+    status TEXT NOT NULL CHECK (status IN ('proposed','running','succeeded','failed','rejected')),
+    approval_class TEXT,
+    org_id TEXT NOT NULL REFERENCES organizations(id),
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL REFERENCES principals(id),
+    created_credential_id TEXT,
+    decided_at TEXT,
+    decided_by TEXT REFERENCES principals(id),
+    rationale TEXT CHECK (rationale IS NULL OR length(rationale) <= 500),
+    cost_cents INTEGER NOT NULL DEFAULT 0 CHECK (cost_cents >= 0),
+    started_at TEXT,
+    finished_at TEXT,
+    result_json TEXT
+)"""
+
+
+def create_research_data_schema(connection: sqlite3.Connection) -> None:
+    """Idempotent. Shares the unreleased schema 94 migration (no schema number of its own)."""
+    exists = connection.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='research_data_requests'"
+    ).fetchone()
+    if exists is None:
+        connection.execute(RESEARCH_DATA_REQUESTS_TABLE_SQL)
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS research_data_requests_by_connector "
+            "ON research_data_requests(connector_id, kind, started_at)"
+        )
+
+
+def available_connectors() -> list[tuple[str, type[Connector] | None, str | None]]:
+    """(id, class or None, error) for built-in and installed connectors."""
+    found: dict[str, tuple[type[Connector] | None, str | None]] = {
+        cid: (cls, None) for cid, cls in BUILTIN_CONNECTORS.items()
+    }
+    for item in discover_connectors():
+        if item.connector is None:
+            found.setdefault(item.name, (None, item.error))
+            continue
+        found.setdefault(getattr(item.connector, "connector_id", item.name), (item.connector, None))
+    return [(cid, cls, error) for cid, (cls, error) in sorted(found.items())]
+
+
+def _row(row: Any) -> dict[str, Any]:
+    value = dict(row)
+    value["request"] = json.loads(value.pop("request_json"))
+    raw = value.pop("result_json")
+    value["result"] = None if raw is None else json.loads(raw)
+    return value
+
+
+def _days(window: dict[str, str]) -> int:
+    return (date.fromisoformat(window["end"]) - date.fromisoformat(window["start"])).days + 1
+
+
+class ResearchDataStore(ExternalAgentStore):
+    def __init__(self, state_dir: Path, *, storage: DatedDataStorage | None = None):
+        super().__init__(state_dir)
+        self.state_dir = Path(state_dir)
+        self._storage = storage
+
+    # -- who may do what ---------------------------------------------------------------------
+
+    def _connect(self):
+        return _connect(self.database_path)
+
+    @staticmethod
+    def _instance_org(live) -> None:
+        if live["org_id"] != LOCAL_ORG_ID:
+            raise Forbidden("Data belongs to the instance organization.")
+
+    def _require(self, connection, live, scope: str) -> None:
+        if live.get("kind") == "worker":
+            raise Forbidden("Workers cannot use the data API.")
+        self._instance_org(live)
+        if live["role"] == "agent":
+            self._scope(connection, live, scope)
+        elif live["role"] != "human":
+            raise Forbidden(f"A human or a {scope} agent is required.")
+
+    def _require_owner(self, connection, live) -> None:
+        if live.get("kind") == "worker" or live["role"] != "human":
+            raise Forbidden("Only the instance owner runs an ingest or a cut.")
+        self._instance_org(live)
+        require_decision_actor(live, forbidden=Forbidden)
+        if live.get("kind") == "local_owner":
+            if live.get("parent_id") is not None or not owner_decision_label(
+                live.get(AUTOMATION_KEY)
+            ):
+                raise Forbidden(
+                    "A data run by the root owner credential must come from the desktop "
+                    "(desktop-owner), the owner CLI (tessera-cli:*) or a human_session."
+                )
+        elif live.get("kind") != "human_session":
+            raise Forbidden("A human_session of the instance owner is required.")
+        if not _owner_rooted(connection, live["credential_id"]):
+            raise Forbidden("Only the instance owner runs an ingest or a cut.")
+
+    def _read(self, principal, scope: str = READ_SCOPE):
+        connection = self._connect()
+        live = self._actor(connection, principal)
+        self._require(connection, live, scope)
+        return connection, live
+
+    # -- config and storage ------------------------------------------------------------------
+
+    def _config(self):
+        try:
+            return load_data_config(self.state_dir)
+        except DataConfigError as error:
+            raise Conflict(f"data_config_invalid: {error}") from None
+
+    def _require_config(self):
+        config = self._config()
+        if config is None:
+            raise Conflict("data_not_configured: the operator has not configured research data")
+        return config
+
+    def storage(self) -> DatedDataStorage:
+        if self._storage is not None:
+            return self._storage
+        return LocalDatedDataStorage(self._require_config().data_root)
+
+    @staticmethod
+    def _connector_class(connector_id: str) -> type[Connector]:
+        for cid, cls, error in available_connectors():
+            if cid == connector_id:
+                if cls is None:
+                    raise Conflict(f"connector_broken: {connector_id} failed to load ({error})")
+                return cls
+        raise Conflict(f"connector_unknown: no connector {connector_id!r} is installed")
+
+    @staticmethod
+    def _limits(cls: type[Connector], operator) -> ConnectorLimits:
+        declared = cls.limits
+        runs, window = declared.max_runs_per_day, declared.max_window_days
+        if operator is not None:
+            if operator.max_runs_per_day is not None:
+                runs = min(runs, operator.max_runs_per_day)
+            if operator.max_window_days is not None:
+                window = min(window, operator.max_window_days)
+        return ConnectorLimits(runs, window, declared.cost_cents_per_run)
+
+    # -- reads -------------------------------------------------------------------------------
+
+    def read_revision(self) -> str:
+        """The data reads' revision ( ``as_of_cursor``): the data tables, the operator
+        config, the installed connectors and every file under the data root."""
+        path = self.state_dir / CONFIG_FILE
+        config_bytes = path.read_bytes() if path.is_file() else b"-"
+        root = getattr(self._storage, "root", None)
+        if root is None:
+            try:
+                config = load_data_config(self.state_dir)
+            except DataConfigError:
+                config = None
+            root = None if config is None else config.data_root
+        installed = json.dumps(
+            [
+                [cid, None if cls is None else str(cls.connector_version), error]
+                for cid, cls, error in available_connectors()
+            ],
+            default=str,
+        ).encode()
+        return domain_revision(
+            self.database_path, DATA_DOMAIN, extra=(config_bytes, installed, files_revision(root))
+        )
+
+    def list_connectors(self, principal) -> dict[str, Any]:
+        connection, _live = self._read(principal)
+        connection.close()
+        config = self._config()
+        storage = None
+        if config is not None:
+            storage = self._storage or LocalDatedDataStorage(config.data_root)
+        connectors = []
+        for cid, cls, error in available_connectors():
+            if cls is None:
+                connectors.append({"connector_id": cid, "installed": True, "broken": error})
+                continue
+            operator = None if config is None else config.connectors.get(cid)
+            model = cls.request_model
+            connectors.append(
+                {
+                    "connector_id": cid,
+                    "installed": True,
+                    "broken": None,
+                    "connector_version": str(cls.connector_version),
+                    "licence_label": cls.licence_label,
+                    "licence_verification": "declared-not-legally-verified",
+                    "known_at_basis": cls.known_at_basis,
+                    "request_schema": None if model is None else model.model_json_schema(),
+                    "secret_names": list(cls.secret_names),
+                    "declared_limits": cls.limits.to_json(),
+                    "limits": self._limits(cls, operator).to_json(),
+                    "runnable": cls.runnable(),
+                    "configured": operator is not None,
+                    "has_log": bool(storage is not None and storage.has_log(cid)),
+                }
+            )
+        return {
+            "connectors": connectors,
+            "configured": config is not None,
+            "daily_cost_cents_max": None if config is None else config.daily_cost_cents_max,
+        }
+
+    def list_requests(self, principal, *, kind=None, status=None) -> dict[str, Any]:
+        connection, _live = self._read(principal)
+        try:
+            rows = connection.execute(
+                """SELECT * FROM research_data_requests WHERE org_id=?
+                   AND (? IS NULL OR kind=?) AND (? IS NULL OR status=?)
+                   ORDER BY created_at, id""",
+                (LOCAL_ORG_ID, kind, kind, status, status),
+            ).fetchall()
+            return {"requests": [_row(row) for row in rows]}
+        finally:
+            connection.close()
+
+    def get_request(self, principal, request_id: str) -> dict[str, Any]:
+        connection, _live = self._read(principal)
+        try:
+            return _row(self._request_row(connection, request_id))
+        finally:
+            connection.close()
+
+    @staticmethod
+    def _request_row(connection, request_id: str):
+        row = connection.execute(
+            "SELECT * FROM research_data_requests WHERE id=? AND org_id=?",
+            (request_id, LOCAL_ORG_ID),
+        ).fetchone()
+        if row is None:
+            raise NotFound("Data request was not found.")
+        return row
+
+    def journal(self, principal, connector_id: str) -> dict[str, Any]:
+        connection, _live = self._read(principal)
+        connection.close()
+        self._connector_class(connector_id)
+        storage = self.storage()
+        custody = storage.custody(connector_id)
+        try:
+            interrupted = interrupted_ingests(custody, storage.log(connector_id))
+        except LogTampered as error:
+            raise Conflict(f"log_tampered: {error}") from None
+        return {
+            "connector_id": connector_id,
+            "ingests": custody.ingests(),
+            "interrupted": interrupted,
+            "raw_payloads": len(custody.index()),
+        }
+
+    def verify_log(self, principal, connector_id: str) -> dict[str, Any]:
+        connection, _live = self._read(principal)
+        connection.close()
+        self._connector_class(connector_id)
+        storage = self.storage()
+        if not storage.has_log(connector_id):
+            return {"connector_id": connector_id, "ok": True, "entries": 0, "head": None}
+        try:
+            log = storage.log(connector_id)
+        except LogTampered as error:
+            return {"connector_id": connector_id, "ok": False, "problem": str(error)}
+        return {
+            "connector_id": connector_id,
+            "ok": True,
+            "entries": len(log),
+            "head": log.head_digest,
+            "knowable_through": log.knowable_through(),
+        }
+
+    def cut_files(self, principal, request_id: str) -> dict[str, Any]:
+        connection, _live = self._read(principal)
+        try:
+            row = _row(self._request_row(connection, request_id))
+        finally:
+            connection.close()
+        if row["kind"] != "cut" or row["status"] != "succeeded":
+            raise Conflict("cut_not_ready: the request is not an executed cut")
+        directory = self.storage().cut_directory(request_id)
+        files = []
+        total = 0
+        for name in (CUT_MANIFEST, CUT_ROWS):
+            content = (directory / name).read_bytes()
+            total += len(content)
+            if total > MAX_EXPORT_BYTES:
+                raise Conflict("cut_too_large: dated-rows snapshots must be inline (16 MiB)")
+            files.append({"relative_path": name, "size": len(content), "content": content})
+        available_at = self._derive(files)
+        return {
+            "request_id": request_id,
+            "available_at": available_at,
+            "files": [
+                {
+                    "relative_path": item["relative_path"],
+                    "size": item["size"],
+                    "sha256": _sha256(item["content"]),
+                    "content": item["content"].decode("utf-8"),
+                }
+                for item in files
+            ],
+        }
+
+    @staticmethod
+    def _derive(files) -> str | None:
+        by_name = {item["relative_path"]: item["content"] for item in files}
+        try:
+            return cut_available_at(by_name[CUT_MANIFEST], by_name.get(CUT_ROWS))
+        except DatedRowError as error:
+            raise Conflict(f"dated_rows_invalid: {error}") from None
+
+    def cut_availability(self, principal, request_id: str) -> dict[str, Any]:
+        """What admission will derive for this cut, and whether its log head is still in the
+        connector's current chain (the cut came from this log, as far as files can show)."""
+        exported = self.cut_files(principal, request_id)
+        manifest = json.loads(exported["files"][0]["content"])
+        connection = self._connect()
+        try:
+            row = _row(self._request_row(connection, request_id))
+        finally:
+            connection.close()
+        log = self.storage().log(row["connector_id"])
+        head = manifest.get("log_head")
+        return {
+            "request_id": request_id,
+            "available_at": exported["available_at"],
+            "kind": manifest.get("kind"),
+            "as_of": manifest.get("as_of"),
+            "known_through": manifest.get("known_through"),
+            "row_count": manifest.get("row_count"),
+            "log_head": head,
+            "log_head_in_current_log": head in log.chain_heads() or head == "0" * 64,
+            "availability": "declared-by-files-not-proven-by-control-plane",
+        }
+
+    def snapshot_availability(self, principal, snapshot_id: str) -> dict[str, Any]:
+        from .availability import AvailabilityRefused, snapshot_available_at
+
+        connection, live = self._read(principal)
+        try:
+            row = connection.execute(
+                """SELECT s.id, s.project_id FROM source_snapshots s
+                   JOIN projects p ON p.id = s.project_id WHERE s.id=? AND p.org_id=?""",
+                (snapshot_id, live["org_id"]),
+            ).fetchone()
+            if row is None or (
+                live["role"] == "agent" and row["project_id"] != live.get("project_id")
+            ):
+                raise NotFound("Snapshot was not found.")
+            try:
+                available_at = snapshot_available_at(connection, snapshot_id)
+            except AvailabilityRefused as error:
+                return {
+                    "snapshot_id": snapshot_id,
+                    "available_at": None,
+                    "refused": error.code,
+                    "detail": str(error),
+                }
+            return {
+                "snapshot_id": snapshot_id,
+                "available_at": available_at,
+                "refused": None,
+                "detail": None,
+            }
+        finally:
+            connection.close()
+
+    def check_availability(self, principal, spec_payload: dict[str, Any]) -> dict[str, Any]:
+        """A dry run of admission's as-of check for a spec (nothing is stored)."""
+        from .availability import AvailabilityRefused, check_spec_availability
+        from .campaign_models import parse_spec
+        from .research_modules import pinned_required_checks
+
+        connection, _live = self._read(principal)
+        try:
+            try:
+                spec = parse_spec(spec_payload)
+            except (ValidationError, ValueError) as error:
+                raise StoreError(f"spec does not validate: {error}") from None
+            required = pinned_required_checks(spec)
+            strict = "lookahead_reidentification" in required
+            try:
+                check_spec_availability(connection, spec, required)
+            except AvailabilityRefused as error:
+                return {
+                    "admitted": False,
+                    "strict": strict,
+                    "code": error.code,
+                    "detail": str(error),
+                }
+            return {"admitted": True, "strict": strict, "code": None, "detail": None}
+        finally:
+            connection.close()
+
+    # -- proposals ---------------------------------------------------------------------------
+
+    def propose_ingest(self, principal, key, payload: dict[str, Any]):
+        body = dict(payload)
+
+        def command(connection, live):
+            self._require(connection, live, PROPOSE_SCOPE)
+            cls = self._connector_class(body["connector_id"])
+            if not cls.runnable() or cls.request_model is None:
+                raise Conflict(
+                    f"connector_not_runnable: {body['connector_id']} has no control-API runner"
+                )
+            try:
+                request = cls.request_model.model_validate(body["request"]).model_dump(mode="json")
+            except ValidationError as error:
+                raise Conflict(f"ingest_request_invalid: {_first_error(error)}") from None
+            _refuse_secret_names(request)
+            window = body["window"]
+            if window["start"] > window["end"]:
+                raise StoreError("window.start must not be after window.end")
+            limit = cls.limits.max_window_days
+            if _days(window) > limit:
+                raise Conflict(f"ingest_window_too_long: at most {limit} days")
+            stored = {
+                "connector_id": body["connector_id"],
+                "request": request,
+                "window": window,
+                "full_file": bool(body.get("full_file", False)),
+            }
+            return 201, self._insert(connection, live, "ingest", stored)
+
+        return self._mutate(principal, key, "POST", "/data/ingests", _digest(body), command)
+
+    def propose_cut(self, principal, key, payload: dict[str, Any]):
+        body = dict(payload)
+
+        def command(connection, live):
+            self._require(connection, live, PROPOSE_SCOPE)
+            self._connector_class(body["connector_id"])
+            stored = {k: v for k, v in body.items() if v is not None}
+            if stored["kind"] == "as_of_cut" and "as_of" not in stored:
+                raise StoreError("an as_of cut needs as_of")
+            if stored["kind"] == "log_export" and set(stored) - {"connector_id", "kind"}:
+                raise StoreError("a log export takes only connector_id")
+            return 201, self._insert(connection, live, "cut", stored)
+
+        return self._mutate(principal, key, "POST", "/data/cuts", _digest(body), command)
+
+    def _insert(self, connection, live, kind: str, stored: dict[str, Any]) -> dict[str, Any]:
+        request_id = "dreq_" + uuid.uuid4().hex
+        now = utc_now()
+        digest = _digest({"id": request_id, "kind": kind, "request": stored})
+        connection.execute(
+            """INSERT INTO research_data_requests (id, kind, connector_id, request_json,
+                request_digest, status, org_id, created_at, created_by, created_credential_id)
+               VALUES (?,?,?,?,?,'proposed',?,?,?,?)""",
+            (
+                request_id,
+                kind,
+                stored["connector_id"],
+                json.dumps(stored, sort_keys=True, separators=(",", ":")),
+                digest,
+                LOCAL_ORG_ID,
+                now,
+                live["id"],
+                live.get("credential_id"),
+            ),
+        )
+        _audit(
+            connection,
+            f"research_data.{kind}_proposed",
+            "allowed",
+            live["id"],
+            {"request_id": request_id, "connector_id": stored["connector_id"]},
+            now,
+        )
+        return _row(self._request_row(connection, request_id))
+
+    # -- owner decisions ---------------------------------------------------------------------
+
+    def reject(self, principal, key, request_id: str, payload: dict[str, Any]):
+        return self._close(principal, key, request_id, payload, "reject")
+
+    def withdraw(self, principal, key, request_id: str, payload: dict[str, Any]):
+        return self._close(principal, key, request_id, payload, "withdraw")
+
+    def _close(self, principal, key, request_id, payload, verb):
+        body = dict(payload)
+
+        def command(connection, live):
+            row = self._request_row(connection, request_id)
+            if verb == "withdraw" and row["created_by"] == live["id"]:
+                self._require(connection, live, PROPOSE_SCOPE)
+            else:
+                self._require_owner(connection, live)
+            self._pending(row, body)
+            now = utc_now()
+            connection.execute(
+                """UPDATE research_data_requests SET status='rejected', approval_class=?,
+                   decided_at=?, decided_by=?, rationale=? WHERE id=?""",
+                (
+                    "withdrawn" if verb == "withdraw" else decision_class(live),
+                    now,
+                    live["id"],
+                    body.get("rationale"),
+                    request_id,
+                ),
+            )
+            _audit(
+                connection,
+                f"research_data.{verb}",
+                "denied",
+                live["id"],
+                {"request_id": request_id},
+                now,
+            )
+            return 200, _row(self._request_row(connection, request_id))
+
+        return self._mutate(
+            principal, key, "POST", f"/data/requests/{request_id}/{verb}", _digest(body), command
+        )
+
+    @staticmethod
+    def _pending(row, body) -> None:
+        if row["status"] != "proposed":
+            raise Conflict("data_request_not_pending: the request was already decided")
+        if body.get("expected_request_digest") != row["request_digest"]:
+            raise Conflict("data_request_digest_stale: expected_request_digest does not match")
+
+    def run_ingest(self, principal, key, request_id: str, payload: dict[str, Any]):
+        """Owner: check limits, mark running (short transaction), run, record the outcome."""
+        body = dict(payload)
+        prepared: dict[str, Any] = {}
+
+        def command(connection, live):
+            self._require_owner(connection, live)
+            row = self._request_row(connection, request_id)
+            if row["kind"] != "ingest":
+                raise Conflict("data_request_kind_mismatch: not an ingest request")
+            self._pending(row, body)
+            request = json.loads(row["request_json"])
+            config = self._require_config()
+            operator = config.connectors.get(row["connector_id"])
+            if operator is None:
+                raise Conflict("connector_not_configured: the operator config does not list it")
+            cls = self._connector_class(row["connector_id"])
+            limits = self._limits(cls, operator)
+            if _days(request["window"]) > limits.max_window_days:
+                raise Conflict(f"ingest_window_too_long: at most {limits.max_window_days} days")
+            today = utc_now()[:10]
+            runs = connection.execute(
+                """SELECT count(*) FROM research_data_requests
+                   WHERE kind='ingest' AND started_at IS NOT NULL AND substr(started_at,1,10)=?
+                   AND connector_id=?""",
+                (today, row["connector_id"]),
+            ).fetchone()[0]
+            if runs >= limits.max_runs_per_day:
+                raise Conflict(
+                    f"ingest_rate_limited: {row['connector_id']} may run "
+                    f"{limits.max_runs_per_day} times per UTC day"
+                )
+            total = connection.execute(
+                """SELECT coalesce(sum(cost_cents), 0) FROM research_data_requests
+                   WHERE started_at IS NOT NULL AND substr(started_at,1,10)=?""",
+                (today,),
+            ).fetchone()[0]
+            if limits.cost_cents_per_run and (
+                total + limits.cost_cents_per_run > config.daily_cost_cents_max
+            ):
+                raise Conflict(
+                    "ingest_cost_limited: the declared cost would pass daily_cost_cents_max"
+                )
+            try:
+                secrets = resolve_secrets(self.state_dir, operator.secrets, cls.secret_names)
+            except DataConfigError as error:
+                raise Conflict(f"connector_secret_unavailable: {error}") from None
+            prepared.update(
+                cls=cls,
+                settings=dict(operator.settings),
+                secrets=secrets,
+                request=request,
+                storage=LocalDatedDataStorage(config.data_root)
+                if self._storage is None
+                else self._storage,
+            )
+            now = utc_now()
+            connection.execute(
+                """UPDATE research_data_requests SET status='running', approval_class=?,
+                   decided_at=?, decided_by=?, rationale=?, started_at=?, cost_cents=?
+                   WHERE id=?""",
+                (
+                    decision_class(live),
+                    now,
+                    live["id"],
+                    body.get("rationale"),
+                    now,
+                    limits.cost_cents_per_run,
+                    request_id,
+                ),
+            )
+            _audit(
+                connection,
+                "research_data.ingest_run",
+                "allowed",
+                live["id"],
+                {"request_id": request_id, "connector_id": row["connector_id"]},
+                now,
+            )
+            return 200, _row(self._request_row(connection, request_id))
+
+        status, response = self._mutate(
+            principal, key, "POST", f"/data/ingests/{request_id}/run", _digest(body), command
+        )
+        if not prepared:  # a replay: the run already happened (read the request)
+            return status, response
+        return 200, self._execute_ingest(request_id, prepared)
+
+    def _execute_ingest(self, request_id: str, prepared: dict[str, Any]) -> dict[str, Any]:
+        secrets = prepared.pop("secrets")
+        request = prepared["request"]
+        storage = prepared["storage"]
+        connector_id = request["connector_id"]
+        try:
+            connector = prepared["cls"].from_operator(prepared["settings"], secrets)
+            provenance_of(connector)
+            report = ingest(
+                connector,
+                {**request["request"], "window": request["window"]},
+                log=storage.log(connector_id),
+                custody=storage.custody(connector_id),
+                full_file=request["full_file"],
+                redact=tuple(secrets.values()),
+            ).to_json()
+            status = "failed" if report["status"] == "halted" else "succeeded"
+        except (ConnectorError, DatedRowError, ValueError, OSError) as error:
+            text = f"{type(error).__name__}: {error}"
+            for value in secrets.values():
+                text = text.replace(value, "[redacted]")
+            report, status = {"status": "halted", "error": text[:500]}, "failed"
+        return self._finish(request_id, status, report)
+
+    def _finish(self, request_id: str, status: str, result: dict[str, Any]) -> dict[str, Any]:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """UPDATE research_data_requests SET status=?, finished_at=?, result_json=?
+                   WHERE id=? AND status='running'""",
+                (status, utc_now(), json.dumps(result, sort_keys=True), request_id),
+            )
+            connection.execute("COMMIT")
+            return _row(self._request_row(connection, request_id))
+        finally:
+            connection.close()
+
+    def execute_cut(self, principal, key, request_id: str, payload: dict[str, Any]):
+        body = dict(payload)
+        prepared: dict[str, Any] = {}
+
+        def command(connection, live):
+            self._require_owner(connection, live)
+            row = self._request_row(connection, request_id)
+            if row["kind"] != "cut":
+                raise Conflict("data_request_kind_mismatch: not a cut request")
+            self._pending(row, body)
+            cls = self._connector_class(row["connector_id"])
+            prepared.update(
+                request=json.loads(row["request_json"]), cls=cls, storage=self.storage()
+            )
+            now = utc_now()
+            connection.execute(
+                """UPDATE research_data_requests SET status='running', approval_class=?,
+                   decided_at=?, decided_by=?, rationale=?, started_at=? WHERE id=?""",
+                (decision_class(live), now, live["id"], body.get("rationale"), now, request_id),
+            )
+            _audit(
+                connection,
+                "research_data.cut_executed",
+                "allowed",
+                live["id"],
+                {"request_id": request_id, "connector_id": row["connector_id"]},
+                now,
+            )
+            return 200, _row(self._request_row(connection, request_id))
+
+        status, response = self._mutate(
+            principal, key, "POST", f"/data/cuts/{request_id}/execute", _digest(body), command
+        )
+        if not prepared:
+            return status, response
+        request, storage = prepared["request"], prepared["storage"]
+        try:
+            log = storage.log(request["connector_id"])
+            cls = prepared["cls"]
+            sources = [_cut_source(cls)]
+            directory = storage.cut_directory(request_id)
+            if request["kind"] == "log_export":
+                manifest = write_log_export(log, directory, sources=sources)
+            else:
+                manifest = write_cut(
+                    log,
+                    directory,
+                    as_of=request["as_of"],
+                    mode=request.get("mode", "latest"),
+                    recorded_by=request.get("recorded_by"),
+                    sources=sources,
+                    fields=request.get("fields"),
+                    entities=request.get("entities"),
+                )
+            files = [
+                {"relative_path": name, "content": (directory / name).read_bytes()}
+                for name in (CUT_MANIFEST, CUT_ROWS)
+            ]
+            result = {
+                "manifest": manifest,
+                "available_at": cut_available_at(files[0]["content"], files[1]["content"]),
+            }
+            status_text = "succeeded"
+        except (DatedRowError, ValueError, OSError) as error:
+            result, status_text = {"error": f"{type(error).__name__}: {error}"[:500]}, "failed"
+        return 200, self._finish(request_id, status_text, result)
+
+
+def _cut_source(cls: type[Connector]):
+    from .dated_rows import CutSource
+
+    return CutSource(cls.connector_id, cls.licence_label, cls.known_at_basis)
+
+
+def _sha256(content: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(content).hexdigest()
+
+
+def _first_error(error: ValidationError) -> str:
+    first = error.errors()[0]
+    where = ".".join(str(part) for part in first.get("loc", ()))
+    return f"{where}: {first.get('msg', 'invalid')}"[:200]
+
+
+def _refuse_secret_names(value: Any, path: str = "") -> None:
+    from .connector_kit import secret_like
+
+    if isinstance(value, dict):
+        for name, item in value.items():
+            if secret_like(str(name)):
+                raise Conflict(
+                    f"ingest_request_invalid: {path}{name} looks like a secret; vendor keys "
+                    "are operator secret refs, never part of a request"
+                )
+            _refuse_secret_names(item, f"{path}{name}.")
+    elif isinstance(value, list):
+        for item in value:
+            _refuse_secret_names(item, path)
+
+
+__all__ = ["PROPOSE_SCOPE", "READ_SCOPE", "ResearchDataStore", "create_research_data_schema"]

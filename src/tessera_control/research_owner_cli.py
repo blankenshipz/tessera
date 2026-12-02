@@ -1,4 +1,5 @@
-"""Owner CLI for research modules and plan/gate experiments (review 2, H-6; maintainer, D-7).
+"""Owner CLI for research modules, plan/gate experiments (review 2, H-6; maintainer, D-7) and
+research data (ADR 0199: run an ingest, execute a cut, reject a data request).
 
 For the headless server: list and read modules, module proposals and experiments, and make the
 owner's decisions (approve or reject a module proposal, lock or reject an experiment version)
@@ -27,6 +28,13 @@ _READS = {
     ("experiments", "list"),
     ("experiments", "show"),
     ("experiments", "version"),
+    ("data", "connectors"),
+    ("data", "requests"),
+    ("data", "request"),
+    ("data", "journal"),
+    ("data", "verify"),
+    ("data", "export"),
+    ("data", "availability"),
 }
 
 
@@ -95,10 +103,111 @@ def add_research_owner_commands(subcommands: argparse._SubParsersAction) -> None
             )
         _common(decide, decision=True)
 
+    _add_data_commands(subcommands)
+
+
+def _add_data_commands(subcommands: argparse._SubParsersAction) -> None:
+    data = subcommands.add_parser(
+        "data", help="owner: research data connectors, ingests and dated-row cuts"
+    )
+    verbs = data.add_subparsers(dest="research_action", required=True)
+    _common(verbs.add_parser("connectors", help="connectors, limits and secret names"))
+    requests = verbs.add_parser("requests", help="ingest and cut requests")
+    requests.add_argument("--kind", choices=["ingest", "cut"])
+    requests.add_argument(
+        "--status", choices=["proposed", "running", "succeeded", "failed", "rejected"]
+    )
+    _common(requests)
+    for name, target, text in (
+        ("request", "request_id", "one request"),
+        ("journal", "connector_id", "a connector's ingest journal"),
+        ("verify", "connector_id", "re-verify a connector's log chain"),
+        ("export", "request_id", "an executed cut's files"),
+        ("availability", "request_id", "an executed cut's derived available_at"),
+    ):
+        read = verbs.add_parser(name, help=text)
+        read.add_argument(target)
+        _common(read)
+    ingest = verbs.add_parser("propose-ingest", help="propose an ingest (then `run` it)")
+    ingest.add_argument("connector_id")
+    ingest.add_argument("--request-json", required=True, help="the connector's public request")
+    ingest.add_argument("--start", required=True, help="window start, YYYY-MM-DD")
+    ingest.add_argument("--end", required=True, help="window end, YYYY-MM-DD")
+    _common(ingest, decision=True)
+    cut = verbs.add_parser("propose-cut", help="propose a dated-row cut (then `execute` it)")
+    cut.add_argument("connector_id")
+    cut.add_argument("--as-of", help="as_of instant (omit with --log-export)")
+    cut.add_argument("--mode", choices=["latest", "vintages"])
+    cut.add_argument("--log-export", action="store_true", help="every release, no as_of")
+    _common(cut, decision=True)
+    for name, text in (
+        ("run", "run a proposed ingest"),
+        ("execute", "execute a proposed cut"),
+        ("reject", "reject a proposed ingest or cut"),
+    ):
+        decide = verbs.add_parser(name, help=text)
+        decide.add_argument("request_id")
+        decide.add_argument("--expected-request-digest", required=True)
+        _common(decide, decision=True)
+
+
+def _data_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bool]:
+    action = arguments.research_action
+    if action == "connectors":
+        return "GET", "/data/connectors", None, False
+    if action == "requests":
+        query = "&".join(
+            f"{name}={value}"
+            for name, value in (("kind", arguments.kind), ("status", arguments.status))
+            if value
+        )
+        return "GET", "/data/requests" + (f"?{query}" if query else ""), None, False
+    reads = {
+        "request": ("/data/requests/{}", "request_id"),
+        "journal": ("/data/journal/{}", "connector_id"),
+        "verify": ("/data/logs/{}/verify", "connector_id"),
+        "export": ("/data/cuts/{}/export", "request_id"),
+        "availability": ("/data/cuts/{}/availability", "request_id"),
+    }
+    if action in reads:
+        template, target = reads[action]
+        return "GET", template.format(quote(getattr(arguments, target), safe="")), None, False
+    if action == "propose-ingest":
+        request = json.loads(arguments.request_json)
+        if not isinstance(request, dict):
+            raise ValueError("request must be a JSON object")
+        body = {
+            "connector_id": arguments.connector_id,
+            "request": request,
+            "window": {"start": arguments.start, "end": arguments.end},
+        }
+        return "POST", "/data/ingests", body, True
+    if action == "propose-cut":
+        body = {"connector_id": arguments.connector_id}
+        if arguments.log_export:
+            body["kind"] = "log_export"
+        if arguments.as_of:
+            body["as_of"] = arguments.as_of
+        if arguments.mode:
+            body["mode"] = arguments.mode
+        return "POST", "/data/cuts", body, True
+    body = {"expected_request_digest": arguments.expected_request_digest}
+    if arguments.rationale:
+        body["rationale"] = arguments.rationale
+    request_id = quote(arguments.request_id, safe="")
+    paths = {
+        "run": f"/data/ingests/{request_id}/run",
+        "execute": f"/data/cuts/{request_id}/execute",
+        "reject": f"/data/requests/{request_id}/reject",
+    }
+    return "POST", paths[action], body, True
+
 
 def _call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bool]:
     """(method, path, body, decision) for the parsed command."""
     group, action = arguments.command, arguments.research_action
+    if group == "data":
+        return _data_call(arguments)
     if group == "modules":
         if action == "list":
             return "GET", "/modules", None, False

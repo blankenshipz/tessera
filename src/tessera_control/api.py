@@ -279,6 +279,11 @@ def create_app(
 
     app.state.attempt_ledger = AttemptLedgerStore(state_dir)
     app.include_router(attempt_ledger_router)
+    from .research_data_api import router as research_data_router
+    from .research_data_commands import ResearchDataStore
+
+    app.state.research_data = ResearchDataStore(state_dir)
+    app.include_router(research_data_router)
     from .license_labels_api import router as license_labels_router
 
     app.include_router(license_labels_router)

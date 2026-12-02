@@ -49,6 +49,7 @@ def _as_of(as_of_cursor) -> str:
     """The ``as_of_cursor`` query suffix of a pinned research read."""
     return "" if as_of_cursor is None else "?" + urlencode({"as_of_cursor": as_of_cursor})
 
+
 # Stable codes a lock commit relays to the agent; prose is never relayed.
 LOCK_COMMIT_REFUSALS = frozenset(
     {
@@ -64,6 +65,7 @@ LOCK_COMMIT_REFUSALS = frozenset(
 
 # Stable codes a score compute or record relays to the agent; prose never is.
 SCORE_REFUSALS = frozenset({"score_result_changed", "receipt_missing", "ledger_chain_broken"})
+
 # A pinned read whose state moved ( ``as_of_cursor``).
 CURSOR_REFUSALS = frozenset({"cursor_moved", "cursor_unstable"})
 
@@ -990,6 +992,70 @@ class ControlClient:
             body=body,
             key=idempotency_key,
             refusal_codes=SCORE_REFUSALS,
+        )
+
+    # -- research data (ADR 0199): reads and proposals only ------------------------
+
+    async def _data_get(self, path, as_of_cursor, query=None):
+        params = {name: value for name, value in (query or {}).items() if value is not None}
+        if as_of_cursor is not None:
+            params["as_of_cursor"] = as_of_cursor
+        suffix = "?" + urlencode(params) if params else ""
+        return await self._request("GET", path + suffix, refusal_codes=CURSOR_REFUSALS)
+
+    async def data_connectors(self, as_of_cursor=None):
+        return await self._data_get("/data/connectors", as_of_cursor)
+
+    async def data_requests(self, kind=None, status=None, as_of_cursor=None):
+        return await self._data_get(
+            "/data/requests", as_of_cursor, {"kind": kind, "status": status}
+        )
+
+    async def data_request(self, request_id, as_of_cursor=None):
+        return await self._data_get("/data/requests/" + segment(request_id), as_of_cursor)
+
+    async def data_journal(self, connector_id, as_of_cursor=None):
+        return await self._data_get("/data/journal/" + segment(connector_id), as_of_cursor)
+
+    async def data_verify_log(self, connector_id, as_of_cursor=None):
+        return await self._data_get(f"/data/logs/{segment(connector_id)}/verify", as_of_cursor)
+
+    async def data_cut_export(self, request_id, as_of_cursor=None):
+        return await self._data_get(f"/data/cuts/{segment(request_id)}/export", as_of_cursor)
+
+    async def data_cut_availability(self, request_id, as_of_cursor=None):
+        return await self._data_get(f"/data/cuts/{segment(request_id)}/availability", as_of_cursor)
+
+    async def data_snapshot_availability(self, snapshot_id, as_of_cursor=None):
+        return await self._data_get(
+            f"/data/snapshots/{segment(snapshot_id)}/availability", as_of_cursor
+        )
+
+    async def data_availability_check(self, spec):
+        return await self._request("POST", "/data/availability-check", body={"spec": spec})
+
+    async def data_propose_ingest(
+        self, connector_id, request, window_start, window_end, idempotency_key
+    ):
+        body = {
+            "connector_id": connector_id,
+            "request": request,
+            "window": {"start": window_start, "end": window_end},
+        }
+        return await self._request("POST", "/data/ingests", body=body, key=idempotency_key)
+
+    async def data_propose_cut(self, body, idempotency_key):
+        return await self._request("POST", "/data/cuts", body=body, key=idempotency_key)
+
+    async def data_withdraw(self, request_id, expected_request_digest, rationale, idempotency_key):
+        body = {"expected_request_digest": expected_request_digest}
+        if rationale is not None:
+            body["rationale"] = rationale
+        return await self._request(
+            "POST",
+            f"/data/requests/{segment(request_id)}/withdraw",
+            body=body,
+            key=idempotency_key,
         )
 
 

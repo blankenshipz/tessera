@@ -239,9 +239,11 @@ class ExternalAgentScope(StrictRequest):
                 "experiments:read",
                 "experiments:propose",
                 "experiments:decide_delegated",
+                "data:read",
+                "data:propose",
             ]
         ],
-        Field(min_length=1, max_length=34),
+        Field(min_length=1, max_length=36),
     ]
     destination: NonBlank200
 

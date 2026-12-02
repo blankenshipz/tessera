@@ -1,0 +1,224 @@
+"""Strict as-of admission covers every input kind, the bound plan and the fold (review 2).
+
+H-1: public files, prior campaign outputs and unknown kinds no longer bypass the as-of check.
+H-2: a bound plan's first test day and a walk-forward fold's training end bound ``as_of``.
+L-1: a malformed ``available_at`` has its own code.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+
+import pytest
+from campaign_runner_harness import World
+from test_campaign_code_receipts import _grants_to, _spec, _stage
+
+import tessera_control.research_experiments as research_experiments
+import tessera_control.research_module_state as research_module_state
+from tessera_control.availability import (
+    AS_OF_AFTER_FOLD_TRAIN_END,
+    AS_OF_AFTER_PLAN_TEST_START,
+    AVAILABLE_AT_INVALID,
+    INPUT_KIND_REFUSED,
+    INPUT_LINEAGE_UNDECLARED,
+    INPUT_NOT_YET_AVAILABLE,
+    PLAN_UNRESOLVABLE,
+    AvailabilityRefused,
+    check_spec_availability,
+)
+from tessera_control.campaign_models import parse_spec
+from tessera_control.research_experiments import ExperimentBindingRefused
+
+STRICT = ("lookahead_reidentification",)
+DECLARED = b'{"available_at": "2026-01-01T00:00:00Z"}'
+
+
+@pytest.fixture
+def env(tmp_path):
+    world = World(tmp_path)
+    _grants_to(world)
+    return world.env
+
+
+def _db(env, campaigns=(), locks=(), manifest=DECLARED):
+    connection = sqlite3.connect(":memory:")
+    connection.execute("CREATE TABLE snapshot_files (snapshot_id, relative_path, content)")
+    connection.execute("CREATE TABLE campaigns (id, spec_json)")
+    connection.execute("CREATE TABLE gate_split_locks (id, partitions_json)")
+    connection.execute(
+        "INSERT INTO snapshot_files VALUES (?, 'dataset-manifest.json', ?)",
+        (env.snapshot_id, manifest),
+    )
+    connection.executemany("INSERT INTO campaigns VALUES (?, ?)", campaigns)
+    connection.executemany("INSERT INTO gate_split_locks VALUES (?, ?)", locks)
+    return connection
+
+
+def _with_inputs(env, *inputs, as_of="2026-03-01T00:00:00Z", **stage_extra):
+    stage = _stage(env, **stage_extra)
+    stage["inputs"].extend(inputs)
+    spec = _spec(env, stage)
+    if as_of is not None:
+        spec["as_of"] = as_of
+    return parse_spec(spec)
+
+
+def _artifact(campaign_id="camp_src"):
+    return {
+        "kind": "artifact",
+        "name": "prior",
+        "campaign_id": campaign_id,
+        "stage": "s1",
+        "output": "result",
+        "sha256": "c" * 64,
+    }
+
+
+def _public():
+    return {
+        "kind": "public_artifact",
+        "name": "pub",
+        "files": [
+            {
+                "name": "prices.csv",
+                "url": "https://data.example.org/prices.csv",
+                "sha256": "d" * 64,
+                "max_bytes": 1024,
+            }
+        ],
+    }
+
+
+def _refused(connection, spec, checks=STRICT):
+    with pytest.raises(AvailabilityRefused) as refused:
+        check_spec_availability(connection, spec, checks)
+    return refused.value.code
+
+
+def _source_json(env, *inputs, as_of):
+    return _with_inputs(env, *inputs, as_of=as_of).model_dump_json(exclude_none=True)
+
+
+def test_a_public_artifact_is_refused_in_strict_mode_and_allowed_otherwise(env):
+    connection = _db(env)
+    spec = _with_inputs(env, _public())
+    assert _refused(connection, spec) == INPUT_KIND_REFUSED
+    check_spec_availability(connection, spec)
+
+
+def test_a_prior_output_needs_a_source_as_of_no_later_than_this_one(env):
+    later = _source_json(env, as_of="2026-04-01T00:00:00Z")
+    undeclared = _source_json(env, as_of=None)
+    connection = _db(env, campaigns=[("camp_later", later), ("camp_none", undeclared)])
+    assert _refused(connection, _with_inputs(env, _artifact("camp_later"))) == (
+        INPUT_NOT_YET_AVAILABLE
+    )
+    # Non-strict: a later declared source is still refused; an undeclared one is allowed.
+    assert _refused(connection, _with_inputs(env, _artifact("camp_later")), ()) == (
+        INPUT_NOT_YET_AVAILABLE
+    )
+    check_spec_availability(connection, _with_inputs(env, _artifact("camp_none")))
+    assert _refused(connection, _with_inputs(env, _artifact("camp_none"))) == (
+        INPUT_LINEAGE_UNDECLARED
+    )
+    assert _refused(connection, _with_inputs(env, _artifact("camp_missing"))) == (
+        INPUT_LINEAGE_UNDECLARED
+    )
+
+
+def test_strict_lineage_is_checked_recursively(env):
+    leaky = _source_json(env, _public(), as_of="2026-02-01T00:00:00Z")
+    clean = _source_json(env, as_of="2026-02-01T00:00:00Z")
+    via = _source_json(env, _artifact("camp_leaky"), as_of="2026-02-15T00:00:00Z")
+    connection = _db(
+        env, campaigns=[("camp_leaky", leaky), ("camp_clean", clean), ("camp_via", via)]
+    )
+    check_spec_availability(connection, _with_inputs(env, _artifact("camp_clean")), STRICT)
+    assert _refused(connection, _with_inputs(env, _artifact("camp_via"))) == INPUT_KIND_REFUSED
+
+
+def test_an_unresolved_receipt_output_is_refused_in_strict_mode(env):
+    item = {
+        "kind": "receipt_output",
+        "name": "prior",
+        "campaign_id": "camp_src",
+        "stage": "s1",
+        "output": "result",
+    }
+    assert _refused(_db(env), _with_inputs(env, item)) == INPUT_KIND_REFUSED
+
+
+def test_a_malformed_available_at_has_its_own_code(env):
+    for manifest in (b'{"available_at": "2026-13-45T99:00:00Z"}', b'{"available_at": 5}'):
+        connection = _db(env, manifest=manifest)
+        assert _refused(connection, _with_inputs(env), ()) == AVAILABLE_AT_INVALID
+
+
+def _fold_lock(train_last="2026-01-30", test_start="2026-02-02"):
+    policy = [
+        "embargo_sessions=1",
+        "key=day",
+        "kind=purged_walk_forward",
+        "label_horizon=1",
+        f"test_end={test_start}",
+        f"test_start={test_start}",
+    ]
+    partitions = {
+        "train": {"keys": ["2026-01-02", train_last]},
+        "test": {"keys": [test_start]},
+        "policy": {"keys": policy},
+    }
+    return ("lock_fold1", json.dumps(partitions))
+
+
+def _gate(env):
+    return {
+        "gate_evidence": {
+            "split_lock_id": "lock_fold1",
+            "seed": 1,
+            "metrics": [{"name": "score", "partition": "test", "unit": "ratio"}],
+        },
+        "metrics": [{"name": "score", "path": "data.json", "json_pointer": "/score"}],
+    }
+
+
+def test_a_fold_stage_refuses_an_input_available_after_its_training_end(env):
+    connection = _db(
+        env, locks=[_fold_lock()], manifest=b'{"available_at": "2026-02-01T00:00:00Z"}'
+    )
+    spec = _with_inputs(env, **_gate(env))
+    # Training ends at midnight after 2026-01-30; the snapshot is known on 2026-02-01.
+    assert _refused(connection, spec, ()) == AS_OF_AFTER_FOLD_TRAIN_END
+    early = _db(env, locks=[_fold_lock()], manifest=b'{"available_at": "2026-01-30T22:00:00Z"}')
+    check_spec_availability(early, spec, STRICT)
+
+
+def test_a_bound_plan_bounds_as_of_by_its_first_test_day(env, monkeypatch):
+    content = {"dates": {"start": "2026-01-01", "end": "2026-12-31", "test_dates": ["2026-02-02"]}}
+    monkeypatch.setattr(
+        research_module_state,
+        "get_state",
+        lambda connection, module_id: {
+            "config": {"experiment_ref": "rexp_" + "a" * 32 + "@" + "b" * 64}
+        },
+    )
+    monkeypatch.setattr(
+        research_experiments,
+        "check_experiment_binding",
+        lambda connection, experiment_id, digest: {"content_json": json.dumps(content)},
+    )
+    connection = _db(env)
+    pinned = {"module_id": "tessera.trading", "module_digest": "e" * 64}
+    late = _with_inputs(env).model_copy(update=pinned)
+    assert _refused(connection, late) == AS_OF_AFTER_PLAN_TEST_START
+    ok = _with_inputs(env, as_of="2026-02-02T00:00:00Z").model_copy(update=pinned)
+    check_spec_availability(connection, ok, STRICT)
+    # Non-strict mode does not read the plan.
+    check_spec_availability(connection, late)
+
+    def superseded(connection, experiment_id, digest):
+        raise ExperimentBindingRefused("experiment_superseded", "superseded")
+
+    monkeypatch.setattr(research_experiments, "check_experiment_binding", superseded)
+    assert _refused(connection, ok) == PLAN_UNRESOLVABLE

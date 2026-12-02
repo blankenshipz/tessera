@@ -1609,7 +1609,7 @@ def main(argv: list[str] | None = None) -> int:
         return run_agent_proposal(arguments)
     if arguments.command == "campaign":
         return run_campaign(arguments)
-    if arguments.command in {"modules", "experiments"}:
+    if arguments.command in {"modules", "experiments", "data"}:
         from .research_owner_cli import run_research_owner
 
         return run_research_owner(arguments)

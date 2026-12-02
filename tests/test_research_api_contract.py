@@ -6,6 +6,8 @@ import re
 
 from fastapi import FastAPI
 
+from tessera_control.research_data_api import DATA_CONFLICT_CODES
+from tessera_control.research_data_api import router as data_router
 from tessera_control.research_experiment_api import EXPERIMENT_CONFLICT_CODES
 from tessera_control.research_experiment_api import router as experiment_router
 from tessera_control.research_module_api import MODULE_CONFLICT_CODES
@@ -18,12 +20,13 @@ def _openapi() -> dict:
     app = FastAPI()
     app.include_router(module_router)
     app.include_router(experiment_router)
+    app.include_router(data_router)
     return app.openapi()
 
 
 def test_every_action_has_a_typed_request_response_and_documented_conflicts():
     spec = _openapi()
-    known = set(MODULE_CONFLICT_CODES) | set(EXPERIMENT_CONFLICT_CODES)
+    known = set(MODULE_CONFLICT_CODES) | set(EXPERIMENT_CONFLICT_CODES) | set(DATA_CONFLICT_CODES)
     for path, item in spec["paths"].items():
         for method, operation in item.items():
             ok = [code for code in operation["responses"] if code.startswith("2")]
@@ -40,8 +43,9 @@ def test_every_action_has_a_typed_request_response_and_documented_conflicts():
                 "/experiments",
                 "/experiment-definitions",
                 "/experiment-definitions/bindings/check",
+                "/data/availability-check",
             }:
-                assert conflict is None  # create and the binding dry-run cannot conflict
+                assert conflict is None  # create and the read-only dry runs cannot conflict
                 continue
             assert conflict, (method, path)
             codes = set(CODE.findall(conflict["description"]))

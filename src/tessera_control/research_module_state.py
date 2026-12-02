@@ -148,6 +148,10 @@ def create_research_module_state_schema(connection: sqlite3.Connection) -> None:
 
     create_experiment_definition_schema(connection)
     create_attempt_ledger_schema(connection)
+    # ADR 0199: data ingest and cut requests share it too (unreleased; no new number).
+    from .research_data_commands import create_research_data_schema
+
+    create_research_data_schema(connection)
 
 
 def config_schema_for(model: type[BaseModel] | None) -> dict[str, Any] | None:

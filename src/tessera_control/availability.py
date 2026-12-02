@@ -1,4 +1,4 @@
-"""Point-in-time availability for dataset snapshot declarations (ADR 0192).
+"""Point-in-time availability for campaign inputs (ADR 0192, ADR 0199).
 
 ``available_at`` is the earliest UTC instant the bytes or a named feature could
 have been known. It is optional and omitted from dumps when absent so existing
@@ -9,6 +9,7 @@ dataset snapshot input's ``available_at`` (``check_spec_availability``).
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Annotated, Any
@@ -87,67 +88,325 @@ class AvailabilityRefused(Conflict, ValueError):  # noqa: N818 - matches Conflic
         super().__init__(f"{code}: {detail}")
 
 
-def snapshot_available_at(connection, snapshot_id: str) -> str | None:
-    """The retained dataset snapshot's declared ``available_at``, or None.
+DATED_ROWS_INVALID = "dated_rows_invalid"
+# L-1: a declared ``available_at`` that is not a real UTC time (not "not yet available").
+AVAILABLE_AT_INVALID = "available_at_invalid"
+# H-1: strict mode refuses an input kind whose availability it cannot derive.
+INPUT_KIND_REFUSED = "input_kind_refused"
+# H-1: a prior campaign's output whose source spec declares no (or a later) point in time.
+INPUT_LINEAGE_UNDECLARED = "input_lineage_undeclared"
+# H-2: the campaign reasons past the start of its bound plan's test window.
+AS_OF_AFTER_PLAN_TEST_START = "as_of_after_plan_test_start"
+PLAN_UNRESOLVABLE = "plan_unresolvable"
+# H-2: an input of a walk-forward fold stage was available after the fold's training end.
+AS_OF_AFTER_FOLD_TRAIN_END = "as_of_after_fold_train_end"
 
-    Availability is snapshot-level: one instant for the whole snapshot. Point-in-time data
-    with per-row availability is cut into one snapshot per walk-forward fold, each declared
-    with the instant its last row became known."""
+MAX_LINEAGE_DEPTH = 16
+
+
+def snapshot_available_at(connection, snapshot_id: str) -> str | None:
+    """The retained dataset snapshot's ``available_at``, or None when it declares none.
+
+    A ``dataset-manifest.json`` gives one declared instant for the whole snapshot (ADR
+    0192). A dated-rows snapshot (``dated-rows.json`` plus ``dated-rows.jsonl``, ADR 0199)
+    carries per-row ``known_at`` times; its availability is re-derived from the rows: a cut
+    is available at its ``as_of`` (and is refused if any row is known later), and a full
+    log export at the latest time any row reveals. When both are present the later instant
+    wins. A snapshot with neither file is unchanged: None. A declared value that is not a
+    real UTC time refuses with ``available_at_invalid`` (L-1). Dated-rows files must be inline
+    snapshot files: a snapshot that lists them but stores either one chunked, or lists only
+    one of them, refuses with ``dated_rows_invalid`` in every mode (L-2)."""
     import json
 
-    row = connection.execute(
-        "SELECT content FROM snapshot_files WHERE snapshot_id=? AND "
-        "relative_path='dataset-manifest.json'",
-        (snapshot_id,),
-    ).fetchone()
-    if row is None:
+    from .dated_rows import CUT_MANIFEST, CUT_ROWS, DatedRowError, cut_available_at
+
+    rows = dict(
+        connection.execute(
+            "SELECT relative_path, content FROM snapshot_files WHERE snapshot_id=? AND "
+            "relative_path IN ('dataset-manifest.json', ?, ?)",
+            (snapshot_id, CUT_MANIFEST, CUT_ROWS),
+        ).fetchall()
+    )
+    listed = _listed_dated_rows_files(connection, snapshot_id)
+    if listed - set(rows):
+        # L-2: dated-rows files must be inline. A chunked (over 16 MiB) or partial dated-rows
+        # snapshot is refused in every mode rather than read as undeclared.
+        raise AvailabilityRefused(
+            DATED_ROWS_INVALID,
+            f"snapshot {snapshot_id!r}: dated-rows files must be stored inline; cut smaller",
+        )
+    found: list[str] = []
+    raw = rows.get("dataset-manifest.json")
+    if raw is not None:
+        try:
+            value = json.loads(raw if isinstance(raw, str) else bytes(raw))
+        except (TypeError, ValueError):
+            value = None
+        if isinstance(value, dict) and value.get("available_at") is not None:
+            found.append(_valid(value["available_at"], snapshot_id))
+    if CUT_MANIFEST in rows:
+        rows_bytes = rows.get(CUT_ROWS)
+        try:
+            derived = cut_available_at(
+                _as_bytes(rows[CUT_MANIFEST]),
+                None if rows_bytes is None else _as_bytes(rows_bytes),
+            )
+        except DatedRowError as failure:
+            raise AvailabilityRefused(
+                DATED_ROWS_INVALID, f"snapshot {snapshot_id!r}: {failure}"
+            ) from None
+        if derived is not None:
+            found.append(_valid(derived, snapshot_id))
+    if not found:
         return None
-    raw = row[0]
+    return max(found, key=parse_available_at)
+
+
+def _listed_dated_rows_files(connection, snapshot_id: str) -> set[str]:
+    """Dated-rows paths the snapshot's manifest lists, inline or chunked."""
+    import json
+
+    from .dated_rows import CUT_MANIFEST, CUT_ROWS
+
     try:
-        value = json.loads(raw if isinstance(raw, str) else bytes(raw))
-    except (TypeError, ValueError):
-        return None
-    available_at = value.get("available_at") if isinstance(value, dict) else None
-    return available_at if isinstance(available_at, str) else None
+        row = connection.execute(
+            "SELECT manifest_json FROM source_snapshots WHERE id=?", (snapshot_id,)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return set()
+    if row is None:
+        return set()
+    try:
+        entries = json.loads(row[0]).get("entries", [])
+    except (TypeError, ValueError, AttributeError):
+        return set()
+    paths = {entry.get("relative_path") for entry in entries if isinstance(entry, Mapping)}
+    return paths & {CUT_MANIFEST, CUT_ROWS}
 
 
-def _snapshot_inputs(spec: Any) -> list[Any]:
-    from .campaign_models import SnapshotSource
+def _valid(value: Any, snapshot_id: str) -> str:
+    if isinstance(value, str):
+        try:
+            parse_available_at(value)
+            return value
+        except ValueError:
+            pass
+    raise AvailabilityRefused(
+        AVAILABLE_AT_INVALID,
+        f"snapshot {snapshot_id!r} declares an available_at that is not a real UTC time",
+    )
 
-    return [
-        item
-        for stage in getattr(spec, "stages", ())
-        for item in getattr(stage, "inputs", ()) or ()
-        if isinstance(item, SnapshotSource)
-    ]
+
+def _as_bytes(raw: Any) -> bytes:
+    return raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+
+
+def _instant(text: str) -> datetime:
+    parsed = parse_available_at(text)
+    assert parsed is not None
+    return parsed
 
 
 def check_spec_availability(connection, spec: Any, required_checks: Iterable[str] = ()) -> None:
-    """Refuse a spec that uses a dataset snapshot before it was available.
+    """Refuse a spec that uses an input before it was available.
 
-    With an ``as_of`` on the spec, every snapshot input whose declaration carries an
-    ``available_at`` later than ``as_of`` is refused. A pinned module that requires the
-    ``lookahead_reidentification`` check narrows this: the spec must carry ``as_of`` and
-    every snapshot input must declare ``available_at`` (unknown is refused, not allowed).
-    Without ``as_of`` and without such a module, nothing changes."""
+    With an ``as_of`` on the spec, every input whose availability is known and later than
+    ``as_of`` is refused: a snapshot by its declaration or dated rows, a prior campaign's
+    output (``artifact``) by its source spec's ``as_of``.
+
+    A pinned module that requires ``lookahead_reidentification`` narrows this (strict):
+
+    * the spec must carry ``as_of``;
+    * every snapshot input must declare ``available_at``;
+    * every ``artifact`` input's source campaign must declare an ``as_of`` no later than this
+      one, and its own inputs must pass the strict check, recursively through lineage (H-1);
+    * ``public_artifact``, an unresolved ``receipt_output`` and any unknown kind are refused,
+      since nothing declares when their bytes were knowable (H-1);
+    * when the module's instance config binds a locked plan (``experiment_ref``) whose dates
+      name test days, ``as_of`` must not be after the first test day (H-2).
+
+    A stage bound to a purged walk-forward split lock (``gate_evidence``) refuses any input,
+    other than its sealed holdout input, available after the fold's last training session
+    (H-2). Without ``as_of`` and without such a module, nothing changes. Availability here is
+    declared by uploads and specs, not proven by a control-plane-held log."""
     as_of = getattr(spec, "as_of", None)
     strict = LOOKAHEAD_CHECK in set(required_checks)
     if as_of is None:
         if strict:
             raise AvailabilityRefused(AS_OF_REQUIRED, "the pinned module requires as_of")
         return
-    for item in _snapshot_inputs(spec):
-        available_at = snapshot_available_at(connection, item.snapshot_id)
-        if available_at is None:
-            if strict:
-                raise AvailabilityRefused(
-                    AVAILABLE_AT_REQUIRED, f"input {item.name!r} declares no available_at"
+    if strict:
+        _check_plan_window(connection, spec, as_of)
+    _check_inputs(connection, spec, as_of, strict=strict, seen=set(), depth=0)
+
+
+def _check_inputs(connection, spec: Any, as_of: str, *, strict: bool, seen: set, depth: int):
+    from .campaign_models import (
+        ArtifactSource,
+        PublicArtifactSource,
+        ReceiptOutputSource,
+        SnapshotSource,
+        StageOutputSource,
+        StageSource,
+    )
+
+    for stage in getattr(spec, "stages", ()):
+        fold_end = _fold_train_end(connection, stage)
+        holdout = _holdout_input(stage)
+        for item in getattr(stage, "inputs", ()) or ():
+            name = getattr(item, "name", "?")
+            if isinstance(item, StageOutputSource | StageSource):
+                continue  # derived inside this campaign from inputs checked here
+            if isinstance(item, SnapshotSource):
+                available_at = snapshot_available_at(connection, item.snapshot_id)
+                if available_at is None and strict:
+                    raise AvailabilityRefused(
+                        AVAILABLE_AT_REQUIRED, f"input {name!r} declares no available_at"
+                    )
+            elif isinstance(item, ArtifactSource):
+                available_at = _artifact_as_of(
+                    connection, item, as_of, strict=strict, seen=seen, depth=depth
                 )
-            continue
+            elif isinstance(item, PublicArtifactSource | ReceiptOutputSource):
+                if strict:
+                    raise AvailabilityRefused(
+                        INPUT_KIND_REFUSED,
+                        f"input {name!r} ({item.kind}) declares no point in time; a module "
+                        "requiring lookahead_reidentification refuses it",
+                    )
+                continue
+            else:
+                if strict:
+                    raise AvailabilityRefused(
+                        INPUT_KIND_REFUSED, f"input {name!r} has an unknown kind"
+                    )
+                continue
+            if available_at is None:
+                continue
+            if _instant(available_at) > _instant(as_of):
+                raise AvailabilityRefused(
+                    INPUT_NOT_YET_AVAILABLE,
+                    f"input {name!r} is available at {available_at}, after as_of {as_of}",
+                )
+            if fold_end is not None and name != holdout and _instant(available_at) > fold_end[0]:
+                raise AvailabilityRefused(
+                    AS_OF_AFTER_FOLD_TRAIN_END,
+                    f"stage {stage.key!r} input {name!r} is available at {available_at}, "
+                    f"after the fold's training end {fold_end[1]}",
+                )
+
+
+def _artifact_as_of(connection, item: Any, as_of: str, *, strict, seen, depth) -> str | None:
+    """The source campaign's ``as_of`` for a prior-output input; strict re-checks its lineage."""
+    from .campaign_models import parse_spec_json
+
+    row = connection.execute(
+        "SELECT spec_json FROM campaigns WHERE id=?", (item.campaign_id,)
+    ).fetchone()
+    source = None
+    if row is not None:
         try:
-            check_available_at(available_at, as_of, name=f"input {item.name!r}")
+            source = parse_spec_json(row[0])
         except ValueError:
+            source = None
+    source_as_of = getattr(source, "as_of", None)
+    if source_as_of is None:
+        if strict:
             raise AvailabilityRefused(
-                INPUT_NOT_YET_AVAILABLE,
-                f"input {item.name!r} is available at {available_at}, after as_of {as_of}",
-            ) from None
+                INPUT_LINEAGE_UNDECLARED,
+                f"input {item.name!r}: source campaign {item.campaign_id!r} declares no as_of",
+            )
+        return None
+    if strict and item.campaign_id not in seen:
+        if depth >= MAX_LINEAGE_DEPTH:
+            raise AvailabilityRefused(
+                INPUT_LINEAGE_UNDECLARED, f"input {item.name!r}: lineage is too deep to check"
+            )
+        seen.add(item.campaign_id)
+        _check_inputs(connection, source, source_as_of, strict=True, seen=seen, depth=depth + 1)
+    return source_as_of
+
+
+def _holdout_input(stage: Any) -> str | None:
+    evaluation = getattr(stage, "evaluation", None)
+    holdout = getattr(evaluation, "holdout", None)
+    return getattr(holdout, "input", None)
+
+
+def _fold_train_end(connection, stage: Any) -> tuple[datetime, str] | None:
+    """The instant a purged walk-forward fold's training ends, from the stage's split lock.
+
+    Day keys end at the next midnight UTC after the last training day; timestamp keys at the
+    last training key. None when the stage binds no lock or the lock is not a policy fold."""
+    import json
+    from datetime import timedelta
+
+    evidence = getattr(stage, "gate_evidence", None)
+    if evidence is None:
+        return None
+    try:
+        row = connection.execute(
+            "SELECT partitions_json FROM gate_split_locks WHERE id=?", (evidence.split_lock_id,)
+        ).fetchone()
+    except sqlite3.OperationalError:  # no gate-evidence tables: nothing to bind
+        return None
+    if row is None:
+        return None
+    partitions = json.loads(row[0])
+    policy = _partition_keys(partitions.get("policy"))
+    record = dict(entry.partition("=")[::2] for entry in policy)
+    if record.get("kind") != "purged_walk_forward":
+        return None
+    train = sorted(_partition_keys(partitions.get("train")))
+    last = train[-1] if train else record.get("test_start", "")
+    try:
+        if len(last) == 10:
+            day = datetime.strptime(last, "%Y-%m-%d").replace(tzinfo=UTC)
+            end = day + (timedelta(days=1) if train else timedelta(0))
+        else:
+            end = _instant(last)
+    except (ValueError, AssertionError):
+        raise AvailabilityRefused(
+            AS_OF_AFTER_FOLD_TRAIN_END, f"stage {stage.key!r}: the fold has no readable train end"
+        ) from None
+    return end, end.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _partition_keys(value: Any) -> list[str]:
+    if isinstance(value, Mapping):
+        value = value.get("keys", ())
+    return [key for key in value or () if isinstance(key, str)]
+
+
+def _check_plan_window(connection, spec: Any, as_of: str) -> None:
+    """H-2: a locked plan bound through the module's instance config bounds ``as_of``."""
+    import json
+
+    from .research_experiments import check_experiment_binding
+    from .research_module_state import get_state
+
+    module_id = getattr(spec, "module_id", None)
+    if module_id is None:
+        return
+    state = get_state(connection, module_id)
+    config = (state or {}).get("config") or {}
+    ref = config.get("experiment_ref") if isinstance(config, Mapping) else None
+    if not isinstance(ref, str) or "@" not in ref:
+        return
+    experiment_id, digest = ref.split("@", 1)
+    try:
+        version = check_experiment_binding(connection, experiment_id, digest)
+        dates = json.loads(version["content_json"]).get("dates") or {}
+    except (Conflict, ValueError, TypeError) as error:
+        raise AvailabilityRefused(
+            PLAN_UNRESOLVABLE, f"the module's bound plan cannot be read: {error}"
+        ) from None
+    test_dates = dates.get("test_dates") or []
+    if not test_dates:
+        return
+    first = f"{test_dates[0]}T00:00:00Z"
+    if _instant(as_of) > _instant(first):
+        raise AvailabilityRefused(
+            AS_OF_AFTER_PLAN_TEST_START,
+            f"as_of {as_of} is after the bound plan's first test day {test_dates[0]}",
+        )

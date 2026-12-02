@@ -21,6 +21,7 @@ from tessera_mcp.attempt_tools import ATTEMPT_TOOL_SCOPES, register_attempt_tool
 from tessera_mcp.client import ControlClient, ControlError
 from tessera_mcp.config import Config
 from tessera_mcp.credential_reenroll import register_credential_reenroll_tool
+from tessera_mcp.data_tools import DATA_TOOL_SCOPES, register_data_tools
 from tessera_mcp.experiment_tools import EXPERIMENT_TOOL_SCOPES, register_experiment_tools
 from tessera_mcp.generated_outputs import register_generated_output_tools
 from tessera_mcp.mcp_workflow import register_workflow
@@ -1240,6 +1241,7 @@ def create_server(
     reasoning_grant_tool: bool = False,
     module_actions: frozenset[str] | None = None,
     experiment_actions: frozenset[str] | None = None,
+    data_actions: frozenset[str] | None = None,
 ) -> FastMCP:
     server = FastMCP(
         "Tessera research bench",
@@ -1378,6 +1380,9 @@ def create_server(
         register_experiment_tools(server, client, experiment_actions)
         # Attempt-ledger tools reuse those same scopes (no new scope in this slice).
         register_attempt_tools(server, client, experiment_actions)
+    if data_actions:
+        # Registered only when the credential's live scopes include data:read/propose.
+        register_data_tools(server, client, data_actions)
     return server
 
 
@@ -1630,6 +1635,9 @@ def main(argv=None):
     )
     if live_experiments:
         extra["experiment_actions"] = live_experiments
+    live_data = held & frozenset(DATA_TOOL_SCOPES.values())
+    if live_data:
+        extra["data_actions"] = live_data
     create_server(client, campaign_tools=campaign_tools, **extra).run(transport="stdio")
     return 0
 
