@@ -231,3 +231,40 @@ def test_module_digest_binds_experiment_bytes_code_and_config_schema(tmp_path, m
     finally:
         sys.modules.pop("trading_copy_b", None)
     assert research_modules.MAX_PINNED_FILES >= 2
+
+
+def _example_plan() -> dict:
+    return trading().example_experiment()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"walk_forward": {"test_years": [1990, 2031]}},  # outside start..end
+        {"walk_forward": {"test_years": [2005, 2005]}},  # a year twice
+        {"embargo_sessions": 0, "label_horizon_sessions": 20},  # embargo shorter than the label
+        {"required_checks": []},  # none of the module's checks
+        {"required_checks": ["kill_rule"]},  # only some of them
+        {"sealed_holdout": {"start": "2005-01-01", "end": "2005-12-31"}},  # inside the folds
+    ],
+)
+def test_an_incoherent_plan_is_refused_by_the_experiment_format(change):
+    """Review F-m1 (repro test_m1): cross-field coherence is validated, not just types."""
+    plan = _example_plan()
+    for key, value in change.items():
+        plan[key] = {**plan[key], **value} if isinstance(value, dict) else value
+    with pytest.raises(ValueError):
+        trading().validate_experiment(plan)
+    trading().validate_experiment(_example_plan())  # the unchanged example stays valid
+
+
+def test_a_plan_that_is_not_locked_is_not_loaded_whatever_the_core_lock_says():
+    """Review F-m2 (repro test_m2): the extension's own status must be LOCKED."""
+    module = trading()
+    config = {"experiment_ref": "rexp_" + "a" * 32 + "@" + "b" * 64}
+    for status in ("DRAFT", "EXAMPLE"):
+        plan = _example_plan() | {"status": status}
+        with pytest.raises(ValueError):
+            module.load_experiment(config, resolve=lambda *_args, plan=plan: dict(plan))
+    locked = _example_plan() | {"status": "LOCKED"}
+    assert module.load_experiment(config, resolve=lambda *_args: dict(locked))["status"] == "LOCKED"
