@@ -1,0 +1,554 @@
+"""Control API for attempt programs, enrollments, attempts, budgets and scores (ADR 0201).
+
+Paths are under ``/attempt-programs`` so they stay distinct from ``/experiments``
+(experiment definitions; list filters use ``?type=`` in the unified naming).
+Spending a reserved test and approving an enrollment are owner-only. Agents may
+read and propose through the matching MCP tools (``experiments:read`` /
+``experiments:propose``).
+
+reads take ``as_of_cursor`` and answer with ``cursor`` (``research_read_cursor``);
+scoring is split into a read-only, deterministic ``POST .../scores/compute`` and the
+propose-level record ``POST .../scores``, which recomputes and, given
+``expected_result_digest``, refuses a different result with ``score_result_changed``.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from .attempt_ledger import AttemptLedgerRefused
+from .attempt_ledger_commands import AttemptLedgerStore
+from .execution_api import Key, result
+from .external_agent_api import Actor
+from .research_api_errors import CodedErrorRoute, RefusalOut
+from .research_read_cursor import (
+    CURSOR_MOVED,
+    CURSOR_UNSTABLE,
+    LEDGER_DOMAIN,
+    AsOfCursor,
+    domain_revision,
+    pinned_read,
+)
+
+router = APIRouter(route_class=CodedErrorRoute)
+ProgramId = Annotated[str, StringConstraints(pattern=r"^rprog_[0-9a-f]{32}$")]
+EntryId = Annotated[str, StringConstraints(pattern=r"^rattempt_[0-9a-f]{32}$")]
+ProposalId = Annotated[str, StringConstraints(pattern=r"^renroll_[0-9a-f]{32}$")]
+ScoreId = Annotated[str, StringConstraints(pattern=r"^rscore_[0-9a-f]{32}$")]
+ExperimentId = Annotated[str, StringConstraints(pattern=r"^rexp_[0-9a-f]{32}$")]
+Reason = Annotated[str, StringConstraints(min_length=1, max_length=2000)]
+
+
+class CreateProgram(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Annotated[str, StringConstraints(min_length=1, max_length=200)]
+    module_id: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
+    family: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
+
+
+class EnrollExperiment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    experiment_id: ExperimentId
+
+
+class ProposeEnrollment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    experiment_id: ExperimentId
+    reason: Reason | None = None
+
+
+class DecideEnrollment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["approved", "rejected"]
+
+
+class SpendTest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    experiment_id: ExperimentId | None = None
+    campaign_id: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
+    reason: Reason | None = None
+
+
+class ExcludeAttempt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: Reason
+    entry_id: EntryId | None = None
+    version_id: Annotated[str, StringConstraints(pattern=r"^rexver_[0-9a-f]{32}$")] | None = None
+
+
+class RecordAttempt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["diagnostic", "attempt", "receipt_note"]
+    experiment_id: ExperimentId | None = None
+    campaign_id: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
+    reason: Reason | None = None
+    payload: dict[str, Any] | None = None
+
+
+class PeriodReturnBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    period: Annotated[str, StringConstraints(min_length=1, max_length=64)]
+    gross_return: float
+    turnover: Annotated[float, Field(ge=0)]
+
+
+class ComputeScore(BaseModel):
+    """Inputs of a score ( compute; the record takes the same plus a digest)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    periods: Annotated[list[PeriodReturnBody], Field(min_length=3, max_length=10000)]
+    evidence_class: Literal["live", "replay", "revised"]
+    bps_per_turn: Annotated[float, Field(ge=0)]
+    role: Literal["gate", "diagnostic"] = "gate"
+    campaign_id: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
+    n_resamples: Annotated[int, Field(strict=True, ge=20, le=5000)] = 1000
+    seed: Annotated[int, Field(strict=True, ge=0)] = 0
+    kill_threshold: float = 0.0
+
+
+class ProposeScore(ComputeScore):
+    """Record a score. ``expected_result_digest`` is a compute's ``result_digest``: the record
+    recomputes and refuses a different result (``score_result_changed``)."""
+
+    expected_result_digest: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")] | None = (
+        None
+    )
+
+
+# -- response models (every route declares its output for agent-loop tools) ---------
+
+
+class _Out(BaseModel):
+    # Responses keep fields added later; the declared fields are the contract.
+    model_config = ConfigDict(extra="allow")
+
+
+class BudgetOut(_Out):
+    total_alpha: float
+    max_tests: int
+    scheme: str
+    slices: list[float]
+    spent_index: list[int]
+    spent_alpha: float
+    remaining_alpha: float
+    remaining_tests: int
+    n_trials: int
+
+
+class BudgetReadOut(BudgetOut):
+    cursor: str
+
+
+class ProgramOut(_Out):
+    id: str
+    org_id: str
+    name: str
+    total_alpha: float
+    max_tests: int
+    scheme: str
+    slices: list[float]
+    created_at: str
+    created_by: str
+    module_id: str | None
+    family: str | None
+    enrolled_experiment_ids: list[str]
+    family_program_ids: list[str]
+    budget: BudgetOut
+
+
+class ProgramListOut(_Out):
+    programs: list[ProgramOut]
+    cursor: str
+
+
+class AttemptEntryOut(_Out):
+    """One hash-chained ledger entry (``entry_hash`` covers every other field)."""
+
+    id: str
+    program_id: str
+    seq: int
+    kind: str
+    counts_toward_n: bool
+    experiment_id: str | None
+    content_digest: str | None
+    campaign_id: str | None
+    receipt_digest: str | None
+    test_index: int | None
+    slice_spent: float | None
+    reason: str | None
+    payload: dict[str, Any]
+    prev_hash: str
+    entry_hash: str
+    created_at: str
+    created_by: str
+
+
+class AttemptEntryListOut(_Out):
+    attempts: list[AttemptEntryOut]
+    cursor: str
+
+
+class EnrollmentProposalOut(_Out):
+    id: str
+    program_id: str
+    experiment_id: str
+    status: Literal["proposed", "approved", "rejected"]
+    reason: str | None
+    created_at: str
+    created_by: str
+    decided_at: str | None
+    decided_by: str | None
+
+
+class EnrollmentProposalListOut(_Out):
+    proposals: list[EnrollmentProposalOut]
+    cursor: str
+
+
+class ScoreOut(_Out):
+    """A recorded score. ``result`` is the scoring harness report (``scoring_harness``);
+    ``result_digest`` is what a compute of the same inputs at the same N names."""
+
+    id: str
+    program_id: str
+    seq: int
+    evidence_class: str
+    role: str
+    campaign_id: str | None
+    receipt_digest: str | None
+    n_trials: int
+    input_digest: str
+    result: dict[str, Any]
+    result_digest: str
+    created_at: str
+    created_by: str
+
+
+class ScoreListOut(_Out):
+    scores: list[ScoreOut]
+    cursor: str
+
+
+class ScoreComputeOut(_Out):
+    """A computed, unrecorded score: deterministic for the same inputs and ledger state."""
+
+    program_id: str
+    evidence_class: str
+    role: str
+    campaign_id: str | None
+    receipt_digest: str | None
+    n_trials: int
+    input_digest: str
+    result: dict[str, Any]
+    result_digest: str
+
+
+class ProgramReadOut(ProgramOut):
+    cursor: str
+
+
+class AttemptEntryReadOut(AttemptEntryOut):
+    cursor: str
+
+
+class EnrollmentProposalReadOut(EnrollmentProposalOut):
+    cursor: str
+
+
+class ScoreReadOut(ScoreOut):
+    cursor: str
+
+
+# Stable refusal codes (``code`` in the body, ``research_api_errors``).
+LEDGER_CONFLICT_CODES: dict[str, str] = {
+    "budget_exhausted": "every reserved ErrorBudget slice is spent",
+    "slice_already_spent": "the next slice was already spent",
+    "program_not_found": "no such program",
+    "experiment_not_enrolled": "the experiment is not enrolled in the program",
+    "already_enrolled": "the experiment is already enrolled",
+    "enrollment_already_pending": "an enrollment proposal for it is already pending",
+    "enrollment_not_pending": "the enrollment proposal was already decided",
+    "receipt_missing": "the campaign has no verified receipt",
+    "ledger_chain_broken": "the program's hash chain does not verify",
+    "exclusion_not_found": "the entry or version to exclude is not on this program family",
+    "already_excluded": "it is already excluded",
+    "reason_required": "a reason is required",
+    "score_result_changed": "the recomputed score differs from expected_result_digest",
+    CURSOR_MOVED: "the ledger changed since as_of_cursor; read again without it",
+    CURSOR_UNSTABLE: "the ledger kept changing during the read; retry",
+}
+
+
+def _conflicts(*codes: str) -> dict[int | str, dict[str, Any]]:
+    listed = "; ".join(f"`{code}`: {LEDGER_CONFLICT_CODES[code]}" for code in codes)
+    return {
+        409: {"model": RefusalOut, "description": "Conflict. Codes: " + listed},
+        403: {"model": RefusalOut, "description": "Forbidden (`forbidden`)."},
+    }
+
+
+def programs(request: Request) -> AttemptLedgerStore:
+    return request.app.state.attempt_ledger
+
+
+Programs = Annotated[AttemptLedgerStore, Depends(programs)]
+
+
+def _payload(body: BaseModel) -> dict[str, Any]:
+    return body.model_dump(mode="json", exclude_none=True)
+
+
+_READ = {409: _conflicts(CURSOR_MOVED, CURSOR_UNSTABLE)[409]}
+
+
+def _pinned(store: AttemptLedgerStore, read, as_of: str | None) -> dict[str, Any]:
+    return pinned_read(lambda: domain_revision(store.database_path, LEDGER_DOMAIN), read, as_of)
+
+
+def _write(action) -> JSONResponse:
+    try:
+        return result(action())
+    except AttemptLedgerRefused as error:
+        return JSONResponse(status_code=409, content={"detail": str(error), "code": error.code})
+
+
+@router.get("/attempt-programs", response_model=ProgramListOut, responses=_READ)
+def list_programs(actor: Actor, store: Programs, as_of_cursor: AsOfCursor = None) -> dict[str, Any]:
+    """List attempt programs, their enrolled experiment ids, and budget status."""
+    return _pinned(store, lambda: store.list_programs(actor), as_of_cursor)
+
+
+@router.get("/attempt-programs/{program_id}", response_model=ProgramReadOut, responses=_READ)
+def get_program(
+    program_id: ProgramId, actor: Actor, store: Programs, as_of_cursor: AsOfCursor = None
+) -> dict[str, Any]:
+    return _pinned(store, lambda: store.get_program(actor, program_id), as_of_cursor)
+
+
+@router.post("/attempt-programs", response_model=ProgramOut, status_code=201)
+def create_program(body: CreateProgram, actor: Actor, key: Key, store: Programs) -> JSONResponse:
+    """Create a program with the frozen front-loaded 10% / six-test ErrorBudget. Owner only."""
+    return _write(lambda: store.create_program(actor, key, _payload(body)))
+
+
+@router.get("/attempt-programs/{program_id}/budget", response_model=BudgetReadOut, responses=_READ)
+def get_budget(
+    program_id: ProgramId, actor: Actor, store: Programs, as_of_cursor: AsOfCursor = None
+) -> dict[str, Any]:
+    """Show spent and remaining ErrorBudget slices and the program's attempt count *N*."""
+    return _pinned(store, lambda: store.get_budget(actor, program_id), as_of_cursor)
+
+
+@router.get(
+    "/attempt-programs/{program_id}/attempts", response_model=AttemptEntryListOut, responses=_READ
+)
+def list_attempts(
+    program_id: ProgramId, actor: Actor, store: Programs, as_of_cursor: AsOfCursor = None
+) -> dict[str, Any]:
+    return _pinned(store, lambda: store.list_attempts(actor, program_id), as_of_cursor)
+
+
+@router.get(
+    "/attempt-programs/{program_id}/attempts/{entry_id}",
+    response_model=AttemptEntryReadOut,
+    responses=_READ,
+)
+def get_attempt(
+    program_id: ProgramId,
+    entry_id: EntryId,
+    actor: Actor,
+    store: Programs,
+    as_of_cursor: AsOfCursor = None,
+) -> dict[str, Any]:
+    return _pinned(store, lambda: store.get_attempt(actor, program_id, entry_id), as_of_cursor)
+
+
+@router.post(
+    "/attempt-programs/{program_id}/attempts",
+    response_model=AttemptEntryOut,
+    status_code=201,
+    responses=_conflicts("experiment_not_enrolled", "ledger_chain_broken"),
+)
+def record_attempt(
+    program_id: ProgramId, body: RecordAttempt, actor: Actor, key: Key, store: Programs
+) -> JSONResponse:
+    """Record a diagnostic, generic attempt, or receipt note. Owner only; does not spend."""
+    return _write(lambda: store.record_attempt(actor, key, program_id, _payload(body)))
+
+
+@router.post(
+    "/attempt-programs/{program_id}/experiments",
+    response_model=AttemptEntryOut,
+    status_code=201,
+    responses=_conflicts("already_enrolled", "ledger_chain_broken"),
+)
+def enroll_experiment(
+    program_id: ProgramId, body: EnrollExperiment, actor: Actor, key: Key, store: Programs
+) -> JSONResponse:
+    """Permanently enroll an experiment (by id). Owner only."""
+    return _write(lambda: store.enroll_experiment(actor, key, program_id, _payload(body)))
+
+
+@router.get(
+    "/attempt-programs/{program_id}/enrollment-proposals",
+    response_model=EnrollmentProposalListOut,
+    responses=_READ,
+)
+def list_enrollment_proposals(
+    program_id: ProgramId,
+    actor: Actor,
+    store: Programs,
+    status: Literal["proposed", "approved", "rejected"] | None = Query(default=None),
+    as_of_cursor: AsOfCursor = None,
+) -> dict[str, Any]:
+    return _pinned(
+        store,
+        lambda: store.list_enrollment_proposals(actor, program_id, status=status),
+        as_of_cursor,
+    )
+
+
+@router.get(
+    "/attempt-programs/{program_id}/enrollment-proposals/{proposal_id}",
+    response_model=EnrollmentProposalReadOut,
+    responses=_READ,
+)
+def get_enrollment_proposal(
+    program_id: ProgramId,
+    proposal_id: ProposalId,
+    actor: Actor,
+    store: Programs,
+    as_of_cursor: AsOfCursor = None,
+) -> dict[str, Any]:
+    return _pinned(
+        store, lambda: store.get_enrollment_proposal(actor, program_id, proposal_id), as_of_cursor
+    )
+
+
+@router.post(
+    "/attempt-programs/{program_id}/enrollment-proposals",
+    response_model=EnrollmentProposalOut,
+    status_code=201,
+    responses=_conflicts("already_enrolled", "enrollment_already_pending"),
+)
+def propose_enrollment(
+    program_id: ProgramId, body: ProposeEnrollment, actor: Actor, key: Key, store: Programs
+) -> JSONResponse:
+    """Propose enrolling an experiment. This does not enroll until the owner approves."""
+    return _write(lambda: store.propose_enrollment(actor, key, program_id, _payload(body)))
+
+
+@router.post(
+    "/attempt-programs/{program_id}/enrollment-proposals/{proposal_id}/decide",
+    response_model=EnrollmentProposalOut,
+    responses=_conflicts("enrollment_not_pending", "already_enrolled", "ledger_chain_broken"),
+)
+def decide_enrollment(
+    program_id: ProgramId,
+    proposal_id: ProposalId,
+    body: DecideEnrollment,
+    actor: Actor,
+    key: Key,
+    store: Programs,
+) -> JSONResponse:
+    """Approve or reject a pending enrollment. Owner only."""
+    return _write(
+        lambda: store.decide_enrollment(actor, key, program_id, proposal_id, _payload(body))
+    )
+
+
+@router.post(
+    "/attempt-programs/{program_id}/spend",
+    response_model=AttemptEntryOut,
+    status_code=201,
+    responses=_conflicts(
+        "budget_exhausted",
+        "slice_already_spent",
+        "experiment_not_enrolled",
+        "receipt_missing",
+        "ledger_chain_broken",
+    ),
+)
+def spend(
+    program_id: ProgramId, body: SpendTest, actor: Actor, key: Key, store: Programs
+) -> JSONResponse:
+    """Spend the next reserved ErrorBudget slice, in front-loaded order. Owner only; no MCP tool."""
+    return _write(lambda: store.spend_test(actor, key, program_id, _payload(body)))
+
+
+@router.post(
+    "/attempt-programs/{program_id}/exclusions",
+    response_model=AttemptEntryOut,
+    status_code=201,
+    responses=_conflicts("exclusion_not_found", "already_excluded", "reason_required"),
+)
+def exclude_attempt(
+    program_id: ProgramId, body: ExcludeAttempt, actor: Actor, key: Key, store: Programs
+) -> JSONResponse:
+    """Owner-only exclusion of a counting entry or lock, with a recorded reason. No MCP tool."""
+    return _write(lambda: store.exclude_attempt(actor, key, program_id, _payload(body)))
+
+
+@router.get("/attempt-programs/{program_id}/scores", response_model=ScoreListOut, responses=_READ)
+def list_scores(
+    program_id: ProgramId, actor: Actor, store: Programs, as_of_cursor: AsOfCursor = None
+) -> dict[str, Any]:
+    return _pinned(store, lambda: store.list_scores(actor, program_id), as_of_cursor)
+
+
+@router.get(
+    "/attempt-programs/{program_id}/scores/{score_id}",
+    response_model=ScoreReadOut,
+    responses=_READ,
+)
+def get_score(
+    program_id: ProgramId,
+    score_id: ScoreId,
+    actor: Actor,
+    store: Programs,
+    as_of_cursor: AsOfCursor = None,
+) -> dict[str, Any]:
+    return _pinned(store, lambda: store.get_score(actor, program_id, score_id), as_of_cursor)
+
+
+@router.post(
+    "/attempt-programs/{program_id}/scores/compute",
+    response_model=ScoreComputeOut,
+    responses=_conflicts("receipt_missing", "ledger_chain_broken"),
+)
+def compute_score(
+    program_id: ProgramId, body: ComputeScore, actor: Actor, store: Programs
+) -> dict[str, Any] | JSONResponse:
+    """Read-only and deterministic: the score a record would store now (same inputs,
+    the program's current N) and its ``result_digest``. Nothing is recorded."""
+    try:
+        return store.compute_score(actor, program_id, _payload(body))
+    except AttemptLedgerRefused as error:
+        return JSONResponse(status_code=409, content={"detail": str(error), "code": error.code})
+
+
+@router.post(
+    "/attempt-programs/{program_id}/scores",
+    response_model=ScoreOut,
+    status_code=201,
+    responses=_conflicts("receipt_missing", "ledger_chain_broken", "score_result_changed"),
+)
+def propose_score(
+    program_id: ProgramId, body: ProposeScore, actor: Actor, key: Key, store: Programs
+) -> JSONResponse:
+    """Record a score (recomputed here). With ``expected_result_digest`` from a compute, a
+    different result is refused (``score_result_changed``). Does not spend a slice."""
+    return _write(lambda: store.propose_score(actor, key, program_id, _payload(body)))

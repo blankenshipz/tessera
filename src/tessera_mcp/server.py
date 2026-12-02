@@ -17,6 +17,7 @@ from tessera_control.campaign_models import TERMINAL_CAMPAIGN, AnyCampaignSpec
 from tessera_control.evaluation_models import stored_metric_categories
 from tessera_control.models import ExecutionSpec
 from tessera_mcp.agent_loop_tools import register_agent_loop_tools
+from tessera_mcp.attempt_tools import ATTEMPT_TOOL_SCOPES, register_attempt_tools
 from tessera_mcp.client import ControlClient, ControlError
 from tessera_mcp.config import Config
 from tessera_mcp.credential_reenroll import register_credential_reenroll_tool
@@ -1375,6 +1376,8 @@ def create_server(
     if experiment_actions:
         # Registered only when the credential's live scopes include experiments:read/propose.
         register_experiment_tools(server, client, experiment_actions)
+        # Attempt-ledger tools reuse those same scopes (no new scope in this slice).
+        register_attempt_tools(server, client, experiment_actions)
     return server
 
 
@@ -1622,7 +1625,9 @@ def main(argv=None):
     live_modules = held & frozenset(MODULE_TOOL_SCOPES.values())
     if live_modules:
         extra["module_actions"] = live_modules
-    live_experiments = held & frozenset(EXPERIMENT_TOOL_SCOPES.values())
+    live_experiments = held & frozenset(
+        {*EXPERIMENT_TOOL_SCOPES.values(), *ATTEMPT_TOOL_SCOPES.values()}
+    )
     if live_experiments:
         extra["experiment_actions"] = live_experiments
     create_server(client, campaign_tools=campaign_tools, **extra).run(transport="stdio")

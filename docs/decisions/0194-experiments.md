@@ -218,10 +218,10 @@ A module resolver also raises `experiment_missing`, `experiment_not_locked`,
   Schemas are unchanged.
 * The module digest of Trading changes, because its code and config schema
   changed.
-* Not yet: receipt echo;
-  family-wise attempt counting across experiments (the per-experiment
-  `attempts` count is the input it will use); a desktop view of plan or gate
-  experiments.
+* Not yet: receipt echo; a desktop view of plan or gate experiments.
+* Cross-experiment attempt counts for a family-wise correction live on optional
+  attempt programs ([ADR 0201](0201-attempt-ledger.md)) and are not yet linked
+  into campaign specs.
 
 ## Addendum: machine-readable bars and the judged version (review 2, H-5)
 

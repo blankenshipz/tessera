@@ -1,0 +1,547 @@
+"""Governed HTTP commands for the attempt ledger and scoring harness (ADR 0201).
+
+Reads and enrollment or score proposals may come from a human of the instance, or
+from an agent with ``experiments:read`` / ``experiments:propose``. Creating a
+program, approving an enrollment, spending a reserved test, and recording a
+non-budget ledger entry are the instance owner's only. This slice does not add
+a delegation rule or a decide-delegated scope.
+
+The control API lives at ``/attempt-programs`` so it stays off ``/experiments``,
+which names experiment definitions (types such as plan and gate; a later
+unification also uses ``?type=``).
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .approval_trust import AUTOMATION_KEY, DESKTOP_OWNER_LABEL, require_decision_actor
+from .attempt_ledger import (
+    RECEIPT_MISSING,
+    AttemptLedgerRefused,
+    AttemptProgram,
+    budget_as_dict,
+    create_program,
+    decide_enrollment,
+    enroll_experiment,
+    enrolled_experiment_ids,
+    entry_as_dict,
+    exclude_attempt,
+    family_program_ids,
+    get_enrollment_proposal,
+    get_entry,
+    get_program,
+    get_score,
+    list_enrollment_proposals,
+    list_entries,
+    list_programs,
+    list_scores,
+    n_trials,
+    program_as_dict,
+    program_budget,
+    propose_enrollment,
+    record_attempt,
+    record_score,
+    score_result_as_dict,
+    spend_test,
+)
+from .campaign_receipt_read import load_verified_receipt
+from .external_agents import ExternalAgentStore
+from .research_module_commands import _audit, _owner_rooted
+from .scoring_harness import CostModel, ScoringRefused, score_period_returns
+from .store import (
+    LOCAL_ORG_ID,
+    Forbidden,
+    NotFound,
+    StoreError,
+    _connect,
+    canonical_digest,
+    utc_now,
+)
+
+READ_SCOPE = "experiments:read"
+PROPOSE_SCOPE = "experiments:propose"
+RECORD_ATTEMPT_KINDS = frozenset({"diagnostic", "attempt", "receipt_note"})
+
+
+# a record whose recomputed score differs from the computed one it names.
+SCORE_RESULT_CHANGED = "score_result_changed"
+_DIGESTED = (
+    "program_id",
+    "evidence_class",
+    "role",
+    "campaign_id",
+    "receipt_digest",
+    "n_trials",
+    "input_digest",
+    "result",
+)
+
+
+def _with_result_digest(score: dict[str, Any]) -> dict[str, Any]:
+    """A score with ``result_digest``: the digest a compute of the same inputs names."""
+    return {
+        **score,
+        "result_digest": canonical_digest({name: score[name] for name in _DIGESTED}),
+    }
+
+
+class AttemptLedgerStore(ExternalAgentStore):
+    # -- who may do what ---------------------------------------------------------------------
+
+    @staticmethod
+    def _instance_org(live) -> None:
+        if live["org_id"] != LOCAL_ORG_ID:
+            raise Forbidden("Attempt programs belong to the instance organization.")
+
+    def _require_reader(self, connection, live) -> None:
+        if live.get("kind") == "worker":
+            raise Forbidden("Workers cannot read attempt programs.")
+        self._instance_org(live)
+        if live["role"] == "agent":
+            self._scope(connection, live, READ_SCOPE)
+        elif live["role"] != "human":
+            raise Forbidden("A human or an experiments:read agent is required.")
+
+    def _require_proposer(self, connection, live) -> None:
+        if live.get("kind") == "worker":
+            raise Forbidden("Workers cannot propose on attempt programs.")
+        self._instance_org(live)
+        if live["role"] == "agent":
+            self._scope(connection, live, PROPOSE_SCOPE)
+        elif live["role"] != "human":
+            raise Forbidden("A human or an experiments:propose agent is required.")
+
+    def _require_owner(self, connection, live) -> None:
+        if live.get("kind") == "worker" or live["role"] != "human":
+            raise Forbidden(
+                "Only the instance owner creates a program, enrolls an experiment, "
+                "spends a reserved test, or excludes an attempt."
+            )
+        self._instance_org(live)
+        require_decision_actor(live, forbidden=Forbidden)
+        if live.get("kind") == "local_owner":
+            if live.get("parent_id") is not None or live.get(AUTOMATION_KEY) != (
+                DESKTOP_OWNER_LABEL
+            ):
+                raise Forbidden(
+                    "An attempt-ledger decision by the root owner credential must come "
+                    "from the desktop (automation label desktop-owner) or a human_session."
+                )
+        elif live.get("kind") != "human_session":
+            raise Forbidden("A human_session of the instance owner is required.")
+        if not _owner_rooted(connection, live["credential_id"]):
+            raise Forbidden("Only the instance owner may take this attempt-ledger action.")
+
+    def _connect(self):
+        return _connect(self.database_path)
+
+    def _program(self, connection, program_id: str) -> AttemptProgram:
+        program = get_program(connection, program_id)
+        if program.org_id != LOCAL_ORG_ID:
+            raise NotFound("Research attempt program not found.")
+        return program
+
+    def _program_view(self, connection, program: AttemptProgram) -> dict[str, Any]:
+        budget = program_budget(connection, program.id)
+        return {
+            **program_as_dict(program),
+            "enrolled_experiment_ids": enrolled_experiment_ids(connection, program.id),
+            "family_program_ids": family_program_ids(connection, program.id),
+            "budget": budget_as_dict(budget, trials=n_trials(connection, program.id)),
+        }
+
+    # -- reads -------------------------------------------------------------------------------
+
+    def list_programs(self, principal) -> dict[str, Any]:
+        connection = self._connect()
+        try:
+            live = self._actor(connection, principal)
+            self._require_reader(connection, live)
+            programs = [
+                self._program_view(connection, program)
+                for program in list_programs(connection, LOCAL_ORG_ID)
+            ]
+        finally:
+            connection.close()
+        return {"programs": programs}
+
+    def get_program(self, principal, program_id: str) -> dict[str, Any]:
+        connection = self._connect()
+        try:
+            live = self._actor(connection, principal)
+            self._require_reader(connection, live)
+            return self._program_view(connection, self._program(connection, program_id))
+        finally:
+            connection.close()
+
+    def get_budget(self, principal, program_id: str) -> dict[str, Any]:
+        connection = self._connect()
+        try:
+            live = self._actor(connection, principal)
+            self._require_reader(connection, live)
+            program = self._program(connection, program_id)
+            budget = program_budget(connection, program.id)
+            return budget_as_dict(budget, trials=n_trials(connection, program.id))
+        finally:
+            connection.close()
+
+    def list_attempts(self, principal, program_id: str) -> dict[str, Any]:
+        connection = self._connect()
+        try:
+            live = self._actor(connection, principal)
+            self._require_reader(connection, live)
+            self._program(connection, program_id)
+            attempts = [entry_as_dict(entry) for entry in list_entries(connection, program_id)]
+        finally:
+            connection.close()
+        return {"attempts": attempts}
+
+    def get_attempt(self, principal, program_id: str, entry_id: str) -> dict[str, Any]:
+        connection = self._connect()
+        try:
+            live = self._actor(connection, principal)
+            self._require_reader(connection, live)
+            self._program(connection, program_id)
+            return entry_as_dict(get_entry(connection, program_id, entry_id))
+        finally:
+            connection.close()
+
+    def list_enrollment_proposals(
+        self, principal, program_id: str, *, status: str | None = None
+    ) -> dict[str, Any]:
+        connection = self._connect()
+        try:
+            live = self._actor(connection, principal)
+            self._require_reader(connection, live)
+            self._program(connection, program_id)
+            proposals = list_enrollment_proposals(connection, program_id, status=status)
+        finally:
+            connection.close()
+        return {"proposals": proposals}
+
+    def get_enrollment_proposal(
+        self, principal, program_id: str, proposal_id: str
+    ) -> dict[str, Any]:
+        connection = self._connect()
+        try:
+            live = self._actor(connection, principal)
+            self._require_reader(connection, live)
+            self._program(connection, program_id)
+            return get_enrollment_proposal(connection, program_id, proposal_id)
+        finally:
+            connection.close()
+
+    def list_scores(self, principal, program_id: str) -> dict[str, Any]:
+        connection = self._connect()
+        try:
+            live = self._actor(connection, principal)
+            self._require_reader(connection, live)
+            self._program(connection, program_id)
+            scores = [_with_result_digest(score) for score in list_scores(connection, program_id)]
+        finally:
+            connection.close()
+        return {"scores": scores}
+
+    def get_score(self, principal, program_id: str, score_id: str) -> dict[str, Any]:
+        connection = self._connect()
+        try:
+            live = self._actor(connection, principal)
+            self._require_reader(connection, live)
+            self._program(connection, program_id)
+            return _with_result_digest(get_score(connection, program_id, score_id))
+        finally:
+            connection.close()
+
+    # -- writes ------------------------------------------------------------------------------
+
+    def create_program(self, principal, key, payload: dict[str, Any]):
+        body = dict(payload)
+
+        def command(connection, live):
+            self._require_owner(connection, live)
+            program = create_program(
+                connection,
+                live,
+                name=body["name"],
+                module_id=body.get("module_id"),
+                family=body.get("family"),
+            )
+            _audit(
+                connection,
+                "research_attempt_program.created",
+                "allowed",
+                live["id"],
+                {"program_id": program.id, "name": program.name},
+                utc_now(),
+            )
+            return 201, self._program_view(connection, program)
+
+        return self._mutate(
+            principal, key, "POST", "/attempt-programs", canonical_digest(body), command
+        )
+
+    def enroll_experiment(self, principal, key, program_id: str, payload: dict[str, Any]):
+        body = dict(payload)
+
+        def command(connection, live):
+            self._require_owner(connection, live)
+            self._program(connection, program_id)
+            entry = enroll_experiment(
+                connection,
+                program_id,
+                body["experiment_id"],
+                actor=live,
+            )
+            return 201, entry_as_dict(entry)
+
+        return self._mutate(
+            principal,
+            key,
+            "POST",
+            f"/attempt-programs/{program_id}/experiments",
+            canonical_digest(body),
+            command,
+        )
+
+    def propose_enrollment(self, principal, key, program_id: str, payload: dict[str, Any]):
+        body = dict(payload)
+
+        def command(connection, live):
+            self._require_proposer(connection, live)
+            self._program(connection, program_id)
+            proposal = propose_enrollment(
+                connection,
+                program_id,
+                body["experiment_id"],
+                actor=live,
+                reason=body.get("reason"),
+            )
+            return 201, proposal
+
+        return self._mutate(
+            principal,
+            key,
+            "POST",
+            f"/attempt-programs/{program_id}/enrollment-proposals",
+            canonical_digest(body),
+            command,
+        )
+
+    def decide_enrollment(
+        self, principal, key, program_id: str, proposal_id: str, payload: dict[str, Any]
+    ):
+        body = dict(payload)
+        decision = body.get("decision")
+        if decision not in {"approved", "rejected"}:
+            raise StoreError("decision must be approved or rejected")
+
+        def command(connection, live):
+            self._require_owner(connection, live)
+            self._program(connection, program_id)
+            resolved = decide_enrollment(
+                connection,
+                program_id,
+                proposal_id,
+                decision,
+                actor=live,
+            )
+            return 200, resolved
+
+        return self._mutate(
+            principal,
+            key,
+            "POST",
+            f"/attempt-programs/{program_id}/enrollment-proposals/{proposal_id}/decide",
+            canonical_digest(body),
+            command,
+        )
+
+    def spend_test(self, principal, key, program_id: str, payload: dict[str, Any]):
+        body = dict(payload)
+
+        def command(connection, live):
+            self._require_owner(connection, live)
+            self._program(connection, program_id)
+            entry = spend_test(
+                connection,
+                program_id,
+                actor=live,
+                experiment_id=body.get("experiment_id"),
+                campaign_id=body.get("campaign_id"),
+                reason=body.get("reason"),
+            )
+            return 201, entry_as_dict(entry)
+
+        return self._mutate(
+            principal,
+            key,
+            "POST",
+            f"/attempt-programs/{program_id}/spend",
+            canonical_digest(body),
+            command,
+        )
+
+    def record_attempt(self, principal, key, program_id: str, payload: dict[str, Any]):
+        body = dict(payload)
+        kind = body.get("kind")
+        if kind not in RECORD_ATTEMPT_KINDS:
+            raise StoreError("kind must be diagnostic, attempt or receipt_note")
+
+        def command(connection, live):
+            self._require_owner(connection, live)
+            self._program(connection, program_id)
+            entry = record_attempt(
+                connection,
+                program_id,
+                kind=kind,
+                actor=live,
+                experiment_id=body.get("experiment_id"),
+                campaign_id=body.get("campaign_id"),
+                reason=body.get("reason"),
+                payload=body.get("payload"),
+            )
+            return 201, entry_as_dict(entry)
+
+        return self._mutate(
+            principal,
+            key,
+            "POST",
+            f"/attempt-programs/{program_id}/attempts",
+            canonical_digest(body),
+            command,
+        )
+
+    def exclude_attempt(self, principal, key, program_id: str, payload: dict[str, Any]):
+        body = dict(payload)
+
+        def command(connection, live):
+            self._require_owner(connection, live)
+            self._program(connection, program_id)
+            entry = exclude_attempt(
+                connection,
+                program_id,
+                actor=live,
+                reason=body["reason"],
+                entry_id=body.get("entry_id"),
+                version_id=body.get("version_id"),
+            )
+            return 201, entry_as_dict(entry)
+
+        return self._mutate(
+            principal,
+            key,
+            "POST",
+            f"/attempt-programs/{program_id}/exclusions",
+            canonical_digest(body),
+            command,
+        )
+
+    def _compute_score(self, connection, program_id: str, body: dict[str, Any]):
+        """Score ``body`` against the program's current N; records nothing."""
+        self._program(connection, program_id)
+        campaign_id = body.get("campaign_id")
+        receipt_digest = None
+        if campaign_id is not None:
+            verified = load_verified_receipt(connection, campaign_id)
+            if verified is None:
+                raise AttemptLedgerRefused(
+                    RECEIPT_MISSING,
+                    f"campaign {campaign_id} has no verified receipt",
+                )
+            receipt_digest = verified.digest
+        counted = n_trials(connection, program_id)
+        role = body.get("role") or "gate"
+        n = max(counted, 1) if role == "gate" else (counted or None)
+        try:
+            scored = score_period_returns(
+                body["periods"],
+                cost_model=CostModel(bps_per_turn=body["bps_per_turn"]),
+                evidence_class=body["evidence_class"],
+                n_trials=n,
+                role=role,
+                n_resamples=body.get("n_resamples", 1000),
+                seed=body.get("seed", 0),
+                kill_threshold=body.get("kill_threshold", 0.0),
+            )
+        except (ScoringRefused, ValueError) as error:
+            code = getattr(error, "code", None)
+            refused = StoreError(str(error))
+            # keep the harness's stable code for the route's ``code`` field.
+            refused.code = code if isinstance(code, str) else "score_input_invalid"
+            raise refused from (error if code is None else None)
+        input_digest = canonical_digest(
+            {
+                "periods": body["periods"],
+                "bps_per_turn": body["bps_per_turn"],
+                "evidence_class": body["evidence_class"],
+                "role": role,
+                "n_resamples": body.get("n_resamples", 1000),
+                "seed": body.get("seed", 0),
+                "kill_threshold": body.get("kill_threshold", 0.0),
+            }
+        )
+        computed = {  # the fields of ``_DIGESTED``, in a stored score's shape
+            "program_id": program_id,
+            "evidence_class": scored.evidence_class,
+            "role": scored.role,
+            "campaign_id": campaign_id,
+            "receipt_digest": receipt_digest,
+            "n_trials": (
+                int(scored.deflated.n_trials) if scored.deflated is not None else max(counted, 1)
+            ),
+            "input_digest": input_digest,
+            "result": score_result_as_dict(scored),
+        }
+        return scored, _with_result_digest(computed)
+
+    def compute_score(self, principal, program_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Read-only and deterministic: the score a record would store now, with
+        ``result_digest``; nothing is written."""
+        connection = self._connect()
+        try:
+            live = self._actor(connection, principal)
+            self._require_reader(connection, live)
+            return self._compute_score(connection, program_id, dict(payload))[1]
+        finally:
+            connection.close()
+
+    def propose_score(self, principal, key, program_id: str, payload: dict[str, Any]):
+        """Record a score. It is recomputed here; ``expected_result_digest`` (from a compute)
+        pins it: a different result (e.g. N moved) is refused with ``score_result_changed``."""
+        body = dict(payload)
+        expected = body.pop("expected_result_digest", None)
+
+        def command(connection, live):
+            self._require_proposer(connection, live)
+            scored, computed = self._compute_score(connection, program_id, body)
+            if expected is not None and expected != computed["result_digest"]:
+                raise AttemptLedgerRefused(
+                    SCORE_RESULT_CHANGED,
+                    "the score differs from the computed one (now "
+                    f"{computed['result_digest']}); compute again",
+                )
+            recorded = record_score(
+                connection,
+                program_id,
+                scored,
+                actor=live,
+                input_digest=computed["input_digest"],
+                campaign_id=body.get("campaign_id"),
+            )
+            stored = _with_result_digest(recorded)
+            if stored["result_digest"] != computed["result_digest"]:  # pragma: no cover
+                raise StoreError("the recorded score does not match its computation")
+            return 201, stored
+
+        return self._mutate(
+            principal,
+            key,
+            "POST",
+            f"/attempt-programs/{program_id}/scores",
+            canonical_digest(payload),
+            command,
+        )
+
+
+__all__ = ["PROPOSE_SCOPE", "READ_SCOPE", "AttemptLedgerStore"]

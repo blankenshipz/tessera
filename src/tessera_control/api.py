@@ -274,6 +274,11 @@ def create_app(
 
     app.state.experiment_definitions = ResearchExperimentStore(state_dir)
     app.include_router(experiment_router)
+    from .attempt_ledger_api import router as attempt_ledger_router
+    from .attempt_ledger_commands import AttemptLedgerStore
+
+    app.state.attempt_ledger = AttemptLedgerStore(state_dir)
+    app.include_router(attempt_ledger_router)
     from .license_labels_api import router as license_labels_router
 
     app.include_router(license_labels_router)

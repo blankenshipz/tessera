@@ -72,6 +72,7 @@ references, not claims of a supported production deployment.
 
 - [Contributing](../CONTRIBUTING.md): setup, default checks and opt-in fixtures.
 - [Design](../DESIGN.md): authoritative product, authority and safety contracts.
+- [Research statistics](research-stats.md): planned tests, stop monitors, rollback detectors, proper scores, PIT and calibration, and deflated Sharpe, as a stdlib-only library with no campaign wiring.
 - [Compatibility](compatibility-matrix.md): runtime requirements and protocol pins.
 - [Records API](records-api.md), [agent authority](agent-authority-interface.md),
   [provenance](agent-provenance-interface.md), [MCP workflow](mcp-full-workflow.md),

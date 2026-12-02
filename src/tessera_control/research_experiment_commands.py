@@ -1065,6 +1065,11 @@ class ResearchExperimentStore(ExternalAgentStore):
             },
             now,
         )
+        if status == "locked":
+            # ADR 0201: no-op unless this experiment is enrolled in an attempt program.
+            from .attempt_ledger import record_enrolled_experiment_lock
+
+            record_enrolled_experiment_lock(connection, version, actor=live, now=now)
         return _version(self._version_row(connection, version["id"]))
 
     def _evaluate_delegation(self, connection, live, delegation, version, decision):

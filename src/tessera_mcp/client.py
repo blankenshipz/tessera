@@ -62,6 +62,11 @@ LOCK_COMMIT_REFUSALS = frozenset(
     }
 )
 
+# Stable codes a score compute or record relays to the agent; prose never is.
+SCORE_REFUSALS = frozenset({"score_result_changed", "receipt_missing", "ledger_chain_broken"})
+# A pinned read whose state moved ( ``as_of_cursor``).
+CURSOR_REFUSALS = frozenset({"cursor_moved", "cursor_unstable"})
+
 
 class ControlClient:
     def __init__(self, config: Config, transport=None):
@@ -852,6 +857,157 @@ class ControlClient:
             body=body,
             key=idempotency_key,
         )
+
+    async def _pinned_get(self, path, as_of_cursor):
+        return await self._request(
+            "GET", path + _as_of(as_of_cursor), refusal_codes=CURSOR_REFUSALS
+        )
+
+    async def list_attempt_programs(self, as_of_cursor=None):
+        return await self._pinned_get("/attempt-programs", as_of_cursor)
+
+    async def attempt_program_status(self, program_id, as_of_cursor=None):
+        return await self._pinned_get("/attempt-programs/" + segment(program_id), as_of_cursor)
+
+    async def attempt_budget(self, program_id, as_of_cursor=None):
+        return await self._pinned_get(
+            "/attempt-programs/" + segment(program_id) + "/budget", as_of_cursor
+        )
+
+    async def list_attempts(self, program_id, as_of_cursor=None):
+        return await self._pinned_get(
+            "/attempt-programs/" + segment(program_id) + "/attempts", as_of_cursor
+        )
+
+    async def attempt_status(self, program_id, entry_id, as_of_cursor=None):
+        return await self._pinned_get(
+            "/attempt-programs/" + segment(program_id) + "/attempts/" + segment(entry_id),
+            as_of_cursor,
+        )
+
+    async def list_attempt_scores(self, program_id, as_of_cursor=None):
+        return await self._pinned_get(
+            "/attempt-programs/" + segment(program_id) + "/scores", as_of_cursor
+        )
+
+    async def attempt_score_status(self, program_id, score_id, as_of_cursor=None):
+        return await self._pinned_get(
+            "/attempt-programs/" + segment(program_id) + "/scores/" + segment(score_id),
+            as_of_cursor,
+        )
+
+    async def list_attempt_enrollment_proposals(self, program_id, status=None, as_of_cursor=None):
+        query = {
+            name: value
+            for name, value in (("status", status), ("as_of_cursor", as_of_cursor))
+            if value is not None
+        }
+        suffix = "?" + urlencode(query) if query else ""
+        return await self._request(
+            "GET",
+            "/attempt-programs/" + segment(program_id) + "/enrollment-proposals" + suffix,
+            refusal_codes=CURSOR_REFUSALS,
+        )
+
+    async def attempt_enrollment_proposal(self, program_id, proposal_id, as_of_cursor=None):
+        return await self._pinned_get(
+            "/attempt-programs/"
+            + segment(program_id)
+            + "/enrollment-proposals/"
+            + segment(proposal_id),
+            as_of_cursor,
+        )
+
+    async def compute_attempt_score(
+        self,
+        program_id,
+        periods,
+        evidence_class,
+        bps_per_turn,
+        role,
+        campaign_id,
+        n_resamples,
+        seed,
+        kill_threshold,
+    ):
+        body = _score_body(
+            periods,
+            evidence_class,
+            bps_per_turn,
+            role,
+            campaign_id,
+            n_resamples,
+            seed,
+            kill_threshold,
+        )
+        return await self._request(
+            "POST",
+            "/attempt-programs/" + segment(program_id) + "/scores/compute",
+            body=body,
+            refusal_codes=SCORE_REFUSALS,
+        )
+
+    async def propose_attempt_enrollment(self, program_id, experiment_id, reason, idempotency_key):
+        body = {"experiment_id": experiment_id}
+        if reason is not None:
+            body["reason"] = reason
+        return await self._request(
+            "POST",
+            f"/attempt-programs/{segment(program_id)}/enrollment-proposals",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def propose_attempt_score(
+        self,
+        program_id,
+        periods,
+        evidence_class,
+        bps_per_turn,
+        role,
+        campaign_id,
+        n_resamples,
+        seed,
+        kill_threshold,
+        idempotency_key,
+        expected_result_digest=None,
+    ):
+        body = _score_body(
+            periods,
+            evidence_class,
+            bps_per_turn,
+            role,
+            campaign_id,
+            n_resamples,
+            seed,
+            kill_threshold,
+        )
+        if expected_result_digest is not None:
+            body["expected_result_digest"] = expected_result_digest
+        return await self._request(
+            "POST",
+            f"/attempt-programs/{segment(program_id)}/scores",
+            body=body,
+            key=idempotency_key,
+            refusal_codes=SCORE_REFUSALS,
+        )
+
+
+def _score_body(
+    periods, evidence_class, bps_per_turn, role, campaign_id, n_resamples, seed, kill_threshold
+):
+    body = {
+        "periods": periods,
+        "evidence_class": evidence_class,
+        "bps_per_turn": bps_per_turn,
+        "role": role,
+        "n_resamples": n_resamples,
+        "seed": seed,
+        "kill_threshold": kill_threshold,
+    }
+    if campaign_id is not None:
+        body["campaign_id"] = campaign_id
+    return body
 
 
 class SubmissionActionClient:
