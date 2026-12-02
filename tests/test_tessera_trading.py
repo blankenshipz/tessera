@@ -142,7 +142,7 @@ def test_without_a_locked_plan_there_is_no_experiment_and_no_example_fallback():
 
 def _instance_experiment(tmp_path: Path, **changes) -> tuple[Path, dict]:
     experiment = trading().example_experiment() | {
-        "status": "DRAFT",
+        "status": "LOCKED",
         "status_note": "Synthetic test experiment.",
         "embargo_sessions": 7,
         **changes,

@@ -41,7 +41,7 @@ def _trading_installed(monkeypatch):
 
 def _trading_experiment(**changes):
     return trading().example_experiment() | {
-        "status": "DRAFT",
+        "status": "LOCKED",
         "status_note": "Synthetic test experiment.",
         "embargo_sessions": 9,
         **changes,

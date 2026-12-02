@@ -64,7 +64,19 @@ LOCK_COMMIT_REFUSALS = frozenset(
 )
 
 # Stable codes a score compute or record relays to the agent; prose never is.
-SCORE_REFUSALS = frozenset({"score_result_changed", "receipt_missing", "ledger_chain_broken"})
+SCORE_REFUSALS = frozenset(
+    {
+        "score_result_changed",
+        "receipt_missing",
+        "ledger_chain_broken",
+        "campaign_required",
+        "campaign_not_in_program",
+        "scoring_terms_missing",
+        "score_terms_differ_from_plan",
+        "score_output_unbound",
+        "honesty_battery_failed",
+    }
+)
 
 # A pinned read whose state moved (``as_of_cursor``).
 CURSOR_REFUSALS = frozenset({"cursor_moved", "cursor_unstable"})
@@ -931,6 +943,7 @@ class ControlClient:
         n_resamples,
         seed,
         kill_threshold,
+        periods_per_year=None,
     ):
         body = _score_body(
             periods,
@@ -941,6 +954,7 @@ class ControlClient:
             n_resamples,
             seed,
             kill_threshold,
+            periods_per_year,
         )
         return await self._request(
             "POST",
@@ -973,6 +987,7 @@ class ControlClient:
         kill_threshold,
         idempotency_key,
         expected_result_digest=None,
+        periods_per_year=None,
     ):
         body = _score_body(
             periods,
@@ -983,6 +998,7 @@ class ControlClient:
             n_resamples,
             seed,
             kill_threshold,
+            periods_per_year,
         )
         if expected_result_digest is not None:
             body["expected_result_digest"] = expected_result_digest
@@ -1112,19 +1128,27 @@ class ControlClient:
 
 
 def _score_body(
-    periods, evidence_class, bps_per_turn, role, campaign_id, n_resamples, seed, kill_threshold
+    periods,
+    evidence_class,
+    bps_per_turn,
+    role,
+    campaign_id,
+    n_resamples,
+    seed,
+    kill_threshold,
+    periods_per_year=None,
 ):
-    body = {
-        "periods": periods,
+    """A gate score leaves cost, threshold, evidence class and annualisation to the locked plan
+    (None is omitted); a diagnostic score names its own."""
+    body = {"periods": periods, "role": role, "n_resamples": n_resamples, "seed": seed}
+    optional = {
         "evidence_class": evidence_class,
         "bps_per_turn": bps_per_turn,
-        "role": role,
-        "n_resamples": n_resamples,
-        "seed": seed,
         "kill_threshold": kill_threshold,
+        "periods_per_year": periods_per_year,
+        "campaign_id": campaign_id,
     }
-    if campaign_id is not None:
-        body["campaign_id"] = campaign_id
+    body.update({key: value for key, value in optional.items() if value is not None})
     return body
 
 

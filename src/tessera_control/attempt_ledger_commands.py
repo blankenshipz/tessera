@@ -13,6 +13,7 @@ unification also uses ``?type=``).
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from .approval_trust import AUTOMATION_KEY, DESKTOP_OWNER_LABEL, require_decision_actor
@@ -48,6 +49,16 @@ from .attempt_ledger import (
 from .campaign_receipt_read import load_verified_receipt
 from .external_agents import ExternalAgentStore
 from .research_module_commands import _audit, _owner_rooted
+from .score_terms import (
+    CAMPAIGN_NOT_IN_PROGRAM,
+    CAMPAIGN_REQUIRED,
+    SCORE_OUTPUT_UNBOUND,
+    ScoreTermsRefused,
+    periods_digest,
+    plan_scoring_terms,
+    receipt_output_digests,
+    resolve_terms,
+)
 from .scoring_harness import CostModel, ScoringRefused, score_period_returns
 from .store import (
     LOCAL_ORG_ID,
@@ -438,11 +449,44 @@ class AttemptLedgerStore(ExternalAgentStore):
         )
 
     def _compute_score(self, connection, program_id: str, body: dict[str, Any]):
-        """Score ``body`` against the program's current N; records nothing."""
-        self._program(connection, program_id)
+        """Score ``body`` against the program's current N; records nothing.
+
+        A ``gate`` score is bound to the locked plan and a verified receipt: it needs a
+        ``campaign_id`` whose receipt verifies, takes cost, kill threshold, evidence class and
+        annualisation from the plan's scoring terms (a different requested value is refused), and
+        its returns must be an output of that campaign. A ``diagnostic`` score may choose its own
+        terms and is never gate evidence."""
+        program = self._program(connection, program_id)
+        role = body.get("role") or "gate"
         campaign_id = body.get("campaign_id")
         receipt_digest = None
+        plan_digest = None
+        terms = {
+            "bps_per_turn": body.get("bps_per_turn"),
+            "kill_threshold": body.get("kill_threshold"),
+            "evidence_class": body.get("evidence_class"),
+            "periods_per_year": body.get("periods_per_year"),
+        }
+        if role == "gate" and campaign_id is None:
+            raise AttemptLedgerRefused(
+                CAMPAIGN_REQUIRED, "a gate score names the campaign whose output it scores"
+            )
         if campaign_id is not None:
+            row = connection.execute(
+                "SELECT org_id, spec_json FROM campaigns WHERE id=?", (campaign_id,)
+            ).fetchone()
+            if row is None or row["org_id"] != program.org_id:
+                raise AttemptLedgerRefused(RECEIPT_MISSING, f"campaign {campaign_id} was not found")
+            try:
+                spec = json.loads(row["spec_json"])
+            except (TypeError, ValueError):
+                spec = {}
+            module_id = spec.get("module_id") if isinstance(spec, dict) else None
+            if program.module_id is not None and module_id != program.module_id:
+                raise AttemptLedgerRefused(
+                    CAMPAIGN_NOT_IN_PROGRAM,
+                    f"campaign {campaign_id} is not pinned to the program's module",
+                )
             verified = load_verified_receipt(connection, campaign_id)
             if verified is None:
                 raise AttemptLedgerRefused(
@@ -450,19 +494,52 @@ class AttemptLedgerStore(ExternalAgentStore):
                     f"campaign {campaign_id} has no verified receipt",
                 )
             receipt_digest = verified.digest
+            if role == "gate":
+                try:
+                    plan = plan_scoring_terms(connection, module_id)
+                    terms = resolve_terms(terms, plan)
+                    if periods_digest(body["periods"]) not in receipt_output_digests(
+                        verified.receipt
+                    ):
+                        raise ScoreTermsRefused(
+                            SCORE_OUTPUT_UNBOUND,
+                            "the returns are not an output of the campaign's verified receipt",
+                        )
+                except ScoreTermsRefused as error:
+                    raise AttemptLedgerRefused(error.code, str(error)) from None
+                plan_digest = plan.plan_digest
+        else:
+            if terms["bps_per_turn"] is None:
+                raise StoreError("score_input_invalid: a diagnostic score names its bps_per_turn")
+            terms["evidence_class"] = terms["evidence_class"] or "replay"
+            terms["kill_threshold"] = (
+                0.0 if terms["kill_threshold"] is None else terms["kill_threshold"]
+            )
+            terms["periods_per_year"] = terms["periods_per_year"] or 252
+        if role == "gate":
+            from .scoring_harness import HONESTY_FAILED, honesty_check
+
+            problems = honesty_check(
+                terms["bps_per_turn"], terms["kill_threshold"], terms["periods_per_year"]
+            )
+            if problems:
+                raise AttemptLedgerRefused(
+                    HONESTY_FAILED,
+                    "the scoring harness fails its own checks: " + "; ".join(problems),
+                )
         counted = n_trials(connection, program_id)
-        role = body.get("role") or "gate"
         n = max(counted, 1) if role == "gate" else (counted or None)
         try:
             scored = score_period_returns(
                 body["periods"],
-                cost_model=CostModel(bps_per_turn=body["bps_per_turn"]),
-                evidence_class=body["evidence_class"],
+                cost_model=CostModel(bps_per_turn=terms["bps_per_turn"]),
+                evidence_class=terms["evidence_class"],
                 n_trials=n,
                 role=role,
                 n_resamples=body.get("n_resamples", 1000),
                 seed=body.get("seed", 0),
-                kill_threshold=body.get("kill_threshold", 0.0),
+                kill_threshold=terms["kill_threshold"],
+                periods_per_year=terms["periods_per_year"],
             )
         except (ScoringRefused, ValueError) as error:
             code = getattr(error, "code", None)
@@ -473,12 +550,14 @@ class AttemptLedgerStore(ExternalAgentStore):
         input_digest = canonical_digest(
             {
                 "periods": body["periods"],
-                "bps_per_turn": body["bps_per_turn"],
-                "evidence_class": body["evidence_class"],
+                "bps_per_turn": terms["bps_per_turn"],
+                "evidence_class": terms["evidence_class"],
+                "periods_per_year": terms["periods_per_year"],
                 "role": role,
                 "n_resamples": body.get("n_resamples", 1000),
                 "seed": body.get("seed", 0),
-                "kill_threshold": body.get("kill_threshold", 0.0),
+                "kill_threshold": terms["kill_threshold"],
+                **({} if plan_digest is None else {"plan_digest": plan_digest}),
             }
         )
         computed = {  # the fields of ``_DIGESTED``, in a stored score's shape

@@ -53,7 +53,7 @@ def install_trading(monkeypatch, *extra: EntryPoint) -> ModuleType:
 def trading_plan_content(**changes) -> dict:
     """A synthetic (non-EXAMPLE) Trading plan extension."""
     return trading().example_experiment() | {
-        "status": "DRAFT",
+        "status": "LOCKED",
         "status_note": "Synthetic test experiment.",
         **changes,
     }

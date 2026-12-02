@@ -31,6 +31,27 @@
       "title": "DeflatedSharpe",
       "type": "object"
     },
+    "DelistingPolicyRef": {
+      "additionalProperties": false,
+      "description": "The delisting-return policy the security master must use, pinned by digest. Its values\nare policy data on the instance, never in this plan.",
+      "properties": {
+        "policy_digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Policy Digest",
+          "type": "string"
+        },
+        "accept_assumed": {
+          "default": false,
+          "title": "Accept Assumed",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "policy_digest"
+      ],
+      "title": "DelistingPolicyRef",
+      "type": "object"
+    },
     "Labels": {
       "additionalProperties": false,
       "properties": {
@@ -178,6 +199,75 @@
       "title": "Portfolio",
       "type": "object"
     },
+    "Scoring": {
+      "additionalProperties": false,
+      "description": "The pre-registered scoring terms. A gate score reads these from the locked plan and\nrefuses a different value (core ``score_terms``); a caller never chooses them.",
+      "properties": {
+        "bps_per_turn": {
+          "maximum": 100000,
+          "minimum": 0,
+          "title": "Bps Per Turn",
+          "type": "number"
+        },
+        "kill_threshold": {
+          "maximum": 1000,
+          "minimum": -1000,
+          "title": "Kill Threshold",
+          "type": "number"
+        },
+        "evidence_class": {
+          "enum": [
+            "replay",
+            "revised"
+          ],
+          "title": "Evidence Class",
+          "type": "string"
+        },
+        "periods_per_year": {
+          "maximum": 100000,
+          "minimum": 1,
+          "title": "Periods Per Year",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bps_per_turn",
+        "kill_threshold",
+        "evidence_class",
+        "periods_per_year"
+      ],
+      "title": "Scoring",
+      "type": "object"
+    },
+    "SealedHoldout": {
+      "additionalProperties": false,
+      "description": "The sealed window, cut out at ingest and claimed at most once. The core check requires\nevery walk-forward lock to carry a holdout partition inside this window.",
+      "properties": {
+        "description": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Description",
+          "type": "string"
+        },
+        "start": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "Start",
+          "type": "string"
+        },
+        "end": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "End",
+          "type": "string"
+        }
+      },
+      "required": [
+        "description",
+        "start",
+        "end"
+      ],
+      "title": "SealedHoldout",
+      "type": "object"
+    },
     "WalkForward": {
       "additionalProperties": false,
       "properties": {
@@ -292,10 +382,7 @@
       "type": "integer"
     },
     "sealed_holdout": {
-      "maxLength": 4000,
-      "minLength": 1,
-      "title": "Sealed Holdout",
-      "type": "string"
+      "$ref": "#/$defs/SealedHoldout"
     },
     "universe": {
       "maxLength": 4000,
@@ -308,6 +395,9 @@
       "minLength": 1,
       "title": "Delisting",
       "type": "string"
+    },
+    "delisting_policy_ref": {
+      "$ref": "#/$defs/DelistingPolicyRef"
     },
     "labels": {
       "$ref": "#/$defs/Labels"
@@ -329,6 +419,9 @@
       "minLength": 1,
       "title": "Cost Model",
       "type": "string"
+    },
+    "scoring": {
+      "$ref": "#/$defs/Scoring"
     },
     "deflated_sharpe": {
       "$ref": "#/$defs/DeflatedSharpe"
@@ -399,11 +492,13 @@
     "sealed_holdout",
     "universe",
     "delisting",
+    "delisting_policy_ref",
     "labels",
     "honest_evaluation",
     "models",
     "portfolio",
     "cost_model",
+    "scoring",
     "deflated_sharpe",
     "error_budget",
     "planted_signal_and_null",

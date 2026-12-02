@@ -478,7 +478,7 @@ def _synthetic_experiment(**changes):
     from synthetic_module_fixture import synthetic
 
     return synthetic().example_experiment() | {
-        "status": "DRAFT",
+        "status": "LOCKED",
         "status_note": "Synthetic test experiment.",
         "embargo_sessions": 9,
         **changes,

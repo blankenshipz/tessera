@@ -6,8 +6,6 @@ import pytest
 
 from tessera_control.scoring_harness import (
     MIXED_EVIDENCE,
-    TRADING_BASELINE_COST,
-    TRADING_TURN_COST_BPS,
     CostModel,
     MemoryDatedRows,
     PeriodReturn,
@@ -22,10 +20,12 @@ from tessera_control.scoring_harness import (
 )
 from tessera_stats.sharpe import moments_from_returns
 
+TEN_BPS = CostModel(bps_per_turn=10.0)
 
-def test_cost_model_nets_turnover_at_ten_bps():
-    cost = TRADING_BASELINE_COST
-    assert cost.bps_per_turn == TRADING_TURN_COST_BPS == 10.0
+
+def test_cost_model_nets_turnover_at_the_stated_bps():
+    cost = TEN_BPS
+    assert cost.bps_per_turn == 10.0
     assert cost.cost(1.0) == pytest.approx(0.001)
     assert cost.net_return(0.01, 1.0) == pytest.approx(0.009)
     assert cost.net_return(0.0005, 1.0) == pytest.approx(-0.0005)
@@ -53,13 +53,15 @@ def test_score_applies_cost_tags_evidence_and_builds_a_block_bootstrap_interval(
     result = score_period_returns(
         periods,
         cost_model=CostModel(bps_per_turn=10.0),
-        evidence_class="live",
+        evidence_class="replay",
         n_trials=3,
         n_resamples=200,
         seed=7,
+        periods_per_year=100,
     )
-    assert result.evidence_class == "live"
+    assert result.evidence_class == "replay"
     assert result.role == "gate"
+    assert result.periods_per_year == 100
     expected_net = (
         0.02 - 0.2 * 0.001,
         0.015 - 0.1 * 0.001,
@@ -71,7 +73,8 @@ def test_score_applies_cost_tags_evidence_and_builds_a_block_bootstrap_interval(
         0.014 - 0.1 * 0.001,
     )
     assert result.net_returns == pytest.approx(expected_net)
-    assert result.net_sharpe == pytest.approx(moments_from_returns(result.net_returns).sharpe)
+    per_period = moments_from_returns(result.net_returns).sharpe
+    assert result.net_sharpe == pytest.approx(per_period * 10.0)  # sqrt(100): annualised
     assert sum(result.net_returns) < sum(result.gross_returns)
     assert result.kill.fired is False
     assert result.kill.cost_bps == 10.0
@@ -87,7 +90,7 @@ def test_zero_mean_series_is_killed_and_its_interval_includes_zero():
         PeriodReturn(period=str(i), gross_return=0.01 if i % 2 == 0 else -0.01, turnover=0.0)
         for i in range(40)
     ]
-    result = score_period_returns(periods, n_resamples=300, seed=3)
+    result = score_period_returns(periods, cost_model=TEN_BPS, n_resamples=300, seed=3)
     assert result.net_sharpe == pytest.approx(0.0, abs=1e-12)
     assert result.kill.fired is True
     assert result.interval.low <= 0.0 <= result.interval.high
@@ -99,8 +102,10 @@ def test_results_of_different_evidence_classes_cannot_be_pooled():
         PeriodReturn(period="b", gross_return=0.012, turnover=0.0),
         PeriodReturn(period="c", gross_return=0.011, turnover=0.0),
     ]
-    live = score_period_returns(periods, evidence_class="live", n_resamples=20)
-    replay = score_period_returns(periods, evidence_class="replay", n_resamples=20)
+    live = score_period_returns(periods, cost_model=TEN_BPS, evidence_class="live", n_resamples=20)
+    replay = score_period_returns(
+        periods, cost_model=TEN_BPS, evidence_class="replay", n_resamples=20
+    )
     with pytest.raises(ScoringRefused) as refused:
         pool_results([live, replay])
     assert refused.value.code == MIXED_EVIDENCE
@@ -168,7 +173,9 @@ def test_a_retraction_known_as_of_the_cut_drops_the_key():
 
 
 def test_honesty_battery_recovers_a_planted_signal_and_does_not_invent_one():
-    battery = honesty_battery(n_periods=180, n_names=30, seed=21, n_resamples=200)
+    battery = honesty_battery(
+        cost_model=TEN_BPS, n_periods=180, n_names=30, seed=21, n_resamples=200
+    )
     planted = battery["planted"]
     null = battery["random_label"]
     trivial = battery["trivial_rule"]
@@ -197,17 +204,61 @@ def test_long_top_half_is_equal_weighted():
     assert long_top_half(rows) == {"a": 0.5, "b": 0.5}
 
 
-def test_trading_vocabulary_is_the_ten_bps_kill_rule():
+def test_trading_scoring_module_ships_no_cost_or_kill_constants():
     pytest.importorskip("tessera_trading", reason="the optional Trading distribution")
-    from tessera_trading.scoring import (
-        BASELINE_COST,
-        BASELINE_KILL_NET_SHARPE,
-        BASELINE_TURN_COST_BPS,
-        kill_baseline,
-    )
+    import tessera_trading.scoring as scoring
 
-    assert BASELINE_TURN_COST_BPS == 10.0
-    assert BASELINE_KILL_NET_SHARPE == 0.0
-    assert BASELINE_COST.bps_per_turn == 10.0
-    assert kill_baseline(0.0) is True
-    assert kill_baseline(0.01) is False
+    assert set(scoring.__all__) == {"CostModel", "kill_nonpositive_net_sharpe"}
+    assert not [name for name in dir(scoring) if "BPS" in name or "BASELINE" in name]
+
+
+def test_there_is_no_default_cost_and_the_default_evidence_class_is_replay():
+    periods = [
+        {"period": f"d{i}", "gross_return": 0.001 * (i % 3), "turnover": 0.1} for i in range(10)
+    ]
+    with pytest.raises(TypeError):
+        score_period_returns(periods)  # type: ignore[call-arg]
+    assert (
+        score_period_returns(periods, cost_model=TEN_BPS, n_resamples=20).evidence_class == "replay"
+    )
+    battery = honesty_battery(cost_model=TEN_BPS, n_periods=60, n_names=20, n_resamples=40)
+    assert {item.evidence_class for item in battery.values()} == {"replay"}
+
+
+def test_net_sharpe_is_annualised_by_periods_per_year():
+    values = [0.001 * ((-1) ** i) + 0.0005 for i in range(60)]
+    periods = [
+        {"period": f"d{i}", "gross_return": g, "turnover": 0.0} for i, g in enumerate(values)
+    ]
+    daily = score_period_returns(periods, cost_model=TEN_BPS, n_resamples=20)
+    weekly = score_period_returns(periods, cost_model=TEN_BPS, n_resamples=20, periods_per_year=52)
+    per_period = moments_from_returns(values).sharpe
+    assert daily.periods_per_year == 252
+    assert daily.net_sharpe == pytest.approx(per_period * 252**0.5)
+    assert weekly.net_sharpe == pytest.approx(per_period * 52**0.5)
+    assert daily.interval.low <= daily.net_sharpe <= daily.interval.high
+    for bad in (0, -1, 1.5, True):
+        with pytest.raises(ValueError):
+            score_period_returns(periods, cost_model=TEN_BPS, n_resamples=20, periods_per_year=bad)
+
+
+def test_the_kill_rule_uses_the_threshold_on_the_annualised_scale():
+    periods = [
+        {"period": f"d{i}", "gross_return": -0.002 + 0.001 * (i % 2), "turnover": 0.5}
+        for i in range(60)
+    ]
+    low = score_period_returns(periods, cost_model=TEN_BPS, n_resamples=20, kill_threshold=-1000.0)
+    assert low.net_sharpe < 0 and low.kill.fired is False  # the threshold is the plan's to set
+    high = score_period_returns(periods, cost_model=TEN_BPS, n_resamples=20)
+    assert high.kill.fired is True
+
+
+def test_honesty_check_passes_for_sane_terms_and_is_cached():
+    from tessera_control.scoring_harness import honesty_check, honesty_problems
+
+    assert honesty_check(5.0, 0.0, 252) == ()
+    assert honesty_check(5.0, 0.0, 252) is honesty_check(5.0, 0.0, 252)
+    battery = honesty_battery(cost_model=TEN_BPS, n_periods=60, n_names=20, n_resamples=40)
+    assert isinstance(honesty_problems(battery), list)
+    # A threshold no signal can clear means the planted edge is not recovered under these terms.
+    assert honesty_check(5.0, 500.0, 252) != ()

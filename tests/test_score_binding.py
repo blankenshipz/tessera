@@ -1,0 +1,209 @@
+"""A gate score is bound to the locked plan and a verified receipt (ADR 0201; adversarial
+review F-B1). Synthetic module and synthetic returns only."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from synthetic_module_fixture import insert_locked_synthetic_plan, install_synthetic
+from test_attempt_ledger_api import _agent
+from test_research_module_governance import _approve, _post, _world
+
+from tessera_control import attempt_ledger, attempt_ledger_commands
+from tessera_control.campaign_receipt_read import VerifiedReceipt
+from tessera_control.evaluation_models import reset_metric_categories
+from tessera_control.research_modules import reset_modules
+from tessera_control.score_terms import periods_digest
+from tessera_control.store import _connect
+
+
+@pytest.fixture(autouse=True)
+def _clean_modules(monkeypatch):
+    reset_modules()
+    reset_metric_categories()
+    install_synthetic(monkeypatch)
+    yield
+    reset_modules()
+    reset_metric_categories()
+
+
+LOSING = [
+    {"period": f"d{i:02d}", "gross_return": -0.002 + 0.001 * (i % 2), "turnover": 0.5}
+    for i in range(60)
+]
+WINNING = [
+    {"period": f"d{i:02d}", "gross_return": 0.004 + 0.001 * (i % 3), "turnover": 0.1}
+    for i in range(60)
+]
+
+
+class Bound:
+    def __init__(self, tmp_path, monkeypatch, *, scoring=None, with_module=True):
+        self.env, self.client, self.owner, self.human = _world(tmp_path)
+        database = self.env.state / "tessera.sqlite3"
+        if scoring is not None:
+            ref = insert_locked_synthetic_plan(database, scoring=scoring)
+            self.env.synthetic_config = {"experiment_ref": ref}
+        enable = _post(
+            self.client,
+            "/modules/tessera.synthetic/enable",
+            {"config": self.env.synthetic_config},
+            self.human,
+            "en",
+        ).json()
+        assert _approve(self.client, enable, self.owner, "en-a").status_code == 200
+        self.program = _post(self.client, "/attempt-programs", {"name": "alpha"}, self.owner, "p")
+        self.program = self.program.json()["id"]
+        self.proposer = _agent(self.env, ["experiments:propose", "experiments:read"], "scorer")
+        self.campaign = self._campaign()
+        self.receipt_outputs: list[str] = []
+        if with_module:
+            self._pin_module()
+        monkeypatch.setattr(attempt_ledger_commands, "load_verified_receipt", self._receipt)
+        monkeypatch.setattr(attempt_ledger, "load_verified_receipt", self._receipt)
+
+    def _campaign(self):
+        submitted = self.env.submit()
+        return submitted.get("id") or submitted["campaign"]["id"]
+
+    def _pin_module(self):
+        connection = _connect(self.env.state / "tessera.sqlite3")
+        try:
+            row = connection.execute(
+                "SELECT spec_json FROM campaigns WHERE id=?", (self.campaign,)
+            ).fetchone()
+            spec = json.loads(row["spec_json"]) | {"module_id": "tessera.synthetic"}
+            connection.execute("DROP TRIGGER IF EXISTS campaigns_spec_immutable")
+            connection.execute(
+                "UPDATE campaigns SET spec_json=? WHERE id=?",
+                (json.dumps(spec, sort_keys=True), self.campaign),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+    def _receipt(self, _connection, _campaign_id):
+        if self.receipt_outputs is None:
+            return None
+        io = [{"direction": "output", "sha256": digest} for digest in self.receipt_outputs]
+        receipt = {"stages": [{"attempts": [{"io": io}]}]}
+        return VerifiedReceipt(receipt, "d" * 64, "2026-01-01T00:00:00Z")
+
+    def score(self, periods, *, key="s", compute=False, **terms):
+        body = {
+            "periods": periods,
+            "campaign_id": self.campaign,
+            "n_resamples": 40,
+            "seed": 1,
+            **terms,
+        }
+        path = f"/attempt-programs/{self.program}/scores" + ("/compute" if compute else "")
+        return _post(self.client, path, body, self.proposer, key)
+
+
+def test_a_gate_score_needs_a_campaign(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch)
+    body = {"periods": WINNING, "n_resamples": 40}
+    refused = _post(
+        bound.client, f"/attempt-programs/{bound.program}/scores", body, bound.proposer, "g1"
+    )
+    assert refused.status_code == 422 or refused.json()["code"] == "invalid_request"
+    assert refused.status_code != 201
+
+
+def test_a_gate_score_needs_a_verified_receipt(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = None
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "receipt_missing")
+
+
+def test_a_gate_score_takes_its_terms_from_the_locked_plan(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    recorded = bound.score(WINNING)
+    assert recorded.status_code == 201, recorded.text
+    stored = recorded.json()
+    plan = {"bps_per_turn": 5.0, "kill_threshold": 0.0, "evidence_class": "replay"}
+    assert stored["result"]["cost_model"]["bps_per_turn"] == plan["bps_per_turn"]
+    assert stored["result"]["kill"]["threshold"] == plan["kill_threshold"]
+    assert stored["evidence_class"] == plan["evidence_class"]
+    assert stored["result"]["periods_per_year"] == 252
+    assert stored["campaign_id"] == bound.campaign and stored["receipt_digest"] == "d" * 64
+    # Repeating the plan's own values is allowed and gives the same score.
+    again = bound.score(WINNING, key="s2", compute=True, bps_per_turn=5.0, evidence_class="replay")
+    assert again.status_code == 200, again.text
+
+
+@pytest.mark.parametrize(
+    "terms",
+    [
+        {"bps_per_turn": 0.0},
+        {"kill_threshold": -1000.0},
+        {"evidence_class": "live"},
+        {"evidence_class": "revised"},
+        {"periods_per_year": 12},
+    ],
+)
+def test_a_gate_score_cannot_choose_its_own_terms(tmp_path, monkeypatch, terms):
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(LOSING)]
+    refused = bound.score(LOSING, **terms)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_terms_differ_from_plan")
+
+
+def test_a_losing_series_cannot_launder_its_kill_rule(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(LOSING)]
+    recorded = bound.score(LOSING)
+    assert recorded.status_code == 201, recorded.text
+    result = recorded.json()["result"]
+    assert result["net_sharpe"] < 0
+    assert result["kill"]["fired"] is True
+
+
+def test_the_returns_must_be_an_output_of_the_receipt(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    refused = bound.score(LOSING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_output_unbound")
+    bound.receipt_outputs = []
+    refused = bound.score(WINNING, key="s2")
+    assert refused.json()["code"] == "score_output_unbound"
+
+
+def test_a_campaign_with_no_module_has_no_plan_terms(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch, with_module=False)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "scoring_terms_missing")
+
+
+def test_the_harness_must_pass_its_own_checks_under_the_plans_terms(tmp_path, monkeypatch):
+    scoring = {
+        "bps_per_turn": 5.0,
+        "kill_threshold": 500.0,
+        "evidence_class": "replay",
+        "periods_per_year": 252,
+    }
+    bound = Bound(tmp_path, monkeypatch, scoring=scoring)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "honesty_battery_failed")
+
+
+def test_a_diagnostic_score_may_choose_terms_and_is_not_gate_evidence(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch)
+    body = {"periods": LOSING, "role": "diagnostic", "bps_per_turn": 0.0, "n_resamples": 40}
+    recorded = _post(
+        bound.client, f"/attempt-programs/{bound.program}/scores", body, bound.proposer, "d1"
+    )
+    assert recorded.status_code == 201, recorded.text
+    stored = recorded.json()
+    assert stored["role"] == "diagnostic" and stored["evidence_class"] == "replay"
+    no_cost = {"periods": LOSING, "role": "diagnostic"}
+    refused = _post(
+        bound.client, f"/attempt-programs/{bound.program}/scores", no_cost, bound.proposer, "d2"
+    )
+    assert refused.status_code == 422 or refused.json()["code"] == "invalid_request"

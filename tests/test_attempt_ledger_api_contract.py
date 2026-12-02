@@ -69,7 +69,13 @@ def test_a_scoring_refusal_keeps_a_machine_code(tmp_path, monkeypatch):
     env, client, owner, _ = _world(tmp_path)
     program_id = _post(client, "/attempt-programs", {"name": "alpha"}, owner, "p1").json()["id"]
     proposer = _agent(env, ["experiments:propose", "experiments:read"], "scorer")
-    body = {"periods": _periods(), "evidence_class": "replay", "bps_per_turn": 10.0, "seed": 1}
+    body = {
+        "periods": _periods(),
+        "evidence_class": "replay",
+        "bps_per_turn": 10.0,
+        "role": "diagnostic",
+        "seed": 1,
+    }
 
     def refuse(*_args, **_kwargs):
         raise ScoringRefused(MIXED_EVIDENCE, "results cannot be pooled")

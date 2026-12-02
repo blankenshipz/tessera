@@ -146,15 +146,22 @@ def register_attempt_tools(
         async def tessera_attempt_score_compute(
             program_id: str,
             periods: list[dict[str, Any]],
-            evidence_class: str,
-            bps_per_turn: float,
             role: str = "gate",
             campaign_id: str | None = None,
+            evidence_class: str | None = None,
+            bps_per_turn: float | None = None,
+            kill_threshold: float | None = None,
+            periods_per_year: int | None = None,
             n_resamples: int = 1000,
             seed: int = 0,
-            kill_threshold: float = 0.0,
         ) -> dict[str, Any]:
             """Compute a score without recording it; the same inputs give the same result.
+
+            A gate score (the default role) names its campaign_id and takes cost, kill
+            threshold, evidence class and annualisation from the campaign's locked plan; omit
+            them, or repeat them exactly (a different value is refused). Its periods must be an
+            output of the campaign's verified receipt. A diagnostic score names its own
+            bps_per_turn and is never gate evidence.
 
             Returns the score and ``result_digest``. To record it, call
             tessera_attempt_score_propose with the same inputs and
@@ -171,6 +178,7 @@ def register_attempt_tools(
                 n_resamples,
                 seed,
                 kill_threshold,
+                periods_per_year,
             )
 
     if ATTEMPT_TOOL_SCOPES["tessera_attempt_enroll_propose"] in held:
@@ -199,21 +207,24 @@ def register_attempt_tools(
         async def tessera_attempt_score_propose(
             program_id: str,
             periods: list[dict[str, Any]],
-            evidence_class: str,
-            bps_per_turn: float,
             idempotency_key: str,
             role: str = "gate",
             campaign_id: str | None = None,
+            evidence_class: str | None = None,
+            bps_per_turn: float | None = None,
+            kill_threshold: float | None = None,
+            periods_per_year: int | None = None,
             n_resamples: int = 1000,
             seed: int = 0,
-            kill_threshold: float = 0.0,
             expected_result_digest: str | None = None,
         ) -> dict[str, Any]:
             """Record a score for a run under an explicit turn-cost model.
 
-            ``periods`` are objects with period, gross_return and turnover.
-            evidence_class is live, replay or revised; those classes are never
-            pooled. The score is recomputed; pass expected_result_digest from
+            ``periods`` are objects with period, gross_return and turnover. A gate score
+            (the default role) names its campaign_id and takes cost, kill threshold, evidence
+            class and annualisation from the campaign's locked plan; a diagnostic score names
+            its own and is never gate evidence. Evidence classes (live, replay, revised) are
+            never pooled. The score is recomputed; pass expected_result_digest from
             tessera_attempt_score_compute to refuse a different result
             (score_result_changed). This tool does not spend an ErrorBudget slice.
             Persist idempotency_key and reuse identical arguments on reconnect.
@@ -230,4 +241,5 @@ def register_attempt_tools(
                 kill_threshold,
                 idempotency_key,
                 expected_result_digest=expected_result_digest,
+                periods_per_year=periods_per_year,
             )

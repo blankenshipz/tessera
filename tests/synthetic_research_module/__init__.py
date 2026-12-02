@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from tessera_control.research_models import StrictResearchRequest
 from tessera_control.research_modules import MetricVocabularyEntry, ResearchModuleManifest
@@ -49,6 +49,20 @@ class WalkForward(_Card):
     test_years: Annotated[list[int], Field(min_length=1, max_length=200)]
 
 
+class Holdout(_Card):
+    start: Day
+    end: Day
+
+
+class Scoring(_Card):
+    """Pre-registered scoring terms: a gate score reads these from the locked plan."""
+
+    bps_per_turn: Annotated[float, Field(ge=0, le=100_000)]
+    kill_threshold: Annotated[float, Field(ge=-1000, le=1000)]
+    evidence_class: Literal["replay", "revised"]
+    periods_per_year: Annotated[int, Field(ge=1, le=100_000)]
+
+
 class SyntheticExperiment(_Card):
     """The format of the synthetic module's plan experiment. Values are invented."""
 
@@ -58,9 +72,25 @@ class SyntheticExperiment(_Card):
     walk_forward: WalkForward
     embargo_sessions: Annotated[int, Field(ge=0, le=10_000)]
     label_horizon_sessions: Annotated[int, Field(ge=1, le=10_000)]
+    sealed_holdout: Holdout
+    scoring: Scoring
     required_checks: list[Literal[REQUIRED_CHECKS]]  # type: ignore[valid-type]
     kill_rule: Text
     metric_categories: list[Text]
+
+    @model_validator(mode="after")
+    def _coherent(self) -> SyntheticExperiment:
+        walk = self.walk_forward
+        years = (int(walk.start[:4]), int(walk.end[:4]))
+        if any(not years[0] <= year <= years[1] for year in walk.test_years):
+            raise ValueError("test_years must lie within start..end")
+        if self.embargo_sessions < self.label_horizon_sessions:
+            raise ValueError("embargo_sessions must be at least label_horizon_sessions")
+        if self.sealed_holdout.start <= walk.end:
+            raise ValueError("sealed_holdout must start after walk_forward.end")
+        if sorted(self.required_checks) != sorted(REQUIRED_CHECKS):
+            raise ValueError("required_checks must be exactly the module's required checks")
+        return self
 
 
 class SyntheticModuleConfig(StrictResearchRequest):
@@ -111,6 +141,13 @@ def example_experiment() -> dict[str, Any]:
             },
             "embargo_sessions": 3,
             "label_horizon_sessions": 1,
+            "sealed_holdout": {"start": "2010-01-01", "end": "2010-12-31"},
+            "scoring": {
+                "bps_per_turn": 5.0,
+                "kill_threshold": 0.0,
+                "evidence_class": "replay",
+                "periods_per_year": 252,
+            },
             "required_checks": list(REQUIRED_CHECKS),
             "kill_rule": "EXAMPLE: stop when the net result is not above zero.",
             "metric_categories": list(SYNTHETIC_METRIC_CATEGORIES),
@@ -136,6 +173,8 @@ def load_experiment(
     experiment = validate_experiment(resolve(experiment_id, digest, EXPERIMENT_EXTENSION_NAMESPACE))
     if experiment["status"] == "EXAMPLE":
         raise ValueError("a configured plan experiment must not be the EXAMPLE")
+    if experiment["status"] != "LOCKED":
+        raise ValueError("a configured plan experiment must have status LOCKED")
     return experiment
 
 
@@ -160,4 +199,5 @@ def split_policy(
         "start": walk["start"],
         "end": walk["end"],
         "test_years": walk["test_years"],
+        "holdout": dict(experiment["sealed_holdout"]),
     }

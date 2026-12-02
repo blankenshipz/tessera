@@ -1488,6 +1488,7 @@ def score_result_as_dict(result: Any) -> dict[str, Any]:
         "evidence_class": result.evidence_class,
         "role": result.role,
         "cost_model": {"bps_per_turn": result.cost_model.bps_per_turn},
+        "periods_per_year": result.periods_per_year,
         "periods": list(result.periods),
         "gross_returns": list(result.gross_returns),
         "net_returns": list(result.net_returns),

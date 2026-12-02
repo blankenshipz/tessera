@@ -18,7 +18,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from .attempt_ledger import AttemptLedgerRefused
 from .attempt_ledger_commands import AttemptLedgerStore
@@ -105,18 +105,32 @@ class PeriodReturnBody(BaseModel):
 
 
 class ComputeScore(BaseModel):
-    """Inputs of a score (compute; the record takes the same plus a digest)."""
+    """Inputs of a score (compute; the record takes the same plus a digest).
+
+    A ``gate`` score (the default role) names its ``campaign_id`` and takes cost, kill threshold,
+    evidence class and annualisation from the locked plan: omit them, or repeat them exactly. A
+    ``diagnostic`` score may choose them (``bps_per_turn`` is then required) and is never gate
+    evidence."""
 
     model_config = ConfigDict(extra="forbid")
 
     periods: Annotated[list[PeriodReturnBody], Field(min_length=3, max_length=10000)]
-    evidence_class: Literal["live", "replay", "revised"]
-    bps_per_turn: Annotated[float, Field(ge=0)]
+    evidence_class: Literal["live", "replay", "revised"] | None = None
+    bps_per_turn: Annotated[float, Field(ge=0)] | None = None
     role: Literal["gate", "diagnostic"] = "gate"
     campaign_id: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
     n_resamples: Annotated[int, Field(strict=True, ge=20, le=5000)] = 1000
     seed: Annotated[int, Field(strict=True, ge=0)] = 0
-    kill_threshold: float = 0.0
+    kill_threshold: float | None = None
+    periods_per_year: Annotated[int, Field(strict=True, ge=1, le=100000)] | None = None
+
+    @model_validator(mode="after")
+    def _gate_names_its_campaign(self) -> ComputeScore:
+        if self.role == "gate" and self.campaign_id is None:
+            raise ValueError("a gate score needs a campaign_id")
+        if self.role == "diagnostic" and self.bps_per_turn is None:
+            raise ValueError("a diagnostic score needs bps_per_turn")
+        return self
 
 
 class ProposeScore(ComputeScore):

@@ -1,13 +1,18 @@
 """Honest scoring harness for confirmatory research (ADR 0201).
 
 Domain-neutral: a caller supplies period returns and turnover, a cost model
-in basis points per turn, and an evidence class. Trading's published
-convention is 10 bps one-way and a kill rule of net Sharpe at that cost
-<= 0 (the LightGBM baseline rule). This module does not ship a LightGBM
-model or any strategy values.
+in basis points per turn, a kill threshold and an evidence class. There is
+no default cost: it is a pre-registered quantity, so every call names it
+(a gate score through the ledger reads it from the locked plan; see
+``score_terms``). This module ships no model and no strategy values.
 
-Results are tagged ``live``, ``replay`` (an as-of cut of dated rows) or
-``revised`` (later-corrected data). Evidence classes are never pooled.
+``net_sharpe`` is annualised: the per-period ratio times
+``sqrt(periods_per_year)`` (default 252, daily periods; pass the plan's
+value for other frequencies). The deflated Sharpe uses per-period moments.
+
+Results are tagged ``replay`` (an as-of cut of dated rows, and the default),
+``revised`` (later-corrected data) or ``live`` (only for a clock-sealed forward
+run). Evidence classes are never pooled.
 Confidence intervals are moving-block bootstraps of the net-return series.
 Planted-signal, random-label and trivial-rule templates show that the
 harness recovers a real edge and does not invent one.
@@ -24,6 +29,7 @@ import math
 import random
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Literal, Protocol
 
 from tessera_stats.sharpe import (
@@ -35,11 +41,10 @@ from tessera_stats.sharpe import (
 EvidenceClass = Literal["live", "replay", "revised"]
 EVIDENCE_CLASSES = ("live", "replay", "revised")
 
-# Trading vocabulary (textbook defaults; fine to publish). The kill rule is
-# applied to a series already netted at this cost, typically the LightGBM
-# baseline walk-forward.
-TRADING_TURN_COST_BPS = 10.0
-TRADING_KILL_NET_SHARPE = 0.0
+# The generic "no edge" line for the kill rule: net Sharpe not above zero. The kill rule is
+# applied to a series already netted at the pre-registered cost.
+NO_EDGE_NET_SHARPE = 0.0
+DEFAULT_PERIODS_PER_YEAR = 252
 
 MIXED_EVIDENCE = "mixed_evidence_class"
 
@@ -67,11 +72,8 @@ class CostModel:
         return float(gross_return) - self.cost(turnover)
 
 
-TRADING_BASELINE_COST = CostModel(bps_per_turn=TRADING_TURN_COST_BPS)
-
-
 def kill_nonpositive_net_sharpe(
-    net_sharpe: float, *, threshold: float = TRADING_KILL_NET_SHARPE
+    net_sharpe: float, *, threshold: float = NO_EDGE_NET_SHARPE
 ) -> bool:
     """True when the kill rule fires (net Sharpe at the pre-registered cost <= threshold)."""
     if not math.isfinite(net_sharpe):
@@ -123,6 +125,7 @@ class ScoreResult:
     kill: KillDecision
     deflated: DeflatedSharpeResult | None
     role: Literal["gate", "diagnostic"] = "gate"
+    periods_per_year: int = DEFAULT_PERIODS_PER_YEAR
 
     @property
     def ci_excludes_zero(self) -> bool:
@@ -185,8 +188,10 @@ def _latest(rows: Sequence[PlainDatedRow]) -> list[PlainDatedRow]:
     best: dict[tuple[str, str, str, str], PlainDatedRow] = {}
     for row in rows:
         current = best.get(row.key)
-        if current is None or row.release > current.release or (
-            row.release == current.release and row.known_at > current.known_at
+        if (
+            current is None
+            or row.release > current.release
+            or (row.release == current.release and row.known_at > current.known_at)
         ):
             best[row.key] = row
     kept = [row for row in best.values() if not row.retracted]
@@ -194,9 +199,7 @@ def _latest(rows: Sequence[PlainDatedRow]) -> list[PlainDatedRow]:
     return kept
 
 
-def cut_as_of(
-    rows: Sequence[PlainDatedRow | Mapping[str, Any]], as_of: str
-) -> list[PlainDatedRow]:
+def cut_as_of(rows: Sequence[PlainDatedRow | Mapping[str, Any]], as_of: str) -> list[PlainDatedRow]:
     """Replay view: the latest release of each key with ``known_at <= as_of``."""
     visible = [row for row in _as_rows(rows) if row.known_at <= as_of]
     return _latest(visible)
@@ -214,9 +217,7 @@ class MemoryDatedRows:
     rows: tuple[PlainDatedRow, ...]
 
     @classmethod
-    def from_rows(
-        cls, rows: Sequence[PlainDatedRow | Mapping[str, Any]]
-    ) -> MemoryDatedRows:
+    def from_rows(cls, rows: Sequence[PlainDatedRow | Mapping[str, Any]]) -> MemoryDatedRows:
         return cls(tuple(_as_rows(rows)))
 
     def cut(self, as_of: str) -> list[PlainDatedRow]:
@@ -294,19 +295,32 @@ def moving_block_bootstrap_interval(
 def score_period_returns(
     periods: Sequence[PeriodReturn | Mapping[str, Any]],
     *,
-    cost_model: CostModel = TRADING_BASELINE_COST,
-    evidence_class: EvidenceClass = "live",
+    cost_model: CostModel,
+    evidence_class: EvidenceClass = "replay",
     n_trials: int | None = None,
     role: Literal["gate", "diagnostic"] = "gate",
     level: float = 0.95,
     n_resamples: int = 1000,
     block_size: int | None = None,
     seed: int = 0,
-    kill_threshold: float = TRADING_KILL_NET_SHARPE,
+    kill_threshold: float = NO_EDGE_NET_SHARPE,
+    periods_per_year: int = DEFAULT_PERIODS_PER_YEAR,
 ) -> ScoreResult:
-    """Score a series of period gross returns under an explicit turn-cost model."""
+    """Score a series of period gross returns under an explicit turn-cost model.
+
+    ``net_sharpe``, ``gross_sharpe``, the interval and the kill rule are on the annualised scale
+    (``sqrt(periods_per_year)`` times the per-period ratio)."""
     if evidence_class not in EVIDENCE_CLASSES:
         raise ValueError(f"evidence_class must be one of {EVIDENCE_CLASSES}")
+    if not isinstance(periods_per_year, int) or isinstance(periods_per_year, bool):
+        raise ValueError("periods_per_year must be an integer")
+    if periods_per_year < 1:
+        raise ValueError("periods_per_year must be at least 1")
+    scale = math.sqrt(periods_per_year)
+
+    def annualised(values: Sequence[float]) -> float:
+        return _sharpe(values) * scale
+
     parsed: list[PeriodReturn] = []
     for item in periods:
         if isinstance(item, PeriodReturn):
@@ -324,11 +338,11 @@ def score_period_returns(
     gross = tuple(item.gross_return for item in parsed)
     turns = tuple(item.turnover for item in parsed)
     net = tuple(cost_model.net_return(item.gross_return, item.turnover) for item in parsed)
-    net_sharpe = _sharpe(net)
-    gross_sharpe = _sharpe(gross)
+    net_sharpe = annualised(net)
+    gross_sharpe = annualised(gross)
     interval = moving_block_bootstrap_interval(
         net,
-        statistic=_sharpe,
+        statistic=annualised,
         level=level,
         n_resamples=n_resamples,
         block_size=block_size,
@@ -358,6 +372,7 @@ def score_period_returns(
         ),
         deflated=deflated,
         role=role,
+        periods_per_year=periods_per_year,
     )
 
 
@@ -418,22 +433,22 @@ def period_from_positions(
 def score_from_panels(
     panels: Sequence[tuple[str, Sequence[NameObservation]]],
     *,
-    cost_model: CostModel = TRADING_BASELINE_COST,
-    evidence_class: EvidenceClass = "live",
+    cost_model: CostModel,
+    evidence_class: EvidenceClass = "replay",
     selector=long_top_half,
     n_trials: int | None = None,
     role: Literal["gate", "diagnostic"] = "gate",
     seed: int = 0,
     n_resamples: int = 1000,
+    kill_threshold: float = NO_EDGE_NET_SHARPE,
+    periods_per_year: int = DEFAULT_PERIODS_PER_YEAR,
 ) -> ScoreResult:
     """Score a sequence of name-level panels with a selector and the cost model."""
     periods: list[PeriodReturn] = []
     previous: dict[str, float] | None = None
     for period, observations in panels:
         positions = selector(observations)
-        item, previous = period_from_positions(
-            period, observations, previous, positions=positions
-        )
+        item, previous = period_from_positions(period, observations, previous, positions=positions)
         periods.append(item)
     return score_period_returns(
         periods,
@@ -443,6 +458,8 @@ def score_from_panels(
         role=role,
         seed=seed,
         n_resamples=n_resamples,
+        kill_threshold=kill_threshold,
+        periods_per_year=periods_per_year,
     )
 
 
@@ -514,36 +531,68 @@ def trivial_rule_selector(_observations: Sequence[NameObservation]) -> dict[str,
 
 def honesty_battery(
     *,
-    cost_model: CostModel = TRADING_BASELINE_COST,
+    cost_model: CostModel,
     n_periods: int = 252,
     n_names: int = 40,
     seed: int = 11,
     n_resamples: int = 400,
+    kill_threshold: float = NO_EDGE_NET_SHARPE,
+    periods_per_year: int = DEFAULT_PERIODS_PER_YEAR,
 ) -> dict[str, ScoreResult]:
-    """Run planted-signal, random-label and trivial-rule checks under the same cost model."""
+    """Run planted-signal, random-label and trivial-rule checks under the same cost model,
+    kill threshold and annualisation as a real score. The panels are synthetic, so every result
+    is tagged ``replay``, never ``live``."""
+    common = {
+        "cost_model": cost_model,
+        "evidence_class": "replay",
+        "role": "diagnostic",
+        "n_resamples": n_resamples,
+        "kill_threshold": kill_threshold,
+        "periods_per_year": periods_per_year,
+    }
     planted = score_from_panels(
         planted_signal_panel(n_periods=n_periods, n_names=n_names, seed=seed),
-        cost_model=cost_model,
-        evidence_class="live",
-        role="diagnostic",
         seed=seed,
-        n_resamples=n_resamples,
+        **common,
     )
     null = score_from_panels(
         random_label_panel(n_periods=n_periods, n_names=n_names, seed=seed + 1),
-        cost_model=cost_model,
-        evidence_class="live",
-        role="diagnostic",
         seed=seed + 1,
-        n_resamples=n_resamples,
+        **common,
     )
     trivial = score_from_panels(
         random_label_panel(n_periods=n_periods, n_names=n_names, seed=seed + 2),
-        cost_model=cost_model,
-        evidence_class="live",
         selector=trivial_rule_selector,
-        role="diagnostic",
         seed=seed + 2,
-        n_resamples=n_resamples,
+        **common,
     )
     return {"planted": planted, "random_label": null, "trivial_rule": trivial}
+
+
+HONESTY_FAILED = "honesty_battery_failed"
+
+
+def honesty_problems(battery: Mapping[str, ScoreResult]) -> list[str]:
+    """What a battery shows wrong: the planted edge not recovered, or an edge claimed on a null."""
+    problems: list[str] = []
+    if not battery["planted"].detects_edge:
+        problems.append("the planted signal was not recovered under these terms")
+    if battery["random_label"].detects_edge:
+        problems.append("an edge was claimed on random labels")
+    if battery["trivial_rule"].detects_edge:
+        problems.append("an edge was claimed for a no-skill rule")
+    return problems
+
+
+@lru_cache(maxsize=64)
+def honesty_check(
+    bps_per_turn: float, kill_threshold: float, periods_per_year: int
+) -> tuple[str, ...]:
+    """Run the battery under a plan's scoring terms (deterministic, cached); the problems found,
+    empty when the harness recovers the planted signal and invents nothing on the nulls."""
+    battery = honesty_battery(
+        cost_model=CostModel(bps_per_turn=bps_per_turn),
+        kill_threshold=kill_threshold,
+        periods_per_year=periods_per_year,
+    )
+    return tuple(honesty_problems(battery))

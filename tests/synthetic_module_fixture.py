@@ -45,7 +45,7 @@ def install_synthetic(monkeypatch, *extra: EntryPoint) -> ModuleType:
 def synthetic_plan_content(**changes) -> dict:
     """A synthetic (non-EXAMPLE) plan extension of the synthetic module."""
     return synthetic().example_experiment() | {
-        "status": "DRAFT",
+        "status": "LOCKED",
         "status_note": "Synthetic test experiment.",
         **changes,
     }

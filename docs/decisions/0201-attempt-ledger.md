@@ -32,8 +32,10 @@ the receipt schema or wire the ledger into admission or delegation terms.
 
 `tessera_control.attempt_ledger` records a program that groups experiments
 and confirmatory tests. Nothing here is required. Trading may add vocabulary
-(a 10 bps one-way turn cost and a kill rule of net Sharpe at that cost ≤ 0)
-but does not ship a model, a real experiment, or vendor wiring.
+(a per-turn cost and a kill rule on net Sharpe at that cost)
+but does not ship a model, a real experiment, or vendor wiring. The cost and
+the kill threshold are not defaults anywhere in code: they are pre-registered
+in a plan (section 2).
 
 Tables are created with the unreleased research-module migration (schema 94, reserved as 93 on its branch
 on this work; they take no schema number of their own). Rows are append-only
@@ -94,11 +96,26 @@ through `load_verified_receipt`. This module does not import or write
 
 `tessera_control.scoring_harness` scores a provided series of period gross
 returns and turnovers under an explicit basis-points-per-turn cost model.
-Results are tagged `live`, `replay` or `revised` and those classes cannot be
-pooled. Intervals use a moving-block bootstrap. A planted-signal battery and
+`net_sharpe` is annualised (the per-period ratio times
+`sqrt(periods_per_year)`, default 252). Results are tagged `replay` (the
+default), `revised` or `live` (only for a clock-sealed forward run) and those
+classes cannot be pooled. Intervals use a moving-block bootstrap. A planted-signal battery and
 random-label / trivial-rule nulls show that the harness detects real edge and
 does not invent it. Dated-row cuts use a plain mapping interface (`known_at`,
 `event_time`, `entity`, `field`, …) and do not depend on the connectors kit.
+
+A `gate` score (the default role) is bound to the locked plan and a verified
+receipt (`score_terms`): it names a `campaign_id` whose receipt verifies; its
+cost, kill threshold, evidence class and annualisation are the `scoring` terms
+of the pinned module's locked plan (a request may omit them or repeat them
+exactly; a different value is refused with `score_terms_differ_from_plan`; a
+campaign with no module or plan terms gets `scoring_terms_missing`); its
+returns must be an output of that receipt (`score_output_unbound`: the output
+file is the canonical JSON of the returns list, and its sha256 is
+`periods_digest`); and the planted-signal and null battery must pass under the
+plan's own terms (`honesty_battery_failed`). The plan digest is part of the
+score's `input_digest`. A `diagnostic` score may choose its own terms and is
+never gate evidence.
 
 ### 3. Control API and propose-only MCP tools
 

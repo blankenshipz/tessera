@@ -1,0 +1,169 @@
+"""A gate score reads its pre-registered terms from the locked plan (ADR 0201).
+
+The cost, the kill threshold, the evidence class and the annualisation of a gate score are
+pre-registered quantities, so a caller may not choose them at scoring time. A campaign pinned
+to a research module reads them from the ``scoring`` object of that module's extension in the
+locked plan experiment the module's instance config names (``experiment_ref``). A request may
+repeat a value, but a value that differs from the plan is refused; one it omits is filled from
+the plan. The returns must be the campaign's own output: the receipt (verified against its
+stored digest) must list an output whose sha256 is the digest of the canonical JSON of the
+returns (``periods_digest``).
+
+Domain-neutral: the module decides what the terms are (its extension model validates them);
+core only reads four typed fields.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+SCORING_KEY = "scoring"
+PLAN_EVIDENCE_CLASSES = ("replay", "revised", "live")
+
+SCORING_TERMS_MISSING = "scoring_terms_missing"
+SCORE_TERMS_DIFFER = "score_terms_differ_from_plan"
+SCORE_OUTPUT_UNBOUND = "score_output_unbound"
+CAMPAIGN_REQUIRED = "campaign_required"
+CAMPAIGN_NOT_IN_PROGRAM = "campaign_not_in_program"
+
+
+class ScoreTermsRefused(ValueError):  # noqa: N818 - condition name
+    def __init__(self, code: str, detail: str) -> None:
+        self.code = code
+        super().__init__(f"{code}: {detail}")
+
+
+@dataclass(frozen=True)
+class PlanScoringTerms:
+    bps_per_turn: float
+    kill_threshold: float
+    evidence_class: str
+    periods_per_year: int
+    experiment_id: str
+    plan_digest: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "bps_per_turn": self.bps_per_turn,
+            "kill_threshold": self.kill_threshold,
+            "evidence_class": self.evidence_class,
+            "periods_per_year": self.periods_per_year,
+            "experiment_id": self.experiment_id,
+            "plan_digest": self.plan_digest,
+        }
+
+
+def periods_digest(periods: list[Mapping[str, Any]]) -> str:
+    """sha256 of the canonical JSON (sorted keys, compact separators) of the returns list; the
+    campaign stage that produces the returns writes its output file as exactly these bytes."""
+    rows = [
+        {
+            "period": item["period"],
+            "gross_return": item["gross_return"],
+            "turnover": item["turnover"],
+        }
+        for item in periods
+    ]
+    encoded = json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def receipt_output_digests(receipt: Mapping[str, Any]) -> set[str]:
+    found: set[str] = set()
+    for stage in receipt.get("stages") or ():
+        for attempt in (stage or {}).get("attempts") or ():
+            for item in (attempt or {}).get("io") or ():
+                if isinstance(item, Mapping) and item.get("direction") == "output":
+                    digest = item.get("sha256")
+                    if isinstance(digest, str):
+                        found.add(digest)
+    return found
+
+
+def _number(value: Any, name: str, *, minimum: float | None = None) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        raise ScoreTermsRefused(SCORING_TERMS_MISSING, f"the plan's scoring.{name} is not a number")
+    if minimum is not None and value < minimum:
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING, f"the plan's scoring.{name} is below {minimum}"
+        )
+    return float(value)
+
+
+def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
+    """The locked plan's scoring terms for a campaign pinned to ``module_id``; refuses when the
+    campaign names no module, the module's config binds no locked plan, the plan was superseded
+    since, or its extension carries no ``scoring`` terms."""
+    from .research_experiments import check_experiment_binding
+    from .research_module_state import get_state
+    from .research_modules import module_namespace
+    from .store import Conflict
+
+    if not module_id:
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING,
+            "a gate score needs a campaign pinned to a research module whose locked plan "
+            "declares scoring terms",
+        )
+    config = (get_state(connection, module_id) or {}).get("config") or {}
+    ref = config.get("experiment_ref") if isinstance(config, Mapping) else None
+    if not isinstance(ref, str) or "@" not in ref:
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING, f"module {module_id} has no locked plan in its config"
+        )
+    experiment_id, digest = ref.split("@", 1)
+    try:
+        version = check_experiment_binding(connection, experiment_id, digest)
+        extensions = json.loads(version["content_json"]).get("extensions") or {}
+    except (Conflict, ValueError, TypeError) as error:
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING, f"the module's locked plan cannot be read: {error}"
+        ) from None
+    extension = extensions.get(module_namespace(module_id))
+    terms = extension.get(SCORING_KEY) if isinstance(extension, Mapping) else None
+    if not isinstance(terms, Mapping):
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING, f"the locked plan of {module_id} declares no scoring terms"
+        )
+    evidence = terms.get("evidence_class")
+    if evidence not in PLAN_EVIDENCE_CLASSES:
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING, "the plan's scoring.evidence_class is invalid"
+        )
+    per_year = terms.get("periods_per_year")
+    if isinstance(per_year, bool) or not isinstance(per_year, int) or per_year < 1:
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING, "the plan's scoring.periods_per_year is invalid"
+        )
+    return PlanScoringTerms(
+        bps_per_turn=_number(terms.get("bps_per_turn"), "bps_per_turn", minimum=0.0),
+        kill_threshold=_number(terms.get("kill_threshold"), "kill_threshold"),
+        evidence_class=evidence,
+        periods_per_year=per_year,
+        experiment_id=experiment_id,
+        plan_digest=digest,
+    )
+
+
+def resolve_terms(requested: Mapping[str, Any], plan: PlanScoringTerms) -> dict[str, Any]:
+    """The plan's terms, after refusing any requested value that differs from them."""
+    chosen = {
+        "bps_per_turn": plan.bps_per_turn,
+        "kill_threshold": plan.kill_threshold,
+        "evidence_class": plan.evidence_class,
+        "periods_per_year": plan.periods_per_year,
+    }
+    for key, value in chosen.items():
+        asked = requested.get(key)
+        if asked is not None and asked != value:
+            raise ScoreTermsRefused(
+                SCORE_TERMS_DIFFER,
+                f"{key} {asked!r} differs from the locked plan's {value!r}; a gate score "
+                "uses the pre-registered terms",
+            )
+    return chosen

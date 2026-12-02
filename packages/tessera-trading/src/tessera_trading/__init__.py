@@ -27,6 +27,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    model_validator,
 )
 
 from tessera_control.research_models import StrictResearchRequest
@@ -102,6 +103,34 @@ class DeflatedSharpe(_Card):
     non_normality: Text
 
 
+class SealedHoldout(_Card):
+    """The sealed window, cut out at ingest and claimed at most once. The core check requires
+    every walk-forward lock to carry a holdout partition inside this window."""
+
+    description: Text
+    start: Day
+    end: Day
+
+
+class Scoring(_Card):
+    """The pre-registered scoring terms. A gate score reads these from the locked plan and
+    refuses a different value (core ``score_terms``); a caller never chooses them."""
+
+    bps_per_turn: Annotated[float, Field(ge=0, le=100_000)]
+    kill_threshold: Annotated[float, Field(ge=-1000, le=1000)]
+    # ``live`` is only for a clock-sealed forward run, which v1 does not have.
+    evidence_class: Literal["replay", "revised"]
+    periods_per_year: Annotated[int, Field(ge=1, le=100_000)]
+
+
+class DelistingPolicyRef(_Card):
+    """The delisting-return policy the security master must use, pinned by digest. Its values
+    are policy data on the instance, never in this plan."""
+
+    policy_digest: Sha256
+    accept_assumed: bool = False
+
+
 class TradingExperiment(_Card):
     """The format of a Trading plan experiment. Values belong to the instance."""
 
@@ -115,14 +144,16 @@ class TradingExperiment(_Card):
     purge: Text
     embargo_sessions: Annotated[int, Field(ge=0, le=10_000)]
     label_horizon_sessions: Annotated[int, Field(ge=1, le=10_000)]
-    sealed_holdout: Text
+    sealed_holdout: SealedHoldout
     universe: Text
     delisting: Text
+    delisting_policy_ref: DelistingPolicyRef
     labels: Labels
     honest_evaluation: Text
     models: Models
     portfolio: Portfolio
     cost_model: Text
+    scoring: Scoring
     deflated_sharpe: DeflatedSharpe
     error_budget: Text
     planted_signal_and_null: Text
@@ -130,6 +161,27 @@ class TradingExperiment(_Card):
     features: Annotated[list[Text], Field(min_length=1, max_length=10_000)]
     kill_rule: Text
     metric_categories: list[Text]
+
+    @model_validator(mode="after")
+    def _coherent(self) -> TradingExperiment:
+        walk = self.walk_forward
+        first_year, last_year = int(walk.start[:4]), int(walk.end[:4])
+        if walk.start >= walk.end:
+            raise ValueError("walk_forward.start must be before walk_forward.end")
+        if len(set(walk.test_years)) != len(walk.test_years):
+            raise ValueError("walk_forward.test_years repeats a year")
+        if any(year < first_year or year > last_year for year in walk.test_years):
+            raise ValueError("walk_forward.test_years must lie within start..end")
+        if self.embargo_sessions < self.label_horizon_sessions:
+            raise ValueError("embargo_sessions must be at least label_horizon_sessions")
+        if (
+            self.sealed_holdout.start <= walk.end
+            or self.sealed_holdout.end < self.sealed_holdout.start
+        ):
+            raise ValueError("sealed_holdout must start after walk_forward.end")
+        if sorted(self.required_checks) != sorted(REQUIRED_CHECKS):
+            raise ValueError("required_checks must be exactly the module's required checks")
+        return self
 
 
 def experiment_json_schema() -> dict[str, Any]:
@@ -228,6 +280,8 @@ def load_experiment(
     experiment = validate_experiment(resolve(experiment_id, digest, EXPERIMENT_EXTENSION_NAMESPACE))
     if experiment["status"] == "EXAMPLE":
         raise ValueError("a configured plan experiment must not be the EXAMPLE")
+    if experiment["status"] != "LOCKED":
+        raise ValueError("a configured plan experiment must have status LOCKED")
     return experiment
 
 
@@ -263,4 +317,8 @@ def split_policy(
         "start": walk["start"],
         "end": walk["end"],
         "test_years": walk["test_years"],
+        "holdout": {
+            "start": experiment["sealed_holdout"]["start"],
+            "end": experiment["sealed_holdout"]["end"],
+        },
     }
