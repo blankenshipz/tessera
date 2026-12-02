@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-trading-historicaldata"
+version = "0.1.0"
+description = "HistoricalData.net stock-bar wrappers (manifest-verified library ingest and subscription sync) for the Tessera Trading platform only. Not part of tessera-control."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# Peers: the control plane and the Trading module. This package never pins or vendors them.
+dependencies = ["tessera-control", "tessera-trading", "httpx>=0.27,<1"]
+
+# Trading-scoped group on purpose: NOT core's "tessera.research_connectors", so core never
+# lists or runs these. Trading code finds them with discover_trading_connectors(), which is
+# empty unless the trading module is enabled. Ships no download link, key or data.
+[project.entry-points."tessera.trading.connectors"]
+historicaldata_archive = "tessera_trading_historicaldata:HistoricalDataArchiveConnector"
+historicaldata_http = "tessera_trading_historicaldata:HistoricalDataHttpConnector"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_trading_historicaldata"]
+namespaces = false
