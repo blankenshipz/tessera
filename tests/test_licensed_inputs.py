@@ -121,7 +121,7 @@ def test_every_non_public_human_label_is_licensed_with_or_without_a_policy(env):
         )
 
 
-@pytest.mark.parametrize("label", ["historicaldata-net-license", "secmaster-derived"])
+@pytest.mark.parametrize("label", ["historicaldata-net-license", "secmaster-experimental"])
 def test_a_trading_label_without_a_policy_is_still_licensed(env, label):
     """Repro B2: core's own definition says licensed, and so does the gate."""
     assert is_licensed_label(label)

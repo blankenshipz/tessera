@@ -88,7 +88,7 @@ load is skipped and reported by name and error class only. Each plugin refuses w
 
 ## Licensed data
 
-Trading data is **licensed** (labels `historicaldata-net-license`, `secmaster-derived`).
+Trading data is **licensed** (labels `historicaldata-net-license`, `secmaster-experimental`).
 Three rules hold at every layer, and `tests/test_trading_licensed_guard.py` pins them:
 
 1. It is never placed as `public`: placement classes come from the connector's declared
@@ -104,6 +104,13 @@ The security master is **not fit for research use yet**: vendor ticker mixing, a
 pattern for merger terms and company-level identity are open. It stays behind the module
 gate, and its README, docs, CLI help and API tags say it is experimental. Do not rely on its
 universe or final returns for any result.
+
+Enforced, not only said: every security-master API response, MCP result and CLI output
+carries `"experimental": true` and a note, and its data carries the licence label
+`secmaster-experimental`. Core refuses any label ending `-experimental` in a gate stage
+(`experimental_input_refused`, at submit, approve and reserve, through lineage; a lineage that
+cannot be read is refused too). Diagnostic stages may still use it. The identity, merger-terms
+and ticker-mixing defects themselves are not fixed here; they wait on the owner.
 
 ## Migration numbers
 

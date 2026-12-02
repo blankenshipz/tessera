@@ -19,7 +19,7 @@ TRADING_MODULE_ID = "tessera.trading"
 MODULE_SCOPE = "trading"
 # Derived from licensed vendor files: never public.
 DATA_CLASS = "private_derived"
-LICENCE_LABEL = "secmaster-derived"
+LICENCE_LABEL = "secmaster-experimental"
 
 VENDOR_CONNECTOR_ID = "trading.secmaster.vendor"
 EDGAR_CONNECTOR_ID = "trading.secmaster.edgar"

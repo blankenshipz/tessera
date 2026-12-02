@@ -2,7 +2,7 @@
 """Trading data is licensed: never placed public, never computed on Salad.
 
 The labels the Trading packages declare (``historicaldata-net-license`` for vendor rows,
-``secmaster-derived`` for the built security master) are licensed labels. This file pins the
+``secmaster-experimental`` for the built security master) are licensed labels. This file pins the
 three rules at the three enforcement layers, with the trading labels rather than a generic
 vendor label: classification (never ``public``), the admission gate (Salad and unregistered
 providers refused at submit, approve, reserve, dispatch, tickets and routes; the operator's
@@ -46,7 +46,7 @@ def env(tmp_path):
 
 
 def test_the_trading_labels_are_licensed_and_not_on_the_public_list():
-    assert set(TRADING_LABELS) == {"historicaldata-net-license", "secmaster-derived"}
+    assert set(TRADING_LABELS) == {"historicaldata-net-license", "secmaster-experimental"}
     for label in TRADING_LABELS:
         assert is_licensed_label(label) and label not in PUBLIC_LICENCE_LABELS
     # The public list is a closed, reviewed set: a new entry must be a deliberate change.

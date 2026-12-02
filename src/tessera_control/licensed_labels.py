@@ -26,8 +26,24 @@ PUBLIC_LICENCE_LABELS = frozenset(
 )
 
 
+#: A label ending in this suffix marks data whose producer is marked experimental: it may be
+#: explored and used in diagnostics, but never as gate evidence (``experimental_inputs``). A
+#: producer leaves the class only through a reviewed change of its label, after its calibration
+#: sample is signed off. The suffix is a naming rule so core names no optional module.
+EXPERIMENTAL_LABEL_SUFFIX = "-experimental"
+
+
 def is_licensed_label(label: str) -> bool:
     return label not in PUBLIC_LICENCE_LABELS
 
 
-__all__ = ["PUBLIC_LICENCE_LABELS", "is_licensed_label"]
+def is_experimental_label(label: str) -> bool:
+    return label.endswith(EXPERIMENTAL_LABEL_SUFFIX)
+
+
+__all__ = [
+    "EXPERIMENTAL_LABEL_SUFFIX",
+    "PUBLIC_LICENCE_LABELS",
+    "is_experimental_label",
+    "is_licensed_label",
+]

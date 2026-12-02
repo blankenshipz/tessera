@@ -17,6 +17,7 @@ with the platform's data scopes and owner rule.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import uuid
@@ -102,7 +103,7 @@ class _JsonPayloadConnector(Connector):
         yield RawPayload(self._reference, self._content, context.now(), "application/json")
 
     def public_config(self) -> Mapping[str, Any]:
-        return {"data_class": DATA_CLASS, "module_scope": MODULE_SCOPE}
+        return {"data_class": DATA_CLASS, "module_scope": MODULE_SCOPE, "experimental": True}
 
 
 class ReviewConnector(_JsonPayloadConnector):
@@ -688,6 +689,48 @@ class SecmasterService:
         if report.status == "halted":
             raise SecmasterError("review_not_recorded", report.error or "halted")
         return report.to_json()
+
+
+EXPERIMENTAL_NOTE = (
+    "EXPERIMENTAL: the security master has known identity, merger-terms and lifecycle defects. "
+    "Its output is not research-grade and must not count toward any experiment or gate."
+)
+
+
+def flagged(result: Any) -> Any:
+    """Mark a security-master result experimental (every output carries the flag)."""
+    if isinstance(result, dict) and "experimental" not in result:
+        return {**result, "experimental": True, "experimental_note": EXPERIMENTAL_NOTE}
+    return result
+
+
+def _experimental_output(method):
+    @functools.wraps(method)
+    def wrapper(*args, **kwargs):
+        return flagged(method(*args, **kwargs))
+
+    return wrapper
+
+
+for _name in (
+    "universe",
+    "resolve",
+    "security",
+    "final_return",
+    "audit",
+    "review_queue",
+    "status",
+    "policies",
+    "proposal",
+    "propose",
+    "withdraw",
+    "reject",
+    "run_build",
+    "materialize",
+    "approve_policy",
+    "resolve_item",
+):
+    setattr(SecmasterService, _name, _experimental_output(getattr(SecmasterService, _name)))
 
 
 def _default_factory(connector_id: str, settings: Mapping[str, Any]) -> Connector:

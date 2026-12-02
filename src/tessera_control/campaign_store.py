@@ -420,6 +420,10 @@ class CampaignStore(
         # First: licensed inputs never reach third-party or shared compute (Salad), through
         # lineage too; a permanent ``license_label`` refusal for that provider.
         require_stage_allowed(connection, stage, spec, scope)
+        # Then: experimental data (the experimental security master) is never gate evidence.
+        from .experimental_inputs import require_stage_not_experimental
+
+        require_stage_not_experimental(connection, stage, spec, scope)
         worker = CampaignStore.stage_worker(provider, stage)
         narrowed = frozenset(stage.send_classes) if stage.send_classes else None
         who = f"provider {stage.provider!r} with worker principal {worker!r}"

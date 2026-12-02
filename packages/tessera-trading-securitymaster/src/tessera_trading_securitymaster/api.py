@@ -30,7 +30,7 @@ from tessera_control.research_read_cursor import (
 from tessera_control.store import Conflict, NotFound
 
 from ._scope import CONNECTOR_IDS, trading_scope_problem
-from .service import NotFoundError, SecmasterError, SecmasterService
+from .service import NotFoundError, SecmasterError, SecmasterService, flagged
 
 PREFIX = "/trading/data/secmaster"
 READ_SCOPE = "data:read"
@@ -190,7 +190,7 @@ def _call(fn, *args, **kwargs):
 def _read(store, actor, read, as_of_cursor):
     _authorize(store, actor, "read")
     service = _service(store)
-    return pinned_read(service.revision, lambda: _call(read, service), as_of_cursor)
+    return flagged(pinned_read(service.revision, lambda: _call(read, service), as_of_cursor))
 
 
 _READS = _conflicts(
