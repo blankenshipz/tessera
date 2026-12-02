@@ -222,3 +222,94 @@ def test_a_bound_plan_bounds_as_of_by_its_first_test_day(env, monkeypatch):
 
     monkeypatch.setattr(research_experiments, "check_experiment_binding", superseded)
     assert _refused(connection, ok) == PLAN_UNRESOLVABLE
+
+
+def _chain_spec(env):
+    prep = _stage(env, "s1")
+    gate = _stage(
+        env,
+        "s2",
+        inputs=[{"kind": "stage", "name": "prep", "stage": "s1", "outputs": ["result"]}],
+        **_gate(env),
+    )
+    spec = _spec(env, prep, gate)
+    spec["as_of"] = "2026-03-01T00:00:00Z"
+    return parse_spec(spec)
+
+
+def test_the_fold_end_bound_reaches_a_data_prep_stage_that_feeds_the_gate_stage(env):
+    """Review F-M2: a prep stage may not read a later snapshot and hand it on to the fold."""
+    late = _db(env, locks=[_fold_lock()], manifest=b'{"available_at": "2026-02-01T00:00:00Z"}')
+    spec = _chain_spec(env)
+    with pytest.raises(AvailabilityRefused) as refused:
+        check_spec_availability(late, spec, STRICT)
+    assert refused.value.code == AS_OF_AFTER_FOLD_TRAIN_END
+    assert "'s1'" in str(refused.value) and "feeds gate stage 's2'" in str(refused.value)
+    early = _db(env, locks=[_fold_lock()], manifest=b'{"available_at": "2026-01-30T22:00:00Z"}')
+    check_spec_availability(early, spec, STRICT)
+
+
+def test_a_stage_that_feeds_no_fold_stage_keeps_only_the_as_of_bound(env):
+    other = _stage(env, "s0")
+    gate = _stage(env, "s2", **_gate(env))
+    spec = _spec(env, other, gate)
+    spec["as_of"] = "2026-03-01T00:00:00Z"
+    # s2 reads the same late snapshot, so the gate stage itself is refused; s0 alone is not.
+    only_other = _spec(env, other)
+    only_other["as_of"] = "2026-03-01T00:00:00Z"
+    late = _db(env, locks=[_fold_lock()], manifest=b'{"available_at": "2026-02-01T00:00:00Z"}')
+    check_spec_availability(late, parse_spec(only_other), STRICT)
+    with pytest.raises(AvailabilityRefused):
+        check_spec_availability(late, parse_spec(spec), STRICT)
+
+
+REF = "rexp_" + "a" * 32 + "@" + "b" * 64
+
+
+def _bind_plan(monkeypatch, policy, test_dates=()):
+    from types import SimpleNamespace
+
+    import tessera_control.research_modules as research_modules
+    import tessera_control.research_split_checks as split_checks
+
+    content = {"dates": {"start": "2020-01-01", "end": "2030-12-31", "test_dates": test_dates}}
+    monkeypatch.setattr(
+        research_module_state,
+        "get_state",
+        lambda connection, module_id: {
+            "config": {"experiment_ref": "rexp_" + "a" * 32 + "@" + "b" * 64}
+        },
+    )
+    monkeypatch.setattr(
+        research_experiments,
+        "check_experiment_binding",
+        lambda connection, experiment_id, digest: {"content_json": json.dumps(content)},
+    )
+    target = SimpleNamespace(split_policy=lambda config, resolve: {})
+    monkeypatch.setattr(
+        research_modules, "get_module", lambda module_id: SimpleNamespace(target=target)
+    )
+    monkeypatch.setattr(split_checks, "declared_split_policy", policy)
+
+
+def test_as_of_is_bounded_by_the_plans_first_declared_test_year(env, monkeypatch):
+    """Review F-M2: the Trading plan names test years, not test dates; they bound as_of too."""
+    _bind_plan(monkeypatch, lambda connection, module_id: {"test_years": [2027, 2026, 2028]})
+    pinned = {"module_id": "tessera.trading", "module_digest": "e" * 64}
+    connection = _db(env)
+    late = _with_inputs(env, as_of="2026-03-01T00:00:00Z").model_copy(update=pinned)
+    assert _refused(connection, late) == AS_OF_AFTER_PLAN_TEST_START
+    ok = _with_inputs(env, as_of="2026-01-01T00:00:00Z").model_copy(update=pinned)
+    check_spec_availability(connection, ok, STRICT)
+
+
+def test_a_plan_whose_split_policy_cannot_be_read_is_refused_not_skipped(env, monkeypatch):
+    from tessera_control.research_split_checks import _fail
+
+    def unreadable(connection, module_id):
+        raise _fail("split_policy_unavailable", "no plan")
+
+    _bind_plan(monkeypatch, unreadable)
+    pinned = {"module_id": "tessera.trading", "module_digest": "e" * 64}
+    spec = _with_inputs(env, as_of="2026-01-01T00:00:00Z").model_copy(update=pinned)
+    assert _refused(_db(env), spec) == PLAN_UNRESOLVABLE

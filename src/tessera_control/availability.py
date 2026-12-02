@@ -250,8 +250,10 @@ def _check_inputs(connection, spec: Any, as_of: str, *, strict: bool, seen: set,
         StageSource,
     )
 
-    for stage in getattr(spec, "stages", ()):
-        fold_end = _fold_train_end(connection, stage)
+    stages = tuple(getattr(spec, "stages", ()))
+    bounds = _fold_bounds(connection, stages)
+    for stage in stages:
+        fold_end = bounds.get(stage.key)
         holdout = _holdout_input(stage)
         for item in getattr(stage, "inputs", ()) or ():
             name = getattr(item, "name", "?")
@@ -289,11 +291,49 @@ def _check_inputs(connection, spec: Any, as_of: str, *, strict: bool, seen: set,
                     f"input {name!r} is available at {available_at}, after as_of {as_of}",
                 )
             if fold_end is not None and name != holdout and _instant(available_at) > fold_end[0]:
+                feeds = (
+                    f" (it feeds gate stage {fold_end[2]!r})" if fold_end[2] != stage.key else ""
+                )
                 raise AvailabilityRefused(
                     AS_OF_AFTER_FOLD_TRAIN_END,
-                    f"stage {stage.key!r} input {name!r} is available at {available_at}, "
-                    f"after the fold's training end {fold_end[1]}",
+                    f"stage {stage.key!r}{feeds} input {name!r} is available at "
+                    f"{available_at}, after the fold's training end {fold_end[1]}",
                 )
+
+
+def _fold_bounds(connection, stages: tuple) -> dict[str, tuple[datetime, str, str]]:
+    """Each stage's fold-end bound: its own lock's, and the earliest of every fold-bound stage it
+    feeds, through any chain of stage inputs (review F-M2). A stage-output input is derived from
+    its upstream stage's inputs, so those inputs are bound too; a stage's sealed holdout input
+    is exempt along with whatever only feeds it."""
+    from .campaign_models import StageOutputSource, StageSource
+
+    by_key = {stage.key: stage for stage in stages}
+    bounds: dict[str, tuple[datetime, str, str]] = {}
+    for stage in stages:
+        own = _fold_train_end(connection, stage)
+        if own is None:
+            continue
+        origin = (own[0], own[1], stage.key)
+        stack, seen = [stage.key], set()
+        if stage.key not in bounds or origin[0] < bounds[stage.key][0]:
+            bounds[stage.key] = origin
+        while stack:
+            key = stack.pop()
+            if key in seen or key not in by_key:
+                continue
+            seen.add(key)
+            holdout = _holdout_input(by_key[key])
+            for item in getattr(by_key[key], "inputs", ()) or ():
+                if not isinstance(item, StageOutputSource | StageSource):
+                    continue
+                if item.name == holdout or item.stage not in by_key:
+                    continue
+                current = bounds.get(item.stage)
+                if current is None or origin[0] < current[0]:
+                    bounds[item.stage] = origin
+                stack.append(item.stage)
+    return bounds
 
 
 def _artifact_as_of(connection, item: Any, as_of: str, *, strict, seen, depth) -> str | None:
@@ -411,12 +451,37 @@ def _check_plan_window(connection, spec: Any, as_of: str) -> None:
         raise AvailabilityRefused(
             PLAN_UNRESOLVABLE, f"the module's bound plan cannot be read: {error}"
         ) from None
-    test_dates = dates.get("test_dates") or []
-    if not test_dates:
+    days = [str(day) for day in dates.get("test_dates") or []]
+    declared = _declared_first_test_day(connection, module_id)
+    if declared is not None:
+        days.append(declared)
+    if not days:
         return
-    first = f"{test_dates[0]}T00:00:00Z"
-    if _instant(as_of) > _instant(first):
+    first_day = min(days)
+    if _instant(as_of) > _instant(f"{first_day}T00:00:00Z"):
         raise AvailabilityRefused(
             AS_OF_AFTER_PLAN_TEST_START,
-            f"as_of {as_of} is after the bound plan's first test day {test_dates[0]}",
+            f"as_of {as_of} is after the bound plan's first test day {first_day}",
         )
+
+
+def _declared_first_test_day(connection, module_id: str) -> str | None:
+    """January 1 of the module's declared first test year (its ``split_policy`` hook, read
+    through the locked plan), or None for a module that declares no split policy. A plan the
+    hook cannot read is refused rather than skipped (review F-M2)."""
+    from .research_modules import get_module
+    from .research_split_checks import RequiredCheckRefused, declared_split_policy
+
+    try:
+        hook = getattr(get_module(module_id).target, "split_policy", None)
+    except Exception:  # noqa: BLE001 - an unregistered module declares nothing
+        return None
+    if not callable(hook):
+        return None
+    try:
+        policy = declared_split_policy(connection, module_id)
+    except RequiredCheckRefused as error:
+        raise AvailabilityRefused(
+            PLAN_UNRESOLVABLE, f"the module's declared split policy cannot be read: {error}"
+        ) from None
+    return f"{min(policy['test_years']):04d}-01-01"

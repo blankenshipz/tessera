@@ -378,7 +378,7 @@ def test_a_synthetic_campaign_meeting_every_required_check_is_admitted(tmp_path,
         "module_id": "tessera.synthetic",
         "module_digest": recorded.digest,
         "config_digest": config_digest,
-        "as_of": "2025-01-01T00:00:00Z",
+        "as_of": "2004-12-31T00:00:00Z",
         "experiments": [
             {"experiment_id": plan, "content_digest": plan_digest, "role": "plan"},
             {
