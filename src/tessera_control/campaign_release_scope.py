@@ -18,6 +18,8 @@ organization.
 
 from __future__ import annotations
 
+import json
+import re
 import sqlite3
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -196,26 +198,204 @@ def release_waiters_ahead(
     """Attempts queued for ``snapshot_id`` before ``attempt`` (fair FIFO, like grant slots).
 
     A waiter is a reserved attempt of a running, unpaused campaign on the same snapshot that
-    was refused the release (``campaign.stage_waiting_release`` carries its ``attempt_id``)."""
-    row = connection.execute(
-        """SELECT count(*) AS n FROM campaign_stage_attempts w
-        JOIN campaigns wc ON wc.id=w.campaign_id
-        JOIN campaign_stages ws ON ws.campaign_id=w.campaign_id AND ws.stage_key=w.stage_key
-        WHERE wc.project_id=? AND ws.input_snapshot_id=? AND wc.status IN ('running','stopping')
-        AND w.id<>? AND w.status='reserved' AND w.release_id IS NULL
-        AND (w.created_at < ? OR (w.created_at = ? AND w.id < ?))
-        AND NOT EXISTS (SELECT 1 FROM campaign_steering s
-            WHERE s.campaign_id=w.campaign_id AND s.paused=1)
-        AND EXISTS (SELECT 1 FROM events e WHERE e.project_id=wc.project_id
-            AND e.event_type='campaign.stage_waiting_release'
-            AND json_extract(e.payload_json, '$.attempt_id')=w.id)""",
-        (
-            project_id,
-            snapshot_id,
-            attempt["id"],
-            attempt["created_at"],
-            attempt["created_at"],
-            attempt["id"],
-        ),
-    ).fetchone()
-    return int(row["n"])
+    was refused the release (``campaign.stage_waiting_release`` carries its ``attempt_id``).
+
+    The set of attempt ids that ever waited is read ONCE in a single pass over that event type
+    (the events table is indexed only by (project_id, cursor) and (event_type, cursor), so a
+    correlated lookup per candidate re-scanned the type for every candidate while the writer
+    lock was held) and intersected with the candidates."""
+    candidates = [
+        row["id"]
+        for row in connection.execute(
+            """SELECT w.id AS id FROM campaign_stage_attempts w
+            JOIN campaigns wc ON wc.id=w.campaign_id
+            JOIN campaign_stages ws ON ws.campaign_id=w.campaign_id AND ws.stage_key=w.stage_key
+            WHERE wc.project_id=? AND ws.input_snapshot_id=? AND wc.status IN ('running','stopping')
+            AND w.id<>? AND w.status='reserved' AND w.release_id IS NULL
+            AND (w.created_at < ? OR (w.created_at = ? AND w.id < ?))
+            AND NOT EXISTS (SELECT 1 FROM campaign_steering s
+                WHERE s.campaign_id=w.campaign_id AND s.paused=1)""",
+            (
+                project_id,
+                snapshot_id,
+                attempt["id"],
+                attempt["created_at"],
+                attempt["created_at"],
+                attempt["id"],
+            ),
+        )
+    ]
+    if not candidates:
+        return 0
+    wanted = set(candidates)
+    waited = {
+        row["a"]
+        for row in connection.execute(
+            """SELECT DISTINCT json_extract(payload_json, '$.attempt_id') AS a FROM events
+            WHERE project_id=? AND event_type=?""",
+            (project_id, RELEASE_WAITING_EVENT),
+        )
+    }
+    return len(wanted & waited)
+
+
+_SIMPLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_CACHE_LIMIT = 200_000
+
+
+class EmitIndex:
+    """Accelerator for ``emit_once``: which (event type, match) a campaign already emitted.
+
+    The events table is indexed only by (project_id, cursor) and (event_type, cursor), so the
+    exact check ``json_extract(...) IS ?`` scans the whole event type under the writer lock.
+    This keeps, per (project, event type, campaign), the payloads of events that were COMMITTED
+    when read, plus the newest cursor of that read (the watermark). It is read through a
+    separate read-only snapshot connection (never the writer's transaction), so it never holds
+    anything an uncommitted or rolled-back write could poison. A hit is confirmed by primary key
+    inside the caller's transaction; a miss is re-checked there for events with cursor >
+    watermark only (a short indexed range: the caller's own uncommitted writes). A cold or
+    invalid cache falls back to the exact full query, so it only ever speeds things up."""
+
+    def __init__(self, database_path: Any) -> None:
+        self.database_path = database_path
+        self._entries: dict[tuple[str, str, str], tuple[int, list[tuple[int, dict]]]] = {}
+        self._size = 0
+
+    @staticmethod
+    def _exact_clauses(match: Mapping[str, Any]) -> str:
+        return " AND ".join(f"json_extract(payload_json, '$.{name}') IS ?" for name in match)
+
+    @staticmethod
+    def _cacheable(match: Mapping[str, Any]) -> bool:
+        return all(
+            _SIMPLE_NAME.fullmatch(name) and (value is None or isinstance(value, str | int | float))
+            for name, value in match.items()
+        )
+
+    def warm(self, project_id: str, event_type: str, campaign_id: str) -> None:
+        """Fill a cold entry (one full read of the type) before the caller takes the lock."""
+        if (project_id, event_type, campaign_id) not in self._entries:
+            self.refresh(project_id, event_type, campaign_id)
+
+    def refresh(self, project_id: str, event_type: str, campaign_id: str) -> None:
+        """Read the committed events newer than the watermark on a read snapshot."""
+        from .store import _connect, _read_snapshot
+
+        key = (project_id, event_type, campaign_id)
+        watermark, rows = self._entries.get(key, (0, []))
+        reader = _connect(self.database_path)
+        try:
+            with _read_snapshot(reader):
+                top = reader.execute(
+                    "SELECT COALESCE(MAX(cursor), 0) AS c FROM events WHERE project_id=?",
+                    (project_id,),
+                ).fetchone()["c"]
+                if top < watermark:  # state was replaced by an older one: start over
+                    watermark, rows = 0, []
+                    self._size -= len(self._entries.pop(key, (0, []))[1])
+                fetched = reader.execute(
+                    """SELECT cursor, payload_json FROM events WHERE event_type=? AND cursor>?
+                    AND cursor<=? AND project_id=?
+                    AND json_extract(payload_json, '$.campaign_id') = ? ORDER BY cursor""",
+                    (event_type, watermark, top, project_id, campaign_id),
+                ).fetchall()
+        finally:
+            reader.close()
+        added: list[tuple[int, dict]] = []
+        for row in fetched:
+            try:
+                payload = json.loads(row["payload_json"])
+            except ValueError:
+                continue
+            if isinstance(payload, dict):
+                added.append((int(row["cursor"]), payload))
+        if self._size + len(added) > _CACHE_LIMIT:
+            # Too much to hold: forget everything and let callers use the exact query.
+            self._entries.clear()
+            self._size = 0
+            return
+        self._entries[key] = (top, rows + added)
+        self._size += len(added)
+
+    @staticmethod
+    def _equal(stored: Any, wanted: Any) -> bool | None:
+        """None when the stored value cannot be compared as SQLite would (nested JSON)."""
+        if isinstance(stored, dict | list):
+            return None
+        if isinstance(stored, bool):
+            stored = int(stored)
+        if isinstance(wanted, bool):
+            wanted = int(wanted)
+        if stored is None or wanted is None:
+            return stored is None and wanted is None
+        if isinstance(stored, str) != isinstance(wanted, str):
+            return False
+        return stored == wanted
+
+    def _cached_hit(
+        self, key: tuple[str, str, str], match: Mapping[str, Any]
+    ) -> tuple[int, bool] | None:
+        """(cursor, True) for a cached hit, (0, False) for a clean cached miss, None when the
+        cache cannot answer exactly.
+
+        The caller confirms a hit by (cursor, project_id, event_type) alone. That is sound
+        because cursors are AUTOINCREMENT and the log is append-only: a restore goes into a new
+        state directory and compaction needs the service stopped, so a cursor never changes
+        meaning under a live process."""
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        for cursor, payload in entry[1]:
+            verdicts = [self._equal(payload.get(name), value) for name, value in match.items()]
+            if None in verdicts:
+                return None
+            if all(verdicts):
+                return cursor, True
+        return 0, False
+
+    def seen(
+        self,
+        connection: sqlite3.Connection,
+        project_id: str,
+        event_type: str,
+        campaign_id: str,
+        match: Mapping[str, Any],
+    ) -> bool:
+        """True when this campaign already has an ``event_type`` event matching ``match``."""
+        clauses = self._exact_clauses(match)
+        base = (project_id, event_type, campaign_id)
+        if not self._cacheable(match):
+            return self._exact(connection, base, clauses, match, 0)
+        key = base
+        verdict = self._cached_hit(key, match)
+        if verdict is not None and verdict[1]:
+            confirmed = connection.execute(
+                "SELECT 1 FROM events WHERE cursor=? AND project_id=? AND event_type=?",
+                (verdict[0], project_id, event_type),
+            ).fetchone()
+            if confirmed is not None:
+                return True
+            self._entries.pop(key, None)  # the log changed under us: do not trust the cache
+            return self._exact(connection, base, clauses, match, 0)
+        if verdict is None or not verdict[1]:
+            self.refresh(*key)
+            verdict = self._cached_hit(key, match)
+            if verdict is not None and verdict[1]:
+                return True
+        entry = self._entries.get(key)
+        if verdict is None or entry is None:
+            return self._exact(connection, base, clauses, match, 0)
+        # Clean miss on committed events: only the caller's own newer writes remain.
+        return self._exact(connection, base, clauses, match, entry[0])
+
+    @staticmethod
+    def _exact(connection, base, clauses, match, after: int) -> bool:
+        project_id, event_type, campaign_id = base
+        return (
+            connection.execute(
+                f"""SELECT 1 FROM events WHERE project_id=? AND event_type=? AND cursor>?
+                AND json_extract(payload_json, '$.campaign_id') = ? AND {clauses} LIMIT 1""",
+                (project_id, event_type, after, campaign_id, *match.values()),
+            ).fetchone()
+            is not None
+        )

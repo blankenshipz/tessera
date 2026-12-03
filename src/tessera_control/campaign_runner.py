@@ -137,6 +137,7 @@ from .campaign_receipts import (
 )
 from .campaign_release_scope import (
     RELEASE_WAITING_EVENT,
+    EmitIndex,
     free_idle_campaign_releases,
     freed_by_pause,
     holder_refusal,
@@ -195,6 +196,8 @@ from .workspace import inventory_digest
 
 log = logging.getLogger("tessera.campaign_runner")
 
+# After an idle sweep pass that found nothing, the next one waits for state to move or this long.
+IDLE_SWEEP_RECHECK_SECONDS = 120
 MAX_STEPS_PER_TICK = 64
 # ADR 0157: automatic reconciles of unclaimed attempts one campaign may apply (0 disables).
 DEFAULT_UNCLAIMED_AUTORECONCILE_LIMIT = 2
@@ -520,9 +523,32 @@ class CampaignRunner:
                 ids = [row["id"] for row in self.store.runnable_campaigns(connection)]
         try:
             self._release_expired_grants()
-            self._free_idle_releases()
-            # ADR 0233: a reconciled unknown attempt settles in a campaign of any status.
-            self._actions.extend(campaign_reconciled_unknown.sweep(self, self._reconciled_unknown))
+            # The two reconcile sweeps are backstops for state that already changed; on an idle
+            # fleet they ran a write transaction and their event scans every tick for nothing.
+            # After a pass that found nothing they wait until the control log or a campaign
+            # moves (or IDLE_SWEEP_RECHECK_SECONDS pass), so an idle tick takes no sweep lock.
+            marker = self._idle_marker()
+            if marker is None or marker != self._quiet_marker or self._quiet_due():
+                before = len(self._actions)
+                # A pass counts as a whole cycle only if BOTH sweeps start and end at the start
+                # of their rotation (the idle-release cursor is None, the reconciled-unknown
+                # cursor is ""); a later page is never skipped for the quiet wait.
+                whole_cycle = self._idle_cursor is None and self._reconciled_unknown.cursor == ""
+                self._sweep_busy = False
+                self._free_idle_releases()
+                # ADR 0233: a reconciled unknown attempt settles in a campaign of any status.
+                self._actions.extend(
+                    campaign_reconciled_unknown.sweep(self, self._reconciled_unknown)
+                )
+                quiet = (
+                    whole_cycle
+                    and not self._sweep_busy  # a busy store swept nothing
+                    and len(self._actions) == before
+                    and self._idle_cursor is None
+                    and self._reconciled_unknown.cursor == ""
+                )
+                self._quiet_marker = marker if quiet else None
+                self._quiet_since = self.now()
         except _LeaseLost:
             self._actions.append("lease_lost")
             return TickReport(tuple(self._actions), len(ids))
@@ -645,6 +671,41 @@ class CampaignRunner:
         for item in released:
             self._actions.append(f"grant_released:{item['grant_id']}")
 
+    _quiet_marker: tuple[Any, ...] | None = None
+    _sweep_busy = False
+    _quiet_since: datetime | None = None
+
+    def _idle_marker(self) -> tuple[Any, ...] | None:
+        """A cheap read-only marker of anything the idle sweeps depend on: the newest event
+        cursor and the newest campaign, attempt and grant change. None when it cannot be read
+        (the sweeps then run, as before)."""
+        from .store import _connect
+
+        connection = None
+        try:
+            connection = _connect(self.store.database_path)
+            return tuple(
+                tuple(tuple(row) for row in connection.execute(sql).fetchall())
+                for sql in (
+                    "SELECT COALESCE(MAX(cursor), 0) FROM events",
+                    "SELECT status, COUNT(*), COALESCE(MAX(updated_at), '') "
+                    "FROM campaigns GROUP BY status ORDER BY status",
+                    "SELECT status, COUNT(*), COALESCE(MAX(updated_at), '') "
+                    "FROM campaign_stage_attempts GROUP BY status ORDER BY status",
+                    "SELECT status, COUNT(*), COALESCE(MAX(updated_at), '') "
+                    "FROM execution_grants GROUP BY status ORDER BY status",
+                )
+            )
+        except sqlite3.Error:
+            return None
+        finally:
+            if connection is not None:
+                connection.close()
+
+    def _quiet_due(self) -> bool:
+        since = self._quiet_since
+        return since is None or (self.now() - since).total_seconds() >= IDLE_SWEEP_RECHECK_SECONDS
+
     def _free_idle_releases(self) -> None:
         """Reconcile sweep: free releases still held by idle campaigns (every tick, bounded).
 
@@ -670,6 +731,7 @@ class CampaignRunner:
         except sqlite3.OperationalError as error:
             if not _is_busy(error):
                 raise
+            self._sweep_busy = True
             return
         self._idle_cursor = cursor
 
@@ -1564,6 +1626,7 @@ class CampaignRunner:
 
     def emit_once(self, ctx: _Ctx, event_type: str, match: dict[str, Any], payload: dict) -> None:
         """One event per (type, match); the runner re-derives state every tick."""
+        self.warm_emit_index(ctx, event_type)
         with self.store.runner_connection() as connection:
             self._emit_once_in(connection, ctx, event_type, match, payload)
 
@@ -1576,16 +1639,34 @@ class CampaignRunner:
         payload: dict,
     ) -> None:
         """``emit_once`` inside a transaction the caller already holds."""
-        clauses = " AND ".join(f"json_extract(payload_json, '$.{name}') IS ?" for name in match)
-        seen = connection.execute(
-            f"""SELECT 1 FROM events WHERE project_id=? AND event_type=?
-            AND json_extract(payload_json, '$.campaign_id') = ? AND {clauses} LIMIT 1""",
-            (ctx.campaign["project_id"], event_type, ctx.campaign["id"], *match.values()),
-        ).fetchone()
-        if seen is None:
+        if not self.emit_seen(connection, ctx, event_type, match):
             self.store.record_runner_event(
                 connection, ctx.campaign, event_type, {**match, **payload}
             )
+
+    def _index(self) -> EmitIndex:
+        index = self.__dict__.get("_emit_index")
+        if index is None:
+            index = self.__dict__["_emit_index"] = EmitIndex(self.store.database_path)
+        return index
+
+    def warm_emit_index(self, ctx: _Ctx, event_type: str) -> None:
+        """Fill a cold index entry before the writer lock is taken (best effort)."""
+        try:
+            self._index().warm(ctx.campaign["project_id"], event_type, ctx.campaign["id"])
+        except sqlite3.Error:
+            pass  # the in-transaction check falls back to the exact query
+
+    def emit_seen(
+        self, connection: sqlite3.Connection, ctx: _Ctx, event_type: str, match: dict[str, Any]
+    ) -> bool:
+        """Whether ``emit_once`` already wrote (event_type, match) for this campaign.
+
+        Exact, but answered from an in-process index of committed events so the writer lock does
+        not scan the whole event type (see ``EmitIndex``); a cold index costs one full read."""
+        return self._index().seen(
+            connection, ctx.campaign["project_id"], event_type, ctx.campaign["id"], match
+        )
 
     def awaiting_human(
         self,

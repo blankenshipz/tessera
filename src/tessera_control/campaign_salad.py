@@ -834,14 +834,9 @@ class SaladStageDriver:
 
     def _emit_once(self, ctx: _Ctx, event_type: str, match: dict[str, Any], payload: dict) -> None:
         """One event per (type, match); the runner re-derives state every tick."""
-        clauses = " AND ".join(f"json_extract(payload_json, '$.{name}') IS ?" for name in match)
+        self.runner.warm_emit_index(ctx, event_type)
         with self.runner.store.runner_connection() as connection:
-            seen = connection.execute(
-                f"""SELECT 1 FROM events WHERE project_id=? AND event_type=?
-                AND json_extract(payload_json, '$.campaign_id') = ? AND {clauses} LIMIT 1""",
-                (ctx.campaign["project_id"], event_type, ctx.campaign["id"], *match.values()),
-            ).fetchone()
-            if seen is None:
+            if not self.runner.emit_seen(connection, ctx, event_type, match):
                 self.runner.store.record_runner_event(
                     connection, ctx.campaign, event_type, {**match, **payload}
                 )

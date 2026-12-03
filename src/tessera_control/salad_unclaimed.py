@@ -40,7 +40,29 @@ REFUSALS = {
 CLAIMS = frozenset({"create_claimed", "route_effect"})
 
 
-def create_claimed(connection: sqlite3.Connection, org_id: str, operation_id: str | None) -> bool:
+def operation_floor(connection: sqlite3.Connection, org_id: str, operation_id: str) -> int:
+    """Lowest event cursor at which a record of this operation can exist (0: unknown).
+
+    A route state or provider claim of an operation needs the operation's runtime package, and
+    ``execution.package_prepared`` is written in the same transaction as that package row, so
+    no state or claim of the operation has a lower cursor than the earliest such event. With
+    no such event the whole log must be read (0), so a missing event never narrows a proof."""
+    row = connection.execute(
+        """SELECT MIN(cursor) AS floor FROM events WHERE org_id=?
+        AND event_type='execution.package_prepared'
+        AND json_extract(payload_json,'$.operation_id')=?""",
+        (org_id, operation_id),
+    ).fetchone()
+    return int(row["floor"] or 0)
+
+
+def create_claimed(
+    connection: sqlite3.Connection,
+    org_id: str,
+    operation_id: str | None,
+    *,
+    floor: int | None = None,
+) -> bool:
     """True when control holds a provider create or start claim for the operation.
 
     The one reading of a ``salad_proxy.claim`` for an operation: control writes the claim in
@@ -52,12 +74,14 @@ def create_claimed(connection: sqlite3.Connection, org_id: str, operation_id: st
     (``_unrecorded_refusal``, q-2704 follow-up). Every other claim is."""
     if operation_id is None:
         return False
+    if floor is None:
+        floor = operation_floor(connection, org_id, operation_id)
     rows = connection.execute(
         """SELECT json_extract(claim.payload_json,'$.nonce') AS nonce,
         json_extract(claim.payload_json,'$.route_id') AS route_id,
         json_extract(claim.payload_json,'$.action') AS action
         FROM events AS claim WHERE claim.org_id=?
-        AND claim.event_type='salad_proxy.claim'
+        AND claim.event_type='salad_proxy.claim' AND claim.cursor>=?
         AND json_extract(claim.payload_json,'$.operation_id')=?
         AND json_extract(claim.payload_json,'$.action') IN ('create','start')
         AND NOT EXISTS (
@@ -70,7 +94,7 @@ def create_claimed(connection: sqlite3.Connection, org_id: str, operation_id: st
             AND json_extract(refused.payload_json,'$.operation_id')
                 = json_extract(claim.payload_json,'$.operation_id')
         )""",
-        (org_id, operation_id),
+        (org_id, floor, operation_id),
     ).fetchall()
     return any(not _unrecorded_refusal(connection, org_id, operation_id, row) for row in rows)
 
@@ -123,15 +147,16 @@ def unclaimed_proof(
         return "operation_count", {}
     operation_id = operations[0]["operation_id"]
     proof: dict[str, Any] = {"operation_id": operation_id, "route_ids": []}
-    if create_claimed(connection, org_id, operation_id):
+    floor = operation_floor(connection, org_id, operation_id)
+    if create_claimed(connection, org_id, operation_id, floor=floor):
         return "create_claimed", proof
     seen: set[str] = set()
     for row in connection.execute(
         """SELECT payload_json FROM events WHERE org_id=?
-        AND event_type='remote_execution.state'
+        AND event_type='remote_execution.state' AND cursor>=?
         AND json_extract(payload_json,'$.proposal.operation_id')=?
         ORDER BY cursor DESC""",
-        (org_id, operation_id),
+        (org_id, floor, operation_id),
     ):
         state = json.loads(row["payload_json"])
         if state["id"] in seen:

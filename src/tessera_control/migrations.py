@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 CAMPAIGN_SUBMISSIONS_SCHEMA_VERSION = 76
-# Literal: must equal the highest registered constant (OUTPUT_LOOKUP_INDEXES_SCHEMA_VERSION, below).
-LATEST_SCHEMA_VERSION = 92
+# Literal: must equal the highest registered constant (STUCK_SLOT_MISMATCH_SCHEMA_VERSION, below).
+LATEST_SCHEMA_VERSION = 93
 LOCAL_ORG_ID = "org_local"
 
 
@@ -2139,3 +2139,70 @@ def migrate_output_lookup_indexes(connection: sqlite3.Connection) -> None:
 
 
 MIGRATIONS.setdefault(OUTPUT_LOOKUP_INDEXES_SCHEMA_VERSION - 1, migrate_output_lookup_indexes)
+
+
+# Stuck findings admit 'salad_slot_mismatch' (ADR 0241, schema 93: renumbered at merge from the
+# reserved 119 so the chain stays contiguous after 92).
+# create_stuck_schema is CREATE ... IF NOT EXISTS, so an existing database kept the older code
+# CHECK and the stuck scan failed on the first slot mismatch it planned. SQLite cannot alter a
+# CHECK, so the table is rebuilt: rows are copied column by column and compared before and after,
+# the migration fails closed (and rolls back) if any row is missing or differs, and the index and
+# both triggers are recreated by create_stuck_schema (dropping the table drops the permanent-row
+# trigger only inside this transaction). Idempotent: a table already admitting the code is left
+# alone. Changes that reserved 93 or later renumber past this when they merge; to move it, raise
+# STUCK_SLOT_MISMATCH_SCHEMA_VERSION, LATEST_SCHEMA_VERSION and the fresh-database INSERT in
+# store.py together.
+STUCK_SLOT_MISMATCH_SCHEMA_VERSION = 93
+
+
+def migrate_stuck_slot_mismatch_schema(connection: sqlite3.Connection) -> None:
+    from .campaign_stuck import create_stuck_schema
+
+    row = connection.execute(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='campaign_stuck_findings'"
+    ).fetchone()
+    if row is None or "salad_slot_mismatch" not in (row[0] or ""):
+        columns = ",".join(
+            r[1] for r in connection.execute("PRAGMA table_info(campaign_stuck_findings)")
+        )
+        before = [
+            tuple(r)
+            for r in connection.execute(
+                f"SELECT {columns} FROM campaign_stuck_findings ORDER BY id"  # noqa: S608
+            )
+        ]
+        connection.execute(
+            f"CREATE TEMP TABLE campaign_stuck_findings_old AS "  # noqa: S608
+            f"SELECT {columns} FROM campaign_stuck_findings"
+        )
+        # Dropping the table also drops its index and triggers; create_stuck_schema restores them.
+        connection.execute("DROP TABLE campaign_stuck_findings")
+        create_stuck_schema(connection)
+        connection.execute(
+            f"INSERT INTO campaign_stuck_findings ({columns}) "  # noqa: S608
+            f"SELECT {columns} FROM campaign_stuck_findings_old"
+        )
+        connection.execute("DROP TABLE campaign_stuck_findings_old")
+        after = [
+            tuple(r)
+            for r in connection.execute(
+                f"SELECT {columns} FROM campaign_stuck_findings ORDER BY id"  # noqa: S608
+            )
+        ]
+        if after != before:
+            raise ValueError(
+                "Stuck findings rebuild did not preserve every row; migration aborted."
+            )
+        connection.execute(
+            """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
+            WHERE singleton=1 AND EXISTS (
+                SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
+            )"""
+        )
+    connection.execute(
+        "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
+        (STUCK_SLOT_MISMATCH_SCHEMA_VERSION,),
+    )
+
+
+MIGRATIONS.setdefault(STUCK_SLOT_MISMATCH_SCHEMA_VERSION - 1, migrate_stuck_slot_mismatch_schema)

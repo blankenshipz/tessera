@@ -707,8 +707,8 @@ def test_schema_92_migration_adds_the_indexes_idempotently(tmp_path):
         for name in names:
             connection.execute(f"DROP INDEX {name}")
         connection.execute("UPDATE schema_meta SET schema_version=91 WHERE singleton=1")
-    assert LATEST_SCHEMA_VERSION == 92
-    assert migrate_database(path, _connect) == 92
+    assert LATEST_SCHEMA_VERSION == 93
+    assert migrate_database(path, _connect) == 93
     with closing_db(state, _connect) as connection:
         assert indexes(connection) == fresh
         assert connection.execute("SELECT count(*) FROM events").fetchone()[0] == events_before

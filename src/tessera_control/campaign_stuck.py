@@ -99,7 +99,8 @@ def create_stuck_schema(connection: sqlite3.Connection) -> None:
         stage_key TEXT,
         code TEXT NOT NULL CHECK(code IN ('campaign_blocked','delegation_lapsed',
             'attempt_outcome_unknown','stale_execution_lease','runner_lease_stale',
-            'no_progress','heavy_stage_on_local','heavy_stage_refused_local')),
+            'no_progress','heavy_stage_on_local','heavy_stage_refused_local',
+            'salad_slot_mismatch')),
         subject TEXT NOT NULL,
         suggested_action TEXT NOT NULL,
         status TEXT NOT NULL CHECK(status IN ('open','acknowledged','resolved')),
@@ -787,10 +788,41 @@ def _state_fingerprint(connection: sqlite3.Connection, org_id: str, project_id: 
         ("SELECT * FROM campaign_runner_lease", ()),
         ("SELECT * FROM campaign_stuck_settings WHERE org_id=? AND project_id=?", args),
         ("SELECT COALESCE(MAX(cursor), 0) FROM events", ()),
+        (
+            "SELECT g.worker_principal_id, count(*) FROM campaign_stage_attempts a "
+            "JOIN campaign_salad_attempts sa ON sa.attempt_id=a.id "
+            "JOIN execution_grants g ON g.id=a.grant_id WHERE sa.phase='executing' "
+            "GROUP BY 1 ORDER BY 1",
+            (),
+        ),
     )
     for sql, params in queries:
         parts.append([tuple(row) for row in connection.execute(sql, params).fetchall()])
+    parts.append(_slot_ledger_inputs(connection))
     return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()
+
+
+def _slot_ledger_inputs(connection: sqlite3.Connection) -> Any:
+    """The provider-wide Salad slot holders ``slot_mismatch`` counts (every project shares the
+    width): the same holder list the ledger builds, so a hold taken or freed in another project
+    while the scan waits for the lock moves the fingerprint. A read failure returns a value that
+    never repeats, so the scan detects again under the lock."""
+    import uuid
+
+    try:
+        from .campaign_providers import get_provider
+        from .campaign_salad_slots import _held, _Reader
+
+        try:
+            provider = get_provider("salad")
+        except KeyError:
+            return "no-salad-provider"
+        held = _held(_Reader(connection), provider)
+    except Exception:  # noqa: BLE001 - in doubt, detect again under the lock
+        return uuid.uuid4().hex
+    return sorted(
+        (str(h.get("attempt_id")), str(h.get("reason")), str(h.get("phase"))) for h in held
+    )
 
 
 def own_scan_view(

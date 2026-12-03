@@ -225,6 +225,19 @@ def reconcile_grant_row(
     return revision
 
 
+def _task_floor(connection: sqlite3.Connection, org_id: str, task_id: str) -> int:
+    """Lowest event cursor at which a package or route record of the task can exist (0: unknown).
+
+    A package or route state needs the task row, written in the same transaction as the
+    ``task.created`` event, so earlier cursors cannot hold evidence of the task. Without that
+    event the whole log is read (0): a missing event never narrows a no-start proof."""
+    row = connection.execute(
+        "SELECT MIN(cursor) FROM events WHERE org_id=? AND event_type='task.created' AND task_id=?",
+        (org_id, task_id),
+    ).fetchone()
+    return int(row[0] or 0)
+
+
 class ExecutionStore(Store):
     """Durable policy, reservation and lease records; it never submits work."""
 
@@ -2385,11 +2398,17 @@ class ExecutionStore(Store):
                         "SELECT 1 FROM artifacts WHERE lease_id=?", (lease[0]["id"],)
                     ).fetchone()
                     or connection.execute(
-                        "SELECT 1 FROM events WHERE org_id=? AND "
+                        "SELECT 1 FROM events WHERE org_id=? AND cursor>=? AND "
                         "event_type IN ('execution.package_prepared','remote_execution.state') AND "
                         "(json_extract(payload_json,'$.grant_id')=? OR "
                         "json_extract(payload_json,'$.lease_id')=? OR task_id=?)",
-                        (actor["org_id"], grant_id, lease[0]["id"], grant["task_id"]),
+                        (
+                            actor["org_id"],
+                            _task_floor(connection, actor["org_id"], grant["task_id"]),
+                            grant_id,
+                            lease[0]["id"],
+                            grant["task_id"],
+                        ),
                     ).fetchone()
                 ):
                     raise Conflict(
@@ -2440,8 +2459,12 @@ class ExecutionStore(Store):
                 ).fetchone()
                 or connection.execute(
                     "SELECT 1 FROM events WHERE org_id=? AND event_type='remote_execution.state' "
-                    "AND json_extract(payload_json,'$.proposal.operation_id')=?",
-                    (actor["org_id"], operation_id),
+                    "AND cursor>=? AND json_extract(payload_json,'$.proposal.operation_id')=?",
+                    (
+                        actor["org_id"],
+                        _task_floor(connection, actor["org_id"], grant["task_id"]),
+                        operation_id,
+                    ),
                 ).fetchone()
             ):
                 raise Conflict("Dispatch or remote routing may have reached a worker.")

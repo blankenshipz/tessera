@@ -32,6 +32,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import sys
 import threading
@@ -2583,6 +2584,12 @@ def _last_provider_observation(state: dict[str, Any]) -> str | None:
 # -- real composition (trusted server only; not exercised by default tests) ------------------
 
 
+HEARTBEAT_PERSIST_BASE_SECONDS = 1.0
+HEARTBEAT_PERSIST_CAP_SECONDS = 60.0
+HEARTBEAT_PERSIST_LOCK_WAIT_SECONDS = 2.0
+HEARTBEAT_PERSIST_NOTE_SECONDS = 300.0
+
+
 class StoreControl:
     """ControlPort over the control stores, acting as the worker. No HTTP, no new authority."""
 
@@ -2607,6 +2614,16 @@ class StoreControl:
         self.route_capacity: dict[str, Any] | None = None
         # Set by the executor: receives (action, detail) for every retried or abandoned write.
         self.on_write_event: Callable[[str, str], None] | None = None
+        # Heartbeat persistence (see ``_ensure_heartbeat_persistence``). The injectable seams
+        # exist for tests: ``persist_wait(delay)`` returns True when the control was stopped.
+        self._persist_lock = threading.Lock()
+        self._persist_active = False
+        self._persist_thread: threading.Thread | None = None
+        self._persist_superseded = threading.Event()
+        self._persist_stop = threading.Event()
+        self.persist_wait: Callable[[float], bool] = self._persist_stop.wait
+        self.persist_clock: Callable[[], float] = time.monotonic
+        self.persist_rng: Callable[[], float] = random.random
         self.campaigns = CampaignStore(self.state_dir)
         self.grants = WorkerGrantStore(self.state_dir)
         self.executions = ExecutionStore(self.state_dir)
@@ -2685,21 +2702,128 @@ class StoreControl:
         )
         return dict(rows[0]) if rows else None
 
-    def heartbeat(self):
-        import uuid
-
+    def _heartbeat_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {}
         if self.route_capacity is not None:
             payload["salad_route_capacity"] = self.route_capacity
-        self._retrying(
-            "heartbeat",
-            lambda: self.registry.heartbeat(
-                self.worker,
-                "salad-exec-worker-" + uuid.uuid4().hex,
-                canonical_digest(payload),
-                payload,
-            ),
+        return payload
+
+    def _heartbeat_once(self) -> None:
+        import uuid
+
+        payload = self._heartbeat_payload()
+        self.registry.heartbeat(
+            self.worker,
+            "salad-exec-worker-" + uuid.uuid4().hex,
+            canonical_digest(payload),
+            payload,
         )
+
+    def heartbeat(self):
+        """One bounded in-pass heartbeat. It still raises on a lock give-up so the pass logic is
+        unchanged; the give-up also ensures the off-pass persistence thread is running."""
+        import sqlite3
+
+        from .store import _lock_wait_ran_out
+
+        try:
+            self._retrying("heartbeat", self._heartbeat_once)
+        except sqlite3.OperationalError as error:
+            if _lock_wait_ran_out(error):
+                self._ensure_heartbeat_persistence()
+            raise
+        # A newer successful heartbeat supersedes a running persistence thread.
+        with self._persist_lock:
+            if self._persist_active:
+                self._persist_superseded.set()
+
+    def _emit(self, action: str, detail: str) -> None:
+        if self.on_write_event is not None:
+            self.on_write_event(action, detail)
+
+    def _ensure_heartbeat_persistence(self) -> None:
+        """Start the single daemon thread that keeps retrying the heartbeat through a long lock
+        burst. The pass thread never waits on it. Never more than one thread; none after close."""
+        with self._persist_lock:
+            if self._persist_stop.is_set():
+                return
+            if self._persist_active:
+                self._persist_superseded.clear()
+                return
+            self._persist_active = True
+            self._persist_superseded.clear()
+            started = self.persist_clock()
+            thread = threading.Thread(
+                target=self._persist_heartbeat,
+                args=(started,),
+                name="salad-heartbeat-persist",
+                daemon=True,
+            )
+            self._persist_thread = thread
+            thread.start()
+
+    def _persist_heartbeat(self, started: float) -> None:
+        import sqlite3
+
+        from .store import _lock_wait_ran_out, bounded_lock_wait
+
+        attempts, delay, last_note = 0, HEARTBEAT_PERSIST_BASE_SECONDS, started
+        try:
+            while True:
+                if self.persist_wait(delay * (0.5 + 0.5 * self.persist_rng())):
+                    return
+                with self._persist_lock:
+                    if self._persist_superseded.is_set():
+                        self._persist_superseded.clear()
+                        self._emit(
+                            "heartbeat_recovered",
+                            f"superseded by in-pass heartbeat after {attempts} attempts, "
+                            f"{self.persist_clock() - started:.1f}s",
+                        )
+                        return
+                    if self._persist_stop.is_set():
+                        return
+                attempts += 1
+                try:
+                    with bounded_lock_wait(HEARTBEAT_PERSIST_LOCK_WAIT_SECONDS):
+                        self._heartbeat_once()
+                except sqlite3.OperationalError as error:
+                    if not _lock_wait_ran_out(error):
+                        self._emit(
+                            "heartbeat_persistence_failed",
+                            f"{type(error).__name__} after {attempts} attempts: {error}",
+                        )
+                        return
+                except Exception as error:
+                    self._emit(
+                        "heartbeat_persistence_failed",
+                        f"{type(error).__name__} after {attempts} attempts: {error}",
+                    )
+                    return
+                else:
+                    self._emit(
+                        "heartbeat_recovered",
+                        f"after {attempts} attempts, {self.persist_clock() - started:.1f}s",
+                    )
+                    return
+                now = self.persist_clock()
+                if now - last_note >= HEARTBEAT_PERSIST_NOTE_SECONDS:
+                    last_note = now
+                    self._emit(
+                        "heartbeat_outage_persisting",
+                        f"{now - started:.1f}s, {attempts} attempts",
+                    )
+                delay = min(HEARTBEAT_PERSIST_CAP_SECONDS, delay * 2)
+        finally:
+            with self._persist_lock:
+                self._persist_active = False
+
+    def close(self) -> None:
+        """Stop the heartbeat persistence thread (idempotent); the daemon flag covers a crash."""
+        self._persist_stop.set()
+        thread = self._persist_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(5)
 
     def _retrying(self, kind, call, subject=None):
         """Run one liveness write with bounded retry; ``subject`` (a lease or attempt id) names
@@ -3331,16 +3455,21 @@ def main(argv=None) -> int:
         return _setup_failed(error)
     stop = StopFlag()
     stop.install()
-    return run_service(
-        step=executor.run_once,
-        interval=config.poll_seconds,
-        once=options.once,
-        max_cycles=options.max_cycles,
-        health_file=options.health_file,
-        name="campaign-salad-executor",
-        stop=stop,
-        health_extra=executor.health,
-    )
+    try:
+        return run_service(
+            step=executor.run_once,
+            interval=config.poll_seconds,
+            once=options.once,
+            max_cycles=options.max_cycles,
+            health_file=options.health_file,
+            name="campaign-salad-executor",
+            stop=stop,
+            health_extra=executor.health,
+        )
+    finally:
+        close = getattr(getattr(executor, "control", None), "close", None)
+        if close is not None:
+            close()
 
 
 def _setup_failed(error: BaseException) -> int:

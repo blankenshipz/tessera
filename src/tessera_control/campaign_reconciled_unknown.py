@@ -314,6 +314,7 @@ def sweep(runner: CampaignRunner, state: SweepState, limit: int = SWEEP_LIMIT) -
     except sqlite3.OperationalError as error:
         if not _is_busy(error):
             raise
+        runner._sweep_busy = True  # nothing was swept: the tick must not call this pass quiet
         return []
     state.cursor = rows[-1]["id"] if len(rows) == limit else ""
     actions: list[str] = []
@@ -326,6 +327,7 @@ def sweep(runner: CampaignRunner, state: SweepState, limit: int = SWEEP_LIMIT) -
             if not _is_busy(error):
                 raise  # the runner's I/O-streak and host-fault classification sees it
             log.warning("reconciled unknown attempt %s: store busy, next pass", row["id"])
+            runner._sweep_busy = True
         except Exception as error:  # noqa: BLE001 - one attempt never stops the pass
             log.error(
                 "reconciled unknown attempt %s sweep error: %s", row["id"], type(error).__name__
