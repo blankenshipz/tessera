@@ -1609,19 +1609,24 @@ class Store:
         except Exception as error:
             if connection.in_transaction:
                 connection.execute("ROLLBACK")
-            if isinstance(error, Forbidden) and live_principal is not None:
-                self._record_denial(
-                    live_principal,
-                    method,
-                    path,
-                    held_recovery=recovery_state == "held_restore",
-                )
-            elif (
-                isinstance(error, Conflict)
-                and live_principal is not None
-                and live_principal.get("kind") == "agent"
-            ):
-                self._record_denial(live_principal, method, path, outcome="failed")
+            # A refusal stays a refusal: the denial record is best effort, so a lock stall
+            # (or any failure) while writing it can never replace the original error.
+            try:
+                if isinstance(error, Forbidden) and live_principal is not None:
+                    self._record_denial(
+                        live_principal,
+                        method,
+                        path,
+                        held_recovery=recovery_state == "held_restore",
+                    )
+                elif (
+                    isinstance(error, Conflict)
+                    and live_principal is not None
+                    and live_principal.get("kind") == "agent"
+                ):
+                    self._record_denial(live_principal, method, path, outcome="failed")
+            except Exception:  # noqa: BLE001 - never mask the refusal being re-raised
+                _LOG.warning("Denial record failed; the refusal is still raised.", exc_info=True)
             raise
         finally:
             if lineage_token is not None:

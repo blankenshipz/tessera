@@ -2701,10 +2701,14 @@ class StoreControl:
             ),
         )
 
-    def _retrying(self, kind, call):
+    def _retrying(self, kind, call, subject=None):
+        """Run one liveness write with bounded retry; ``subject`` (a lease or attempt id) names
+        what a journaled retry or give-up was for. Called from the pass thread and, for renewal,
+        from the ``_Keepalive`` thread, which therefore appends to the journal (a list append)."""
         from .control_write_retry import retry_control_write
 
-        return retry_control_write(kind, call, on_event=self.on_write_event)
+        label = kind if subject is None else f"{kind} {subject}"
+        return retry_control_write(label, call, on_event=self.on_write_event)
 
     def set_route_capacity(self, capacity):
         self.route_capacity = dict(capacity)
@@ -2715,6 +2719,7 @@ class StoreControl:
         self._retrying(
             "rejection",
             lambda: record(self.campaigns, self.worker, attempt_id, step, error),
+            attempt_id,
         )
 
     def renew(self, lease_id, epoch):
@@ -2730,6 +2735,7 @@ class StoreControl:
                 canonical_digest(payload),
                 epoch,
             ),
+            lease_id,
         )
 
     def route(self, route_id):

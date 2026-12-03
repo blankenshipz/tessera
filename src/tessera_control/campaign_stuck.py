@@ -640,20 +640,25 @@ def scan_project(
     project_id: str,
     now: datetime,
     actor_for: Callable[[str], str],
+    *,
+    planned: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Detect, then record: new findings open, cleared ones resolve, every change a receipt.
 
     Runs inside the caller's transaction. Idempotent for the same state and clock. The evidence of
     an occurrence is frozen at detection (its receipt digest covers exactly it), so a finding that
     is still detected only has its last-seen time updated, with no new event; a reappearance after
-    resolution is a new occurrence with new evidence and a new digest."""
+    resolution is a new occurrence with new evidence and a new digest.
+
+    ``planned`` is a detection the caller already made on a read snapshot (``scan_all`` does, so
+    the heavy read-only analysis never holds the write lock); the existing findings are always
+    re-read here, inside the write transaction, so a changed finding is never applied twice."""
     stamp = _utc_string(now)
-    found = {
-        f["id"]: f
-        for f in detect(
+    if planned is None:
+        planned = detect(
             connection, org_id, project_id, get_settings(connection, org_id, project_id), now
         )
-    }
+    found = {f["id"]: f for f in planned}
     existing = {
         r["id"]: r
         for r in connection.execute(
@@ -734,6 +739,58 @@ def scan_project(
         (org_id, project_id),
     ).fetchone()[0]
     return {"scanned_at": stamp, "opened": opened, "resolved": resolved, "open_count": open_count}
+
+
+def _state_fingerprint(connection: sqlite3.Connection, org_id: str, project_id: str) -> str:
+    """A digest of everything ``detect`` reads, to tell whether anything moved between the read
+    snapshot and the write transaction (any difference means: detect again under the lock).
+
+    Covers whole campaign, stage, attempt and Salad-attempt rows (per row, so a same-second
+    change is seen), the latest execution grants and leases of the project's attempts, the
+    runner lease, the scan settings and the newest event cursor of the whole log (events are
+    append-only, so a new needs-operator, blocked or worker event moves it). When in doubt it
+    is cheaper to detect again under the lock than to write a stale plan.
+    """
+    scope = "SELECT id FROM campaigns WHERE org_id=? AND project_id=?"
+    args = (org_id, project_id)
+    parts: list[Any] = []
+    queries = (
+        ("SELECT * FROM campaigns WHERE org_id=? AND project_id=? ORDER BY id", args),
+        (
+            f"SELECT * FROM campaign_stages WHERE campaign_id IN ({scope}) "
+            "ORDER BY campaign_id, rowid",
+            args,
+        ),
+        (
+            f"SELECT * FROM campaign_stage_attempts WHERE campaign_id IN ({scope}) ORDER BY id",
+            args,
+        ),
+        (
+            "SELECT * FROM campaign_salad_attempts WHERE attempt_id IN "
+            f"(SELECT id FROM campaign_stage_attempts WHERE campaign_id IN ({scope})) "
+            "ORDER BY attempt_id",
+            args,
+        ),
+        (
+            "SELECT id, status, revision, epoch, expires_at, updated_at FROM execution_grants "
+            "WHERE id IN (SELECT grant_id FROM campaign_stage_attempts "
+            f"WHERE campaign_id IN ({scope}) AND grant_id IS NOT NULL) ORDER BY id",
+            args,
+        ),
+        (
+            "SELECT id, grant_id, epoch, issued_at, expires_at, hard_expires_at, renewed_at "
+            "FROM execution_leases WHERE grant_id IN (SELECT grant_id FROM "
+            f"campaign_stage_attempts WHERE campaign_id IN ({scope}) AND grant_id IS NOT NULL) "
+            "ORDER BY id",
+            args,
+        ),
+        ("SELECT * FROM campaign_runner_lease", ()),
+        ("SELECT * FROM campaign_stuck_settings WHERE org_id=? AND project_id=?", args),
+        ("SELECT COALESCE(MAX(cursor), 0) FROM events", ()),
+    )
+    for sql, params in queries:
+        parts.append([tuple(row) for row in connection.execute(sql, params).fetchall()])
+    return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()
 
 
 def own_scan_view(
@@ -896,7 +953,7 @@ def scan_all(
     consecutive failures per project and a failing project is recorded as a
     ``campaign.stuck_scan_failed`` event at the first failure and every 10th after."""
     from .grant_release import campaign_actor
-    from .store import _connect
+    from .store import _connect, _read_snapshot
 
     now = (clock or (lambda: datetime.now(UTC)))()
     connection = _connect(database_path)
@@ -908,15 +965,38 @@ def scan_all(
         ).fetchall()
         for project in projects:
             try:
-                connection.execute("BEGIN IMMEDIATE")
-                scan_project(
-                    connection,
-                    project["org_id"],
-                    project["project_id"],
-                    now,
-                    lambda campaign_id: campaign_actor(connection, campaign_id) or "",
-                )
-                connection.execute("COMMIT")
+                org_id, project_id = project["org_id"], project["project_id"]
+                # Read-only analysis on a snapshot: no write lock is held while the events scans
+                # run, so executor heartbeats and lease renewals are never starved by it.
+                with _read_snapshot(connection):
+                    planned = detect(
+                        connection,
+                        org_id,
+                        project_id,
+                        get_settings(connection, org_id, project_id),
+                        now,
+                    )
+                    fingerprint = _state_fingerprint(connection, org_id, project_id)
+                    unresolved = connection.execute(
+                        "SELECT 1 FROM campaign_stuck_findings WHERE org_id=? AND project_id=? "
+                        "AND status != 'resolved' LIMIT 1",
+                        (org_id, project_id),
+                    ).fetchone()
+                if planned or unresolved:
+                    connection.execute("BEGIN IMMEDIATE")
+                    # Re-validate: if anything the detection read has moved, detect again under
+                    # the lock (the old behaviour) rather than write a stale plan.
+                    if _state_fingerprint(connection, org_id, project_id) != fingerprint:
+                        planned = None
+                    scan_project(
+                        connection,
+                        org_id,
+                        project_id,
+                        now,
+                        lambda campaign_id: campaign_actor(connection, campaign_id) or "",
+                        planned=planned,
+                    )
+                    connection.execute("COMMIT")
                 scanned += 1
                 failures.pop((project["org_id"], project["project_id"]), None)
             except Exception as error:  # noqa: BLE001 - one project's failure never stops the pass

@@ -86,6 +86,42 @@ def unrecorded_sql(event_type: str) -> str:
 UNRECORDED_SQL = unrecorded_sql(SLOT_FREED_EVENT)
 
 
+# The cheap, table-only selection of attempts that hold no slot (no ``events`` probe). It is
+# indexed by campaign and bounded by the caller; the per-spell ``events`` check then runs only
+# on these rows, once per campaign, instead of as a correlated subquery per attempt.
+_CANDIDATE_FROM = f"""FROM campaign_stage_attempts a JOIN campaigns c ON c.id=a.campaign_id
+    WHERE a.provider_id IS NOT NULL AND {FREED_SQL}"""
+
+
+def _spell_start(connection: sqlite3.Connection, project_id: str, campaign_id: str) -> int:
+    """Cursor of the campaign's last event after which it may have been running again."""
+    row = connection.execute(
+        f"""SELECT max(r.cursor) AS cursor FROM events r WHERE r.project_id=?
+        AND r.event_type IN ({_in(_RESUME_EVENTS)})
+        AND json_extract(r.payload_json, '$.campaign_id')=?
+        AND COALESCE(json_extract(r.payload_json, '$.resulting_status'), '')
+            NOT IN ({_in(IDLE_CAMPAIGN)})""",
+        (project_id, campaign_id),
+    ).fetchone()
+    return row["cursor"] or 0
+
+
+def recorded_attempt_ids(
+    connection: sqlite3.Connection, project_id: str, campaign_id: str, event_type: str
+) -> set[str]:
+    """Attempt ids with an ``event_type`` event in the campaign's current spell (one bounded
+    read, by event type and cursor range)."""
+    since = _spell_start(connection, project_id, campaign_id)
+    return {
+        row["attempt_id"]
+        for row in connection.execute(
+            """SELECT json_extract(e.payload_json, '$.attempt_id') AS attempt_id FROM events e
+            WHERE e.event_type=? AND e.cursor > ? AND e.project_id=?""",
+            (event_type, since, project_id),
+        )
+    }
+
+
 def record_freed_slots(
     connection: sqlite3.Connection,
     campaign_id: str,
@@ -101,12 +137,16 @@ def record_freed_slots(
     if campaign is None or campaign["status"] not in IDLE_CAMPAIGN:
         return []
     recorded: list[dict[str, Any]] = []
-    attempts = connection.execute(
-        f"""SELECT a.* FROM campaign_stage_attempts a JOIN campaigns c ON c.id=a.campaign_id
-        WHERE a.campaign_id=? AND a.provider_id IS NOT NULL AND {FREED_SQL}
-        AND {UNRECORDED_SQL} ORDER BY a.stage_key, a.attempt""",
+    candidates = connection.execute(
+        f"""SELECT a.* {_CANDIDATE_FROM} AND a.campaign_id=? ORDER BY a.stage_key, a.attempt""",
         (campaign_id,),
     ).fetchall()
+    done = (
+        recorded_attempt_ids(connection, campaign["project_id"], campaign_id, SLOT_FREED_EVENT)
+        if candidates
+        else set()
+    )
+    attempts = [attempt for attempt in candidates if attempt["id"] not in done]
     for attempt in attempts:
         recorded.append(
             record_slot_freed(
@@ -202,16 +242,27 @@ def idle_slot_holders(
 
     Paged like ``idle_holders``: at most ``limit`` ids after ``after`` and the next cursor
     (``None`` once the window comes up short, so the sweep wraps around)."""
-    ids = [
-        row["id"]
-        for row in connection.execute(
-            f"""SELECT DISTINCT c.id FROM campaign_stage_attempts a
-            JOIN campaigns c ON c.id=a.campaign_id
-            WHERE a.provider_id IS NOT NULL AND {FREED_SQL} AND {UNRECORDED_SQL}
-            AND c.id > ? ORDER BY c.id LIMIT ?""",
-            (after or "", limit),
+    ids: list[str] = []
+    # Idle campaigns with a slot-less attempt, in id order; the events check is per campaign
+    # and stops as soon as ``limit`` campaigns with an unrecorded attempt are found.
+    campaigns = connection.execute(
+        f"""SELECT DISTINCT c.id, c.project_id {_CANDIDATE_FROM} AND c.id > ? ORDER BY c.id""",
+        (after or "",),
+    )
+    for campaign in campaigns:
+        if len(ids) >= limit:
+            break
+        attempt_ids = [
+            row["id"]
+            for row in connection.execute(
+                f"""SELECT a.id {_CANDIDATE_FROM} AND a.campaign_id=?""", (campaign["id"],)
+            )
+        ]
+        done = recorded_attempt_ids(
+            connection, campaign["project_id"], campaign["id"], SLOT_FREED_EVENT
         )
-    ]
+        if any(attempt_id not in done for attempt_id in attempt_ids):
+            ids.append(campaign["id"])
     return ids, (ids[-1] if ids and len(ids) >= limit else None)
 
 

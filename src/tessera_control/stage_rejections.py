@@ -66,6 +66,71 @@ def code_for(error: BaseException) -> str:
     return "unexpected_error"  # not a store refusal: only the fact is recorded, never the text
 
 
+_EVENT_FILTER = (
+    "SELECT created_at FROM events WHERE project_id=? AND event_type=? "
+    "AND json_extract(payload_json,'$.campaign_id')=? "
+    "AND json_extract(payload_json,'$.stage_key')=? "
+)
+_SAME_FILTER = (
+    "AND json_extract(payload_json,'$.attempt')=? "
+    "AND json_extract(payload_json,'$.step')=? "
+    "AND json_extract(payload_json,'$.code')=? "
+)
+
+
+class _Found(tuple):
+    """(row, project_id, seen_cursor) with the pre-lock event count as ``total``."""
+
+    total: int
+
+
+def _recent(created_at: str) -> bool:
+    try:
+        age = (datetime.now(UTC) - _parse_utc(created_at)).total_seconds()
+    except ValueError:
+        age = DEDUP_SECONDS
+    return age < DEDUP_SECONDS
+
+
+def _scan(connection, worker, attempt_id, step, code):
+    """Read-only checks. None when nothing should be written (unknown attempt, bounded out or
+    a recent duplicate); else the attempt row, project id, the newest event cursor seen and the
+    event count at that point."""
+    row = connection.execute(
+        """SELECT a.campaign_id, a.stage_key, a.attempt FROM campaign_stage_attempts a
+        JOIN campaigns c ON c.id = a.campaign_id
+        JOIN execution_grants g ON g.id = a.grant_id
+        WHERE a.id = ? AND c.org_id = ? AND g.worker_principal_id = ?""",
+        (attempt_id, worker["org_id"], worker["id"]),
+    ).fetchone()
+    if row is None:
+        return None
+    campaign = connection.execute(
+        "SELECT project_id FROM campaigns WHERE id=?", (row["campaign_id"],)
+    ).fetchone()
+    if campaign is None:
+        return None
+    project_id = campaign["project_id"]
+    seen = connection.execute(
+        "SELECT COALESCE(MAX(cursor), 0) AS c FROM events WHERE project_id=?", (project_id,)
+    ).fetchone()["c"]
+    args = (project_id, EVENT, row["campaign_id"], row["stage_key"])
+    total = connection.execute(
+        _EVENT_FILTER.replace("created_at", "count(*) AS n") + "AND cursor <= ?", (*args, seen)
+    ).fetchone()["n"]
+    if total >= MAX_PER_STAGE:
+        return None
+    last = connection.execute(
+        _EVENT_FILTER + _SAME_FILTER + "AND cursor <= ? ORDER BY cursor DESC LIMIT 1",
+        (*args, row["attempt"], step, code, seen),
+    ).fetchone()
+    if last is not None and _recent(last["created_at"]):
+        return None
+    found = _Found((row, project_id, seen))
+    found.total = total
+    return found
+
+
 def record(store: Any, worker: dict[str, Any], attempt_id: str, step: str, error: BaseException):
     """Append the rejection event for ``attempt_id`` unless bounded out. Returns True if written.
 
@@ -78,43 +143,40 @@ def record(store: Any, worker: dict[str, Any], attempt_id: str, step: str, error
     code = code_for(error)
     if not _CODE.fullmatch(code):
         return False
+    from .store import _connect, _read_snapshot
+
+    # The bound and dedup checks scan the project's whole event log (only (project_id, cursor)
+    # is indexed), so they run on a read snapshot BEFORE the write lock is taken; a rejection
+    # that is bounded out or a duplicate (the common case under a repeating refusal) never holds
+    # the writer lock at all. The write transaction then re-checks only events newer than the
+    # snapshot, a short indexed range.
+    reader = _connect(store.database_path)
+    try:
+        with _read_snapshot(reader):
+            found = _scan(reader, worker, attempt_id, step, code)
+    finally:
+        reader.close()
+    if found is None:
+        return False
+    row, project_id, seen = found
     with store.runner_connection() as connection:
-        row = connection.execute(
-            """SELECT a.campaign_id, a.stage_key, a.attempt FROM campaign_stage_attempts a
-            JOIN campaigns c ON c.id = a.campaign_id
-            JOIN execution_grants g ON g.id = a.grant_id
-            WHERE a.id = ? AND c.org_id = ? AND g.worker_principal_id = ?""",
-            (attempt_id, worker["org_id"], worker["id"]),
-        ).fetchone()
-        if row is None:
-            return False
         campaign = connection.execute(
             "SELECT * FROM campaigns WHERE id=?", (row["campaign_id"],)
         ).fetchone()
-        base = (
-            "SELECT created_at FROM events WHERE project_id=? AND event_type=? "
-            "AND json_extract(payload_json,'$.campaign_id')=? "
-            "AND json_extract(payload_json,'$.stage_key')=? "
-        )
-        args = (campaign["project_id"], EVENT, row["campaign_id"], row["stage_key"])
-        total = connection.execute(base.replace("created_at", "count(*) AS n"), args).fetchone()[
-            "n"
-        ]
-        if total >= MAX_PER_STAGE:
+        if campaign is None:
+            return False
+        args = (project_id, EVENT, row["campaign_id"], row["stage_key"])
+        newer = connection.execute(
+            _EVENT_FILTER.replace("created_at", "count(*) AS n") + "AND cursor > ?", (*args, seen)
+        ).fetchone()["n"]
+        if found.total + newer >= MAX_PER_STAGE:
             return False
         last = connection.execute(
-            base + "AND json_extract(payload_json,'$.attempt')=? "
-            "AND json_extract(payload_json,'$.step')=? "
-            "AND json_extract(payload_json,'$.code')=? ORDER BY cursor DESC LIMIT 1",
-            (*args, row["attempt"], step, code),
+            _EVENT_FILTER + _SAME_FILTER + "AND cursor > ? ORDER BY cursor DESC LIMIT 1",
+            (*args, row["attempt"], step, code, seen),
         ).fetchone()
-        if last is not None:
-            try:
-                age = (datetime.now(UTC) - _parse_utc(last["created_at"])).total_seconds()
-            except ValueError:
-                age = DEDUP_SECONDS
-            if age < DEDUP_SECONDS:
-                return False
+        if last is not None and _recent(last["created_at"]):
+            return False
         store.record_runner_event(
             connection,
             campaign,
