@@ -203,6 +203,40 @@ def test_stop_rule_stops_the_campaign_and_skips_later_stages(tmp_path):
 
 
 def test_missing_metric_is_not_recorded_and_never_trips_a_stop_rule(tmp_path):
+    # ADR 0239: a metric a stop rule reads is always required (`required: false` is
+    # refused at submit). A metric nothing reads may be declared `required: false` and
+    # absent: it is not recorded, the stage still succeeds, and the stop rule on a
+    # recorded metric is unaffected.
+    world = World(tmp_path)
+    env = world.env
+    world.default_scenario = (0, {"data.json": json.dumps({"other": 1})})
+    metrics = [
+        {"name": "score", "path": "data.json", "json_pointer": "/score", "required": False},
+        {"name": "other", "path": "data.json", "json_pointer": "/other"},
+    ]
+    spec = _spec(
+        world,
+        [
+            stage_spec(
+                env,
+                "s1",
+                metrics=metrics,
+                stop_when=[{"metric": "other", "op": "gt", "value": 100}],
+            )
+        ],
+    )
+    campaign = world.campaign(spec)
+    world.tick_all(campaign["id"])
+    assert world.status(campaign["id"]) == "succeeded", dump(world, campaign["id"])
+    receipt, _ = _receipt(world, campaign["id"])
+    assert receipt["stop_reason"] != "stop_rule:s1.other"
+    values = {m["name"]: m["value"] for m in receipt["stages"][0]["attempts"][0]["measurements"]}
+    assert values == {"score": None, "other": 1}
+
+
+def test_missing_metric_read_by_a_stop_rule_is_required_by_default(tmp_path):
+    # Without `required`, a metric read by a stop rule is required (ADR 0239): the
+    # attempt ends failed_permanent metrics_incomplete and the campaign fails.
     world = World(tmp_path)
     env = world.env
     world.default_scenario = (0, {"data.json": json.dumps({"other": 1})})
@@ -216,10 +250,12 @@ def test_missing_metric_is_not_recorded_and_never_trips_a_stop_rule(tmp_path):
     )
     campaign = world.campaign(spec)
     world.tick_all(campaign["id"])
-    assert world.status(campaign["id"]) == "succeeded", dump(world, campaign["id"])
+    assert world.status(campaign["id"]) == "failed", dump(world, campaign["id"])
+    (attempt,) = world.attempts(campaign["id"])
+    assert attempt["status"] == "failed_permanent"
+    assert attempt["failure_class"] == "metrics_incomplete"
     receipt, _ = _receipt(world, campaign["id"])
-    assert receipt["stages"][0]["stop_results"][0]["result"] == "not_recorded"
-    assert receipt["stages"][0]["attempts"][0]["measurements"][0]["value"] is None
+    assert receipt["stop_reason"] == "stage_failed:s1:metrics_incomplete:exit_code=0"
 
 
 def test_human_release_of_the_same_snapshot_is_never_revoked_by_the_runner(tmp_path):

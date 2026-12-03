@@ -1,8 +1,11 @@
-"""ADR 0238: the liveness bounds (heartbeat silence, missed poll) never sit below the pass gap.
+"""ADR 0238: the liveness bounds (heartbeat silence, missed poll) never sit below their floors.
 
-A configured bound below the unseen-run gap admitted for the frame count refuses startup with a
-closed reason; the defaults are the gap; the guardian assignment carries the derived bounds; and
-the route deadline is still judged before either liveness clock. Fake provider and clock only."""
+Heartbeat silence's floor is the unseen-run gap admitted for the frame count; the per-frame
+missed poll's is the worst per-frame tick interval (``frame_tick_interval_seconds``, twice that
+gap, since frame rotation can move a frame from first to last). A configured bound below its
+floor refuses startup with a closed reason; the defaults are the floors; the guardian assignment
+carries the derived bounds; and the route deadline is still judged before either liveness
+clock. Fake provider and clock only."""
 
 from __future__ import annotations
 
@@ -23,6 +26,7 @@ from tessera_control.salad_safety_service import (
     LIVENESS_BOUND_MAX_SECONDS,
     MAX_OPEN_BILLABLE_FRAMES_LIMIT,
     SaladSafetyService,
+    frame_tick_interval_seconds,
     liveness_bounds,
     unseen_run_gap_seconds,
     validate_service_parameters,
@@ -34,8 +38,14 @@ good_config, write_config = startup.good_config, startup.write_config
 FRAMES = list(range(1, MAX_OPEN_BILLABLE_FRAMES_LIMIT + 1))
 KEYS = {
     "heartbeat_silence_seconds": "heartbeat_silence_below_pass_gap",
-    "missed_poll_seconds": "missed_poll_below_pass_gap",
+    "missed_poll_seconds": "missed_poll_below_frame_interval",
 }
+
+
+def _floor(key, frames):
+    if key == "missed_poll_seconds":
+        return frame_tick_interval_seconds(frames)
+    return unseen_run_gap_seconds(frames)
 
 
 @pytest.fixture(autouse=True)
@@ -55,13 +65,14 @@ def test_the_gaps_are_the_documented_sixty_plus_sixteen_per_frame():
 
 
 @pytest.mark.parametrize("frames", FRAMES)
-def test_defaults_equal_the_gap_for_the_frame_count(tmp_path, frames):
+def test_defaults_are_the_gap_and_the_frame_interval_for_the_frame_count(tmp_path, frames):
     gap = unseen_run_gap_seconds(frames)
-    assert liveness_bounds(frames, None, None) == (gap, gap)
+    assert frame_tick_interval_seconds(frames) == 2 * gap <= LIVENESS_BOUND_MAX_SECONDS
+    assert liveness_bounds(frames, None, None) == (gap, 2 * gap)
     service = _make(tmp_path, max_open_billable_frames=frames)
     try:
         assert service.heartbeat_silence_seconds == gap
-        assert service.missed_poll_seconds == gap
+        assert service.missed_poll_seconds == 2 * gap
         assert service.unseen_run_gap_seconds == gap
     finally:
         service.close()
@@ -70,8 +81,7 @@ def test_defaults_equal_the_gap_for_the_frame_count(tmp_path, frames):
 @pytest.mark.parametrize("frames", FRAMES)
 @pytest.mark.parametrize("key,reason", sorted(KEYS.items()))
 def test_a_bound_below_the_gap_is_refused_everywhere_by_name(tmp_path, frames, key, reason):
-    gap = unseen_run_gap_seconds(frames)
-    below = {key: gap - 1, "max_open_billable_frames": frames}
+    below = {key: _floor(key, frames) - 1, "max_open_billable_frames": frames}
     with pytest.raises(ValueError, match=reason):
         validate_service_parameters(**below)
     with pytest.raises(ValueError, match=reason):
@@ -92,16 +102,20 @@ def test_a_bound_below_the_gap_is_refused_everywhere_by_name(tmp_path, frames, k
 def test_exactly_the_gap_is_accepted_and_one_gap_is_not_a_default_for_more_frames(tmp_path, frames):
     gap = unseen_run_gap_seconds(frames)
     validate_service_parameters(
-        heartbeat_silence_seconds=gap, missed_poll_seconds=gap, max_open_billable_frames=frames
+        heartbeat_silence_seconds=gap, missed_poll_seconds=2 * gap, max_open_billable_frames=frames
     )
+    # The start-to-start gap alone is below the per-frame interval: refused for the missed poll.
+    with pytest.raises(ValueError, match="missed_poll_below_frame_interval"):
+        validate_service_parameters(missed_poll_seconds=gap, max_open_billable_frames=frames)
+    poll = min(2 * gap + 0.5, LIVENESS_BOUND_MAX_SECONDS)  # four frames: exactly the ceiling
     service = _make(
         tmp_path,
         max_open_billable_frames=frames,
         heartbeat_silence_seconds=gap,
-        missed_poll_seconds=gap + 0.5,
+        missed_poll_seconds=poll,
     )
     try:
-        assert (service.heartbeat_silence_seconds, service.missed_poll_seconds) == (gap, gap + 0.5)
+        assert (service.heartbeat_silence_seconds, service.missed_poll_seconds) == (gap, poll)
     finally:
         service.close()
     if frames > 1:
@@ -132,7 +146,9 @@ def test_the_ceiling_is_accepted_and_above_it_is_refused(key):
 
 
 @pytest.mark.parametrize("frames", FRAMES)
-@pytest.mark.parametrize("silence,poll", [(None, None), (200, 150), (120, None)])
+@pytest.mark.parametrize(
+    "silence,poll", [(None, None), (200, LIVENESS_BOUND_MAX_SECONDS), (120, None)]
+)
 def test_the_guardian_assignment_carries_the_derived_bounds(tmp_path, frames, silence, poll):
     provider = Provider()
     service, clock, _ = _service(
@@ -157,9 +173,9 @@ def test_the_guardian_assignment_carries_the_derived_bounds(tmp_path, frames, si
         )
         assignment = service._assignment(service._row(body["reservation"]))
         assert assignment.heartbeat_seconds == service.heartbeat_silence_seconds >= gap
-        assert assignment.poll_seconds * 2 == service.missed_poll_seconds >= gap
+        assert assignment.poll_seconds * 2 == service.missed_poll_seconds >= 2 * gap
         assert assignment.heartbeat_seconds == (silence or gap)
-        assert assignment.poll_seconds * 2 == (poll or gap)
+        assert assignment.poll_seconds * 2 == (poll or 2 * gap)
         # The armed record is the same: the guardian's own clocks are the derived ones.
         armed = json.loads(
             service.guardian.db.execute(
@@ -175,8 +191,8 @@ def test_the_guardian_assignment_carries_the_derived_bounds(tmp_path, frames, si
 @pytest.mark.parametrize("key,reason", sorted(KEYS.items()))
 def test_the_guardian_config_refuses_a_bound_below_the_gap_by_name(home, capsys, key, reason):
     for frames in (1, 4):
-        gap = unseen_run_gap_seconds(frames)
-        cfg = {**good_config(home), "max_open_billable_frames": frames, key: gap - 1}
+        floor = _floor(key, frames)
+        cfg = {**good_config(home), "max_open_billable_frames": frames, key: floor - 1}
         with pytest.raises(ValueError, match=reason):
             guardian.validate_guardian_config(cfg)
         with pytest.raises(guardian.GuardianConfigRefused, match=reason):
@@ -186,8 +202,8 @@ def test_the_guardian_config_refuses_a_bound_below_the_gap_by_name(home, capsys,
         assert reason in capsys.readouterr().err
         assert guardian.main(["--run", "--config", path]) == CONFIG_REFUSED
         assert reason in capsys.readouterr().err
-        # Exactly the gap, and the default (key absent), pass the check and a real start's checks.
-        cfg[key] = gap
+        # Exactly the floor, and the default (key absent), pass the check and a real start's checks.
+        cfg[key] = floor
         path = write_config(home, cfg)
         assert guardian.main(["--check-config", "--config", path]) == OK
         capsys.readouterr()
@@ -214,7 +230,7 @@ def test_the_guardian_config_refuses_a_bound_above_the_ceiling_or_of_the_wrong_t
 
 def test_a_service_refused_for_its_bound_creates_no_state(tmp_path):
     tmp_path.chmod(0o700)
-    with pytest.raises(ValueError, match="missed_poll_below_pass_gap"):
+    with pytest.raises(ValueError, match="missed_poll_below_frame_interval"):
         _make(tmp_path, missed_poll_seconds=1)
     assert list(tmp_path.iterdir()) == []
     assert SaladSafetyService is guardian.SaladSafetyService

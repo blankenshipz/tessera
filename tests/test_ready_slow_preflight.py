@@ -188,9 +188,11 @@ class Clock:
 
 
 class Connections:
-    """A connection factory whose ``connect`` costs ``connect_seconds`` of fake time."""
+    """A connection factory whose ``connect`` costs ``connect_seconds`` of fake time and whose
+    every response costs ``read_seconds`` (advanced in ``getresponse``)."""
 
-    def __init__(self, clock, *responses, connect_seconds=1.0):
+    def __init__(self, clock, *responses, connect_seconds=1.0, read_seconds=0.0):
+        self.read_seconds = read_seconds
         self.clock = clock
         self.responses = list(responses)
         self.connect_seconds = connect_seconds
@@ -214,6 +216,7 @@ class Connections:
                 outer.requests.append((method, path))
 
             def getresponse(self):
+                outer.clock.now += outer.read_seconds
                 return Response(*outer.responses.pop(0))
 
             def close(self):
@@ -280,3 +283,56 @@ def test_a_preflight_whose_session_deadline_passes_fails_as_a_timeout(monkeypatc
     assert result.reason == "provider_unavailable" and result.detail == "timeout"
     assert factory.made == 1 and factory.closed == 1
     assert len(factory.responses) >= 3  # it stopped at the first read instead of going on
+
+
+def _preflight_with(monkeypatch, **costs):
+    clock = Clock()
+    monkeypatch.setattr(salad_http, "time", SimpleNamespace(monotonic=clock.monotonic,
+                                                            sleep=clock.sleep))
+    factory = Connections(clock, *_four_reads(), **costs)
+    s = selection()
+    with SecretBuffer(bytearray(MARKER)) as secret:
+        result = SaladHTTPTransport(s, connection_factory=factory).preflight(s, secret)
+    return result, factory
+
+
+def _admitted(result):
+    observation = dict(
+        result.observation,
+        route_digest="a" * 64,
+        provider_id=None,
+        state=result.observation.get("state", "unknown"),
+    )
+    return preflight_refusal(
+        observation, "create", None, max_age=PREFLIGHT_INTENT_MAX_AGE_SECONDS
+    )
+
+
+def test_four_one_second_reads_exceed_the_shared_total_and_time_out(monkeypatch):
+    # The reads share ONE total deadline (PREFLIGHT_READ_TOTAL_SECONDS, 2 s), they do not each
+    # get their own: four 1 s reads cost 4 s > the total, so the preflight fails as a timeout.
+    # The second read ends exactly at the deadline (remaining == 0) and is already refused.
+    assert 4 * 1.0 > PREFLIGHT_READ_TOTAL_SECONDS
+    result, factory = _preflight_with(monkeypatch, connect_seconds=0.0, read_seconds=1.0)
+    assert result.status == "unknown"
+    assert result.reason == "provider_unavailable" and result.detail == "timeout"
+    assert factory.made == 1 and factory.closed == 1
+    assert len(factory.requests) < 4  # it stopped instead of paying 4 x the per-read deadline
+
+
+def test_four_reads_just_within_the_shared_total_are_admitted(monkeypatch):
+    each = (PREFLIGHT_READ_TOTAL_SECONDS - 0.25) / 4  # 4 reads total 0.25 s under the limit
+    result, factory = _preflight_with(monkeypatch, connect_seconds=0.0, read_seconds=each)
+    assert result.status == "observed"
+    assert len(factory.requests) == 4
+    assert factory.made == 1 and factory.closed == 1
+    assert _admitted(result) is None
+
+
+def test_four_reads_just_past_the_shared_total_time_out(monkeypatch):
+    each = (PREFLIGHT_READ_TOTAL_SECONDS + 0.25) / 4  # 4 reads total 0.25 s over the limit
+    result, factory = _preflight_with(monkeypatch, connect_seconds=0.0, read_seconds=each)
+    assert result.status == "unknown"
+    assert result.reason == "provider_unavailable" and result.detail == "timeout"
+    assert factory.made == 1 and factory.closed == 1
+    assert len(factory.requests) == 4  # the last read is the one that crosses the limit

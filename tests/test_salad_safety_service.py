@@ -2712,20 +2712,54 @@ def test_lost_create_operator_path_needs_a_list_read_that_reached_the_project(tm
         clock[0] += LOST_CREATE_READ_SECONDS_FOR_TEST
         s.loop()
         assert s._status(s._row(b["reservation"]))["status"] == "reserved"
+        # The frame answered ready, so a partial list never proves absence (ADR 0238): the
+        # attestation is reconciled as held, keeps its hold and is never 0 cents.
         status = s.admin(reconcile)
         assert status["status"] == "reconciled"
-        assert status["reason"] == "operator_lost_create_absent"
+        assert status["reason"] == "operator_lost_create_held"
         record = status["lost_create"]
         digest = hashlib.sha256(reconcile["attestation"].encode()).hexdigest()
         assert record["kind"] == "operator" and record["attestation"] == "sha256:" + digest
-        assert record["list_read"] == "absent_partial"
+        assert record["list_read"] == "absent_partial" and record["zero_cost_refused"] is True
         assert s._row(b["reservation"])["reconciled_attestation"] == digest
-        assert Decimal(status["estimated_exposure_cents"]) == 0
+        # The hold stays committed (the settled bound); the watch is covered by the hold-floor tests.
+        cap = Decimal(b["proposal"]["selection"]["salad"]["execution"]["max_cost_cents"])
+        assert s._committed(account=False) >= cap
         assert [tuple(r) for r in s.db.execute("SELECT kind FROM events")] == [
             ("project_group_list_full",),
-            ("operator_lost_create_absent_reconciled",),
+            ("operator_lost_create_held_reconciled",),
         ]
         s.admin(_next_reservation(s, clock))
+    finally:
+        s.close()
+
+
+def test_lost_create_operator_attestation_over_a_full_list_is_absent(tmp_path):
+    """A full list read that reached the project and lacks the name still gives the absent path."""
+    from tessera_control.salad_safety_service import LOST_CREATE_MARGIN_SECONDS
+
+    s, b, clock, provider = _lost_create(tmp_path)
+    provider.list_read = "unavailable"
+    try:
+        clock[0] = b["deadline"] + LOST_CREATE_MARGIN_SECONDS + 1
+        s.loop()
+        provider.list_read = "absent"
+        clock[0] += LOST_CREATE_READ_SECONDS_FOR_TEST
+        s.loop()
+        row = s._row(b["reservation"])
+        if row["lost_create_resolution"] is None:
+            status = s.admin(
+                dict(
+                    operation="reconcile",
+                    reservation=b["reservation"],
+                    attestation="operator: portal shows no attempt group",
+                )
+            )
+        else:
+            status = s._status(row)
+        assert status["status"] == "reconciled"
+        assert status["reason"] != "operator_lost_create_held"
+        assert Decimal(status["estimated_exposure_cents"]) == 0
     finally:
         s.close()
 

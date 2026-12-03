@@ -1,8 +1,11 @@
 """Stage adapter: a local-docker CPU stage as a Salad placement candidate (ADR 0076).
 
 The heavy-stage rule (ADR 0141, amendment 2026-11-23) also derives a GPU candidate for a
-``gpu``-tagged stage on a GPU profile the operator opened with a price; an explicit
-``{"adapt": ...}`` request still takes a CPU-only profile only.
+``gpu``-tagged stage on a GPU profile the operator opened with a price. An explicit
+``{"adapt": ...}`` request takes a CPU-only profile, or (ADR 0244) a GPU profile opened the same
+way when the stage itself is ``gpu``-tagged; its ``alternate_profiles`` must then be GPU profiles
+that derive exactly the same workload (country twins), so neither kind is ever offered for the
+other.
 
 A v2 stage lists ``{"provider": "salad", "runtime": "salad-workload-v1", "provider_config":
 {"adapt": {"profile": NAME}}}`` (optionally with ``"alternate_profiles": [NAME, ...]``, ADR 0151)
@@ -46,6 +49,7 @@ from .campaign_models import (
     is_adapter_request,
     stage_provider,
 )
+from .campaign_placement_preference import GPU_TAGS
 from .salad_campaign_profiles import SaladCampaignProfile, SaladCampaignProfiles
 from .salad_workload_contract import (
     GPU_RUNTIME_MANIFEST_SCHEMA,
@@ -54,6 +58,7 @@ from .salad_workload_contract import (
     MAX_TOTAL_OUTPUT_BYTES,
     OUTPUT_NAME_RE,
     REDIRECT_TOKEN_PREFIX,
+    RESERVED_UPLOAD_GRACE_SECONDS,
     WorkloadContractV1,
     redirect_hosts_digest,
 )
@@ -62,6 +67,14 @@ from .store import Conflict
 from .workspace import inventory_digest
 
 MAX_SALAD_SECONDS = 3600
+# The guardian's per-run admission (``salad_safety_service``, reserve) charges a workload's
+# running window plus the upload grace plus one unseen poll gap (60 s with one open frame,
+# ``unseen_run_gap_seconds(1)``) at the published (GPU) or operator (CPU) rate, and refuses the
+# reservation when that exceeds the route's ``max_cost_cents`` (the stage's hold). A candidate's
+# estimate is taken over the same billed seconds (ADR 0244), so a hold equal to the estimate is
+# admitted at the operator's price. A guardian that allows more open frames charges a longer gap.
+GUARDIAN_UNSEEN_GAP_SECONDS = 60
+ADMISSION_EXTRA_SECONDS = RESERVED_UPLOAD_GRACE_SECONDS + GUARDIAN_UNSEEN_GAP_SECONDS
 MAX_SALAD_OUTPUTS = 16
 MAX_TEMPLATE_TOKENS = 32
 B64_CHUNK = 250
@@ -425,9 +438,10 @@ def derive_candidate_config(
     """The full ``SaladStageSpec`` (as JSON) that runs ``stage`` on ``profile``, or Conflict.
 
     ``stage`` is a ``StageV2`` without its adapter candidates. ``gpu`` asks for a GPU candidate
-    (ADR 0141 amendment 2026-11-23: only the heavy-stage rule does, for a ``gpu``-tagged stage):
-    the profile must then be a GPU profile the operator opened to adapted stages with a GPU price,
-    and otherwise a CPU-only one, so neither kind is ever offered for the other."""
+    (ADR 0141 amendment 2026-11-23: the heavy-stage rule, and since ADR 0244 an explicit request,
+    for a ``gpu``-tagged stage): the profile must then be a GPU profile the operator opened to
+    adapted stages with a GPU price, and otherwise a CPU-only one, so neither kind is ever offered
+    for the other."""
     adapter = profile.stage_adapter
     if gpu and (not profile.gpu or adapter is None or adapter.gpu_hour_usd is None):
         raise _refuse(
@@ -565,10 +579,18 @@ def derive_candidate_config(
     return config.model_dump(mode="json")
 
 
+def admission_billed_seconds(seconds: int) -> int:
+    """Billed seconds the guardian's admission charges for a ``seconds`` workload (ADR 0244)."""
+    return int(seconds) + ADMISSION_EXTRA_SECONDS
+
+
 def candidate_estimate_cents(stage: Any, profile: SaladCampaignProfile) -> int:
-    """The whole stage duration at the profile's CPU rate (or, on a GPU profile, the operator's
-    ``stage_adapter.gpu_hour_usd``), rounded up to a cent (at least 1)."""
-    worst = profile.adapter_estimated_cents(stage.max_duration_seconds)
+    """The stage's billed seconds as the guardian admits them (its whole duration plus the upload
+    grace and one unseen poll gap, ``admission_billed_seconds``) at the profile's CPU rate (or, on a
+    GPU profile, the operator's ``stage_adapter.gpu_hour_usd``), rounded up to a cent (at least
+    1). Never rounded down: a hold equal to it covers the guardian's per-run admission check at
+    that price (ADR 0244)."""
+    worst = profile.adapter_estimated_cents(admission_billed_seconds(stage.max_duration_seconds))
     cents = int(worst)
     return max(1, cents if cents == worst else cents + 1)
 
@@ -647,7 +669,18 @@ def expand_spec(
             profile = _visible(profiles, request.adapt.profile, tenant)
             if profile is None:
                 raise _refuse(stage, f"unknown profile {request.adapt.profile!r}")
-            config = derive_candidate_config(base, profile, entries, upstream_outputs(spec))
+            # ADR 0244: a GPU profile only for a ``gpu``-tagged stage, a CPU-only one otherwise
+            # (or for a gpu-tagged stage whose author names a CPU profile, as before).
+            gpu = profile.gpu
+            if gpu and not GPU_TAGS & set(base.placement_tags or ()):
+                raise _refuse(
+                    stage,
+                    f"profile {profile.name!r} is a GPU profile: only a gpu-tagged stage "
+                    '(placement_tags ["gpu"]) may be adapted to it',
+                )
+            config = derive_candidate_config(
+                base, profile, entries, upstream_outputs(spec), gpu=gpu
+            )
             estimates = [candidate_estimate_cents(base, profile)]
             # ADR 0151: each alternate must derive exactly the same workload (only the profile
             # name may differ), so ``stage_on_profile`` is an exact substitution at run time.
@@ -655,7 +688,15 @@ def expand_spec(
                 other = _visible(profiles, name, tenant)
                 if other is None:
                     raise _refuse(stage, f"unknown alternate profile {name!r}")
-                derived = derive_candidate_config(base, other, entries, upstream_outputs(spec))
+                if other.gpu != gpu:
+                    raise _refuse(
+                        stage,
+                        f"alternate profile {name!r} is not the same kind (GPU or CPU-only) as "
+                        f"profile {profile.name!r}",
+                    )
+                derived = derive_candidate_config(
+                    base, other, entries, upstream_outputs(spec), gpu=gpu
+                )
                 if derived | {"profile": profile.name} != config:
                     raise _refuse(
                         stage,

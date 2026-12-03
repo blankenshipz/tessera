@@ -96,6 +96,11 @@ OUTPUT_RETAINED_REASON = "output_retained"
 OUTPUT_RETAINED_MARK = "output_retained_mark"
 RECONCILE_OPERATOR = "operator_reconciled_exact_group_stopped"
 RECONCILE_PROVIDER = "provider_confirmed_exact_group_stopped"
+# ADR 0238 (sent-create rule): the reconciled reason of an operator's lost-create attestation
+# over a partial group list for a frame that answered ``ready`` (a create may have been sent and
+# billed). Never an absence: the frame verdict is ``reconciled``, the guardian keeps its hold
+# committed, and control settles such an attempt at its hold or refuses, never at 0 cents.
+REASON_OPERATOR_LOST_CREATE_HELD = "operator_lost_create_held"
 # reason -> guardian event kind
 RECONCILE_REASONS = {
     RECONCILE_OPERATOR: "operator_reconciled",

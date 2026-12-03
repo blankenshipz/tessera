@@ -62,14 +62,27 @@ status) could never be cleaned, because its minimum age had no anchor.
    Draining on the loop thread keeps every existing invariant, needs no locking, and has a
    worst case that can be derived and asserted.
 
-2. **Liveness clocks cover the admitted pass gap.** The service's heartbeat silence
-   (`heartbeat_silence_seconds`), the guardian's control disconnect (`heartbeat_seconds`) and
-   its missed-poll bound (2 × `poll_seconds` = `missed_poll_seconds`) each default to
-   `unseen_run_gap_seconds(max_open_billable_frames)`: 60, 76, 92 or 108 s.
+2. **Liveness clocks cover the admitted pass gap and the per-frame tick interval.**
+   - The service's heartbeat silence (`heartbeat_silence_seconds`) and the guardian's control
+     disconnect (`heartbeat_seconds`) default to
+     `unseen_run_gap_seconds(max_open_billable_frames)`: 60, 76, 92 or 108 s. Heartbeats are
+     answered between frames, so the start-to-start pass gap bounds them.
+   - The guardian's missed-poll bound (2 × `poll_seconds` = `missed_poll_seconds`) is judged per
+     frame, between two guardian ticks of that frame. Each pass starts one frame later (so the
+     per-pass absence read slot goes round every frame), and once per cycle a frame moves from
+     first in one pass to last in the next. Its two ticks are then one start-to-start gap plus
+     most of the next pass apart: up to about twice the gap. The start-to-start gap alone does
+     not bound it (four frames, passes near 108 s: about 108 + 80 s). The missed-poll bound
+     therefore defaults to `frame_tick_interval_seconds(max_open_billable_frames)`, twice the
+     gap clamped to `LIVENESS_BOUND_MAX_SECONDS`: 120, 152, 184 or 216 s. The rotation is kept.
    - Both are optional settings (`heartbeat_silence_seconds`, `missed_poll_seconds`). A value
-     below the gap refuses startup and the config check, with `heartbeat_silence_below_pass_gap`
-     or `missed_poll_below_pass_gap`.
+     below its default refuses startup and the config check, with
+     `heartbeat_silence_below_pass_gap` or `missed_poll_below_frame_interval`.
    - Neither may exceed `LIVENESS_BOUND_MAX_SECONDS`, which is twice the widest admitted gap.
+   - `poll_seconds` is also the observation-freshness window in the guardian's `tick` (an
+     observation older than it is not used for the tick's decisions). It grows from 15 s to
+     half the missed-poll bound, 60–108 s. The risk is low: the observation the tick judges
+     comes from the same tick's provider read, so it is seconds old.
    - The route deadline and the running cap are checked before these clocks and are unchanged.
      Admission already charges each run its whole per-run cap. So a longer liveness clock never
      lets billed time or spend pass what the deadline, the running cap and the cost caps
@@ -112,8 +125,15 @@ status) could never be cleaned, because its minimum age had no anchor.
    - Under the sent-create rule (an absent verdict for a create that may have been sent is
      never 0 cents), a partial-list attestation for a frame that admitted a `ready` (so a
      create may have been sent) is recorded with `zero_cost_refused: true` and
-     `settle_floor: "hold"`. The hold stays committed for the watch, as for every operator
-     resolution. It is never settled at 0 cents.
+     `settle_floor: "hold"`, and enforced on both sides:
+     - The guardian reports it `reconciled` with the closed reason `operator_lost_create_held`,
+       which is not an absence reason, so its frame verdict is `reconciled`, never `absent`. Its
+       hold stays committed in the guardian's total for good, not only for the 24 h watch.
+     - Control's retryable reconcile (`reconcile_retryable`) never takes the 0-cent `absent`
+       path for an attempt whose recorded guardian final carries that reason, whatever verdict
+       the guardian record reads. The attempt settles at its hold through the bound checks
+       (`guardian_bound`), or the route refuses it (for example `no_hold`). It is never settled
+       at 0 cents.
 
 5. **A settled frame with no terminal record is cleaned once proven settled.** The loop writes
    the `terminal` frame record when it first sees a bound frame final. A `delete_settled_group`
@@ -125,18 +145,26 @@ status) could never be cleaned, because its minimum age had no anchor.
 6. **Pass time is a recorded metric, and a pass over the gap is a finding.** The service keeps:
    - `last_pass_seconds`;
    - the start-to-start `last_pass_gap_seconds` and `max_pass_gap_seconds`;
-   - the admitted gap, `passes_over_gap` and the IPC calls of the last pass.
+   - the admitted gap, `passes_over_gap` and the IPC calls of the last pass;
+   - per frame, the longest interval between two ticks of one frame in the last pass and
+     overall (`last_pass_max_frame_tick_seconds`, `max_frame_tick_seconds`), the bound it is
+     judged against (`frame_tick_bound_seconds`, the missed-poll bound) and
+     `frame_ticks_over_bound`. The pass gap is start-to-start only and never shows the
+     rotation's per-frame interval.
 
    The health file carries them as `guardian_passes`. A gap over the admitted one is counted,
    kept as `last_over_gap` (gap, admitted gap, frame count, time) and journalled as one
-   closed line, and the health file is written at once. A finding never stops or releases
+   closed line, and the health file is written at once. A frame tick over its bound also
+   writes the health file at once. A finding never stops or releases
    anything by itself.
 
 ## Consequences
 
-- Healthy runs are no longer stopped for a slow pass. A controller that is genuinely silent is
-  still stopped, now within the admitted gap instead of 30 s. The extra up to 78 s of silence
-  is inside the per-run cap that admission charges.
+- Healthy runs are no longer stopped for a slow pass, including a frame moved from first to
+  last by the rotation. A controller that is genuinely silent is still stopped, now within the
+  admitted gap instead of 30 s; a frame whose ticks genuinely stop is still stopped as
+  `missed_poll`, within twice the gap. The extra silence or poll time is inside the per-run cap
+  that admission charges, and the route deadline and running cap still stop first.
 - The HTTPS workload channel still answers one request per pass, as before. Its requests are
   bounded by `CHUNK_REQUEST_SECONDS` in the gap.
 - A heartbeat's own rate read still costs one provider read per call. With very slow reads,

@@ -59,6 +59,7 @@ from .salad_guardian import (
     MIN_ALLOCATION_SECONDS,
     MIN_PROVISIONING_SECONDS,
     POSTSTART_READ_WINDOW_SECONDS,
+    REASON_OPERATOR_LOST_CREATE_HELD,
     RECONCILE_OPERATOR,
     RECONCILE_PROVIDER,
     SERVICE_STOP_CAUSES,
@@ -573,12 +574,26 @@ IPC_PASS_CALL_LIMIT = 64
 # ADR 0238: the liveness clocks (the service's heartbeat silence and the guardian's control
 # disconnect, and the guardian's missed-poll bound) must cover the pass gap the service admits
 # for its frame count (unseen_run_gap_seconds), or a slow healthy pass stops a healthy run. The
-# default is that gap; a configured bound below it refuses startup, and none may exceed this
+# heartbeat clocks default to that gap; the per-frame missed-poll clock to the worst per-frame
+# tick interval (frame_tick_interval_seconds, about twice the gap, since each pass starts one
+# frame later). A configured bound below its default refuses startup, and none may exceed this
 # ceiling. The route deadline and the running cap are checked before these clocks and are
 # unchanged, and admission already charges each run its whole per-run cap.
 LIVENESS_BOUND_MAX_SECONDS = 2 * (
     UNSEEN_RUN_GAP_SECONDS + (MAX_OPEN_BILLABLE_FRAMES_LIMIT - 1) * EXTRA_FRAME_PASS_SECONDS
 )
+
+
+def frame_tick_interval_seconds(frames):
+    """ADR 0238: the worst interval between two guardian ticks of one frame when up to
+    ``frames`` frames may bill at once. Each pass starts one frame later (``_loop_pass``), so
+    once per cycle a frame moves from first in one pass to last in the next: one start-to-start
+    gap plus most of the next pass, at most twice the admitted pass gap. Clamped to
+    LIVENESS_BOUND_MAX_SECONDS (which it never exceeds for an admitted frame count). The
+    guardian's missed-poll clock defaults to this, never to the start-to-start gap alone."""
+    return min(2 * unseen_run_gap_seconds(frames), LIVENESS_BOUND_MAX_SECONDS)
+
+
 # ADR 0228: a settled frame's group is deleted no sooner than this after the guardian first
 # recorded the frame terminal. The post-stop events and container-log reads (each bounded by the
 # transport deadline) are long done by then. Control applies the same constant to the frame's
@@ -745,6 +760,9 @@ ABSENT_REASONS = frozenset(
         REASON_NEVER_READY_ABSENT,
     }
 )
+# ADR 0238: REASON_OPERATOR_LOST_CREATE_HELD (a partial-list attestation after a ``ready``) is
+# deliberately not in ABSENT_REASONS: its verdict is ``reconciled``, never ``absent``.
+assert REASON_OPERATOR_LOST_CREATE_HELD not in ABSENT_REASONS
 
 
 def frame_verdict(status, reason):
@@ -760,22 +778,30 @@ def frame_verdict(status, reason):
 def liveness_bounds(max_open_billable_frames, heartbeat_silence_seconds, missed_poll_seconds):
     """ADR 0238: the (heartbeat silence, missed poll) bounds for ``max_open_billable_frames``.
 
-    Each defaults to the admitted pass gap for that frame count (unseen_run_gap_seconds). A
-    configured bound below the gap, above LIVENESS_BOUND_MAX_SECONDS, or not a finite number is
-    refused with a closed message naming it (the guardian then refuses to start): a slow
-    healthy pass must never read as a silent controller or a missed poll."""
+    Heartbeat silence defaults to the admitted pass gap for that frame count
+    (unseen_run_gap_seconds): heartbeats are answered between frames, so the start-to-start gap
+    bounds it. The missed poll is judged per frame, and frame rotation lets one frame's ticks be
+    up to about twice that gap apart, so it defaults to frame_tick_interval_seconds. A configured
+    bound below its floor (the same default), above LIVENESS_BOUND_MAX_SECONDS, or not a finite
+    number is refused with a closed message naming it (the guardian then refuses to start): a
+    slow healthy pass must never read as a silent controller or a missed poll."""
     gap = unseen_run_gap_seconds(max_open_billable_frames)
     bounds = []
-    for name, value in (
-        ("heartbeat_silence", heartbeat_silence_seconds),
-        ("missed_poll", missed_poll_seconds),
+    for name, value, floor, refusal in (
+        ("heartbeat_silence", heartbeat_silence_seconds, gap, "_below_pass_gap"),
+        (
+            "missed_poll",
+            missed_poll_seconds,
+            frame_tick_interval_seconds(max_open_billable_frames),
+            "_below_frame_interval",
+        ),
     ):
         if value is None:
-            value = gap
+            value = floor
         if type(value) not in {int, float} or not math.isfinite(value):
             raise ValueError("invalid_" + name + "_seconds")
-        if value < gap:
-            raise ValueError(name + "_below_pass_gap")
+        if value < floor:
+            raise ValueError(name + refusal)
         if value > LIVENESS_BOUND_MAX_SECONDS:
             raise ValueError("invalid_" + name + "_seconds")
         bounds.append(float(value))
@@ -1120,6 +1146,12 @@ class SaladSafetyService(ContainerExitWatch):
         self.passes_over_gap = 0
         self.last_over_gap = None
         self._last_pass_start = None
+        # ADR 0238: per-frame tick-to-tick intervals (frame rotation can stretch one frame's
+        # interval to about two pass gaps); the start-to-start pass gap never shows that.
+        self._frame_ticks = {}
+        self.last_pass_max_frame_tick_seconds = None
+        self.max_frame_tick_seconds = None
+        self.frame_ticks_over_bound = 0
         # Exact-name reads of never-bound recovering frames in the needs-operator state: when the
         # next is due, and the current backoff (ADR 0238; in memory, a restart reads at once).
         self.next_name_read = {}
@@ -1667,6 +1699,12 @@ class SaladSafetyService(ContainerExitWatch):
         except ValueError:
             return False
 
+    @staticmethod
+    def _hold_floor(record):
+        """ADR 0238: True for a lost-create resolution that must never settle below its hold
+        (an operator's partial-list attestation after a ``ready``). An unreadable marker holds."""
+        return "zero_cost_refused" in record or "settle_floor" in record
+
     def _late_watch_held(self, row):
         """True while a lost-create-closed frame still holds its per-run cap in the total.
 
@@ -1684,6 +1722,11 @@ class SaladSafetyService(ContainerExitWatch):
             record = json.loads(row["lost_create_resolution"])
             if record["kind"] in {"create_rejected", "never_ready"}:
                 return False
+            if self._hold_floor(record):
+                # ADR 0238 (sent-create rule): a partial-list attestation after a ``ready``
+                # never proves the create did not bill. The hold is its settled bound and stays
+                # committed past the watch.
+                return True
             return self.clock() - float(record["resolved_at"]) < LOST_CREATE_WATCH_SECONDS
         except Exception:
             return True
@@ -1976,7 +2019,12 @@ class SaladSafetyService(ContainerExitWatch):
                     "automatic": REASON_LOST_CREATE_ABSENT,
                     "create_rejected": REASON_CREATE_REJECTED_ABSENT,
                     "never_ready": REASON_NEVER_READY_ABSENT,
-                }.get(record["kind"], REASON_OPERATOR_LOST_CREATE_ABSENT),
+                }.get(
+                    record["kind"],
+                    REASON_OPERATOR_LOST_CREATE_HELD
+                    if self._hold_floor(record)
+                    else REASON_OPERATOR_LOST_CREATE_ABSENT,
+                ),
                 orphan=False,
                 allocation_uncertain=False,
                 manifest=None,
@@ -2663,13 +2711,15 @@ class SaladSafetyService(ContainerExitWatch):
                     if never_ready
                     else "lost_create_absent_reconciled"
                     if attestation is None
+                    else "operator_lost_create_held_reconciled"
+                    if record.get("zero_cost_refused")
                     else "operator_lost_create_absent_reconciled",
                     detail,
                 ),
             )
             self._frame_note(
                 row["reservation"],
-                "lost_create_absent",
+                "lost_create_held" if record.get("zero_cost_refused") else "lost_create_absent",
                 {"kind": record["kind"]},
                 once=True,
             )
@@ -4141,7 +4191,26 @@ class SaladSafetyService(ContainerExitWatch):
             passes_over_gap=self.passes_over_gap,
             last_over_gap=self.last_over_gap,
             last_pass_ipc_calls=self._pass_ipc_calls,
+            # Per frame: the longest interval between two ticks of one frame, and the bound
+            # (the guardian's missed-poll clock) it is judged against.
+            last_pass_max_frame_tick_seconds=self.last_pass_max_frame_tick_seconds,
+            max_frame_tick_seconds=self.max_frame_tick_seconds,
+            frame_tick_bound_seconds=self.missed_poll_seconds,
+            frame_ticks_over_bound=self.frame_ticks_over_bound,
         )
+
+    def _note_frame_tick(self, reservation, at):
+        """Record one frame's tick-to-tick interval for guardian health. A finding only."""
+        last, self._frame_ticks[reservation] = self._frame_ticks.get(reservation), at
+        if last is None or not 0 <= at - last:
+            return
+        interval = at - last
+        self.last_pass_max_frame_tick_seconds = max(
+            self.last_pass_max_frame_tick_seconds or 0.0, interval
+        )
+        self.max_frame_tick_seconds = max(self.max_frame_tick_seconds or 0.0, interval)
+        if interval > self.missed_poll_seconds:
+            self.frame_ticks_over_bound += 1
 
     def _note_pass_start(self, started):
         """Record the poll-to-poll gap (pass start to pass start, so it includes the IPC and
@@ -4196,6 +4265,9 @@ class SaladSafetyService(ContainerExitWatch):
             start = self._pass_count % len(frames)
             frames = frames[start:] + frames[:start]
         self._pass_count += 1
+        self.last_pass_max_frame_tick_seconds = None
+        for gone in set(self._frame_ticks) - set(frames):
+            del self._frame_ticks[gone]
         for index, reservation in enumerate(frames):
             if index:
                 # ADR 0238: pending heartbeats and ready calls are answered between frames.
@@ -4203,7 +4275,9 @@ class SaladSafetyService(ContainerExitWatch):
             try:
                 # Each frame judges its clocks at its own start: a heartbeat answered between
                 # frames is never later than this frame's ``now``.
-                self._loop_frame(reservation, self.clock())
+                at = self.clock()
+                self._note_frame_tick(reservation, at)
+                self._loop_frame(reservation, at)
             except Exception as error:  # never KeyboardInterrupt/SystemExit
                 # One frame's failure never aborts the pass for the others nor skips the
                 # aggregate cap below: that frame is failed closed and reported.
@@ -5299,8 +5373,9 @@ class GuardianHealth:
         self.loops += 1
         self.last_loop_at = self.wall()
         if passes is not None:
-            over = self.passes is not None and passes.get("passes_over_gap", 0) > (
-                self.passes.get("passes_over_gap", 0)
+            over = self.passes is not None and any(
+                passes.get(key, 0) > self.passes.get(key, 0)
+                for key in ("passes_over_gap", "frame_ticks_over_bound")
             )
             self.passes = dict(passes)
             if over:

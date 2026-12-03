@@ -335,9 +335,11 @@ With `max_open_billable_frames` above 1 the guardian keeps these rules:
   can add up to 8 provider requests (rate, group, instance, observe, stop and close check),
   each bounded by the 2 s transport deadline. So the unseen-run gap is
   `60 + (N - 1) * 16` seconds: 60, 76, 92 or 108. Admission, accrual backdating and
-  begin-once all charge it. A longer pass can also make the guardian stop a healthy frame
-  as `missed_poll`, or deny it a read retry because the pass's shared retry window is
-  spent. Both stop the frame, so they cost a run, never money.
+  begin-once all charge it. The liveness clocks are sized to it (ADR 0238): the missed-poll
+  clock defaults to twice the gap, because each pass starts one frame later and a frame's
+  two ticks can be a gap plus a pass apart. A pass over the admitted gap can still make the
+  guardian stop a healthy frame as `missed_poll`, or deny it a read retry because the pass's
+  shared retry window is spent. Both stop the frame, so they cost a run, never money.
 
 Before new work/arming/begin, the service independently reads the selected GPU's
 fresh official high-priority published hourly rate through `gpu_class`. Its

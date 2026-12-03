@@ -102,6 +102,11 @@ from .campaign_leased_hold import (
     held_evidence,
     record_slot_held,
 )
+from .campaign_metric_verification import (
+    METRICS_INCOMPLETE,
+    metric_failure_detail,
+    metric_problems,
+)
 from .campaign_models import (
     EXPERIMENT_CEILING_CENTS,
     FAILURE_CLASSES,
@@ -5950,6 +5955,17 @@ class CampaignRunner:
                 )
             )
             if infra is None:
+                problems = metric_problems(spec_stage, attempt["measurements_json"])
+                if problems:
+                    # ADR 0239: a clean exit that did not produce what the spec declares is
+                    # a stage failure, never infrastructure and never a success.
+                    self._set_attempt(
+                        attempt["id"],
+                        status="failed_permanent",
+                        failure_class=METRICS_INCOMPLETE,
+                        failure_detail=metric_failure_detail(problems),
+                    )
+                    return True
                 return self._lineage(ctx, stage, spec_stage, attempt)
             self._set_attempt(
                 attempt["id"], status=infra[0], failure_class=infra[1], failure_detail=infra[2]

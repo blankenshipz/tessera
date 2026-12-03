@@ -196,6 +196,56 @@ class MetricSpec(_Strict):
     # Must be one of the stage's output_paths.
     path: RawString4000
     json_pointer: Annotated[str, StringConstraints(max_length=512, pattern=r"^(/[^/]*)*$")]
+    # ADR 0239: absent means "required iff something in this spec reads the metric" (a gate,
+    # a stop rule, a resource limit, a completion check or an evaluation stage); ``true`` and
+    # ``false`` are explicit. A required metric that is missing, not finite or out of range
+    # makes the stage fail instead of succeed. Absent keeps every earlier spec digest.
+    required: bool | None = None
+    minimum: Annotated[float, Field(allow_inf_nan=False)] | None = None
+    maximum: Annotated[float, Field(allow_inf_nan=False)] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_verification(self, handler):
+        value = handler(self)
+        for name in ("required", "minimum", "maximum"):
+            if value.get(name) is None:
+                value.pop(name, None)
+        return value
+
+    @model_validator(mode="after")
+    def _ordered_range(self):
+        if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
+            raise ValueError("metric minimum must not exceed maximum")
+        return self
+
+
+class CompletionCheck(_Strict):
+    """ADR 0239: one clause of a stage's completion predicate, over its recorded metrics.
+
+    ``metric <op> value`` or ``metric <op> other`` (another metric of the stage), for example
+    ``epochs_completed ge epochs_expected``. Every clause must hold for the stage to succeed;
+    a clause over a metric that was not recorded does not hold."""
+
+    metric: MetricName
+    op: Literal["lt", "le", "gt", "ge", "eq"]
+    value: Annotated[float, Field(allow_inf_nan=False)] | None = None
+    other: MetricName | None = None
+
+    @model_validator(mode="after")
+    def _one_operand(self):
+        if (self.value is None) == (self.other is None):
+            raise ValueError("a completion check names exactly one of value and other")
+        if self.other == self.metric:
+            raise ValueError("a completion check cannot compare a metric with itself")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_operand(self, handler):
+        value = handler(self)
+        for name in ("value", "other"):
+            if value.get(name) is None:
+                value.pop(name, None)
+        return value
 
 
 class StopRule(_Strict):
@@ -350,6 +400,8 @@ class StageSpec(_Strict):
     inputs: Annotated[list[StageInput], Field(min_length=1, max_length=8)]
     metrics: Annotated[list[MetricSpec], Field(max_length=16)] = []
     stop_when: Annotated[list[StopRule], Field(max_length=8)] = []
+    # ADR 0239: absent keeps every earlier spec digest.
+    completion: Annotated[list[CompletionCheck], Field(max_length=8)] = []
     # ADR 0039: outputs are always private_derived, and no stage declaration can make a
     # snapshot public (only a human staging declaration with evidence does). The field is
     # kept so the spec shape is stable, but only the one value is accepted.
@@ -362,9 +414,46 @@ class StageSpec(_Strict):
         value = handler(self)
         if self.salad is None:
             value.pop("salad", None)
+        if not self.completion:
+            value.pop("completion", None)
         if self.scratch_bytes is None:
             value.pop("scratch_bytes", None)
         return value
+
+
+def metric_read_by(stage: Any, *, include_resource_limits: bool = True) -> frozenset[str]:
+    """Metric names something in the stage's own spec reads (ADR 0239): a gate-evidence
+    declaration, a stop rule, a completion check and (unless excluded) a resource limit.
+    Works on a spec stage or a normalised one."""
+    names: set[str] = {rule.metric for rule in stage.stop_when}
+    if include_resource_limits:
+        names.update(stage.retry.resource_limit_metrics)
+    for check in stage.completion:
+        names.add(check.metric)
+        if check.other is not None:
+            names.add(check.other)
+    gate = getattr(stage, "gate_evidence", None)
+    if gate is not None:
+        names.update(m.name for m in gate.metrics)
+    return frozenset(names)
+
+
+def required_metric_names(stage: Any) -> frozenset[str]:
+    """The stage's metrics that must be recorded, finite and in range for it to succeed
+    (ADR 0239): explicitly ``required: true``, or unset and read by the spec itself (including
+    every metric of an evaluation stage, whose scored values are its metrics).
+
+    A metric read only by ``retry.resource_limit_metrics`` is not defaulted to required: its
+    absence still means "no limit hit" and a spent bound never turns a success into a failure
+    (ADR 0067). The same metric is required when a stop rule, completion clause or gate also
+    reads it, or when it says ``required: true``."""
+    read = metric_read_by(stage, include_resource_limits=False)
+    scored = getattr(stage, "evaluation", None) is not None
+    return frozenset(
+        m.name
+        for m in stage.metrics
+        if m.required is True or (m.required is None and (scored or m.name in read))
+    )
 
 
 class CampaignSpec(_Strict):
@@ -971,6 +1060,8 @@ class StageV2(_Strict):
     outputs: Annotated[list[OutputSpec], Field(min_length=1, max_length=128)]
     metrics: Annotated[list[MetricSpec], Field(max_length=16)] = []
     stop_when: Annotated[list[StopRule], Field(max_length=8)] = []
+    # ADR 0239: absent keeps every earlier spec digest.
+    completion: Annotated[list[CompletionCheck], Field(max_length=8)] = []
     # Narrows the provider's trust setting for this stage; never widens it (ADR 0040 section 4).
     send_classes: Annotated[list[TrustClass], Field(min_length=1, max_length=3)] | None = None
     # Absent keeps every existing spec digest unchanged.
@@ -1077,6 +1168,8 @@ class StageV2(_Strict):
             value.pop("heavy_remote_candidate", None)
         if self.roles is None:
             value.pop("roles", None)
+        if not self.completion:
+            value.pop("completion", None)
         if self.evaluation is None:
             value.pop("evaluation", None)
         if self.send_classes is None:
@@ -1296,6 +1389,7 @@ class NormalStage:
     metrics: tuple[MetricSpec, ...]
     stop_when: tuple[StopRule, ...]
     max_output_bytes: int
+    completion: tuple[CompletionCheck, ...] = ()
     send_classes: tuple[str, ...] | None = None
     gate_evidence: GateEvidenceSpec | None = None
     # v1 only: the spec-level (or Salad block) worker; v2 stages take the provider's.
@@ -1465,6 +1559,7 @@ def _normalize_v1(spec: CampaignSpec) -> NormalSpec:
                 ),
                 metrics=tuple(stage.metrics),
                 stop_when=tuple(stage.stop_when),
+                completion=tuple(stage.completion),
                 max_output_bytes=stage.max_output_bytes,
                 worker_principal_id=(
                     stage.salad.worker_principal_id if stage.salad else spec.worker_principal_id
@@ -1591,6 +1686,7 @@ def _normalize_v2(spec: CampaignSpecV2) -> NormalSpec:
                 ),
                 metrics=tuple(stage.metrics),
                 stop_when=tuple(stage.stop_when),
+                completion=tuple(stage.completion),
                 max_output_bytes=sum(o.max_bytes for o in stage.outputs),
                 send_classes=None if stage.send_classes is None else tuple(stage.send_classes),
                 gate_evidence=stage.gate_evidence,
@@ -1931,6 +2027,16 @@ def validate_structure(spec: NormalSpec) -> None:
         for rule in stage.stop_when:
             if rule.metric not in metric_names:
                 raise ValueError(f"Stage {stage.key} stop rule names unknown metric")
+        for check in stage.completion:
+            for name in (check.metric, check.other):
+                if name is not None and name not in metric_names:
+                    raise ValueError(f"Stage {stage.key} completion check names unknown metric")
+        for metric in stage.metrics:
+            if metric.required is False and metric.name in metric_read_by(stage):
+                raise ValueError(
+                    f"Stage {stage.key} metric {metric.name} is read by a gate, stop rule, "
+                    "resource limit or completion check, so it cannot be required: false"
+                )
         limits = stage.retry.resource_limit_metrics
         if len(set(limits)) != len(limits) or not set(limits) <= set(metric_names):
             raise ValueError(
@@ -2281,6 +2387,9 @@ FAILURE_CLASSES = (
     "sealed_partition",
     "public_fetch_unreported",
     "egress_violation",
+    # ADR 0239: the run exited cleanly but a required metric is missing, not finite or out of
+    # declared range, or the stage's completion predicate does not hold. A stage failure.
+    "metrics_incomplete",
     # ADR 0060 addendum: never started on its candidate, settled at zero; the stage moved on.
     "prestart_no_spend",
 )

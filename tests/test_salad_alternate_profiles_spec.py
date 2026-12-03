@@ -382,8 +382,9 @@ def test_an_adapter_request_with_alternates_expands_to_one_workload(tmp_path, ne
     (item,) = expanded.stages[0].alternate_providers
     config = SaladStageSpec.model_validate(item.provider_config)
     assert config.profile == "cpu-main" and config.alternate_profiles == ["cpu-alt"]
-    # 600 s at $0.30/h is 5 cents: the candidate's hold covers its costliest listed profile.
-    assert item.max_exposure_cents == 5
+    # 600 s plus the 180 s admission extra (ADR 0244) at $0.30/h is 6.5 cents, held as 7: the
+    # candidate's hold covers its costliest listed profile.
+    assert item.max_exposure_cents == 7
     # The alternate derives exactly the same workload, so substitution is exact.
     placed = normalize(expanded).stages[0].alternates[0]
     assert placed.provider_config["alternate_profiles"] == ["cpu-alt"]
@@ -391,7 +392,7 @@ def test_an_adapter_request_with_alternates_expands_to_one_workload(tmp_path, ne
     single = expand_spec(_adapter_spec(world, None), profiles, tenant=None)
     plain = SaladStageSpec.model_validate(single.stages[0].alternate_providers[0].provider_config)
     assert plain.alternate_profiles is None
-    assert single.stages[0].alternate_providers[0].max_exposure_cents == 2
+    assert single.stages[0].alternate_providers[0].max_exposure_cents == 3
 
 
 def test_an_adapter_alternate_with_another_workload_or_unknown_is_refused(tmp_path, near):  # noqa: F811

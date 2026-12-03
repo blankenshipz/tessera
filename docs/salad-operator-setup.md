@@ -407,3 +407,14 @@ within the stage's approved `max_exposure_cents`, that hold is within the fallba
 fails a check is skipped (named on the move); when none passes, the stage is held
 (`profile_not_approved`, detail such as `fallback_over_hold`). Each move is a
 `campaign.salad_profile_switched` event with `source: operator_fallback`.
+
+GPU profiles cannot list `fallback_profiles`. GPU country twins are instead listed by the
+campaign author, in the approved spec: a `gpu`-tagged stage's explicit adapt request names a GPU
+profile and its twins under `alternate_profiles` (ADR 0151, ADR 0244). Give each twin its own
+entry (its own `name` and `country`; the same shape, `gpu_class`, `stage_adapter` section with
+`gpu_hour_usd`, worker, custody host, watchdog, capability environment and allowlisted image), so
+it derives the same workload. Size its ceilings from the guardian's admitted seconds, the run plus
+180 s: for a 3600 s stage at `"gpu_hour_usd": "0.30"` the hold is 32 cents, so each twin needs
+`max_run_cents` of at least 32 (with a costlier twin listed, at least that twin's hold), `max_task_cents` of at least
+32 times the stage's `retry.hold_attempts`, and `route_max_seconds` of at least 5100. The worked
+example in [campaign providers](campaign-providers.md) lists the arithmetic.

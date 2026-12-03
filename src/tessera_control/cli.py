@@ -234,6 +234,13 @@ def _add_campaign_commands(subcommands: argparse._SubParsersAction) -> None:
     digests.add_argument("--salad-campaign-profiles", required=True, type=Path)
     digests.add_argument("--campaign-id", required=True)
     digests.add_argument("--stage-key")
+    verify = actions.add_parser(
+        "verify-metrics",
+        help="offline, read-only: would succeeded stage attempts still succeed under ADR 0239",
+    )
+    verify.add_argument("--state-dir", required=True, type=Path)
+    verify.add_argument("--campaign", action="append", help="limit to one campaign (repeatable)")
+    verify.add_argument("--overlay", type=Path, help="in-memory metric overlay JSON; never stored")
     report = actions.add_parser(
         "report",
         help="plain-words report of one campaign or a time window (no internal ids unless asked)",
@@ -462,6 +469,10 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
         approve_payload,
     )
 
+    if arguments.campaign_action == "verify-metrics":
+        from .campaign_metric_backfill import run_verify_metrics
+
+        return run_verify_metrics(arguments)
     if arguments.campaign_action == "preapproval-digests":
         from .campaign_preapproval import preview_for_campaign
 

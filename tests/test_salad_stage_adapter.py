@@ -156,8 +156,9 @@ def test_the_request_expands_to_the_explicit_candidate_a_person_approves(tmp_pat
     ]
     assert work.egress.fetches == [] and work.egress.redirect_hosts == []
     assert work.capability_network() == []
-    # 600 s at $0.10/h is 1.67 cents, held as 2; the stage's own cap is untouched.
-    assert item.max_exposure_cents == 2 and spec.stages[0].max_exposure_cents == 20
+    # 600 s plus the guardian's 180 s admission extra (ADR 0244) at $0.10/h is 2.17 cents,
+    # held as 3; the stage's own cap is untouched.
+    assert item.max_exposure_cents == 3 and spec.stages[0].max_exposure_cents == 20
     assert spec.stages[0].argv == ARGV and spec.stages[0].image == IMAGE
 
 
@@ -241,12 +242,23 @@ def test_a_profile_that_is_not_opened_to_adapted_stages_is_refused(tmp_path, nea
     refusal(cpu_world(tmp_path, near, adapter=False), "stage_adapter section")
 
 
-def test_a_gpu_profile_cannot_adapt(tmp_path, near):
+@pytest.mark.parametrize(
+    "tags, match",
+    [
+        # ADR 0244: a GPU profile only for a gpu-tagged stage ...
+        (None, "only a gpu-tagged stage"),
+        # ... and only one the operator opened with a GPU price.
+        (["gpu"], "not a GPU profile with a stage_adapter section"),
+    ],
+)
+def test_a_gpu_profile_cannot_adapt(tmp_path, near, tags, match):
     world = SaladWorld(tmp_path)
     near(world, 0)
-    with pytest.raises(Conflict, match="not a CPU-only profile"):
+    with pytest.raises(Conflict, match=match):
         expand_spec(
-            parse_spec(spec_of(world, alternate_providers=[request("gpu-main")])),
+            parse_spec(
+                spec_of(world, alternate_providers=[request("gpu-main")], placement_tags=tags)
+            ),
             world.profiles,
             tenant=None,
         )
@@ -284,7 +296,7 @@ def test_submit_digests_and_stores_the_expanded_spec_and_validate_shows_it(tmp_p
     checked = env.store.validate_campaign_spec(env.owner, env.project["id"], body)
     assert checked["valid"] is True
     shown = checked["expanded_spec"]["stages"][0]["alternate_providers"][0]
-    assert shown["provider_config"]["adapted"] is True and shown["max_exposure_cents"] == 2
+    assert shown["provider_config"]["adapted"] is True and shown["max_exposure_cents"] == 3
     submitted = env.submit(spec=spec_of(world))
     assert submitted["spec_digest"] == checked["spec_digest"]
     stored = json.loads(env.query("SELECT spec_json FROM campaigns")[0]["spec_json"])
@@ -299,7 +311,7 @@ def test_a_busy_cpu_host_runs_the_unchanged_stage_on_salad(tmp_path, near):
     world.to_route_started()
     (placed,) = world.events("campaign.stage_placed")
     assert placed["candidates"] == [NEAR, "salad"] and placed["provider_id"] == "salad"
-    assert placed["skipped"][0]["reason"] == "no_free_slot" and placed["hold_cents"] == 2
+    assert placed["skipped"][0]["reason"] == "no_free_slot" and placed["hold_cents"] == 3
     assert world.phase() == "route_started"
     # The reviewed plan carries the contract's argv, and the route is the CPU one.
     plans = [

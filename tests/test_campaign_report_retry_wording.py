@@ -183,3 +183,34 @@ def test_the_report_with_a_second_attempt_says_retried(tmp_path, monkeypatch):
     report = build_report(connection, campaign["id"])
     assert report["stages"][0]["attempts"] == 2
     assert "so it was retried" in render_text(report)
+
+
+# -- a reallocation before custody: the ending comes from the recorded retry, never fixed ------
+
+REALLOCATED = "provider_reallocated_before_custody"
+MOVED = "the provider moved the machine before any of its work began"
+
+
+def test_a_reallocation_before_custody_that_was_retried_says_so():
+    report = _stage_report(
+        _stage(REALLOCATED, "salad_container_exited_nonzero"),
+        {},
+        True,
+        False,
+        "stage_failed:fit:salad_container_exited_nonzero",
+    )
+    assert report["retried_because"] == f"an earlier attempt failed: {MOVED}, so it was retried"
+
+
+@pytest.mark.parametrize("reason", [None, f"stage_failed:fit:{REALLOCATED}_exhausted"])
+def test_a_reallocation_before_custody_with_no_retry_left_is_not_called_retried(reason):
+    report = _stage_report(_stage(REALLOCATED), {}, True, False, reason)
+    assert "tried again" not in str(report) and "was retried" not in str(report)
+    assert report["outcome"] == f"failed because {MOVED}, but its retries were used up"
+
+
+def test_a_reallocation_before_custody_under_a_cancel_was_not_retried():
+    report = _stage_report(_stage(REALLOCATED), {}, True, False, "cancel:operator")
+    assert report["outcome"] == (
+        f"failed because {MOVED}, but it was not retried because the campaign was already stopping"
+    )

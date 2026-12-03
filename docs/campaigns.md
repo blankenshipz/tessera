@@ -17,7 +17,10 @@ A spec (`version: 1`) with `name`, `budget_cap_cents` (0..5000, USD), `deadline_
 `name@sha256:` reference), `argv`, `output_paths`, `max_output_bytes`,
 `max_duration_seconds`, a per-attempt hold `max_exposure_cents`, `grant_ttl_seconds`,
 `retry {max_attempts, transient_exit_codes}`, optional `on_stage_failure` (v2, below), optional `metrics`
-(`{name, path, json_pointer}`) and `stop_when` rules (`{metric, op, value}`), and its
+(`{name, path, json_pointer}`, optionally `required`, `minimum`, `maximum`), `completion`
+clauses (`{metric, op, value|other}`) and `stop_when` rules (`{metric, op, value}`); a stage
+succeeds only if its required metrics are recorded, finite and in range and every completion
+clause holds ([ADR 0239](decisions/0239-success-requires-metrics.md)), and its
 `inputs`: a retained project snapshot (`kind: snapshot`, with digest and `data_class`) or
 the declared outputs of earlier stages (`kind: stage`). A stage with one snapshot input
 sees it at `/inputs/`; any other stage sees each input at `/inputs/<name>/`, built by a

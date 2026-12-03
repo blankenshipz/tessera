@@ -38,9 +38,10 @@ GIB = 1024**3
 GPU_HEAVY = {"alternate_providers": None, "memory_bytes": 2 * GIB, "placement_tags": ["gpu"]}
 CPU_HEAVY = {"alternate_providers": None, "memory_bytes": 2 * GIB}
 SETTING = {"provider": "salad", "max_exposure_cents": 10}
-# 600 s at 0.30 USD/hour is exactly 5 cents.
+# 600 s plus the guardian's 180 s admission extra (ADR 0244) at 0.30 USD/hour is 6.5 cents,
+# held as 7.
 GPU_RATE = "0.30"
-GPU_ESTIMATE = 5
+GPU_ESTIMATE = 7
 
 
 @pytest.fixture(autouse=True)
@@ -258,7 +259,9 @@ def test_a_gpu_adapter_section_needs_the_operator_gpu_rate(tmp_path, near):
             SaladCampaignProfile.model_validate(bad)
 
 
-def test_an_explicit_adapter_request_still_refuses_a_gpu_profile(tmp_path, near):
+def test_an_explicit_adapter_request_takes_a_gpu_profile_only_for_a_gpu_tagged_stage(
+    tmp_path, near
+):
     from tessera_control.campaign_models import parse_spec
     from tessera_control.campaign_salad_adapter import expand_spec
     from tessera_control.store import Conflict
@@ -269,12 +272,21 @@ def test_an_explicit_adapter_request_still_refuses_a_gpu_profile(tmp_path, near)
         "runtime": "salad-workload-v1",
         "provider_config": {"adapt": {"profile": "gpu-main"}},
     }
-    with pytest.raises(Conflict, match="not a CPU-only profile"):
+    with pytest.raises(Conflict, match="only a gpu-tagged stage"):
         expand_spec(
             parse_spec(spec_of(world, alternate_providers=[request])),
             world.profiles,
             tenant=None,
         )
+    # ADR 0244: the same request on a gpu-tagged stage is a GPU candidate at the operator price.
+    spec = expand_spec(
+        parse_spec(spec_of(world, alternate_providers=[request], placement_tags=["gpu"])),
+        world.profiles,
+        tenant=None,
+    )
+    (item,) = spec.stages[0].alternate_providers
+    assert item.provider_config["profile"] == "gpu-main" and "gpu" not in item.provider_config
+    assert item.max_exposure_cents == GPU_ESTIMATE
 
 
 def test_the_gpu_profile_setting_is_strict():

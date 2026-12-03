@@ -25,6 +25,7 @@ from .execution import ExecutionStore, reconcile_grant_row
 from .execution_models import ExecutionRequest, Revision
 from .guardian_record_reader import validate_frame_record
 from .salad_control_evidence import CREATE_ACKNOWLEDGED, acknowledged_create
+from .salad_guardian import REASON_OPERATOR_LOST_CREATE_HELD
 from .salad_guardian_bound import _final, guardian_bound_refusal, output_kept
 from .store import Conflict, StoreError, _connect, canonical_digest, utc_now
 
@@ -68,6 +69,19 @@ _CLOSED_VERDICTS = frozenset({"stopped", "reconciled"})
 # q-2768/q-2767: the guardian's own "absent" verdict (a frame it never reserved: no create was
 # ever acknowledged) is also closed, and settles at 0 only with no output and no accrued cost.
 _ABSENT_VERDICT = "absent"
+
+
+def hold_floor(guardian_final_json: str | None) -> bool:
+    """ADR 0238 (sent-create rule): True when the recorded guardian final carries the
+    never-0-cent marker (an operator's partial-list lost-create attestation after a ``ready``).
+    Such an attempt is settled at its hold or refused, never at 0 cents, whatever verdict the
+    guardian record reads. An unreadable final is not proof of the marker; it is refused on the
+    paths that read it."""
+    try:
+        final = json.loads(guardian_final_json or "null")
+    except ValueError:
+        return False
+    return type(final) is dict and final.get("reason") == REASON_OPERATOR_LOST_CREATE_HELD
 
 
 def _guardian_reader() -> Any:
@@ -125,12 +139,17 @@ def retryable_refusal(
         "manifest_id": attempt["salad_manifest_id"],
     }
     # A person's route: an operator-attested guardian reconcile closes the frame too.
-    if absent:
+    # ADR 0238: an attempt carrying the never-0-cent marker never takes the 0-cent path; it
+    # settles at its hold through the bound checks (``no_hold`` refuses a 0 hold) or is refused.
+    if absent and not hold_floor(attempt["guardian_final_json"]):
         return absent_refusal(connection, attempt, row), attempt, 0
     refusal = guardian_bound_refusal(attempt, row, attested=True) or output_kept(
         connection, attempt, row
     )
-    return refusal, attempt, int(attempt.get("hold_cents") or 0)
+    bound = int(attempt.get("hold_cents") or 0)
+    if refusal is None and bound < 1:
+        refusal = "no_hold"
+    return refusal, attempt, bound
 
 
 def absent_refusal(
@@ -204,6 +223,8 @@ class SaladRetryableReconcileStore(ExecutionStore):
                 raise Conflict("Only an unresolved grant can be reconciled.")
             absent = record is not None and record["verdict"] == _ABSENT_VERDICT
             refusal, attempt, bound = retryable_refusal(connection, grant_id, absent=absent)
+            if attempt is not None and hold_floor(attempt["guardian_final_json"]):
+                absent = False  # ADR 0238: settled at the hold (or refused), never 0
             if refusal is None and bound > int(grant["max_exposure_cents"]):
                 refusal = "hold_above_grant"
             if refusal is None and (

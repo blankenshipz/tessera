@@ -387,8 +387,10 @@ class SnapshotCompositionStore(SnapshotStore):
             expected = body.expected_snapshot_digest
             manifest = validate_chunked_manifest(asdict(inventory), expected)
             starts = self._starts(manifest["entries"])
+            # A zero-byte file has no chunk rows (chunk_plan emits none for it), so there is
+            # nothing to copy; its manifest entry alone carries it.
             chunk_sources = {
-                path: read() for path, _size, _sha, read, is_chunk in items if is_chunk
+                path: read() for path, size, _sha, read, is_chunk in items if is_chunk and size
             }
         finally:
             reader.close()
@@ -487,9 +489,15 @@ class SnapshotCompositionStore(SnapshotStore):
                     connection, ident, project_id, expected, snapshot_manifest, live["id"], now
                 )
                 starts = self._starts(snapshot_manifest["entries"])
-                for path, _size, _sha, read, is_chunk in items:
-                    if not is_chunk:  # inline sources load one at a time
-                        insert_chunks(connection, ident, path, read(), starts[path])
+                for path, size, _sha, read, is_chunk in items:
+                    if is_chunk:
+                        continue
+                    # Inline sources load one at a time. A zero-byte file is still read, so
+                    # a manifest source keeps its custody checks (retention, placement), but
+                    # it has no chunk rows to insert.
+                    content = read()
+                    if size:
+                        insert_chunks(connection, ident, path, content, starts[path])
                 check_chunk_metadata(connection, ident, snapshot_manifest["entries"])
                 adopted = {
                     "chunked": True,
@@ -612,8 +620,8 @@ class SnapshotCompositionStore(SnapshotStore):
         ):
             raise Conflict("Staged composition bytes are no longer current; compose again.")
         starts = self._starts(manifest["entries"])
-        for path, _size, _sha, read, is_chunk in items:
-            if not is_chunk:
+        for path, size, _sha, read, is_chunk in items:
+            if not is_chunk or not size:  # zero-byte files are staged as no rows
                 continue
             source = read()
             now_rows = source_chunk_rows(connection, source.owner_id, source.relative_path)

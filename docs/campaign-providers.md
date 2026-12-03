@@ -74,15 +74,20 @@ the request with the explicit `salad` block, so the approver sees and approves t
 by digest and a later profile edit cannot change it. The block holds the profile and its worker, a
 `gpu_runtime_v1` contract whose manifest is the stage's own argv as one image entry (no env, and
 no fetch or redirect host other than the stage's `public_artifact` pins, below), one output per stage output, one `input` for the stage's snapshot, the
-profile's program template, and a cost estimate of the full duration at the profile's CPU rate. The
-ordinary submit, approval and placement checks then apply to it.
+profile's program template, and a cost estimate at the profile's CPU rate. The estimate covers the
+seconds the Salad guardian charges when it admits the run: the full duration plus the 120 s upload
+grace and one 60 s unseen poll gap, rounded up to a cent
+([ADR 0244](decisions/0244-salad-gpu-estimate-and-adapted-twins.md)), so a hold equal to it is
+admitted at that rate. The ordinary submit, approval and placement checks then apply to it.
 
 The request may also carry `"alternate_profiles": ["cpu-2c-4g-b"]` (ADR 0151; up to four, distinct,
 not the request's own profile). Each alternate must be a CPU profile with a `stage_adapter` that
 derives exactly the same workload (same worker, custody host, watchdog, program and grant
 lifetime: only the profile name may differ), or the request is refused naming it. The expanded
 block then lists them under `alternate_profiles`, and the candidate's estimate is that of its
-costliest listed profile (still never above the stage's `max_exposure_cents`).
+costliest listed profile (still never above the stage's `max_exposure_cents`). A `gpu`-tagged stage
+may name a GPU profile opened as described below (ADR 0244); its alternates must then be GPU
+profiles that derive the same workload, for example the same profile in another `country`.
 
 The operator opens a CPU profile to this by adding a `stage_adapter` section to it (its presence
 is the opt-in; [ADR 0077](decisions/0077-campaign-prep-from-the-spec.md)). Every field is optional:
@@ -524,15 +529,40 @@ section that names the operator's price for its GPU class:
 `gpu_hour_usd` (USD per hour, positive) is required on a GPU profile's `stage_adapter` and refused
 on a CPU profile's. The candidate is the stage adapter's derivation on the first such GPU profile
 registered for the project (or the setting's optional `gpu_profile`), with `gpu` set, and its
-`max_exposure_cents` is the full duration at `gpu_hour_usd`, rounded up, under the same operator,
+`max_exposure_cents` is the guardian's admitted seconds (the full duration plus 180 s, ADR 0244)
+at `gpu_hour_usd`, rounded up, under the same operator,
 stage, campaign and program caps as a CPU candidate. That price is an estimate input set by the
 operator, never invoice or cost proof: Salad admission still reads the published GPU rate and
 refuses that attempt (`budget_insufficient`) when its run would exceed the candidate's cap at it,
 so a price set too low fails the Salad attempt rather than spending past the cap. Set
 `gpu_hour_usd` at or above the class's published rate. A GPU candidate skipped at placement
 (for example an expired credential) falls back to the local provider with its ADR 0107 reason. An explicit `{"adapt": {"profile": ...}}`
-request still takes a CPU-only profile only. CPU heavy stages are unchanged and never get a GPU
-profile.
+request may name such a GPU profile only on a `gpu`-tagged stage (ADR 0244), and its
+`alternate_profiles` must then be GPU profiles deriving the same workload (country twins); any
+other stage is refused a GPU profile. CPU heavy stages are unchanged and never get a GPU
+profile. Operator `fallback_profiles` stay CPU-only.
+
+Worked example (example values only). A `gpu`-tagged stage with `max_duration_seconds` 3600 on a
+GPU profile whose `gpu_hour_usd` is `"0.30"`:
+
+| Quantity | Value |
+| --- | --- |
+| Guardian-admitted seconds: 3600 run + 120 upload grace + 60 unseen gap | 3780 s |
+| Estimate and hold: 0.30 x 3780 / 3600 x 100 = 31.5, rounded up | 32 cents |
+| Run alone (the pre-ADR 0244 basis, refused at reserve) | 30 cents |
+| `route_max_seconds` needed: 3600 + 1500 provisioning allowance | at least 5100 |
+| `max_run_cents` (and the stage's and heavy setting's `max_exposure_cents`) | at least 32 |
+| `max_task_cents` | at least 32 x the stage's `retry.hold_attempts` |
+
+With alternate profiles (twins) the stage also needs `retry.max_class_fallbacks` of at least 1,
+and every listed twin's `max_run_cents` must cover the hold of the costliest twin. The estimate
+assumes the guardian allows one open frame: with `max_open_billable_frames` above 1 it charges a
+longer gap per frame, so set an explicit candidate `max_exposure_cents` above the estimate. While
+an instance is still pulling its image after the group reads `running`, the guardian projects the
+remaining route window at the rate, not the run, and stops the attempt (`cost_cap`) if that passes
+the hold: with a slow-pulling image, keep `route_max_seconds` near 5100 or give the candidate an
+explicit hold of about `gpu_hour_usd` x (`route_max_seconds` + 60) / 36 cents. Per-attempt spend
+never exceeds the hold either way; only the attempt is lost.
 
 A heavy stage that reads an earlier stage's output (`kind: stage`, e.g. a train stage after a
 prep stage) gets the candidate too: the DAG edge is in the approved spec, and the runner binds

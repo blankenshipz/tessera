@@ -7,6 +7,8 @@ only; no network."""
 
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 
 pytest.importorskip("cryptography")
@@ -18,7 +20,7 @@ from test_salad_guardian_read_budget import (  # noqa: F401 (service_case is a f
 )
 from test_salad_safety_service import GROUP
 
-from tessera_control.salad_safety_service import SETTLED_GROUP_MIN_AGE_SECONDS
+from tessera_control.salad_safety_service import SETTLED_GROUP_MIN_AGE_SECONDS, encoded
 
 
 def _terminal_rows(s, b):
@@ -114,8 +116,35 @@ def test_a_frame_that_is_not_stopped_gets_no_terminal_row_and_no_delete(
 def test_the_loop_writes_the_terminal_row_when_it_first_sees_the_frame_stopped(
     service_case,  # noqa: F811
 ):
-    s, b, clock, provider = _stopped_frame(service_case)
+    """Only the loop sees the frame stopped: no status call (the other path that writes the
+    row) is made, so without the loop's own write there would be no terminal row at all."""
+    s, b, request, token, clock, provider, *_ = service_case
+    listing = ListingProvider()
+    listing.now = clock
+    listing.clock = provider.clock
+    listing.state = "running"
+    s.transport_factory = listing.factory
+    assert s.workload("/v1/workload/begin-once", dict(binding=request), token)["granted"]
+    output = {"schema": "isolated-output", "result": 1}
+    digest = hashlib.sha256(encoded(output)).hexdigest()
+    s.workload("/v1/workload/output", dict(binding=request, output=output, sha256=digest), token)
+    statuses = []
+    real_frame_record = s._frame_record
+
+    def frame_record(reservation, status):
+        statuses.append(status.get("status"))
+        return real_frame_record(reservation, status)
+
+    s._frame_record = frame_record
+    assert not _terminal_rows(s, b)
+    listing.state = "stopped"
+    for _ in range(3):  # the stop is observed, then the loop sees the frame final
+        clock[0] += 5
+        s.loop()
+    # The guardian's own read, which writes no frame record (unlike a status call).
+    assert s.guardian.status(s._row(b["reservation"])["operation"])["status"] == "stopped"
     rows = _terminal_rows(s, b)
     assert len(rows) == 1  # written by the loop, with no status call asking for it
+    assert statuses == ["stopped"]  # exactly the loop's one write
     s.loop()
     assert _terminal_rows(s, b) == rows
