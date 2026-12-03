@@ -976,6 +976,9 @@ class SaladCampaignExecutor:
         self._termination_waited: set[str] = set()
         # This pass's notes only (``run_once`` returns them; the service loop journals them).
         self.log: list[dict[str, Any]] = []
+        if hasattr(control, "on_write_event"):
+            # Every retried or abandoned liveness write is journaled, never silent.
+            control.on_write_event = lambda action, detail: self._note(action, None, detail)
         # Concurrent mode only (``max_concurrent_paid_routes`` above 1): the routes whose child
         # runs now, by attempt. Every field of the executor is read and written by the pass's own
         # thread only; a route's thread runs ``route_runner`` alone and writes only its record.
@@ -2602,6 +2605,8 @@ class StoreControl:
         self.guardian_status = guardian_status
         self.guardian_open_frames = guardian_open_frames
         self.route_capacity: dict[str, Any] | None = None
+        # Set by the executor: receives (action, detail) for every retried or abandoned write.
+        self.on_write_event: Callable[[str, str], None] | None = None
         self.campaigns = CampaignStore(self.state_dir)
         self.grants = WorkerGrantStore(self.state_dir)
         self.executions = ExecutionStore(self.state_dir)
@@ -2686,9 +2691,20 @@ class StoreControl:
         payload: dict[str, Any] = {}
         if self.route_capacity is not None:
             payload["salad_route_capacity"] = self.route_capacity
-        self.registry.heartbeat(
-            self.worker, "salad-exec-worker-" + uuid.uuid4().hex, canonical_digest(payload), payload
+        self._retrying(
+            "heartbeat",
+            lambda: self.registry.heartbeat(
+                self.worker,
+                "salad-exec-worker-" + uuid.uuid4().hex,
+                canonical_digest(payload),
+                payload,
+            ),
         )
+
+    def _retrying(self, kind, call):
+        from .control_write_retry import retry_control_write
+
+        return retry_control_write(kind, call, on_event=self.on_write_event)
 
     def set_route_capacity(self, capacity):
         self.route_capacity = dict(capacity)
@@ -2696,18 +2712,24 @@ class StoreControl:
     def record_rejection(self, attempt_id, step, error):
         from .stage_rejections import record
 
-        record(self.campaigns, self.worker, attempt_id, step, error)
+        self._retrying(
+            "rejection",
+            lambda: record(self.campaigns, self.worker, attempt_id, step, error),
+        )
 
     def renew(self, lease_id, epoch):
         import uuid
 
         payload = {"lease_id": lease_id, "expected_epoch": epoch}
-        self.executions.renew_execution_lease(
-            self.worker,
-            lease_id,
-            "salad-exec-renew-" + uuid.uuid4().hex,
-            canonical_digest(payload),
-            epoch,
+        self._retrying(
+            "renewal",
+            lambda: self.executions.renew_execution_lease(
+                self.worker,
+                lease_id,
+                "salad-exec-renew-" + uuid.uuid4().hex,
+                canonical_digest(payload),
+                epoch,
+            ),
         )
 
     def route(self, route_id):
