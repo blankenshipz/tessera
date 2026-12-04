@@ -39,8 +39,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -48,6 +49,8 @@ from . import campaign_heavy_guard_readout as heavy_readout
 from . import campaign_hold
 from .campaign_read_scope import own_clause
 from .store import Store, _parse_utc, _utc_string
+
+log = logging.getLogger(__name__)
 
 CODES = {
     "campaign_blocked": "inspect_stop_reason_then_resume_or_cancel",
@@ -155,6 +158,13 @@ def _age(now: datetime, stamp: str | None) -> int:
     return 0 if not stamp else max(0, int((now - _parse_utc(stamp)).total_seconds()))
 
 
+def _stale_past_grace(now: datetime, expires_at: str | None, grace: int) -> bool:
+    """A lease whose ``expires_at`` passed more than ``grace`` seconds before ``now``: the one
+    test detection applies to the runner lease and to an execution lease, and the fingerprint
+    digests the same boolean (not the timestamp, which every renewal rewrites)."""
+    return bool(expires_at) and _age(now, expires_at) > grace and _parse_utc(expires_at) < now
+
+
 def _finding(campaign_id, code, subject, stage_key, evidence) -> dict[str, Any]:
     return {
         "id": finding_id(campaign_id, code, subject),
@@ -229,17 +239,67 @@ def heavy_local_audit(
     return out
 
 
+EVENT_CHUNK_ROWS = 5000
+MAX_DETECT_RETRIES = 2
+
+
+def _event_windows(
+    connection: sqlite3.Connection, project_id: str, *, chunk: int | None = None
+) -> Iterator[tuple[int, int]]:
+    """Cursor windows ``(low, high)`` of at most ``chunk`` project events, newest window first.
+
+    Every heavy event scan runs one short statement per window (``cursor BETWEEN low AND
+    high`` on the project's cursor index), so no single statement, and no read transaction,
+    spans the whole event log: the control database is not in WAL mode and a long reader
+    would keep every writer from committing."""
+    size = chunk or EVENT_CHUNK_ROWS
+    top = connection.execute(
+        "SELECT MAX(cursor) FROM events WHERE project_id=?", (project_id,)
+    ).fetchone()[0]
+    while top is not None:
+        low, count = connection.execute(
+            "SELECT MIN(cursor), COUNT(*) FROM (SELECT cursor FROM events "
+            "WHERE project_id=? AND cursor<=? ORDER BY cursor DESC LIMIT ?)",
+            (project_id, top, size),
+        ).fetchone()
+        if low is None:
+            return
+        yield low, top
+        if count < size:
+            return
+        top = low - 1
+
+
+def _latest_blocked(connection: sqlite3.Connection, project_id: str) -> dict[str, Any]:
+    """The newest ``campaign.blocked`` event row of each campaign of the project, read in
+    cursor windows (what ``ORDER BY cursor DESC LIMIT 1`` per campaign returned)."""
+    latest: dict[str, Any] = {}
+    for low, high in _event_windows(connection, project_id):
+        for row in connection.execute(
+            """SELECT json_extract(payload_json,'$.campaign_id') AS campaign_id,
+            payload_json, created_at FROM events WHERE project_id=?
+            AND event_type='campaign.blocked' AND cursor BETWEEN ? AND ? ORDER BY cursor DESC""",
+            (project_id, low, high),
+        ):
+            if row["campaign_id"] is not None:
+                latest.setdefault(row["campaign_id"], row)
+    return latest
+
+
 def _needs_operator_past_bound(
-    connection: sqlite3.Connection, project_id: str, campaign_id: str, now: datetime
+    connection: sqlite3.Connection,
+    project_id: str,
+    campaign_id: str,
+    now: datetime,
+    latest: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """The latest ``campaign.blocked`` event of a blocked campaign, when it names a
-    needs-operator reason (ADR 0234) and its bound has passed; evidence only."""
-    row = connection.execute(
-        """SELECT payload_json, created_at FROM events WHERE project_id=?
-        AND event_type='campaign.blocked' AND json_extract(payload_json,'$.campaign_id')=?
-        ORDER BY cursor DESC LIMIT 1""",
-        (project_id, campaign_id),
-    ).fetchone()
+    needs-operator reason (ADR 0234) and its bound has passed; evidence only.
+
+    ``latest`` is the project's per-campaign newest blocked event (``_latest_blocked``)."""
+    if latest is None:
+        latest = _latest_blocked(connection, project_id)
+    row = latest.get(campaign_id)
     if row is None:
         return None
     payload = json.loads(row["payload_json"])
@@ -258,6 +318,41 @@ def _needs_operator_past_bound(
     }
 
 
+def _unknown_needs_operator(
+    connection: sqlite3.Connection, org_id: str, project_id: str, event_type: str
+) -> list[dict[str, Any]]:
+    """Unsettled attempts of the project held ``unknown`` that a ``event_type`` event names,
+    one row per distinct (attempt, code): the attempts first (a small set), then the events in
+    cursor windows, so the log is never joined in one statement."""
+    candidates = connection.execute(
+        """SELECT a.id, a.campaign_id, a.stage_key, a.attempt, a.updated_at, a.status
+        FROM campaign_stage_attempts a
+        JOIN campaigns c ON c.id=a.campaign_id AND c.org_id=? AND c.project_id=?
+        WHERE a.settled_cents IS NULL
+        AND (a.status='unknown' OR EXISTS (SELECT 1 FROM campaign_salad_attempts sa
+            WHERE sa.attempt_id=a.id AND sa.phase='unknown')) ORDER BY a.id""",
+        (org_id, project_id),
+    ).fetchall()
+    if not candidates:
+        return []
+    wanted = {a["id"] for a in candidates}
+    codes: dict[str, list[Any]] = {}
+    for low, high in _event_windows(connection, project_id):
+        for e in connection.execute(
+            """SELECT DISTINCT json_extract(payload_json,'$.attempt_id') AS attempt_id,
+            json_extract(payload_json,'$.code') AS code FROM events
+            WHERE project_id=? AND event_type=? AND cursor BETWEEN ? AND ?""",
+            (project_id, event_type, low, high),
+        ):
+            if e["attempt_id"] in wanted and e["code"] not in codes.setdefault(e["attempt_id"], []):
+                codes[e["attempt_id"]].append(e["code"])
+    out = []
+    for a in candidates:
+        for code in sorted(codes.get(a["id"], []), key=lambda c: "" if c is None else str(c)):
+            out.append({**dict(a), "code": code})
+    return out
+
+
 def detect(
     connection: sqlite3.Connection,
     org_id: str,
@@ -273,6 +368,8 @@ def detect(
         (org_id, project_id),
     ).fetchall()
     explained: set[str] = set()
+    blocked_latest: dict[str, Any] | None = None
+    profile_stops: dict[tuple[Any, Any], str] | None = None
     for c in campaigns:
         if c["status"] == "blocked":
             found.append(
@@ -288,7 +385,9 @@ def detect(
                     },
                 )
             )
-            past = _needs_operator_past_bound(connection, project_id, c["id"], now)
+            if blocked_latest is None:
+                blocked_latest = _latest_blocked(connection, project_id)
+            past = _needs_operator_past_bound(connection, project_id, c["id"], now, blocked_latest)
             if past is not None:
                 found.append(_finding(c["id"], "blocked_past_bound", "", past["stage_key"], past))
         elif c["status"] == "paused_delegation_lapsed":
@@ -339,7 +438,11 @@ def detect(
                 continue
             explained.add(cid)
             # ADR 0169: a stage held for an explicit retry decision says so (closed codes).
-            decision = _profile_decision(connection, org_id, project_id, cid, s["stage_key"])
+            if profile_stops is None:
+                profile_stops = _latest_profile_stops(connection, org_id, project_id)
+            decision = _profile_decision(
+                connection, org_id, project_id, cid, s["stage_key"], profile_stops
+            )
             found.append(
                 _finding(
                     cid,
@@ -379,17 +482,7 @@ def detect(
     by_attempt = {
         f["subject"]: f for f in found if f["code"] == "attempt_outcome_unknown" and f["subject"]
     }
-    for n in connection.execute(
-        """SELECT DISTINCT a.id, a.campaign_id, a.stage_key, a.attempt, a.updated_at, a.status,
-        json_extract(e.payload_json,'$.code') AS code
-        FROM events e JOIN campaign_stage_attempts a
-        ON a.id=json_extract(e.payload_json,'$.attempt_id')
-        JOIN campaigns c ON c.id=a.campaign_id AND c.org_id=? AND c.project_id=?
-        WHERE e.project_id=? AND e.event_type=? AND a.settled_cents IS NULL
-        AND (a.status='unknown' OR EXISTS (SELECT 1 FROM campaign_salad_attempts sa
-            WHERE sa.attempt_id=a.id AND sa.phase='unknown'))""",
-        (org_id, project_id, project_id, NEEDS_OPERATOR_EVENT),
-    ):
+    for n in _unknown_needs_operator(connection, org_id, project_id, NEEDS_OPERATOR_EVENT):
         code = str(n["code"] or "")[:80]
         if n["id"] in by_attempt:
             by_attempt[n["id"]]["evidence"]["needs_operator"] = code
@@ -425,7 +518,7 @@ def detect(
         ).fetchall()
         for r in rows:
             over = _age(now, r["expires_at"])
-            if over > grace and _parse_utc(r["expires_at"]) < now:
+            if _stale_past_grace(now, r["expires_at"], grace):
                 explained.add(cid)
                 found.append(
                     _finding(
@@ -484,21 +577,20 @@ def detect(
     runner = connection.execute(
         "SELECT expires_at FROM campaign_runner_lease WHERE singleton=1"
     ).fetchone()
-    if runner is not None and _parse_utc(runner["expires_at"]) < now:
+    if runner is not None and _stale_past_grace(now, runner["expires_at"], grace):
         over = _age(now, runner["expires_at"])
-        if over > grace:
-            for c in campaigns:
-                if c["status"] in ACTIVE:
-                    explained.add(c["id"])
-                    found.append(
-                        _finding(
-                            c["id"],
-                            "runner_lease_stale",
-                            "",
-                            None,
-                            {"status": c["status"], "runner_lease_expired_seconds_ago": over},
-                        )
+        for c in campaigns:
+            if c["status"] in ACTIVE:
+                explained.add(c["id"])
+                found.append(
+                    _finding(
+                        c["id"],
+                        "runner_lease_stale",
+                        "",
+                        None,
+                        {"status": c["status"], "runner_lease_expired_seconds_ago": over},
                     )
+                )
     # No change at all, on a campaign nothing above explains.
     limit = settings["unchanged_seconds"]
     for c in campaigns:
@@ -546,12 +638,23 @@ def _slot_mismatches(
     if not open_ids:
         return []
     from .campaign_providers import get_provider
-    from .campaign_salad_slots import slot_mismatch
+    from .campaign_salad_slots import _held, _Reader, slot_mismatch, unknown_holders
 
     try:
         provider = get_provider("salad")
     except KeyError:
         return []
+    # The unknown-route verdicts are one unindexed events scan per unknown route and do not
+    # depend on the campaign or worker: compute the held list once per detect (lazily, so a
+    # project with no valid executor report never pays for it) and share it.
+    cache: list[list[dict[str, Any]]] = []
+
+    def held_once() -> list[dict[str, Any]]:
+        if not cache:
+            reader = _Reader(connection)
+            cache.append(_held(reader, provider, unknown_holders(reader)))
+        return cache[0]
+
     found = []
     for cid in open_ids:
         workers = [
@@ -567,26 +670,54 @@ def _slot_mismatches(
         ]
         for worker in workers:
             evidence = slot_mismatch(
-                connection, provider, now=now, project_id=project_id, worker=worker
+                connection,
+                provider,
+                now=now,
+                project_id=project_id,
+                worker=worker,
+                held=held_once,
             )
             if evidence is not None:
                 found.append(_finding(cid, "salad_slot_mismatch", worker, None, evidence))
     return found
 
 
+def _latest_profile_stops(
+    connection: sqlite3.Connection, org_id: str, project_id: str
+) -> dict[tuple[Any, Any], str]:
+    """The newest Salad profile stop event payload per (campaign, stage), read in cursor
+    windows (what ``ORDER BY cursor DESC LIMIT 1`` per stage returned)."""
+    from .campaign_salad_fallback import STOP_EVENT
+
+    latest: dict[tuple[Any, Any], str] = {}
+    for low, high in _event_windows(connection, project_id):
+        for row in connection.execute(
+            """SELECT json_extract(payload_json,'$.campaign_id') AS campaign_id,
+            json_extract(payload_json,'$.stage_key') AS stage_key, payload_json FROM events
+            WHERE event_type=? AND org_id=? AND project_id=? AND cursor BETWEEN ? AND ?
+            ORDER BY cursor DESC""",
+            (STOP_EVENT, org_id, project_id, low, high),
+        ):
+            if row["campaign_id"] is not None and row["stage_key"] is not None:
+                latest.setdefault((row["campaign_id"], row["stage_key"]), row["payload_json"])
+    return latest
+
+
 def _profile_decision(
-    connection: sqlite3.Connection, org_id: str, project_id: str, campaign_id: str, key: str
+    connection: sqlite3.Connection,
+    org_id: str,
+    project_id: str,
+    campaign_id: str,
+    key: str,
+    latest: dict[tuple[Any, Any], str] | None = None,
 ) -> dict[str, Any] | None:
     """The closed outcome and attempt of the stage's latest Salad profile stop, when it is one
     that holds the stage (ADR 0151, strict rule of ADR 0169); else None."""
-    from .campaign_salad_fallback import HOLDING, STOP_EVENT
+    from .campaign_salad_fallback import HOLDING
 
-    row = connection.execute(
-        """SELECT payload_json FROM events WHERE event_type=? AND org_id=? AND project_id=?
-        AND json_extract(payload_json,'$.campaign_id')=?
-        AND json_extract(payload_json,'$.stage_key')=? ORDER BY cursor DESC LIMIT 1""",
-        (STOP_EVENT, org_id, project_id, campaign_id, key),
-    ).fetchone()
+    if latest is None:
+        latest = _latest_profile_stops(connection, org_id, project_id)
+    row = None if (campaign_id, key) not in latest else {"payload_json": latest[(campaign_id, key)]}
     if row is None:
         return None
     try:
@@ -651,7 +782,7 @@ def scan_project(
     is still detected only has its last-seen time updated, with no new event; a reappearance after
     resolution is a new occurrence with new evidence and a new digest.
 
-    ``planned`` is a detection the caller already made on a read snapshot (``scan_all`` does, so
+    ``planned`` is a detection the caller already made in autocommit (``scan_all`` does, so
     the heavy read-only analysis never holds the write lock); the existing findings are always
     re-read here, inside the write transaction, so a changed finding is never applied twice."""
     stamp = _utc_string(now)
@@ -742,19 +873,44 @@ def scan_project(
     return {"scanned_at": stamp, "opened": opened, "resolved": resolved, "open_count": open_count}
 
 
-def _state_fingerprint(connection: sqlite3.Connection, org_id: str, project_id: str) -> str:
-    """A digest of everything ``detect`` reads, to tell whether anything moved between the read
-    snapshot and the write transaction (any difference means: detect again under the lock).
+# Every event type ``detect`` (and the helpers it calls) reads. The fingerprint digests the newest
+# project cursor of each, so a new needs-operator or blocked event moves it. A NEW EVENT READER
+# IN DETECTION MUST ADD ITS TYPE HERE. Deliberately absent: ``execution.lease_renewed`` and
+# observation/progress events (nothing reads them) and ``worker.heartbeat`` (only the
+# slot-mismatch capacity figure reads it; a heartbeat every ~20 s would move the fingerprint
+# under any slow detection, and the next pass corrects that figure).
+DETECTION_EVENT_TYPES = (
+    "campaign.blocked",  # _latest_blocked
+    "campaign.unknown_needs_operator",  # _unknown_needs_operator (NEEDS_OPERATOR_EVENT)
+    "campaign.salad_profile_fallback_stopped",  # _latest_profile_stops (STOP_EVENT)
+    heavy_readout.FALLBACK_EVENT,  # heavy guard readout and _heavy_local_attempts
+    heavy_readout.WAITING_EVENT,
+    heavy_readout.PLACED_EVENT,
+    heavy_readout.UNEXPLAINED_EVENT,
+)
 
-    Covers whole campaign, stage, attempt and Salad-attempt rows (per row, so a same-second
-    change is seen), the latest execution grants and leases of the project's attempts, the
-    runner lease, the scan settings and the newest event cursor of the whole log (events are
-    append-only, so a new needs-operator, blocked or worker event moves it). When in doubt it
-    is cheaper to detect again under the lock than to write a stale plan.
+
+def _state_fingerprint(
+    connection: sqlite3.Connection, org_id: str, project_id: str, now: datetime
+) -> str:
+    """A digest of exactly what ``detect`` uses, to tell whether anything moved between the read
+    detection and the write transaction (any difference means: detect again under the lock).
+
+    Derived forms, not raw rows, wherever a high-frequency writer rewrites a column detection
+    only uses through a threshold: the runner lease (its ``expires_at`` is rewritten every tick)
+    and each grant's latest execution lease (``renewed_at``/``expires_at`` on every renewal) are
+    digested as holder/identity plus the stale-past-grace boolean at this pass's ``now`` and the
+    project's grace (``_stale_past_grace``, the helper detection uses). Campaign and stage rows
+    are whole; attempt rows only in the columns detection reads; the events term is the newest
+    project cursor of each type in ``DETECTION_EVENT_TYPES`` (one indexed lookup per type).
+    When in doubt it is cheaper to detect again under the lock than to write a stale plan.
     """
     scope = "SELECT id FROM campaigns WHERE org_id=? AND project_id=?"
     args = (org_id, project_id)
-    parts: list[Any] = []
+    settings = get_settings(connection, org_id, project_id)
+    grace = settings["lease_grace_seconds"]
+    attempt_ids = f"SELECT id FROM campaign_stage_attempts WHERE campaign_id IN ({scope})"
+    parts: list[Any] = [settings]
     queries = (
         ("SELECT * FROM campaigns WHERE org_id=? AND project_id=? ORDER BY id", args),
         (
@@ -763,31 +919,37 @@ def _state_fingerprint(connection: sqlite3.Connection, org_id: str, project_id: 
             args,
         ),
         (
-            f"SELECT * FROM campaign_stage_attempts WHERE campaign_id IN ({scope}) ORDER BY id",
-            args,
-        ),
-        (
-            "SELECT * FROM campaign_salad_attempts WHERE attempt_id IN "
-            f"(SELECT id FROM campaign_stage_attempts WHERE campaign_id IN ({scope})) "
-            "ORDER BY attempt_id",
-            args,
-        ),
-        (
-            "SELECT id, status, revision, epoch, expires_at, updated_at FROM execution_grants "
-            "WHERE id IN (SELECT grant_id FROM campaign_stage_attempts "
-            f"WHERE campaign_id IN ({scope}) AND grant_id IS NOT NULL) ORDER BY id",
-            args,
-        ),
-        (
-            "SELECT id, grant_id, epoch, issued_at, expires_at, hard_expires_at, renewed_at "
-            "FROM execution_leases WHERE grant_id IN (SELECT grant_id FROM "
-            f"campaign_stage_attempts WHERE campaign_id IN ({scope}) AND grant_id IS NOT NULL) "
+            "SELECT id, campaign_id, stage_key, attempt, status, updated_at, settled_cents, "
+            f"grant_id, provider_id FROM campaign_stage_attempts WHERE campaign_id IN ({scope}) "
             "ORDER BY id",
             args,
         ),
-        ("SELECT * FROM campaign_runner_lease", ()),
-        ("SELECT * FROM campaign_stuck_settings WHERE org_id=? AND project_id=?", args),
-        ("SELECT COALESCE(MAX(cursor), 0) FROM events", ()),
+        (
+            f"SELECT attempt_id, phase FROM campaign_salad_attempts WHERE attempt_id IN "
+            f"({attempt_ids}) ORDER BY attempt_id",
+            args,
+        ),
+        (
+            "SELECT campaign_id, stage_key, attempt, step, ordinal, error_class "
+            f"FROM campaign_step_intents WHERE campaign_id IN ({scope}) AND status='pending' "
+            "AND error_class LIKE 'held:%' ORDER BY id",
+            args,
+        ),
+        (
+            "SELECT id, status, worker_principal_id FROM execution_grants WHERE id IN "
+            f"(SELECT grant_id FROM campaign_stage_attempts WHERE campaign_id IN ({scope}) "
+            "AND grant_id IS NOT NULL) ORDER BY id",
+            args,
+        ),
+        (
+            "SELECT max_concurrency FROM execution_project_limits WHERE project_id=?",
+            (project_id,),
+        ),
+        (
+            "SELECT status, count(*) FROM execution_grants WHERE project_id=? AND "
+            "status IN ('active','cancel_requested') GROUP BY 1 ORDER BY 1",
+            (project_id,),
+        ),
         (
             "SELECT g.worker_principal_id, count(*) FROM campaign_stage_attempts a "
             "JOIN campaign_salad_attempts sa ON sa.attempt_id=a.id "
@@ -798,26 +960,64 @@ def _state_fingerprint(connection: sqlite3.Connection, org_id: str, project_id: 
     )
     for sql, params in queries:
         parts.append([tuple(row) for row in connection.execute(sql, params).fetchall()])
+    # Each grant's latest lease as detection picks it (issued_at, id): its id and staleness.
+    leases = connection.execute(
+        "SELECT DISTINCT g.id AS grant_id, l.id AS lease_id, l.expires_at FROM "
+        "campaign_stage_attempts a JOIN execution_grants g ON g.id=a.grant_id "
+        "JOIN execution_leases l ON l.id = (SELECT id FROM execution_leases "
+        "WHERE grant_id=g.id ORDER BY issued_at DESC, id DESC LIMIT 1) "
+        f"WHERE a.campaign_id IN ({scope}) ORDER BY g.id",
+        args,
+    ).fetchall()
+    parts.append(
+        [
+            (r["grant_id"], r["lease_id"], _stale_past_grace(now, r["expires_at"], grace))
+            for r in leases
+        ]
+    )
+    runner = connection.execute(
+        "SELECT singleton, holder_id, expires_at FROM campaign_runner_lease"
+    ).fetchall()
+    parts.append(
+        [
+            (r["singleton"], r["holder_id"], _stale_past_grace(now, r["expires_at"], grace))
+            for r in runner
+        ]
+    )
+    parts.append(
+        [
+            connection.execute(
+                "SELECT COALESCE((SELECT cursor FROM events WHERE event_type=? AND +project_id=? "
+                "ORDER BY cursor DESC LIMIT 1), 0)",
+                (event_type, project_id),
+            ).fetchone()[0]
+            for event_type in DETECTION_EVENT_TYPES
+        ]
+    )
     parts.append(_slot_ledger_inputs(connection))
     return hashlib.sha256(json.dumps(parts, default=str).encode()).hexdigest()
 
 
 def _slot_ledger_inputs(connection: sqlite3.Connection) -> Any:
     """The provider-wide Salad slot holders ``slot_mismatch`` counts (every project shares the
-    width): the same holder list the ledger builds, so a hold taken or freed in another project
-    while the scan waits for the lock moves the fingerprint. A read failure returns a value that
-    never repeats, so the scan detects again under the lock."""
+    width), so a hold taken or freed in another project while the scan waits for the lock moves
+    the fingerprint. Only the cheap indexed rows are read (live routes, the unknown-route rows
+    and open-frame holders): never the per-route events scan that gives an unknown route its
+    verdict, since this runs three times per try, once under the write lock. The accepted
+    consequence: a route-end confirmation that arrives during a pass does not move the
+    fingerprint and is picked up by the next pass. A read failure returns a value that never
+    repeats, so the scan detects again under the lock."""
     import uuid
 
     try:
         from .campaign_providers import get_provider
-        from .campaign_salad_slots import _held, _Reader
+        from .campaign_salad_slots import _Reader, held_unverified
 
         try:
-            provider = get_provider("salad")
+            get_provider("salad")
         except KeyError:
             return "no-salad-provider"
-        held = _held(_Reader(connection), provider)
+        held = held_unverified(_Reader(connection))
     except Exception:  # noqa: BLE001 - in doubt, detect again under the lock
         return uuid.uuid4().hex
     return sorted(
@@ -937,6 +1137,16 @@ STUCK_SCAN_FAILED = "campaign.stuck_scan_failed"
 FAILURE_EVENT_EVERY = 10
 
 
+class DetectContention(Exception):
+    """The project's state moved during every detection try of a pass: skipped, never written."""
+
+    error_class = "detect_contention"
+
+    def __init__(self, attempts: int) -> None:
+        super().__init__("state kept moving during detection")
+        self.attempts = attempts
+
+
 def _record_scan_failure(connection, project, error: Exception, count: int) -> None:
     """A sanitized receipt of a failing scan: the project, the exception CLASS and the count.
 
@@ -962,14 +1172,66 @@ def _record_scan_failure(connection, project, error: Exception, count: int) -> N
             1,
             {
                 "project_id": project["project_id"],
-                "error_class": type(error).__name__,
+                "error_class": getattr(error, "error_class", None) or type(error).__name__,
                 "consecutive_failures": count,
+                **({"attempts": error.attempts} if isinstance(error, DetectContention) else {}),
             },
         )
         connection.execute("COMMIT")
     except Exception:  # noqa: BLE001 - reporting a failure never raises
         if connection.in_transaction:
             connection.execute("ROLLBACK")
+
+
+def _detect_bracketed(
+    connection: sqlite3.Connection, org_id: str, project_id: str, now: datetime
+) -> tuple[list[dict[str, Any]], str] | None:
+    """One detection with no transaction open, bracketed by the state fingerprint.
+
+    The fingerprint before and after must agree, else state moved while detection read it and
+    the plan is discarded (``None``). A plan from inconsistent reads is never returned."""
+    if connection.in_transaction:
+        raise RuntimeError("stuck detection must run in autocommit")
+    before = _state_fingerprint(connection, org_id, project_id, now)
+    settings = get_settings(connection, org_id, project_id)
+    planned = detect(connection, org_id, project_id, settings, now)
+    if _state_fingerprint(connection, org_id, project_id, now) != before:
+        return None
+    return planned, before
+
+
+def _scan_project_once(
+    connection: sqlite3.Connection,
+    org_id: str,
+    project_id: str,
+    now: datetime,
+    actor_for: Callable[[str], str],
+) -> bool:
+    """Detect outside any transaction, then apply the plan in a short write transaction.
+
+    Up to ``MAX_DETECT_RETRIES`` retries when state moves, either during detection or between
+    detection and the write lock; the lock is released unwritten (ROLLBACK) on a mismatch and
+    detection NEVER runs while it is held. False when the project was skipped this pass."""
+    for _ in range(MAX_DETECT_RETRIES + 1):
+        bracketed = _detect_bracketed(connection, org_id, project_id, now)
+        if bracketed is None:
+            continue
+        planned, fingerprint = bracketed
+        unresolved = connection.execute(
+            "SELECT 1 FROM campaign_stuck_findings WHERE org_id=? AND project_id=? "
+            "AND status != 'resolved' LIMIT 1",
+            (org_id, project_id),
+        ).fetchone()
+        if not (planned or unresolved):
+            return True
+        connection.execute("BEGIN IMMEDIATE")
+        if _state_fingerprint(connection, org_id, project_id, now) != fingerprint:
+            connection.execute("ROLLBACK")  # moved while waiting for the lock: write nothing
+            continue
+        scan_project(connection, org_id, project_id, now, actor_for, planned=planned)
+        connection.execute("COMMIT")
+        return True
+    return False
 
 
 def scan_all(
@@ -985,7 +1247,7 @@ def scan_all(
     consecutive failures per project and a failing project is recorded as a
     ``campaign.stuck_scan_failed`` event at the first failure and every 10th after."""
     from .grant_release import campaign_actor
-    from .store import _connect, _read_snapshot
+    from .store import _connect
 
     now = (clock or (lambda: datetime.now(UTC)))()
     connection = _connect(database_path)
@@ -998,37 +1260,19 @@ def scan_all(
         for project in projects:
             try:
                 org_id, project_id = project["org_id"], project["project_id"]
-                # Read-only analysis on a snapshot: no write lock is held while the events scans
-                # run, so executor heartbeats and lease renewals are never starved by it.
-                with _read_snapshot(connection):
-                    planned = detect(
-                        connection,
-                        org_id,
-                        project_id,
-                        get_settings(connection, org_id, project_id),
-                        now,
-                    )
-                    fingerprint = _state_fingerprint(connection, org_id, project_id)
-                    unresolved = connection.execute(
-                        "SELECT 1 FROM campaign_stuck_findings WHERE org_id=? AND project_id=? "
-                        "AND status != 'resolved' LIMIT 1",
-                        (org_id, project_id),
-                    ).fetchone()
-                if planned or unresolved:
-                    connection.execute("BEGIN IMMEDIATE")
-                    # Re-validate: if anything the detection read has moved, detect again under
-                    # the lock (the old behaviour) rather than write a stale plan.
-                    if _state_fingerprint(connection, org_id, project_id) != fingerprint:
-                        planned = None
-                    scan_project(
-                        connection,
-                        org_id,
-                        project_id,
-                        now,
-                        lambda campaign_id: campaign_actor(connection, campaign_id) or "",
-                        planned=planned,
-                    )
-                    connection.execute("COMMIT")
+                # Detection runs as short autocommit statements: no transaction of any kind is
+                # open between them. The control database is in rollback-journal mode, where
+                # a read transaction holds a SHARED lock for its whole length and keeps every
+                # writer from committing. The only transaction is the short BEGIN IMMEDIATE
+                # per project that rechecks the fingerprint and applies the computed plan.
+                if not _scan_project_once(
+                    connection,
+                    org_id,
+                    project_id,
+                    now,
+                    lambda campaign_id: campaign_actor(connection, campaign_id) or "",
+                ):
+                    raise DetectContention(1 + MAX_DETECT_RETRIES)
                 scanned += 1
                 failures.pop((project["org_id"], project["project_id"]), None)
             except Exception as error:  # noqa: BLE001 - one project's failure never stops the pass
@@ -1036,6 +1280,12 @@ def scan_all(
                     connection.execute("ROLLBACK")
                 key = (project["org_id"], project["project_id"])
                 failures[key] = failures.get(key, 0) + 1
+                if isinstance(error, DetectContention) and failures[key] == 1:
+                    log.warning(
+                        "stuck scan skipped a project: state kept moving during detection "
+                        "(%d tries)",
+                        error.attempts,
+                    )
                 if failures[key] == 1 or failures[key] % FAILURE_EVENT_EVERY == 0:
                     _record_scan_failure(connection, project, error, failures[key])
     finally:

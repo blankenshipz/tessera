@@ -207,24 +207,21 @@ def _append_rejection(env, step, code, count=1):
 
 
 def _after_snapshot(monkeypatch, action):
-    """Run ``action`` (another writer) once, right after record()'s read snapshot is released
+    """Run ``action`` (another writer) once, right after record()'s pre-lock scan finished
     and before its write transaction: the window the recheck exists for."""
-    from contextlib import contextmanager
+    from tessera_control import stage_rejections
 
-    from tessera_control import store as store_module
-
-    real = store_module._read_snapshot
+    real = stage_rejections._scan
     fired = []
 
-    @contextmanager
-    def snapshot(connection):
-        with real(connection):
-            yield
+    def scan(*args, **kwargs):
+        result = real(*args, **kwargs)
         if not fired:
             fired.append(1)
             action()
+        return result
 
-    monkeypatch.setattr(store_module, "_read_snapshot", snapshot)
+    monkeypatch.setattr(stage_rejections, "_scan", scan)
 
 
 def test_event_appended_after_the_snapshot_is_honored_for_dedup(world, monkeypatch):  # noqa: F811

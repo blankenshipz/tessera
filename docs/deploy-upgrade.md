@@ -155,3 +155,18 @@ the migrate step, the window is named generically ("between two steps").
 migrate succeeds. A failed backup restarts the stopped services unless a migration is pending (the
 new release would fail against the old schema), in which case they stay stopped; after the migration they are left as they are and the receipt names the backup.
 Exit status: 0 done (or planned), 1 a step failed, 2 a bad plan.
+
+**Extra state directories.** A second service with its own state directory (for example the local control
+plane, which otherwise answers `503 schema_mismatch` after a schema bump) is listed in the plan as
+`"extra_state_dirs": ["/abs/path", ...]` (absolute, distinct from `state_dir` and from each other; default
+none, which changes nothing). Each directory must be writable and is schema-checked in the preflight. After the main
+migrate succeeds, each one in order gets a `backup:<i>` step (the backup directory is created if missing, the
+backup is `backup-extra<i>-<UTC>` under `backup_dir`, and it is verified against its digest), then a
+`migrate:<i>` step; a directory already current is a no-op. The first failure stops the run, leaves the
+services stopped like a failed main migrate, and never touches later directories. The receipt records each
+directory's backup and schema versions under `extra_state_dirs`. List every service that writes to an extra
+state directory (for example `tessera-local-control`) in `services` with a `stop_argv`, so its database is
+quiescent during the backup and migrate. Distinctness is checked after normalization (`..` segments, trailing
+slashes and, for paths that exist, symlinks), so two spellings of one directory are rejected. When the plan has
+extra directories and at most one service with a `stop_argv`, the preflight and the receipt carry a warning per
+directory (never a blocker). A backup without a recorded digest must contain a non-empty `snapshot.sqlite3`.

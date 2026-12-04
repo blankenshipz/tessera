@@ -156,6 +156,6 @@ def test_a_held_read_failure_never_repeats(world, monkeypatch):
     def boom(*_args, **_kwargs):
         raise RuntimeError("unreadable")
 
-    monkeypatch.setattr(campaign_salad_slots, "_held", boom)
+    monkeypatch.setattr(campaign_salad_slots, "held_unverified", boom)
     first, second = _inputs(world), _inputs(world)
     assert first != second

@@ -9,6 +9,7 @@ import os
 import secrets
 import sqlite3
 import stat
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -28,6 +29,7 @@ from .approval_trust import (
     require_decision_actor,
 )
 from .migrations import LATEST_SCHEMA_VERSION, migrate_database, plan_digest
+from .sqlite_diagnostics import log_connection_pragmas_once, log_if_slow
 
 SCHEMA_VERSION = LATEST_SCHEMA_VERSION
 DATABASE_NAME = "tessera.sqlite3"
@@ -127,6 +129,7 @@ def _connect(database_path: Path) -> sqlite3.Connection:
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute(f"PRAGMA busy_timeout = {int(wait * 1000)}")
+    log_connection_pragmas_once(connection, "control")
     return connection
 
 
@@ -1546,6 +1549,7 @@ class Store:
         live_principal: dict[str, Any] | None = None
         lineage_token = None
         recovery_state: str | None = None
+        write_started = time.monotonic()
         try:
             connection.execute("BEGIN IMMEDIATE")
             live_principal = self._live_principal(connection, principal, audience=audience)
@@ -1632,6 +1636,7 @@ class Store:
             if lineage_token is not None:
                 _EVENT_LINEAGE.reset(lineage_token)
             connection.close()
+            log_if_slow("command_write", write_started)
 
     @staticmethod
     def _project(

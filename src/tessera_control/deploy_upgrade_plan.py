@@ -8,6 +8,7 @@ names the field location only and never echoes a value from the file.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -46,6 +47,16 @@ def _absolute(value: str) -> str:
     if "\0" in value or not path.is_absolute() or ".." in path.parts:
         raise ValueError("absolute path required")
     return value
+
+
+def _canonical(value: str) -> str:
+    """The path with ``..`` and trailing slashes folded and, when it exists, symlinks resolved,
+    so two spellings of one directory compare equal. The path need not exist."""
+    normal = os.path.normpath(value)
+    try:
+        return str(Path(normal).resolve())
+    except (OSError, RuntimeError):
+        return normal
 
 
 def _argv(value: list[str]) -> list[str]:
@@ -138,6 +149,10 @@ class Service(_Closed):
 class UpgradePlan(_Closed):
     schema_id: Annotated[str, Field(alias="schema")]
     state_dir: _Path
+    # More state directories (for example the local control plane's own) backed up and migrated
+    # after the main one, in order. Their services must be listed in ``services`` so they are
+    # stopped.
+    extra_state_dirs: Annotated[list[_Path], Field(max_length=4)] = []
     backup_dir: _Path
     receipt_dir: _Path
     max_backup_bytes: int | None = None
@@ -170,6 +185,20 @@ class UpgradePlan(_Closed):
     @classmethod
     def _absolute_path(cls, value: str | None) -> str | None:
         return None if value is None else _absolute(value)
+
+    @field_validator("extra_state_dirs")
+    @classmethod
+    def _absolute_state_dirs(cls, value: list[str]) -> list[str]:
+        for item in value:
+            _absolute(item)
+        return value
+
+    @model_validator(mode="after")
+    def _distinct_state_dirs(self) -> UpgradePlan:
+        dirs = [_canonical(str(d)) for d in (self.state_dir, *self.extra_state_dirs)]
+        if len(set(dirs)) != len(dirs):
+            raise ValueError("state directories must be distinct")
+        return self
 
     @field_validator("executor_configs", "live_configs")
     @classmethod

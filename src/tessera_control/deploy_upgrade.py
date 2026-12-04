@@ -468,6 +468,19 @@ def _not_stopped(plan: Any) -> list[str]:
     return [s.name for s in plan.services if not s.stop_argv]
 
 
+def _extra_dir_warnings(plan: Any) -> list[str]:
+    """A warning per extra state directory when the plan stops at most one service: the service
+    that owns an extra database must be listed with a ``stop_argv`` so it is quiescent before
+    its backup. A heuristic, so a warning and never a blocker."""
+    if sum(1 for s in plan.services if s.stop_argv) > 1:
+        return []
+    return [
+        f"extra_state_dirs[{index}]: its owning service must be listed in services with a "
+        "stop_argv so the database is quiescent before backup"
+        for index in range(len(plan.extra_state_dirs))
+    ]
+
+
 def _unsafe_unstopped(plan: Any) -> list[str]:
     return [s.name for s in plan.services if not s.stop_argv and getattr(s, "writes_state", True)]
 
@@ -684,6 +697,19 @@ def run_upgrade(
                 deploy_check.require_writable_directory(Path(directory), what)
             except ValueError as error:
                 blocking.append(f"plan.{what.split()[0]}_dir ({error})")
+        for index, extra in enumerate(plan.extra_state_dirs):
+            try:
+                deploy_check.require_writable_directory(
+                    Path(extra), f"extra state directory {index}"
+                )
+            except ValueError as error:
+                blocking.append(f"plan.extra_state_dirs.{index} ({error})")
+    extra_before: list[deploy_check.Finding] = []
+    for index, extra in enumerate(plan.extra_state_dirs):
+        found = deploy_state.check_schema(Path(extra))
+        extra_before.append(found)
+        if found.status == "fail" and (found.fix is None or found.fix.fix_id not in SELF_FIXED):
+            blocking.append(f"extra_state_dirs.{index}.{found.check_id}")
     for venv in plan.venvs:
         if not os.access(deploy_services.venv_python(venv), os.X_OK):
             blocking.append(f"service venv {venv} (no executable bin/python)")
@@ -703,6 +729,8 @@ def run_upgrade(
     blocking.extend(lease_blocking)
     if lease_warnings:
         run.document.setdefault("warnings", []).extend(lease_warnings)
+    if extra_warnings := _extra_dir_warnings(plan):
+        run.document.setdefault("warnings", []).extend(extra_warnings)
     unsafe = _unsafe_unstopped(plan)
     run.document["not_stopped"] = _not_stopped(plan)
     if execute:
@@ -844,6 +872,72 @@ def run_upgrade(
     if after.status != "ok":
         return run.finish()
 
+    # -- extra state dirs: backup, verify, migrate each in order; the first failure stops the run
+    # with the services left stopped (as for the main migrate) and later dirs untouched.
+    extras: list[dict[str, Any]] = []
+    run.document["extra_state_dirs"] = extras
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    for index, extra_dir in enumerate(plan.extra_state_dirs):
+        extra = Path(extra_dir)
+        began = clock()
+        extra_name = f"backup-extra{index}-{stamp}"
+        row: dict[str, Any] = {"index": index, "backup": extra_name}
+        extras.append(row)
+        try:
+            Path(plan.backup_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
+            made = backup(
+                extra, Path(plan.backup_dir) / extra_name, max_bytes=plan.max_backup_bytes
+            )
+            _verify_backup(made, Path(plan.backup_dir) / extra_name)
+        except Exception as error:
+            run.step(
+                f"backup:{index}",
+                False,
+                f"{_failure('backup_failed', error)}; services left stopped, later state "
+                "directories untouched",
+                began,
+            )
+            return run.finish()
+        row.update(
+            kind=made.get("kind"),
+            backup_schema_version=made.get("schema_version"),
+            bytes=made.get("bytes"),
+            sha256=made.get("sha256"),
+        )
+        run.step(f"backup:{index}", True, extra_name, began)
+        began = clock()
+        try:
+            extra_receipt = deploy_state.apply_migrate(extra, receipt_dir, backup_confirmed=True)
+        except Exception as error:
+            run.step(
+                f"migrate:{index}",
+                False,
+                f"{_failure('migrate_failed', error)}; services left stopped, backup {extra_name}",
+                began,
+            )
+            return run.finish()
+        if extra_receipt is not None:
+            run.document["fixes"].append(
+                {
+                    "fix": extra_receipt["fix"],
+                    "receipt_sha256": extra_receipt["receipt_sha256"],
+                    "state_dir_index": index,
+                }
+            )
+        extra_after = deploy_state.check_schema(extra)
+        row["schema_version"] = {
+            "before": extra_before[index].detail.get("current"),
+            "after": extra_after.detail.get("current"),
+        }
+        run.step(
+            f"migrate:{index}",
+            extra_after.status == "ok",
+            "migrated" if extra_receipt is not None else "nothing to migrate",
+            began,
+        )
+        if extra_after.status != "ok":
+            return run.finish()
+
     # Config fixes run only after a successful migrate, so a failed migrate leaves the configs
     # (and the old release's keys) as they were. The originals are copied beside the backup
     # first so a rollback can put them back.
@@ -951,6 +1045,20 @@ def run_upgrade(
         began,
     )
     return run.finish()
+
+
+def _verify_backup(made: dict[str, Any], output: Path) -> None:
+    """A snapshot backup must exist and match its recorded digest before anything is migrated."""
+    if not output.is_dir():
+        raise ValueError("The backup was not created.")
+    digest = made.get("sha256")
+    snapshot = output / SNAPSHOT_NAME
+    if digest is not None:
+        actual, _length = _hash_file(snapshot)
+        if actual != digest:
+            raise ValueError("The backup does not match its digest.")
+    elif not snapshot.is_file() or snapshot.stat().st_size == 0:
+        raise ValueError("The backup holds no snapshot file.")
 
 
 _TRACE_ORDER = ("preflight", "after_stop", "backup_snapshot", "before_migrate")

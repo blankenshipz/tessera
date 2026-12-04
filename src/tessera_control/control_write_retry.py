@@ -33,6 +33,8 @@ import time
 from collections.abc import Callable
 from typing import TypeVar
 
+from .sqlite_diagnostics import log_sqlite_error
+
 T = TypeVar("T")
 
 ATTEMPT_LOCK_WAIT_SECONDS = 2.0
@@ -71,6 +73,7 @@ def retry_control_write(
             delay = min(BACKOFF_CAP_SECONDS, BACKOFF_BASE_SECONDS * 2 ** (attempt - 1))
             delay *= 0.5 + 0.5 * rng()
             if attempt >= max_attempts or elapsed + delay >= budget:
+                log_sqlite_error(error, label=kind, started=started, clock=clock)
                 if on_event is not None:
                     on_event(
                         "control_write_gave_up",

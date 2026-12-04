@@ -12,6 +12,7 @@ import dataclasses
 import json
 import logging
 import sqlite3
+import time
 import uuid
 from collections.abc import Iterable, Iterator, Mapping
 from datetime import datetime, timedelta
@@ -95,6 +96,7 @@ from .execution import ExecutionStore
 from .external_agents import ExternalAgentStore
 from .receipt_agent_view import agent_receipt_response
 from .snapshots import SnapshotStore
+from .sqlite_diagnostics import log_if_slow
 from .store import (
     Conflict,
     Forbidden,
@@ -1696,6 +1698,7 @@ class CampaignStore(
     def runner_connection(self) -> Iterator[sqlite3.Connection]:
         """One IMMEDIATE transaction for the runner; refuses while restore state is held."""
         connection = _connect(self.database_path)
+        started = time.monotonic()
         try:
             connection.execute("BEGIN IMMEDIATE")
             recovery = connection.execute(
@@ -1711,6 +1714,7 @@ class CampaignStore(
             raise
         finally:
             connection.close()
+            log_if_slow("runner_connection", started)
 
     def runnable_campaigns(self, connection: sqlite3.Connection) -> list[dict]:
         marks = ",".join("?" for _ in RUNNABLE_STATUSES)

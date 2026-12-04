@@ -1,4 +1,4 @@
-"""The stuck scan analyses on a read snapshot and takes the write lock only to write."""
+"""The stuck scan analyses in autocommit and takes the write lock only to write."""
 
 from __future__ import annotations
 
@@ -74,78 +74,55 @@ def test_a_repeat_scan_is_idempotent_and_resolves_when_cleared(world):
     assert len(world.events(stuck.RESOLVED)) == 1
 
 
-def test_state_changed_after_the_snapshot_is_redetected_not_applied_stale(world, monkeypatch):
+def test_state_changed_after_the_detection_is_redetected_not_applied_stale(world, monkeypatch):
     world.set_status("blocked", stop_reason="x", age=100)
-    import contextlib
-
-    from tessera_control import store
-
-    real_snapshot, real_detect = store._read_snapshot, stuck.detect
+    real_detect = stuck.detect
     calls = []
-
-    @contextlib.contextmanager
-    def snapshot_then_recover(connection):
-        with real_snapshot(connection):
-            yield
-        if "snapshot" not in calls:  # the snapshot is over: the campaign recovers before the write
-            calls.append("snapshot")
-            world.set_status("running")
 
     def counting_detect(*args, **kwargs):
         out = real_detect(*args, **kwargs)
         calls.append(len(out))
+        if len(calls) == 1:  # the campaign recovers right after the first detection
+            world.set_status("running")
         return out
 
-    monkeypatch.setattr(store, "_read_snapshot", snapshot_then_recover)
     monkeypatch.setattr(stuck, "detect", counting_detect)
     assert stuck.scan_all(world.db_path, clock=lambda: NOW) == 1
-    assert calls[0] >= 1 and calls[-1] == 0 and len(calls) == 3  # re-detected under the lock
+    assert calls[0] >= 1 and calls[-1] == 0 and len(calls) == 2  # the plan was discarded
     assert world.findings() == []  # the stale plan was never written
     assert world.events(stuck.DETECTED) == []
 
 
-def test_a_finding_resolved_between_snapshot_and_write_is_not_resolved_twice(world, monkeypatch):
+def test_a_finding_resolved_between_detection_and_write_is_not_resolved_twice(world, monkeypatch):
     world.set_status("blocked", stop_reason="x", age=100)
     assert stuck.scan_all(world.db_path, clock=lambda: NOW) == 1
     world.set_status("running")
-    import contextlib
-
-    from tessera_control import store
-
-    real = store._read_snapshot
     state = {"n": 0}
 
-    @contextlib.contextmanager
-    def snapshot_then_resolve_elsewhere(connection):
-        with real(connection):
-            yield
-        state["n"] += 1  # the snapshot is over: another writer resolves the finding
+    def resolve_elsewhere():  # another writer resolves the finding before the write lock
+        state["n"] += 1
         world.sql("UPDATE campaign_stuck_findings SET status='resolved', resolved_at='x'")
 
-    monkeypatch.setattr(store, "_read_snapshot", snapshot_then_resolve_elsewhere)
+    _after_snapshot(monkeypatch, resolve_elsewhere)
     assert stuck.scan_all(world.db_path, clock=lambda: NOW) == 1
     assert state["n"] == 1
     assert world.events(stuck.RESOLVED) == []  # already resolved by the other writer
 
 
 def _after_snapshot(monkeypatch, change):
-    """Run ``change`` once, right after the read snapshot ends and before the write lock."""
-    import contextlib
+    """Run ``change`` once, right after detection is bracketed and before the write lock: on
+    the second state fingerprint (the closing check of the bracket)."""
+    real = stuck._state_fingerprint
+    state = {"calls": 0}
 
-    from tessera_control import store
-
-    real = store._read_snapshot
-    state = {"done": False}
-
-    @contextlib.contextmanager
-    def snapshot_then_change(connection):
-        with real(connection):
-            yield
-        if not state["done"]:
-            state["done"] = True
+    def fingerprint(*args, **kwargs):
+        value = real(*args, **kwargs)
+        state["calls"] += 1
+        if state["calls"] == 2:
             change()
+        return value
 
-    monkeypatch.setattr(store, "_read_snapshot", snapshot_then_change)
+    monkeypatch.setattr(stuck, "_state_fingerprint", fingerprint)
 
 
 def _spy_detect(monkeypatch):

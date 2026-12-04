@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -187,14 +187,10 @@ def _open_frame_holders(reader: _Reader, held_ids: set[str]) -> list[dict[str, A
     return holders
 
 
-def _held(reader: _Reader, provider: Any) -> list[dict[str, Any]]:
-    from .campaign_provider_salad import (
-        ROUTE_SLOT_SQL,
-        route_slot_params,
-        unknown_route_slot_holders,
-    )
+def _live_holders(reader: _Reader) -> list[dict[str, Any]]:
+    from .campaign_provider_salad import ROUTE_SLOT_SQL, route_slot_params
 
-    live = [
+    return [
         {
             "attempt_id": row["id"],
             "campaign_id": row["campaign_id"],
@@ -211,11 +207,23 @@ def _held(reader: _Reader, provider: Any) -> list[dict[str, Any]]:
             route_slot_params(),
         )
     ]
-    stage_of = {
+
+
+def _stage_keys(reader: _Reader) -> dict[str, Any]:
+    return {
         r["id"]: r["stage_key"]
         for r in reader.rows("SELECT id, stage_key FROM campaign_stage_attempts")
     }
-    unknown = [
+
+
+def unknown_holders(reader: _Reader) -> list[dict[str, Any]]:
+    """The ``unknown`` holders with the route-end verdict: ONE events scan per unknown route
+    (``unknown_route_slot_holders``). Compute once per pass and hand it to ``_held`` /
+    ``slot_mismatch`` instead of letting every call repeat it."""
+    from .campaign_provider_salad import unknown_route_slot_holders
+
+    stage_of = _stage_keys(reader)
+    return [
         {
             "attempt_id": h["attempt_id"],
             "campaign_id": h["campaign_id"],
@@ -224,7 +232,37 @@ def _held(reader: _Reader, provider: Any) -> list[dict[str, Any]]:
         }
         for h in unknown_route_slot_holders(reader)  # type: ignore[arg-type]
     ]
-    held = live + unknown
+
+
+def _held(
+    reader: _Reader, provider: Any, unknown: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
+    """Every held slot. ``unknown`` (from ``unknown_holders``) replaces the events scan for the
+    unknown-route verdicts; None computes it here, as before."""
+    live = _live_holders(reader)
+    held = live + (unknown_holders(reader) if unknown is None else unknown)
+    return held + _open_frame_holders(reader, {h["attempt_id"] for h in held})
+
+
+def held_unverified(reader: _Reader) -> list[dict[str, Any]]:
+    """The holders a state fingerprint needs, with no events scan: live routes, every
+    unknown-route row (whatever its route-end verdict) and the open-frame holders. A cheap,
+    indexed superset-or-equal of ``_held`` that moves when any holder is taken or freed; a
+    route-end confirmation that arrives during a pass is picked up by the next pass."""
+    from .campaign_provider_salad import UNKNOWN_ROUTE_SQL
+
+    stage_of = _stage_keys(reader)
+    unknown = [
+        {
+            "attempt_id": row["attempt_id"],
+            "campaign_id": row["campaign_id"],
+            "stage_key": stage_of.get(row["attempt_id"]),
+            "reason": HELD_UNKNOWN,
+            "route_id": row["route_id"],
+        }
+        for row in reader.rows(UNKNOWN_ROUTE_SQL)
+    ]
+    held = _live_holders(reader) + unknown
     return held + _open_frame_holders(reader, {h["attempt_id"] for h in held})
 
 
@@ -380,11 +418,20 @@ def ledger(
 
 
 def slot_mismatch(
-    connection: Any, provider: Any, *, now: datetime, project_id: str, worker: str
+    connection: Any,
+    provider: Any,
+    *,
+    now: datetime,
+    project_id: str,
+    worker: str,
+    held: list[dict[str, Any]] | Callable[[], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any] | None:
     """Evidence (counts only) when a fresh executor report disagrees with control's ledger:
     the executor has more routes in flight than control has ``executing`` attempts on that
-    worker, or the guardian has more open frames than control holds slots. None otherwise."""
+    worker, or the guardian has more open frames than control holds slots. None otherwise.
+
+    ``held`` (a list, or a callable returning it) is the provider-wide held list a caller
+    computed once for many workers; None computes it here, per call."""
     reader = _Reader(connection)
     report = executor_report(reader, worker)
     if report is None or not report["valid"]:
@@ -399,16 +446,20 @@ def slot_mismatch(
         (worker,),
     )
     executing = int(row["n"]) if row else 0
-    held = len(_held(reader, provider))
+    if held is None:
+        held_list = _held(reader, provider)
+    else:
+        held_list = held() if callable(held) else held
+    held_count = len(held_list)
     evidence: dict[str, Any] = {
         "executor_in_flight": report["in_flight"],
         "control_executing": executing,
         "guardian_open_frames": report["guardian_open_frames"],
-        "control_held": held,
+        "control_held": held_count,
     }
     over_executor = report["in_flight"] > executing
     opened = report["guardian_open_frames"]
-    over_guardian = opened is not None and opened > held
+    over_guardian = opened is not None and opened > held_count
     return evidence if over_executor or over_guardian else None
 
 

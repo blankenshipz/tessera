@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 # Campaign statuses in which the runner will not use a release again without first
@@ -239,6 +239,32 @@ def release_waiters_ahead(
     return len(wanted & waited)
 
 
+PAGE_ROWS = 2000
+
+
+def type_pages(
+    reader: sqlite3.Connection, event_type: str, after: int, upto: int, size: int = PAGE_ROWS
+) -> Iterator[tuple[int, int]]:
+    """Cursor ranges ``(low, high]`` covering ``(after, upto]``, each holding at most ``size``
+    events of ``event_type`` (keyset paging on the (event_type, cursor) index).
+
+    Every range is found by its own autocommit statement, so the caller can read each one as a
+    separate short statement and no read transaction spans the scan. The ranges are contiguous
+    and exhaustive: the last one ends at ``upto``."""
+    low = after
+    while low < upto:
+        row = reader.execute(
+            """SELECT MAX(cursor) AS c FROM (SELECT cursor FROM events
+            WHERE event_type=? AND cursor>? AND cursor<=? ORDER BY cursor LIMIT ?)""",
+            (event_type, low, upto, size),
+        ).fetchone()
+        if row["c"] is None or row["c"] >= upto:
+            yield low, upto
+            return
+        yield low, row["c"]
+        low = row["c"]
+
+
 _SIMPLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _CACHE_LIMIT = 200_000
 
@@ -278,37 +304,47 @@ class EmitIndex:
             self.refresh(project_id, event_type, campaign_id)
 
     def refresh(self, project_id: str, event_type: str, campaign_id: str) -> None:
-        """Read the committed events newer than the watermark on a read snapshot."""
-        from .store import _connect, _read_snapshot
+        """Read the committed events newer than the watermark, in short autocommit pages.
+
+        No transaction is held across statements: in rollback-journal mode an open read
+        transaction blocks every writer from committing, so each page is its own short read
+        (``PAGE_ROWS`` events of the type at most). ``top`` is read first; every page covers
+        ``(last, hi]`` with ``hi <= top``, and the watermark becomes ``top`` only after the
+        whole range was read, so a cursor range is never marked seen unless it was read. An
+        event committed while paging has cursor > ``top`` and is left to the caller's in-lock
+        range check (and the next refresh)."""
+        from .store import _connect
 
         key = (project_id, event_type, campaign_id)
         watermark, rows = self._entries.get(key, (0, []))
         reader = _connect(self.database_path)
+        added: list[tuple[int, dict]] = []
         try:
-            with _read_snapshot(reader):
-                top = reader.execute(
-                    "SELECT COALESCE(MAX(cursor), 0) AS c FROM events WHERE project_id=?",
-                    (project_id,),
-                ).fetchone()["c"]
-                if top < watermark:  # state was replaced by an older one: start over
-                    watermark, rows = 0, []
-                    self._size -= len(self._entries.pop(key, (0, []))[1])
+            top = reader.execute(
+                "SELECT COALESCE(MAX(cursor), 0) AS c FROM events WHERE project_id=?",
+                (project_id,),
+            ).fetchone()["c"]
+            if top < watermark:  # state was replaced by an older one: start over
+                watermark, rows = 0, []
+                self._size -= len(self._entries.pop(key, (0, []))[1])
+            for low, high in type_pages(reader, event_type, watermark, top):
                 fetched = reader.execute(
                     """SELECT cursor, payload_json FROM events WHERE event_type=? AND cursor>?
-                    AND cursor<=? AND project_id=?
+                    AND cursor<=? AND +project_id=?
                     AND json_extract(payload_json, '$.campaign_id') = ? ORDER BY cursor""",
-                    (event_type, watermark, top, project_id, campaign_id),
+                    (event_type, low, high, project_id, campaign_id),
                 ).fetchall()
+                for row in fetched:
+                    try:
+                        payload = json.loads(row["payload_json"])
+                    except ValueError:
+                        continue
+                    if isinstance(payload, dict):
+                        added.append((int(row["cursor"]), payload))
+                if self._size + len(added) > _CACHE_LIMIT:
+                    break
         finally:
             reader.close()
-        added: list[tuple[int, dict]] = []
-        for row in fetched:
-            try:
-                payload = json.loads(row["payload_json"])
-            except ValueError:
-                continue
-            if isinstance(payload, dict):
-                added.append((int(row["cursor"]), payload))
         if self._size + len(added) > _CACHE_LIMIT:
             # Too much to hold: forget everything and let callers use the exact query.
             self._entries.clear()

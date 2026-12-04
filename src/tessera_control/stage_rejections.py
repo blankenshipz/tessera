@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 
+from .campaign_release_scope import type_pages
 from .store import Conflict, Forbidden, NotFound, StoreError, _parse_utc
 
 EVENT = "campaign.stage_rejection"
@@ -95,7 +96,11 @@ def _recent(created_at: str) -> bool:
 def _scan(connection, worker, attempt_id, step, code):
     """Read-only checks. None when nothing should be written (unknown attempt, bounded out or
     a recent duplicate); else the attempt row, project id, the newest event cursor seen and the
-    event count at that point."""
+    event count at that point.
+
+    Every statement is its own autocommit read (no transaction is held across them: an open read
+    transaction blocks all writers in rollback-journal mode). The event scans are cut into
+    cursor pages of at most ``PAGE_ROWS`` rejection events, all bounded by ``seen``."""
     row = connection.execute(
         """SELECT a.campaign_id, a.stage_key, a.attempt FROM campaign_stage_attempts a
         JOIN campaigns c ON c.id = a.campaign_id
@@ -115,15 +120,25 @@ def _scan(connection, worker, attempt_id, step, code):
         "SELECT COALESCE(MAX(cursor), 0) AS c FROM events WHERE project_id=?", (project_id,)
     ).fetchone()["c"]
     args = (project_id, EVENT, row["campaign_id"], row["stage_key"])
-    total = connection.execute(
-        _EVENT_FILTER.replace("created_at", "count(*) AS n") + "AND cursor <= ?", (*args, seen)
-    ).fetchone()["n"]
+    count_sql = _EVENT_FILTER.replace("created_at", "count(*) AS n")
+    total = 0
+    last = None  # the newest same (attempt, step, code) event: the highest page's newest
+    for low, high in type_pages(connection, EVENT, 0, seen):
+        window = "AND cursor > ? AND cursor <= ? "
+        total += connection.execute(
+            count_sql.replace("project_id=?", "+project_id=?") + window, (*args, low, high)
+        ).fetchone()["n"]
+        found_last = connection.execute(
+            _EVENT_FILTER.replace("project_id=?", "+project_id=?")
+            + _SAME_FILTER
+            + window
+            + "ORDER BY cursor DESC LIMIT 1",
+            (*args, row["attempt"], step, code, low, high),
+        ).fetchone()
+        if found_last is not None:
+            last = found_last
     if total >= MAX_PER_STAGE:
         return None
-    last = connection.execute(
-        _EVENT_FILTER + _SAME_FILTER + "AND cursor <= ? ORDER BY cursor DESC LIMIT 1",
-        (*args, row["attempt"], step, code, seen),
-    ).fetchone()
     if last is not None and _recent(last["created_at"]):
         return None
     found = _Found((row, project_id, seen))
@@ -143,17 +158,17 @@ def record(store: Any, worker: dict[str, Any], attempt_id: str, step: str, error
     code = code_for(error)
     if not _CODE.fullmatch(code):
         return False
-    from .store import _connect, _read_snapshot
+    from .store import _connect
 
-    # The bound and dedup checks scan the project's whole event log (only (project_id, cursor)
-    # is indexed), so they run on a read snapshot BEFORE the write lock is taken; a rejection
-    # that is bounded out or a duplicate (the common case under a repeating refusal) never holds
-    # the writer lock at all. The write transaction then re-checks only events newer than the
-    # snapshot, a short indexed range.
+    # The bound and dedup checks scan the rejection events (paged by cursor), so they run as
+    # short autocommit reads BEFORE the write lock is taken and without any read transaction
+    # (which would block writers' commits); a rejection that is bounded out or a duplicate (the
+    # common case under a repeating refusal) never holds the writer lock at all. The cheap
+    # max-cursor read brackets the scan (``seen``): the write transaction then re-checks only
+    # events newer than it, a short indexed range.
     reader = _connect(store.database_path)
     try:
-        with _read_snapshot(reader):
-            found = _scan(reader, worker, attempt_id, step, code)
+        found = _scan(reader, worker, attempt_id, step, code)
     finally:
         reader.close()
     if found is None:

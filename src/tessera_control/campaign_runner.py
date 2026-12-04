@@ -191,6 +191,7 @@ from .image_provenance import IMAGE_PROVENANCE_EVENT, image_provenance
 from .provider_fetch_record import OUTPUT_NAME as PROVIDER_FETCH_OUTPUT
 from .remote_execution_models import TargetPolicy
 from .snapshot_composition import composed_inventory
+from .sqlite_diagnostics import log_sqlite_error
 from .store import Conflict, Forbidden, NotFound, _parse_utc, _utc_string, canonical_digest
 from .workspace import inventory_digest
 
@@ -479,6 +480,7 @@ class CampaignRunner:
             if kind not in (faults.IO, faults.TRANSIENT):
                 raise
             log.warning("campaign runner tick deferred: %s", faults.fault_kind(error))
+            log_sqlite_error(error, label="runner_tick", logger=log)
             self._tick_io = self._tick_io or kind == faults.IO
             report = TickReport((*self._actions, f"deferred:{faults.fault_kind(error)}"), 0)
         if self._tick_io:
@@ -614,6 +616,7 @@ class CampaignRunner:
                         if isinstance(error, StepTransient) and str(error)
                         else type(error).__name__,
                     )
+                    log_sqlite_error(error, label=f"step_deferred:{campaign_id}", logger=log)
                     self._actions.append(f"deferred:{campaign_id}")
                     deterministic = (
                         isinstance(error, StepTransient)
