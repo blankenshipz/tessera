@@ -5,7 +5,8 @@
 
 The file must be a canonical ``PriceOnlyDelistingPolicy`` (see ``tessera_trading.delisting``);
 non-canonical bytes are refused because the gate stage's input digest must equal the pin.
-``--example`` writes an obviously fake EXAMPLE policy; never pin it in a real plan.
+``--example`` writes an obviously fake EXAMPLE policy; a LOCKED plan pinning its digest is
+refused (``delisting_policy_is_example``).
 """
 
 from __future__ import annotations
@@ -15,16 +16,9 @@ import sys
 from pathlib import Path
 
 from tessera_trading.delisting import (
-    PriceOnlyDelistingPolicy,
+    EXAMPLE_POLICY,
     delisting_pin_problem,
     load_price_only_policy,
-)
-
-EXAMPLE_POLICY = PriceOnlyDelistingPolicy(
-    policy_id="example-policy",
-    description="EXAMPLE only: placeholder values, not a research choice.",
-    disappearance_return=-0.5,
-    missing_sessions=10,
 )
 
 

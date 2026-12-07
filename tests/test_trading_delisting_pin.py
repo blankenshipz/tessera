@@ -40,6 +40,27 @@ def test_a_locked_plan_pinning_the_resolver_default_is_refused():
         _load(_locked(_delisting().RESOLVER_DEFAULT_DIGEST))
 
 
+def test_a_locked_plan_pinning_the_example_policy_is_refused():
+    delisting = _delisting()
+    assert delisting.EXAMPLE_POLICY_DIGEST == _example_policy().digest
+    with pytest.raises(ValueError, match="delisting_policy_is_example"):
+        _load(_locked(delisting.EXAMPLE_POLICY_DIGEST))
+    with pytest.raises(ValueError, match="delisting_policy_is_example"):
+        trading().validate_instance_config(
+            CONFIG, resolve=lambda *_args: _locked(delisting.EXAMPLE_POLICY_DIGEST)
+        )
+
+
+def test_the_example_policy_refusal_leaves_other_pins_unchanged():
+    delisting = _delisting()
+    example = trading().example_experiment()
+    assert delisting.delisting_pin_problem(example) == "delisting_policy_placeholder"
+    other = _owner_policy().digest
+    assert other != delisting.EXAMPLE_POLICY_DIGEST
+    assert delisting.delisting_pin_problem(_locked(other)) is None
+    assert _load(_locked(other))["delisting_policy_ref"]["policy_digest"] == other
+
+
 def test_the_instance_config_hook_refuses_the_placeholder_pin():
     with pytest.raises(ValueError, match="delisting_policy_placeholder"):
         trading().validate_instance_config(
@@ -126,6 +147,16 @@ def _example_policy():
     return EXAMPLE_POLICY
 
 
+def _owner_policy():
+    """A synthetic non-EXAMPLE policy: what an owner would pin (values are test-only)."""
+    return _delisting().PriceOnlyDelistingPolicy(
+        policy_id="synthetic-owner-policy",
+        description="Synthetic test policy.",
+        disappearance_return=-0.3,
+        missing_sessions=5,
+    )
+
+
 def test_a_price_only_policy_is_canonical_json_with_a_deterministic_digest():
     delisting = _delisting()
     policy = _example_policy()
@@ -180,10 +211,20 @@ def test_the_digest_helper_prints_the_pin_for_a_canonical_file(tmp_path, capsys)
     assert content == _example_policy().canonical_bytes()
     path = tmp_path / "policy.json"
     path.write_bytes(content)
+    assert main([str(path)]) == 2
+    assert "delisting_policy_is_example" in capsys.readouterr().err
+
+    owner = _owner_policy()
+    path.write_bytes(owner.canonical_bytes())
     assert main([str(path)]) == 0
     captured = capsys.readouterr()
-    assert captured.out.strip() == _example_policy().digest
-    assert "EXAMPLE" in captured.err
+    assert captured.out.strip() == owner.digest
+    assert captured.err == ""
+
+    same_id = owner.model_copy(update={"policy_id": _example_policy().policy_id})
+    path.write_bytes(same_id.canonical_bytes())
+    assert main([str(path)]) == 0
+    assert "EXAMPLE" in capsys.readouterr().err
 
     path.write_bytes(json.dumps(json.loads(content), indent=2).encode())
     assert main([str(path)]) == 2
@@ -192,7 +233,7 @@ def test_the_digest_helper_prints_the_pin_for_a_canonical_file(tmp_path, capsys)
 
 def test_a_locked_plan_pinning_a_price_only_policy_loads_and_binds_the_gate_input():
     delisting = _delisting()
-    policy = _example_policy()
+    policy = _owner_policy()
     plan = _locked(policy.digest)
     assert _load(plan)["delisting_policy_ref"]["policy_digest"] == policy.digest
     assert delisting.require_pinned_policy(plan, policy.canonical_bytes()) == policy.digest

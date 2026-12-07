@@ -109,15 +109,17 @@ python -m tessera_trading.policy_digest my-policy.json                    # prin
 ```
 
 The helper refuses a file that is not canonical (a reformatted file would deliver a different
-digest), the all-zero placeholder and the resolver default. The `example-policy` file has
-placeholder values and must not be pinned; an owner writes their own policy, which is not
-part of this repository.
+digest), the all-zero placeholder, the resolver default and the example policy. The
+`example-policy` file has placeholder values and must not be pinned; an owner writes their
+own policy, which is not part of this repository.
 
 What the gate path refuses:
 
 * a LOCKED plan pinning the all-zero placeholder (`delisting_policy_placeholder`) or the
   security master's built-in `textbook-default` digest
   (`delisting_policy_is_resolver_default`), at propose, approve and every activation;
+* a LOCKED plan pinning the digest of the `example-policy` file that `--example` prints
+  (`delisting_policy_is_example`), at the same points;
 * in the security master, a pin that no owner-approved policy digests to (`policy_unpinned`),
   the built-in default even if approved (`policy_is_resolver_default`; use another
   `policy_id`), and an approval whose stored content no longer digests to its pin

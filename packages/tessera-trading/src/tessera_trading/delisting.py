@@ -7,7 +7,9 @@ A LOCKED plan pins the delisting-return policy by the sha256 of its canonical JS
 * ``RESOLVER_DEFAULT_DIGEST``, the security master's built-in ``textbook-default`` policy.
   An owner who wants those exact numbers must give them a different ``policy_id``, which
   changes the digest. A security-master test keeps this constant equal to
-  ``DEFAULT_POLICY.digest`` so drift is caught without importing it here.
+  ``DEFAULT_POLICY.digest`` so drift is caught without importing it here;
+* ``EXAMPLE_POLICY_DIGEST``, the EXAMPLE price-only policy that
+  ``python -m tessera_trading.policy_digest --example`` prints (placeholder values).
 """
 
 from __future__ import annotations
@@ -40,6 +42,8 @@ def delisting_pin_problem(experiment: Mapping[str, Any]) -> str | None:
         return "delisting_policy_placeholder"
     if pinned == RESOLVER_DEFAULT_DIGEST:
         return "delisting_policy_is_resolver_default"
+    if pinned == EXAMPLE_POLICY_DIGEST:
+        return "delisting_policy_is_example"
     return None
 
 
@@ -127,3 +131,14 @@ def load_price_only_policy(content: bytes) -> PriceOnlyDelistingPolicy:
             "compact separators, no trailing newline) so its digest is stable"
         )
     return policy
+
+
+# The EXAMPLE policy the digest helper prints. Its values are placeholders, so a LOCKED plan
+# that pins its digest is refused (``delisting_policy_is_example``).
+EXAMPLE_POLICY = PriceOnlyDelistingPolicy(
+    policy_id="example-policy",
+    description="EXAMPLE only: placeholder values, not a research choice.",
+    disappearance_return=-0.5,
+    missing_sessions=10,
+)
+EXAMPLE_POLICY_DIGEST = EXAMPLE_POLICY.digest

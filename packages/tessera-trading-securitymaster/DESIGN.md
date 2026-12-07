@@ -118,6 +118,7 @@ the `textbook-default` digest even if an owner approved that content
 digest), an approval whose stored bytes or parsed content no longer digest to the pin
 (`policy_digest_mismatch`), and a request `accept_assumed` that differs from the plan's. The
 plan itself refuses the all-zero placeholder and the default digest when it is locked.
+It also refuses the digest of the EXAMPLE price-only policy (`delisting_policy_is_example`).
 
 A gate plan need not use this service at all: `tessera_trading.delisting.
 PriceOnlyDelistingPolicy` defines a policy from price data alone (no security-master output),
