@@ -36,6 +36,7 @@ from tessera_trading_securitymaster.mcp_tools import (
 from tessera_control import research_modules
 from tessera_control.api import create_app
 from tessera_control.approval_trust import DESKTOP_OWNER_LABEL
+from tessera_control.dated_data_store import LocalDatedDataStorage
 from tessera_control.research_data_config import write_private
 
 
@@ -109,6 +110,21 @@ def test_agents_read_and_propose_only_the_owner_builds_and_decides(tmp_path, mon
     ran = _post(client, run, {"expected_digest": row["digest"]}, owner, "r2")
     assert ran.status_code == 200, ran.text
     assert ran.json()["status"] == "succeeded"
+    before = client.get(
+        f"{PREFIX}/securities/"
+        + client.get(
+            PREFIX + "/resolve", headers=reader, params={"ticker": "CASHT", "on": "2010-01-04"}
+        ).json()["matches"][0]["security_id"]
+        + "/final-return",
+        headers=reader,
+        params={"policy_ref": DEFAULT_POLICY.ref},
+    ).json()
+    assert before["basis"] == "identity_check_missing" and before["final_return"] is None
+    # The owner runs the identity check (CLI only); then numbers flow.
+    owner_service = service_module.SecmasterService(
+        LocalDatedDataStorage(tmp_path / "data"), settings=lambda cid: {}
+    )
+    owner_service.identity_check(by="owner")
     universe = client.get(PREFIX + "/universe", params={"on": "2010-01-04"}, headers=reader)
     assert universe.json()["count"] == 6
     cursor = universe.json()["cursor"]

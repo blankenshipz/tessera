@@ -102,6 +102,8 @@ def built(tmp_path, trading_on):
     second = service.run_build({"edgar": {"ciks": sorted(FILERS), "documents": True}}, by="owner")
     assert second["status"] == "succeeded", second
     _acquirer_close(service)
+    # The return path withholds every number until the vendor identity check has run.
+    service.identity_check(by="owner")
     service.seen = seen
     return service, clock
 

@@ -22,13 +22,35 @@ PriceLookup = Callable[[Security, str, str | None], float | None]
 
 
 class HistoricalDataPrices:
-    """Closes from the historicaldata archive log (raw daily ``close``, dimension ``1d``)."""
+    """Closes from the historicaldata archive log (raw daily ``close``, dimension ``1d``).
 
-    def __init__(self, log: DatedRowLog | None):
+    With a ``guard`` (``identity_feed.IdentityGuard``), a security built from a vendor piece
+    the identity check has not cleared reads no close at all."""
+
+    def __init__(self, log: DatedRowLog | None, guard: Any = None):
         self.log = log
+        self.guard = guard
 
     def __call__(self, security: Security, day: str, as_of: str | None) -> float | None:
+        hit = self._close(security, day, as_of)
+        return None if hit is None else hit[0]
+
+    def pair(
+        self, security: Security, first: str, second: str, as_of: str | None
+    ) -> tuple[float, float] | None:
+        """Closes on two days, or None when either is missing or the two come from
+        different pieces of one split vendor file (a pair never crosses a split boundary)."""
+        a, b = self._close(security, first, as_of), self._close(security, second, as_of)
+        if a is None or b is None:
+            return None
+        if a[1] is not b[1] and a[1].source_entity == b[1].source_entity:
+            return None
+        return a[0], b[0]
+
+    def _close(self, security: Security, day: str, as_of: str | None):
         if self.log is None:
+            return None
+        if self.guard is not None and self.guard.refusal(security) is not None:
             return None
         for lc in reversed(security.lifecycles):
             # A piece of a split vendor file reads only its own days: never a close from the
@@ -39,7 +61,7 @@ class HistoricalDataPrices:
                 (lc.source_entity, "close", f"{day}T00:00:00Z", "1d"), at=as_of or FAR_FUTURE
             )
             if row is not None and not row.retracted and isinstance(row.value, int | float):
-                return float(row.value)
+                return float(row.value), lc
         return None
 
 
@@ -53,6 +75,7 @@ def final_return(
     *,
     policy: FinalReturnPolicy,
     prices: PriceLookup = _no_prices,
+    guard: Any = None,
 ) -> dict[str, Any]:
     security = master.get(sid)
     terminal = security.terminal
@@ -98,6 +121,12 @@ def final_return(
             }
         )
 
+    # The vendor identity check (identity_feed.py): no number from an uncleared vendor piece.
+    refused = guard.refusal(security) if guard is not None else None
+    if refused is not None:
+        notes.append(refused[0])
+        return done(None, refused[0], status="needs_review", identity_detail=refused[1])
+
     final_price = details.get("final_price")
     if isinstance(final_price, int | float) and isinstance(last_close, int | float) and last_close:
         known = later(known, terminal.known_at)
@@ -132,6 +161,16 @@ def final_return(
             if acquirer is None:
                 notes.append("acquirer_unresolved")
                 return done(None, "deal_stock_acquirer_unresolved", status="needs_review")
+            refused = guard.refusal(acquirer) if guard is not None else None
+            if refused is not None:
+                notes.append(refused[0])
+                return done(
+                    None,
+                    refused[0],
+                    status="needs_review",
+                    acquirer_security=acquirer_id,
+                    identity_detail=refused[1],
+                )
             price = prices(acquirer, terminal.day, master.as_of)
             if price is None:
                 notes.append("acquirer_price_unavailable")

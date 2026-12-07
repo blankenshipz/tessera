@@ -53,6 +53,13 @@ from ._scope import (
 )
 from .edgar import EdgarFilingsConnector
 from .identity import IdentityRule, IdentityRuleError, resolve_identity_rule
+from .identity_feed import DECISIONS as IDENTITY_DECISIONS
+from .identity_feed import IdentityGuard, IdentityRefused, piece_actions
+from .identity_feed import append_resolution as append_identity_resolution
+from .identity_feed import exclusions as identity_exclusions
+from .identity_feed import read_report as read_identity_report
+from .identity_feed import read_resolutions as read_identity_resolutions
+from .identity_feed import write_report as write_identity_report
 from .master import SecurityMaster
 from .policy import BUILTIN_POLICIES, DEFAULT_POLICY, FinalReturnPolicy, policy_from, resolve_policy
 from .returns import HistoricalDataPrices, final_return
@@ -483,8 +490,9 @@ class SecmasterService:
         master = self.master(as_of, policy)
         if sid not in master.securities:
             raise NotFoundError("security_unknown", f"no security {sid} as of {as_of or 'now'}")
-        prices = HistoricalDataPrices(self._maybe(HISTORICALDATA_ARCHIVE_ID))
-        result = final_return(master, sid, policy=policy, prices=prices)
+        guard = self._identity_guard(master)
+        prices = HistoricalDataPrices(self._maybe(HISTORICALDATA_ARCHIVE_ID), guard=guard)
+        result = final_return(master, sid, policy=policy, prices=prices, guard=guard)
         if result.get("status") == "assumed" and not accept_assumed:
             return result | {
                 "status": "needs_review",
@@ -840,6 +848,82 @@ class SecmasterService:
             raise SecmasterError("review_not_recorded", report.error or "halted")
         return report.to_json()
 
+    # -- the vendor identity check, stored and resolved (identity_feed.py) -------------------
+
+    def _identity_root(self) -> Path:
+        return Path(self.storage.custody(REVIEW_CONNECTOR_ID).root)
+
+    def _identity_guard(self, master: SecurityMaster) -> IdentityGuard | None:
+        """None only when no vendor data is present (then there is no vendor close to guard)."""
+        if self._maybe(VENDOR_CONNECTOR_ID) is None:
+            return None
+        root = self._identity_root()
+        return IdentityGuard(read_identity_report(root), read_identity_resolutions(root), master)
+
+    def identity_check(
+        self, as_of: str | None = None, rule_ref: str | None = None, *, by: str
+    ) -> dict[str, Any]:
+        """Run the identity rule and store its defect report as the one the return path
+        checks. Owner path (CLI); the report holds no prices but stays on the instance."""
+        report = {
+            k: v
+            for k, v in self.vendor_defects(as_of, rule_ref).items()
+            if not k.startswith("experimental")
+        }
+        write_identity_report(self._identity_root(), report, by=by, at=self.clock())
+        return {
+            "report_digest": report["report_digest"],
+            "rule_ref": report["rule_ref"],
+            "rule_digest": report["rule_digest"],
+            "files_scanned": report["files_scanned"],
+            "files_flagged": report["files_flagged"],
+            "by_action": report["by_action"],
+            "report": report,
+        }
+
+    def identity_resolve(
+        self,
+        *,
+        by: str,
+        piece: str,
+        decision: str,
+        report_digest: str,
+        rationale: str | None = None,
+    ) -> dict[str, Any]:
+        """Record an owner decision on one flagged vendor piece, pinned to the stored report's
+        digest. A digest that is not the stored report's is refused as stale."""
+        if decision not in IDENTITY_DECISIONS:
+            raise SecmasterError("identity_decision_invalid", f"one of {IDENTITY_DECISIONS}")
+        root = self._identity_root()
+        report = read_identity_report(root)
+        if report is None:
+            raise SecmasterError("identity_check_missing", "run secmaster identity-check first")
+        if report_digest != report["report_digest"]:
+            raise SecmasterError(
+                "identity_report_stale",
+                f"the stored identity report is {report['report_digest']}, not {report_digest}",
+            )
+        if piece not in piece_actions(report):
+            raise SecmasterError("identity_piece_unknown", f"the report flags no piece {piece}")
+        entry = {
+            "piece": piece,
+            "decision": decision,
+            "report_digest": report_digest,
+            "by": by,
+            "at": self.clock(),
+            "rationale": rationale,
+        }
+        append_identity_resolution(root, entry)
+        return entry
+
+    def identity_exclusions(self) -> dict[str, Any]:
+        """What code outside the security master must drop or keep apart (identity_feed)."""
+        root = self._identity_root()
+        try:
+            return identity_exclusions(read_identity_report(root), read_identity_resolutions(root))
+        except IdentityRefused as error:
+            raise SecmasterError(error.code, error.detail) from None
+
 
 EXPERIMENTAL_NOTE = (
     "EXPERIMENTAL: the security master has known identity, merger-terms and lifecycle defects. "
@@ -871,6 +955,9 @@ for _name in (
     "final_return_pinned",
     "audit",
     "vendor_defects",
+    "identity_check",
+    "identity_resolve",
+    "identity_exclusions",
     "review_queue",
     "status",
     "policies",

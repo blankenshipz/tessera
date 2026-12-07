@@ -1,5 +1,5 @@
 """``tessera trading secmaster build|status|universe|events|review`` (and final-return, audit,
-defects, policy).
+defects, identity-check, identity-resolve, identity-exclusions, policy).
 
 ``add_parser(subcommands)`` adds ``secmaster`` to a ``trading`` sub-command group; it is
 exposed through the ``tessera.trading.cli`` entry point, which core mounts under
@@ -73,6 +73,22 @@ def add_parser(subcommands) -> argparse.ArgumentParser:
     )
     defects.add_argument("--as-of")
     defects.add_argument("--rule-ref", help="the identity rule's {rule_id}-v{n}@{sha256}")
+    check = actions.add_parser(
+        "identity-check", help="owner: run the identity rule and store the defect report"
+    )
+    check.add_argument("--as-of")
+    check.add_argument("--rule-ref", help="the identity rule's {rule_id}-v{n}@{sha256}")
+    check.add_argument("--out", type=Path, help="also write the full report JSON here")
+    ident = actions.add_parser(
+        "identity-resolve", help="owner: decide one flagged vendor piece, pinned to the report"
+    )
+    ident.add_argument("piece", help="the piece entity named in the report")
+    ident.add_argument("--decision", required=True, choices=("same_security", "exclude"))
+    ident.add_argument("--report-digest", required=True, help="the stored report's digest")
+    ident.add_argument("--rationale")
+    actions.add_parser(
+        "identity-exclusions", help="vendor entities and day ranges to drop or keep apart"
+    )
     review = actions.add_parser("review", help="the needs_review queue and owner resolutions")
     review_actions = review.add_subparsers(dest="review_action")
     listing = review_actions.add_parser("list")
@@ -170,6 +186,21 @@ def run(arguments: argparse.Namespace) -> int:
         result = service.audit(arguments.as_of)
     elif action == "defects":
         result = service.vendor_defects(arguments.as_of, arguments.rule_ref)
+    elif action == "identity-check":
+        result = service.identity_check(arguments.as_of, arguments.rule_ref, by=who)
+        if arguments.out:
+            arguments.out.write_text(json.dumps(result["report"], indent=2) + "\n", "utf-8")
+        result = {k: v for k, v in result.items() if k != "report"}
+    elif action == "identity-resolve":
+        result = service.identity_resolve(
+            by=who,
+            piece=arguments.piece,
+            decision=arguments.decision,
+            report_digest=arguments.report_digest,
+            rationale=arguments.rationale,
+        )
+    elif action == "identity-exclusions":
+        result = service.identity_exclusions()
     elif action == "review":
         sub = getattr(arguments, "review_action", None)
         if sub == "resolve":

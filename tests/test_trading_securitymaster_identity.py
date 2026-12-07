@@ -9,6 +9,7 @@ EDGAR is ``httpx.MockTransport``; nothing touches the network.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 from datetime import date, timedelta
@@ -28,6 +29,7 @@ from tessera_trading_securitymaster import (
     SecmasterError,
     SecmasterService,
     VendorLifecycleConnector,
+    exclusions,
 )
 from tessera_trading_securitymaster._scope import digest
 from tessera_trading_securitymaster.identity import GAP_SCAN_WEEKDAYS, weekdays_between
@@ -360,10 +362,11 @@ def test_recycled_ticker_is_split_and_the_first_company_ends_on_its_own(built, t
     assert delisting["date"] == "2033-07-29" and delisting["needs_review"]
     assert delisting["details"]["last_trade_date"] == "2033-07-29"
     assert delisting["details"]["last_close"] == 90.0
+    built.identity_check(by="owner")
     result = built.final_return(
         early["security_id"], policy_ref=DEFAULT_POLICY.ref, accept_assumed=True
     )
-    assert result["final_return"] == DEFAULT_POLICY.unknown_return
+    assert result["final_return"] == DEFAULT_POLICY.unknown_return, result["notes"]
     # No price crosses the boundary: each piece reads only its own days of the shared file.
     archive = built.storage.log("trading.historicaldata.archive")
     archive.append(
@@ -389,6 +392,12 @@ def test_recycled_ticker_is_split_and_the_first_company_ends_on_its_own(built, t
     assert prices(first, "2041-03-01", None) is None
     assert prices(second, "2041-03-01", None) == 10.0
     assert prices(second, "2033-04-04", None) is None
+    # Even a security that chained both pieces reads no pair across the split boundary.
+    chained = dataclasses.replace(first, lifecycles=[*first.lifecycles, *second.lifecycles])
+    assert prices(chained, "2033-04-04", None) == 90.0
+    assert prices(chained, "2041-03-01", None) == 10.0
+    assert prices.pair(chained, "2033-04-04", "2041-03-01", None) is None
+    assert prices.pair(chained, "2041-03-01", "2041-03-01", None) == (10.0, 10.0)
     item = _file(built.vendor_defects(), "TSTA")
     assert item["action"] == "split" and "identity_split" in item["reasons"]
     split = next(f for f in item["findings"] if f["code"] == "identity_split")
@@ -568,3 +577,92 @@ def test_cli_prints_the_defect_report(tmp_path, monkeypatch, trading_on, capsys)
     }
     bad = ["secmaster", "--state-dir", state, "defects", "--rule-ref", "nope@0"]
     assert cli.main(bad) == 2
+
+
+# -- the stored report, resolutions and the return-path guard (change 2, part b) ---------
+
+
+def _final(service, sid):
+    return service.final_return(sid, policy_ref=DEFAULT_POLICY.ref, accept_assumed=True)
+
+
+def test_vendor_data_without_an_identity_report_withholds_every_number(built):
+    sid = _one(built, "TSTA", "2033-04-04")["security_id"]
+    result = _final(built, sid)
+    assert result["final_return"] is None and result["status"] == "needs_review"
+    assert result["basis"] == "identity_check_missing"
+    assert "identity_check_missing" in result["notes"]
+    with pytest.raises(SecmasterError, match="identity_check_missing"):
+        built.identity_exclusions()
+    with pytest.raises(SecmasterError, match="identity_check_missing"):
+        built.identity_resolve(by="owner", piece="x", decision="exclude", report_digest="0" * 64)
+
+
+def test_a_flagged_unresolved_name_is_withheld_until_the_owner_resolves_it(built):
+    checked = built.identity_check(by="owner")
+    report = checked["report"]
+    assert checked["report_digest"] == report["report_digest"]
+    assert checked["rule_digest"] == IDENTITY_RULE.digest
+    assert "close" not in json.dumps(report)
+    rotn = _file(report, "TSTG")
+    assert rotn["action"] == "needs_review"
+    [piece] = rotn["pieces"]
+    withheld = _final(built, piece["security_id"])
+    assert withheld["final_return"] is None and withheld["basis"] == "identity_unresolved"
+    assert "identity_unresolved" in withheld["notes"]
+    # A split piece is cleared; an unflagged name is unchanged.
+    early = _one(built, "TSTA", "2033-04-04")["security_id"]
+    assert _final(built, early)["final_return"] == DEFAULT_POLICY.unknown_return
+
+    # A resolution pinned to another report digest is refused.
+    with pytest.raises(SecmasterError, match="identity_report_stale"):
+        built.identity_resolve(
+            by="owner", piece=piece["entity"], decision="same_security", report_digest="0" * 64
+        )
+    resolved = built.identity_resolve(
+        by="owner",
+        piece=piece["entity"],
+        decision="same_security",
+        report_digest=report["report_digest"],
+        rationale="synthetic",
+    )
+    assert resolved["report_digest"] == report["report_digest"]
+    released = _final(built, piece["security_id"])
+    assert released["final_return"] is not None and "identity_unresolved" not in released["notes"]
+
+    # A new report (here: a different as_of) makes that resolution stale again.
+    built.identity_check(as_of="2099-01-01T00:00:00Z", by="owner")
+    again = _final(built, piece["security_id"])
+    assert again["final_return"] is None and again["basis"] == "identity_unresolved"
+    assert built.identity_exclusions()["stale_resolutions"] == [
+        {"piece": piece["entity"], "report_digest": report["report_digest"]}
+    ]
+
+
+def test_exclusions_list_what_the_private_pipeline_must_drop_or_keep_apart(built):
+    report = built.identity_check(by="owner")["report"]
+    rotn = _file(report, "TSTG")["pieces"][0]["entity"]
+    built.identity_resolve(
+        by="owner", piece=rotn, decision="exclude", report_digest=report["report_digest"]
+    )
+    out = exclusions(report, _resolutions(built))
+    served = built.identity_exclusions()
+    assert served["experimental"] is True
+    assert out == {k: v for k, v in served.items() if not k.startswith("experimental")}
+    assert out["report_digest"] == report["report_digest"]
+    assert out["rule_digest"] == IDENTITY_RULE.digest
+    dropped = {row["piece"]: row["code"] for row in out["drop"]}
+    assert dropped[rotn] == "identity_excluded"
+    late = _file(report, "TSTE")["pieces"][0]["entity"]
+    assert dropped[late] == "identity_unresolved"
+    segments = {row["piece"] for row in out["segments"]}
+    assert {p["entity"] for p in _file(report, "TSTA")["pieces"]} <= segments
+    assert not segments & set(dropped)
+    sid = _file(report, "TSTG")["pieces"][0]["security_id"]
+    assert _final(built, sid)["basis"] == "identity_excluded"
+
+
+def _resolutions(service):
+    from tessera_trading_securitymaster.identity_feed import read_resolutions
+
+    return read_resolutions(service._identity_root())

@@ -75,3 +75,8 @@ __all__ = [
     "security_id",
     "trading_scope_problem",
 ]
+
+# The stored identity report, owner resolutions pinned to it, and the return-path guard.
+from .identity_feed import IdentityGuard, IdentityRefused, exclusions  # noqa: E402
+
+__all__ += ["IdentityGuard", "IdentityRefused", "exclusions"]
