@@ -6,8 +6,7 @@ trading module branch. Its schema numbers are not final until the branch is
 merged: an instance created from this branch cannot be migrated across that merge.** Pin the
 instance to one commit for a whole season (see [Pin one commit](#pin-one-commit-for-a-season)).
 
-Every step below is checked by `tests/test_trading_standalone_instance.py`, except where a step
-says it is not yet reachable. That test starts a fresh interpreter holding only core's `src`,
+Every step below is checked by `tests/test_trading_standalone_instance.py`. That test starts a fresh interpreter holding only core's `src`,
 `packages/tessera-trading/src` and third-party libraries (every other optional distribution is
 blocked) and drives a new state directory through the HTTP API. Run it by name:
 
@@ -15,11 +14,9 @@ blocked) and drives a new state directory through the HTTP API. Run it by name:
 .venv/bin/python -m pytest -p no:cacheprovider -q tests/test_trading_standalone_instance.py
 ```
 
-**Current status: the test stops at step 4 with an expected failure (xfail).** A plan with a
-`trading` extension can be created only while a module owns that extension (ADR 0194 section 1),
-and enabling the module needs a locked plan, so a fresh instance cannot get from "installed" to
-"enabled" through the API. Steps 1 to 3 pass. Steps 4 to 7 below show what the test runs once
-that gap is decided; until then they are **not verified** and should not be relied on.
+A plan's `trading` extension is validated against the installed Trading package before the
+module is enabled (validation only; ADR 0194 section 1), so a fresh instance locks its plan
+first and then enables the module against it.
 
 ## 1. Install core and Trading from one commit
 
@@ -94,15 +91,15 @@ To confirm the same on a running instance, use the existing read commands:
 
 There is no read command for the licensed-data guards because there is no switch to read.
 
-## 4. Lock a plan (not yet reachable on a fresh instance)
+## 4. Lock a plan (verified)
 
-The test refuses an `EXAMPLE` and a `DRAFT` plan and would then lock a synthetic plan as the
-owner: `POST /experiments` with a `trading` extension, then
-`POST /experiments/versions/{id}/lock` with the `expected_content_digest`. On a fresh instance
-the create is refused with `no active module owns the experiment extension namespace
-'trading'`, and the test records an expected failure here. The module stays not enabled.
+Lock a plan as the owner: `POST /experiments` with a `trading` extension (status `LOCKED`, a
+pinned delisting-policy digest) and machine-readable `kill_conditions`, then
+`POST /experiments/versions/{id}/lock` with the `expected_content_digest`. The extension is
+validated against the installed module; the module stays not enabled. An `EXAMPLE` or `DRAFT`
+extension can also be locked as an experiment, but step 5 refuses it.
 
-## 5. Enable the module (not yet verified)
+## 5. Enable the module (verified)
 
 Propose the enable with the locked plan as the module config and approve it as the owner, as
 in [Trading module v1](trading-module-v1.md#optional-install-enable-disable):
@@ -112,7 +109,9 @@ POST /modules/tessera.trading/enable      {"config": {"experiment_ref": "rexp_<i
 tessera modules approve <proposal_id> --expected-proposal-digest <digest> ...
 ```
 
-## 6. Run a campaign on the local worker (not yet verified)
+Enabling against an `EXAMPLE` or `DRAFT` plan is refused with `module_config_refused`.
+
+## 6. Run a campaign on the local worker (verified in-process)
 
 The test submits a campaign pinned to the module (`module_id`, `module_digest`,
 `config_digest`) with the plan and a gate experiment, one gate stage per plan test year, each
@@ -121,11 +120,11 @@ input. It runs the campaign to a terminal receipt with the test suite's in-proce
 harness and writes split locks directly, so this page gives no operator command for those two
 parts.
 
-## 7. Record a gate score bound to the receipt (not yet verified)
+## 7. Record a gate score bound to the receipt (verified)
 
 `POST /attempt-programs/{program}/scores` with only `periods` and `campaign_id`. The stored
-score's binding carries the receipt's digests and the plan's content digest, and uses the plan's
-scoring terms. Changed returns are refused with `score_output_unbound`; a `bps_per_turn` other
+score carries the receipt digest, its binding carries the plan's id and content digest, and
+it uses the plan's scoring terms. Changed returns are refused with `score_output_unbound`; a `bps_per_turn` other
 than the plan's is refused.
 
 ## Pin one commit for a season
