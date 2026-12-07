@@ -31,8 +31,12 @@ class HistoricalDataPrices:
         if self.log is None:
             return None
         for lc in reversed(security.lifecycles):
+            # A piece of a split vendor file reads only its own days: never a close from the
+            # other security that shares the file.
+            if not lc.covers_prices_on(day):
+                continue
             row = self.log.visible(
-                (lc.entity, "close", f"{day}T00:00:00Z", "1d"), at=as_of or FAR_FUTURE
+                (lc.source_entity, "close", f"{day}T00:00:00Z", "1d"), at=as_of or FAR_FUTURE
             )
             if row is not None and not row.retracted and isinstance(row.value, int | float):
                 return float(row.value)

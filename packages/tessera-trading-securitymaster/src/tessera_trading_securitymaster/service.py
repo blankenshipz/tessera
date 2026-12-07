@@ -52,6 +52,7 @@ from ._scope import (
     require_trading_scope,
 )
 from .edgar import EdgarFilingsConnector
+from .identity import IdentityRule, IdentityRuleError, resolve_identity_rule
 from .master import SecurityMaster
 from .policy import BUILTIN_POLICIES, DEFAULT_POLICY, FinalReturnPolicy, policy_from, resolve_policy
 from .returns import HistoricalDataPrices, final_return
@@ -362,13 +363,19 @@ class SecmasterService:
 
     # -- reads -------------------------------------------------------------------------------
 
-    def master(self, as_of: str | None = None, policy: FinalReturnPolicy | None = None):
+    def master(
+        self,
+        as_of: str | None = None,
+        policy: FinalReturnPolicy | None = None,
+        identity_rule: IdentityRule | None = None,
+    ):
         return SecurityMaster.from_logs(
             vendor=self._maybe(VENDOR_CONNECTOR_ID),
             edgar=self._maybe(EDGAR_CONNECTOR_ID),
             review=self._maybe(REVIEW_CONNECTOR_ID),
             as_of=as_of,
             policy=policy or self.policy(None, as_of),
+            identity_rule=identity_rule or resolve_identity_rule(None),
         )
 
     def universe(self, on: str, as_of: str | None = None) -> dict[str, Any]:
@@ -492,6 +499,20 @@ class SecmasterService:
         report = self.master(as_of).audit()
         report.pop("review_queue")
         return report
+
+    def vendor_defects(
+        self, as_of: str | None = None, rule_ref: str | None = None
+    ) -> dict[str, Any]:
+        """The vendor defect report: every file the identity rule flagged, with reason codes,
+        gap rows and the action taken (split / excluded / needs_review), under the rule's
+        digest. ``rule_ref`` pins the rule (``{rule_id}-v{version}@{sha256}``); None uses the
+        built-in rule, whose ref the report states."""
+        try:
+            rule = resolve_identity_rule(rule_ref)
+        except IdentityRuleError as error:
+            code, _, detail = str(error).partition(": ")
+            raise SecmasterError(code, detail) from None
+        return self.master(as_of, identity_rule=rule).defect_report()
 
     def review_queue(self, as_of: str | None = None) -> dict[str, Any]:
         queue = self.master(as_of).review_queue()
@@ -849,6 +870,7 @@ for _name in (
     "final_return",
     "final_return_pinned",
     "audit",
+    "vendor_defects",
     "review_queue",
     "status",
     "policies",

@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 
 import httpx
@@ -178,6 +179,17 @@ def _bar(day: str, close: str) -> list[str]:
     return [row[c] for c in DAY_COLUMNS]
 
 
+def dense_rows(edges: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The edge rows plus one row every 14 days between them (the first close), so a file
+    has no gap long enough for the vendor identity check to flag."""
+    (first, close), (last, last_close) = edges[0], edges[-1]
+    day, end, out = date.fromisoformat(first), date.fromisoformat(last), []
+    while day < end:
+        out.append((day.isoformat(), close))
+        day += timedelta(days=14)
+    return out + [(last, last_close)]
+
+
 def write_library(root: Path, *, drop: tuple[str, ...] = ()) -> Path:
     folder = root / "day_by_symbol"
     folder.mkdir(parents=True, exist_ok=True)
@@ -187,7 +199,7 @@ def write_library(root: Path, *, drop: tuple[str, ...] = ()) -> Path:
         if file in drop:
             continue
         symbols.append([symbol, history, name, "CS", exchange, status, delisted, cik, ""])
-        content = _csv(DAY_COLUMNS, [_bar(d, c) for d, c in edges])
+        content = _csv(DAY_COLUMNS, [_bar(d, c) for d, c in dense_rows(edges)])
         (folder / file).write_bytes(content)
         files.append(
             {"name": file, "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
@@ -199,6 +211,8 @@ def write_library(root: Path, *, drop: tuple[str, ...] = ()) -> Path:
 
 
 # cik -> (name, tickers, exchanges, [(accession, filed, form, items, document, text)])
+# Each filer's first filing (an early 10-K) predates its vendor listing, as on EDGAR, so the
+# identity check's EDGAR span cross-check has a plausible span to compare against.
 CASH_TEXT = (
     "<html><body><p>On June 30, 2015, Cash Target Inc completed its merger. At the effective "
     "time, each share of common stock, par value $0.01 per share, was converted into the right "
@@ -228,6 +242,7 @@ FILERS = {
         [],
         [],
         [
+            ("0001000001-04-000001", "2004-03-15", "10-K", "", "", None),
             ("0001000001-15-000004", "2015-04-01", "DEFM14A", "", "defm14a.htm", PROXY_TEXT),
             (
                 "0001000001-15-000010",
@@ -246,6 +261,7 @@ FILERS = {
         [],
         [],
         [
+            ("0001000002-04-000001", "2004-03-15", "10-K", "", "", None),
             ("0001000002-16-000010", "2016-03-31", "8-K", "2.01,3.01", "stock8k.htm", STOCK_TEXT),
             ("0001000099-16-000021", "2016-03-31", "25-NSE", "", "", None),
         ],
@@ -257,6 +273,7 @@ FILERS = {
         [],
         [],
         [
+            ("0001000005-04-000001", "2004-03-15", "10-K", "", "", None),
             ("0001000005-09-000003", "2009-01-20", "8-K", "1.03", "", None),
             ("0001000099-09-000030", "2009-02-05", "25-NSE", "", "", None),
         ],
@@ -266,6 +283,7 @@ FILERS = {
         ["PARNT"],
         ["NYSE"],
         [
+            ("0001000006-04-000001", "2004-03-15", "10-K", "", "", None),
             ("0001000006-18-000040", "2018-07-02", "8-K", "2.01,9.01", "spin8k.htm", SPIN_TEXT),
         ],
     ),
@@ -282,6 +300,7 @@ FILERS = {
         [],
         [],
         [
+            ("0001000008-04-000001", "2004-02-13", "10-K", "", "", None),
             ("0001000008-08-000005", "2008-04-20", "25", "", "", None),
         ],
     ),
@@ -291,6 +310,7 @@ FILERS = {
         [],
         [],
         [
+            ("0001000010-19-000001", "2019-03-15", "10-K", "", "", None),
             ("0001000010-26-000009", "2026-11-21", "8-K", "2.01", "recent8k.htm", RECENT_TEXT),
         ],
     ),
@@ -309,8 +329,8 @@ COMPANY_TICKERS = {
 }
 
 
-def submissions(cik: int) -> dict:
-    name, tickers, exchanges, filings = FILERS[cik]
+def submissions(cik: int, filers: dict | None = None) -> dict:
+    name, tickers, exchanges, filings = (filers or FILERS)[cik]
     recent = {
         k: []
         for k in (
@@ -340,9 +360,15 @@ def submissions(cik: int) -> dict:
     }
 
 
-def edgar_transport(seen: list[str] | None = None) -> httpx.MockTransport:
+def edgar_transport(
+    seen: list[str] | None = None,
+    filers: dict | None = None,
+    company_tickers: dict | None = None,
+) -> httpx.MockTransport:
+    filers = FILERS if filers is None else filers
+    company_tickers = COMPANY_TICKERS if company_tickers is None else company_tickers
     documents = {}
-    for cik, (_, _, _, filings) in FILERS.items():
+    for cik, (_, _, _, filings) in filers.items():
         for accession, _, _, _, document, text in filings:
             if text is not None:
                 path = f"/Archives/edgar/data/{cik}/{accession.replace('-', '')}/{document}"
@@ -354,12 +380,12 @@ def edgar_transport(seen: list[str] | None = None) -> httpx.MockTransport:
         assert request.headers["User-Agent"] == USER_AGENT
         path = request.url.path
         if path == "/files/company_tickers.json":
-            return httpx.Response(200, json=COMPANY_TICKERS)
+            return httpx.Response(200, json=company_tickers)
         if path.startswith("/submissions/CIK"):
             cik = int(path.removeprefix("/submissions/CIK").removesuffix(".json"))
-            if cik not in FILERS:
+            if cik not in filers:
                 return httpx.Response(404)
-            return httpx.Response(200, json=submissions(cik))
+            return httpx.Response(200, json=submissions(cik, filers))
         if path in documents:
             return httpx.Response(200, text=documents[path])
         return httpx.Response(404)

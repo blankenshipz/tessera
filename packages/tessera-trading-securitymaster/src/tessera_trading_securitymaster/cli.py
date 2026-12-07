@@ -1,5 +1,5 @@
 """``tessera trading secmaster build|status|universe|events|review`` (and final-return, audit,
-policy).
+defects, policy).
 
 ``add_parser(subcommands)`` adds ``secmaster`` to a ``trading`` sub-command group; it is
 exposed through the ``tessera.trading.cli`` entry point, which core mounts under
@@ -68,6 +68,11 @@ def add_parser(subcommands) -> argparse.ArgumentParser:
     )
     audit = actions.add_parser("audit", help="coverage audit report")
     audit.add_argument("--as-of")
+    defects = actions.add_parser(
+        "defects", help="vendor defect report under the pinned identity rule"
+    )
+    defects.add_argument("--as-of")
+    defects.add_argument("--rule-ref", help="the identity rule's {rule_id}-v{n}@{sha256}")
     review = actions.add_parser("review", help="the needs_review queue and owner resolutions")
     review_actions = review.add_subparsers(dest="review_action")
     listing = review_actions.add_parser("list")
@@ -163,6 +168,8 @@ def run(arguments: argparse.Namespace) -> int:
         )
     elif action == "audit":
         result = service.audit(arguments.as_of)
+    elif action == "defects":
+        result = service.vendor_defects(arguments.as_of, arguments.rule_ref)
     elif action == "review":
         sub = getattr(arguments, "review_action", None)
         if sub == "resolve":

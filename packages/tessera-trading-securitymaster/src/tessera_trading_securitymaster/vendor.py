@@ -6,8 +6,11 @@ Builder input from a downloaded HistoricalData.net library (the same operator-on
 * ``symbols.csv`` exactly as delivered (README section 6: one row per lifecycle, with
   ``symbol_history``, ``exchange``, ``status``, ``delisted_at``, ``cik``, ``figi``);
 * an *edges index*: for each ``day_by_symbol`` file, its name, size and SHA-256 (checked
-  against the collection manifest when one is present) and the line number, date and raw
-  close of its first and last row. The bars themselves stay in the historicaldata log.
+  against the collection manifest when one is present), the line number, date and raw
+  close of its first and last row, and an identity scan: the largest calendar gap between
+  priced rows, the rows on either side of every gap that skips more than
+  ``GAP_SCAN_WEEKDAYS`` weekdays, and, for a delisted file, any priced rows after the
+  delisting date in its name. The bars themselves stay in the historicaldata log.
 
 Every fact is a dated row on the vendor lifecycle entity (``historicaldata.net:SYM`` or
 ``historicaldata.net:SYM@delisted:DATE``), ``known_at`` = the download time (the vendor
@@ -23,6 +26,7 @@ import io
 import json
 import os
 from collections.abc import Iterable, Iterator, Mapping
+from datetime import date
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -53,11 +57,15 @@ from ._scope import (
     day_time,
     require_trading_scope,
 )
+from .identity import GAP_SCAN_WEEKDAYS, weekdays_between
 
 SOURCE = "historicaldata.net"
 SYMBOLS_REFERENCE = "secmaster-vendor:symbols.csv"
 INDEX_REFERENCE = "secmaster-vendor:edges-index:day_by_symbol"
-INDEX_VERSION = "secmaster-edges-index-v1"
+INDEX_VERSION = "secmaster-edges-index-v2"
+# v1 indexes (first/last rows only) still normalize; the resolver flags their lifecycles
+# ``identity_unscanned``.
+INDEX_VERSIONS = ("secmaster-edges-index-v1", INDEX_VERSION)
 DEFAULT_MAX_FILE_BYTES = 1024 * 1024 * 1024
 MAX_FILES = 100_000
 
@@ -152,14 +160,12 @@ class VendorLifecycleConnector(Connector):
             content = self._read(relative)
             if manifest is not None:
                 manifest.verify(relative, content)
-            first, last, count = _first_last(content, relative)
+            scan = _scan(content, relative, delisted_at=named.delisted_at)
             files.append(
                 {
-                    "first": first,
-                    "last": last,
+                    **scan,
                     "lifecycle": named.lifecycle,
                     "name": relative,
-                    "rows": count,
                     "sha256": hashlib.sha256(content).hexdigest(),
                     "size": len(content),
                 }
@@ -204,7 +210,8 @@ def _text(content: bytes) -> str:
         raise ConnectorError("the file is not text") from None
 
 
-def _first_last(content: bytes, where: str) -> tuple[dict | None, dict | None, int]:
+def _scan(content: bytes, where: str, *, delisted_at: str | None = None) -> dict[str, Any]:
+    """First and last priced rows, plus the identity scan (gaps, rows after delisting)."""
     reader = csv.reader(io.StringIO(_text(content), newline=""))
     header = next(reader, None)
     if not header or "date" not in header or "close" not in header:
@@ -212,6 +219,10 @@ def _first_last(content: bytes, where: str) -> tuple[dict | None, dict | None, i
     at_date, at_close = header.index("date"), header.index("close")
     first = last = None
     count = 0
+    gaps: list[dict[str, Any]] = []
+    largest: dict[str, Any] | None = None
+    after_rows = 0
+    after_first = None
     for number, row in enumerate(reader, start=2):
         if not row:
             continue
@@ -223,11 +234,32 @@ def _first_last(content: bytes, where: str) -> tuple[dict | None, dict | None, i
         point = {"close": row[at_close], "date": row[at_date], "line": number}
         if first is None:
             first = point
-        if last is not None and row[at_date] <= last["date"]:
-            raise ConnectorError(f"{where} line {number}: dates are not ascending")
+        if last is not None:
+            if row[at_date] <= last["date"]:
+                raise ConnectorError(f"{where} line {number}: dates are not ascending")
+            calendar = (date.fromisoformat(row[at_date]) - date.fromisoformat(last["date"])).days
+            skipped = weekdays_between(last["date"], row[at_date])
+            gap = {"after": point, "before": last, "calendar_days": calendar, "weekdays": skipped}
+            if largest is None or calendar > largest["calendar_days"]:
+                largest = gap
+            if skipped > GAP_SCAN_WEEKDAYS:
+                gaps.append(gap)
+        if delisted_at is not None and row[at_date] > delisted_at:
+            after_rows += 1
+            after_first = after_first or point
         last = point
         count += 1
-    return first, last, count
+    return {
+        "after_delisting": (
+            None if not after_rows else {"first": after_first, "last": last, "rows": after_rows}
+        ),
+        "first": first,
+        "gap_scan_weekdays": GAP_SCAN_WEEKDAYS,
+        "gaps": gaps,
+        "largest_gap": largest,
+        "last": last,
+        "rows": count,
+    }
 
 
 def _attrs(cite: str, **extra: str) -> tuple[tuple[str, str], ...]:
@@ -332,11 +364,13 @@ def index_facts(content: bytes, retrieved_at: str) -> Iterator[Observation]:
         index = json.loads(content)
     except ValueError:
         raise ConnectorError("the edges index is not JSON") from None
-    if not isinstance(index, dict) or index.get("version") != INDEX_VERSION:
+    if not isinstance(index, dict) or index.get("version") not in INDEX_VERSIONS:
         raise ConnectorError("the edges index has the wrong version")
     for item in index.get("files", []):
         entity = item["lifecycle"]
         sha = item["sha256"][:16]
+        if index["version"] != INDEX_VERSIONS[0]:
+            yield from _scan_facts(item, entity, sha, retrieved_at)
         for edge in ("first", "last"):
             point = item.get(edge)
             if point is None:
@@ -353,3 +387,51 @@ def index_facts(content: bytes, retrieved_at: str) -> Iterator[Observation]:
                 source_known_at=retrieved_at,
                 attributes=_attrs(f"{SOURCE}:{item['name']}#L{point['line']}", file_sha256=sha),
             )
+
+
+def _scan_facts(item: Mapping[str, Any], entity: str, sha: str, retrieved_at: str):
+    """``vendor.scan`` (one per file) and ``vendor.gap`` (one per long gap) facts."""
+    name = item["name"]
+    first = item.get("first")
+    anchor = day_time(first["date"]) if first else day_time(COVERAGE_START)
+    summary = {
+        "after_delisting": item.get("after_delisting"),
+        "file": name,
+        "gap_scan_weekdays": item.get("gap_scan_weekdays"),
+        "gaps": len(item.get("gaps") or []),
+        "largest_gap": item.get("largest_gap"),
+        "rows": item.get("rows"),
+    }
+    yield Observation(
+        entity,
+        "vendor.scan",
+        anchor,
+        json.dumps(summary, sort_keys=True, separators=(",", ":"))[:4096],
+        source_known_at=retrieved_at,
+        attributes=_attrs(f"{SOURCE}:{name}", file_sha256=sha),
+    )
+    for gap in item.get("gaps") or []:
+        before, after = gap["before"], gap["after"]
+        for point in (before, after):
+            try:
+                float(point["close"])
+            except ValueError:
+                raise ConnectorError(f"{name}: close is not a number") from None
+        value = {
+            "after": after,
+            "before": before,
+            "calendar_days": gap["calendar_days"],
+            "file": name,
+            "weekdays": gap["weekdays"],
+        }
+        yield Observation(
+            entity,
+            "vendor.gap",
+            day_time(after["date"]),
+            json.dumps(value, sort_keys=True, separators=(",", ":")),
+            dimension=before["date"],
+            source_known_at=retrieved_at,
+            attributes=_attrs(
+                f"{SOURCE}:{name}#L{before['line']}-L{after['line']}", file_sha256=sha
+            ),
+        )

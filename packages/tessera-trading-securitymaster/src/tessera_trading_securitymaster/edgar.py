@@ -9,6 +9,10 @@ second, ``httpx`` injectable so tests never touch the network):
 * ``https://data.sec.gov/submissions/CIK##########.json`` and its older pages: the filer's
   name, former names, tickers, exchanges and filing list (form, items, filing date,
   accession, primary document);
+* per submissions page, the filer's *filing span* over every form (not only the kept ones):
+  first and last filing date, periodic-report and fund-form counts, and how many older
+  pages the main file lists, so the resolver can check a vendor span against it
+  (``identity.py``);
 * optionally, the primary documents of the filings that explain an ending (8-K items
   1.01/1.03/2.01/3.01, DEFM14A, S-4, 10-12B/G, SC TO-T), read for deal terms (``terms.py``).
 
@@ -38,6 +42,7 @@ from tessera_control.connector_kit import (
 )
 
 from ._scope import DATA_CLASS, EDGAR_CONNECTOR_ID, MODULE_SCOPE, day_time, require_trading_scope
+from .identity import FUND_FORMS, PERIODIC_FORMS
 from .terms import html_to_text, parse_terms
 
 DEFAULT_WWW_URL = "https://www.sec.gov"
@@ -280,6 +285,42 @@ def _filings(tables: Iterable[Mapping[str, Any]]) -> Iterator[dict[str, Any]]:
             }
 
 
+def _base_form(form: str) -> str:
+    return form.removesuffix("/A")
+
+
+def _span(tables: Iterable[Mapping[str, Any]], pages_expected: int | None) -> dict | None:
+    """First/last filing date and form-family counts over every row of a page."""
+    dates: list[str] = []
+    periodic: list[str] = []
+    fund = 0
+    for table in tables:
+        if not table or not isinstance(table.get("filingDate"), list):
+            continue
+        forms = table.get("form") or [""] * len(table["filingDate"])
+        for filed, form in zip(table["filingDate"], forms, strict=False):
+            filed = str(filed)
+            if not _DATE.match(filed):
+                continue
+            dates.append(filed)
+            base = _base_form(str(form))
+            if base in PERIODIC_FORMS:
+                periodic.append(filed)
+            elif base in FUND_FORMS:
+                fund += 1
+    if not dates and pages_expected is None:
+        return None
+    return {
+        "filings": len(dates),
+        "first_filed": min(dates) if dates else None,
+        "fund_forms": fund,
+        "last_filed": max(dates) if dates else None,
+        "last_periodic": max(periodic) if periodic else None,
+        "pages_expected": pages_expected,
+        "periodic_forms": len(periodic),
+    }
+
+
 def _attrs(cite: str, **extra: str) -> tuple[tuple[str, str], ...]:
     pairs = {"cite": cite, "confidence": "high", "source": "sec.edgar", **extra}
     return tuple(sorted((k, v[:256]) for k, v in pairs.items() if v))
@@ -346,8 +387,21 @@ def _submission_facts(payload: RawPayload) -> Iterator[Observation]:
                     attributes=_attrs(cite, until=str(former.get("to", ""))[:10]),
                 )
         tables = [document["filings"].get("recent", {})]
+        pages_expected: int | None = len(document["filings"].get("files") or [])
     else:
         tables = [document]
+        pages_expected = None
+    span = _span(tables, pages_expected)
+    if span is not None:
+        yield Observation(
+            entity,
+            "edgar.filing_span",
+            stamp,
+            json.dumps(span, sort_keys=True, separators=(",", ":")),
+            dimension=name,
+            source_known_at=retrieved,
+            attributes=_attrs(cite),
+        )
     for filing in _filings(tables):
         yield Observation(
             entity,

@@ -13,10 +13,18 @@ company later gets a different id. Lifecycles are chained when the vendor links 
 (``symbol_history``), when a ``renamed`` row shares a FIGI/CIK with a lifecycle whose
 history holds its symbol, or (medium confidence) when one CIK ends one lifecycle and starts
 another within ``LINK_GAP_DAYS`` without overlap.
+
+Before chaining, every vendor lifecycle goes through the vendor identity check
+(``identity.py``, review B1): a long gap between priced rows splits the file into separate
+securities when CIK, name or FIGI evidence changes across it, and is otherwise flagged
+``identity_gap`` for review; EDGAR span conflicts, rows after the delisting date, price
+jumps across gaps and vendor-type conflicts are flagged. ``defect_report()`` lists every
+flagged file under the rule's digest.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
@@ -29,9 +37,20 @@ from tessera_trading_historicaldata.hdnet import COVERAGE_START
 from tessera_control.dated_rows import DatedRow, DatedRowLog
 
 from ._scope import digest, event_day, later, security_id
+from .identity import (
+    IDENTITY_RULE,
+    FilerSpan,
+    IdentityRule,
+    filer_span,
+    fund_like_name,
+    log_return,
+    shift,
+    terminal_filing,
+)
 from .policy import DEFAULT_POLICY, FinalReturnPolicy
 
 FAR_FUTURE = "2999-12-31T23:59:59Z"
+DEFECT_REPORT_VERSION = "secmaster-vendor-defects-v1"
 LINK_GAP_DAYS = 5
 MERGER_LOOKBACK_DAYS = 400
 _SUFFIX = re.compile(
@@ -70,6 +89,22 @@ class Lifecycle:
     seen: str | None = None
     known_at: str = ""
     cite: str = ""
+    scan: dict[str, Any] | None = None  # the edges index's identity scan of the file
+    scan_sha: str = ""
+    gaps: list[dict[str, Any]] = field(default_factory=list)
+    # A piece of a split vendor file: the vendor lifecycle and the days it covers.
+    vendor_entity: str = ""
+    segment: tuple[str, str] | None = None
+    flags: list[str] = field(default_factory=list)
+    excluded: bool = False
+
+    @property
+    def source_entity(self) -> str:
+        """The vendor lifecycle (and price-file entity) this lifecycle reads."""
+        return self.vendor_entity or self.entity
+
+    def covers_prices_on(self, on: str) -> bool:
+        return self.segment is None or self.segment[0] <= on <= self.segment[1]
 
     @property
     def start(self) -> str:
@@ -118,6 +153,7 @@ class Filer:
     former_names: list[tuple[str, str]] = field(default_factory=list)
     filings: list[Filing] = field(default_factory=list)
     known_at: str = ""
+    spans: dict[str, dict[str, Any]] = field(default_factory=dict)  # per submissions page
 
 
 @dataclass
@@ -178,6 +214,7 @@ class Security:
     tickers: list[TickerInterval] = field(default_factory=list)
     events: list[Event] = field(default_factory=list)
     flags: list[str] = field(default_factory=list)
+    excluded: bool = False
 
     @property
     def first(self) -> Lifecycle:
@@ -241,6 +278,7 @@ class Security:
             "status": "listed" if self.end is None else "ended",
             "end_reason": None if terminal is None else terminal.details.get("reason"),
             "flags": list(self.flags),
+            "excluded": self.excluded,
             "known_at": self.known_at,
         }
 
@@ -285,8 +323,24 @@ def read_lifecycles(rows: Iterable[DatedRow]) -> dict[str, Lifecycle]:
         elif name == "last_trade":
             lc.last_trade = Cited(row.value, row.known_at, attrs.get("cite", ""))
             lc.last_day = event_day(row.event_time)
+        elif name == "scan":
+            lc.scan = json.loads(str(row.value))
+            lc.scan_sha = attrs.get("file_sha256", "")
+        elif name == "gap":
+            gap = json.loads(str(row.value))
+            gap |= {
+                "cite": attrs.get("cite", ""),
+                "known_at": row.known_at,
+                "sha": attrs.get("file_sha256", ""),
+            }
+            lc.gaps.append(gap)
     for lc in found.values():
         lc.history.sort(key=lambda pair: pair[1])
+        # Only gaps of the file the latest scan read (a re-delivered file replaces them).
+        lc.gaps = sorted(
+            (g for g in lc.gaps if lc.scan is not None and g["sha"] == lc.scan_sha),
+            key=lambda g: g["before"]["date"],
+        )
     latest = max((lc.seen for lc in found.values() if lc.seen), default=None)
     if latest is not None:
         # Only the latest vendor snapshot counts: a re-filed lifecycle is not counted twice.
@@ -319,6 +373,8 @@ def read_filers(rows: Iterable[DatedRow]) -> tuple[dict[str, Filer], dict[str, C
             filer.tickers = tuple(t for t in str(row.value).split("|") if t)
         elif row.field == "edgar.exchanges":
             filer.exchanges = tuple(e for e in str(row.value).split("|") if e)
+        elif row.field == "edgar.filing_span":
+            filer.spans[row.dimension] = json.loads(str(row.value))
         elif row.field == "edgar.former_name":
             filer.former_names.append((str(row.value), event_day(row.event_time)))
         elif row.field == "edgar.filing":
@@ -364,8 +420,6 @@ class Resolution:
 
 
 def read_resolutions(rows: Iterable[DatedRow]) -> tuple[dict[str, Resolution], list[DatedRow]]:
-    import json
-
     found: dict[str, Resolution] = {}
     policies: list[DatedRow] = []
     for row in rows:
@@ -399,6 +453,77 @@ def normal_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", lowered).strip()
 
 
+def _touches(piece: Lifecycle, scope: Any, pieces: list[Lifecycle]) -> bool:
+    if scope == "all":
+        return True
+    if scope == "last":
+        return piece is pieces[-1]
+    kind, *values = scope
+    if kind == "piece":
+        return piece.entity == values[0]
+    low, high = piece.first_day or "", piece.last_day or "9999-12-31"
+    return any(low <= value <= high for value in values)
+
+
+def _identity_differs(a: Lifecycle, b: Lifecycle) -> list[str]:
+    """Which security-level identifiers of two lifecycles disagree (both present)."""
+    why = []
+    if a.figi and b.figi and a.figi != b.figi:
+        why.append("figi")
+    if a.cik and b.cik and a.cik.value != b.cik.value:
+        why.append("cik")
+    left, right = normal_name(a.name), normal_name(b.name)
+    if left and right and left != right:
+        why.append("name")
+    return why
+
+
+def _symbol_on(lc: Lifecycle, on: str) -> str:
+    held = [symbol for symbol, since in lc.history if since <= on]
+    if held:
+        return held[-1]
+    return lc.history[0][0] if lc.history else lc.symbol
+
+
+def _intervals(lc: Lifecycle) -> list[tuple[str, str, str | None]]:
+    """The symbol intervals a lifecycle claims (vendor history, else its own rows)."""
+    history = lc.history or [(lc.symbol, lc.first_day or lc.start)]
+    out = []
+    for i, (symbol, since) in enumerate(history):
+        end = _shift(history[i + 1][1], -1) if i + 1 < len(history) else lc.end
+        out.append((symbol, since, end))
+    return out
+
+
+def _slice_history(
+    history: list[tuple[str, str]], start: str, end: str, first: bool
+) -> list[tuple[str, str]]:
+    """The part of a vendor symbol history that falls in one piece ``[start, end]``."""
+    if not history:
+        return []
+    if first:
+        return [(s, d) for s, d in history if d <= end] or [(history[0][0], start)]
+    prior = [s for s, d in history if d <= start]
+    head = prior[-1] if prior else history[0][0]
+    kept = [(s, d) for s, d in history if start < d <= end]
+    if kept and kept[0][0] == head:
+        kept = kept[1:]
+    return [(head, start), *kept]
+
+
+def _without_price(point: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A scanned row (date, line) without its close: the defect report carries no prices."""
+    if point is None:
+        return None
+    return {k: v for k, v in point.items() if k != "close"}
+
+
+def _gap_without_prices(gap: dict[str, Any] | None) -> dict[str, Any] | None:
+    if gap is None:
+        return None
+    return {k: _without_price(v) if k in ("before", "after") else v for k, v in gap.items()}
+
+
 def item_id(security: str, kind: str, day_text: str, key: str = "") -> str:
     return "rv_" + digest([security, kind, day_text, key])[:16]
 
@@ -415,9 +540,14 @@ class SecurityMaster:
         *,
         as_of: str | None,
         policy: FinalReturnPolicy = DEFAULT_POLICY,
+        identity_rule: IdentityRule = IDENTITY_RULE,
     ):
         self.as_of = as_of
         self.policy = policy
+        self.identity_rule = identity_rule
+        # vendor lifecycle entity -> its identity check (only files with a finding).
+        self.identity: dict[str, dict[str, Any]] = {}
+        self.scanned: int = 0
         self.filers = dict(filers)
         self.ticker_ciks = dict(ticker_ciks)
         self.resolutions = dict(resolutions)
@@ -434,11 +564,20 @@ class SecurityMaster:
         review: DatedRowLog | None = None,
         as_of: str | None = None,
         policy: FinalReturnPolicy = DEFAULT_POLICY,
+        identity_rule: IdentityRule = IDENTITY_RULE,
     ) -> SecurityMaster:
         lifecycles = read_lifecycles(_rows(vendor, as_of))
         filers, tickers = read_filers(_rows(edgar, as_of))
         resolutions, _ = read_resolutions(_rows(review, as_of))
-        return cls(lifecycles, filers, tickers, resolutions, as_of=as_of, policy=policy)
+        return cls(
+            lifecycles,
+            filers,
+            tickers,
+            resolutions,
+            as_of=as_of,
+            policy=policy,
+            identity_rule=identity_rule,
+        )
 
     # -- identity --------------------------------------------------------------------------
 
@@ -474,7 +613,10 @@ class SecurityMaster:
             ]
             if len(match) != 1:
                 orphan_renamed.append(lc)
-        chains = self._chains(list(primary.values()))
+        pieces: list[Lifecycle] = []
+        for key in sorted(primary):
+            pieces += self._identity(primary[key], primary)
+        chains = self._chains(pieces)
         for lc in orphan_renamed:
             chains.append(([lc], ["renamed_unlinked"]))
         for chain, flags in chains:
@@ -504,12 +646,342 @@ class SecurityMaster:
             chains.append((current, []))
         return chains
 
+    # -- the vendor identity check (identity.py, review B1) -----------------------------------
+
+    def _finding(self, code: str, scope: Any, **detail: Any) -> dict[str, Any]:
+        return {"code": code, "action": self.identity_rule.action(code), "_scope": scope, **detail}
+
+    def _identity(self, lc: Lifecycle, everyone: Mapping[str, Lifecycle]) -> list[Lifecycle]:
+        """Split, flag or exclude one vendor lifecycle under the identity rule.
+
+        Returns the lifecycle itself, or its pieces when a long gap carries identity
+        evidence. A piece on the side the evidence excludes keeps no CIK, FIGI, name, type
+        or exchange (they are the file's last-known identity, which belongs to the other
+        side), so it never chains to the issuer and ends as its own terminal security.
+        """
+        rule = self.identity_rule
+        if lc.scan is not None:
+            self.scanned += 1
+        filer = self.filers.get(lc.cik.value) if lc.cik else None
+        span = filer_span(filer.spans) if filer else None
+        terminal = terminal_filing(filer.filings, span, rule) if filer else None
+        findings: list[dict[str, Any]] = []
+        if lc.first_trade is not None and lc.scan is None:
+            findings.append(
+                self._finding("identity_unscanned", "all", detail="edges_index_without_scan")
+            )
+        if lc.delisted_at and lc.last_day:
+            if lc.last_day > shift(lc.delisted_at, rule.rows_after_delisting_days):
+                after = (lc.scan or {}).get("after_delisting") or {}
+                findings.append(
+                    self._finding(
+                        "rows_after_delisting",
+                        "last",
+                        detail="priced_rows_after_vendor_delisted_at",
+                        vendor_delisted_at=lc.delisted_at,
+                        last_trade_date=lc.last_day,
+                        rows_after=after.get("rows"),
+                        first_after=_without_price(after.get("first")),
+                    )
+                )
+        splits: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
+        for gap in lc.gaps:
+            if gap["weekdays"] <= rule.gap_trading_days:
+                continue
+            before, after = gap["before"], gap["after"]
+            jump = log_return(before["close"], after["close"])
+            evidence = self._gap_evidence(lc, gap, span, terminal, everyone)
+            sides = sorted({e["side"] for e in evidence})
+            row = {
+                "before": _without_price(before),
+                "after": _without_price(after),
+                "calendar_days": gap["calendar_days"],
+                "weekdays": gap["weekdays"],
+                "log_return": None if jump is None else round(jump, 6),
+                "cite": gap["cite"],
+                "evidence": evidence,
+            }
+            days = ("days", before["date"], after["date"])
+            if len(sides) == 1:
+                splits.append((gap, sides[0], row))
+            else:
+                why = "conflicting_identity_evidence" if sides else "no_identity_evidence"
+                findings.append(self._finding("identity_gap", days, detail=why, gap=row))
+            if jump is not None and abs(jump) > rule.max_abs_log_jump:
+                findings.append(
+                    self._finding(
+                        "price_jump_across_gap", days, detail="abs_log_return_above_rule", gap=row
+                    )
+                )
+        pieces = self._split(lc, splits) if splits else [lc]
+        if pieces is None:  # the evidence excludes every piece: it cannot be right
+            for gap, _, row in splits:
+                days = ("days", gap["before"]["date"], gap["after"]["date"])
+                findings.append(
+                    self._finding(
+                        "identity_gap", days, detail="evidence_excludes_every_piece", gap=row
+                    )
+                )
+            pieces, splits = [lc], []
+        for gap, side, row in splits:
+            days = ("days", gap["before"]["date"], gap["after"]["date"])
+            findings.append(
+                self._finding(
+                    "identity_split",
+                    days,
+                    detail=f"identity_evidence_excludes_{side}_side",
+                    excluded_side=side,
+                    gap=row,
+                )
+            )
+        for piece in pieces:
+            findings += self._piece_checks(piece, filer, span, terminal)
+        if not findings:
+            return pieces
+        for found in findings:
+            scope = found.pop("_scope")
+            touched = [p for p in pieces if _touches(p, scope, pieces)]
+            found["pieces"] = [p.entity for p in touched]
+            for p in touched:
+                if found["code"] not in p.flags:
+                    p.flags.append(found["code"])
+                if found["action"] == "excluded":
+                    p.excluded = True
+        scan = lc.scan or {}
+        self.identity[lc.entity] = {
+            "lifecycle": lc.entity,
+            "file": scan.get("file") or (lc.first_trade.cite if lc.first_trade else ""),
+            "symbol": lc.symbol,
+            "vendor_name": lc.name,
+            "vendor_type": lc.type,
+            "vendor_status": lc.status,
+            "vendor_delisted_at": lc.delisted_at,
+            "cik": lc.cik.value if lc.cik else None,
+            "first_trade_date": lc.first_day,
+            "last_trade_date": lc.last_day,
+            "rows": scan.get("rows"),
+            "largest_gap": _gap_without_prices(scan.get("largest_gap")),
+            "findings": findings,
+            "pieces": [
+                {
+                    "entity": p.entity,
+                    "first_trade_date": p.first_day,
+                    "last_trade_date": p.last_day,
+                    "holds_vendor_identity": p.cik is not None or bool(p.name),
+                }
+                for p in pieces
+            ],
+        }
+        return pieces
+
+    def _gap_evidence(
+        self,
+        lc: Lifecycle,
+        gap: dict[str, Any],
+        span: FilerSpan | None,
+        terminal: Filing | None,
+        everyone: Mapping[str, Lifecycle],
+    ) -> list[dict[str, Any]]:
+        """Security-level evidence that the two sides of a gap are different securities.
+        Each item names the side that is *not* the file's last-known identity."""
+        rule = self.identity_rule
+        before, after = gap["before"]["date"], gap["after"]["date"]
+        cik = lc.cik.value if lc.cik else None
+        out: list[dict[str, Any]] = []
+        if (
+            "edgar_first_filing_after_gap" in rule.split_evidence
+            and span is not None
+            and span.first_filed
+        ):
+            cutoff = shift(span.first_filed, -rule.edgar_start_slack_days)
+            if before < cutoff <= after:
+                out.append(
+                    {
+                        "kind": "edgar_first_filing_after_gap",
+                        "side": "before",
+                        "cik": cik,
+                        "first_filed": span.first_filed,
+                        "cite": f"sec:submissions/CIK{cik}.json",
+                    }
+                )
+        if "edgar_terminal_before_gap" in rule.split_evidence and terminal is not None:
+            limit = shift(terminal.filed, rule.edgar_terminal_slack_days)
+            if before <= limit < after:
+                out.append(
+                    {
+                        "kind": "edgar_terminal_before_gap",
+                        "side": "after",
+                        "cik": cik,
+                        "terminal_form": terminal.form,
+                        "terminal_filed": terminal.filed,
+                        "cite": terminal.cite,
+                    }
+                )
+        if "other_lifecycle_claims_side" in rule.split_evidence:
+            sides = (("before", lc.first_day or before, before), ("after", after, lc.last_day))
+            for key in sorted(everyone):
+                other = everyone[key]
+                if other is lc:
+                    continue
+                differs = _identity_differs(lc, other)
+                if not differs:
+                    continue  # the same symbol alone is never evidence
+                for side, low, high in sides:
+                    high = high or low
+                    held = _symbol_on(lc, high if side == "before" else low).upper()
+                    for symbol, start, end in _intervals(other):
+                        if symbol.upper() == held and start <= high and (end is None or end >= low):
+                            out.append(
+                                {
+                                    "kind": "other_lifecycle_claims_side",
+                                    "side": side,
+                                    "lifecycle": other.entity,
+                                    "symbol": symbol,
+                                    "interval": [start, end],
+                                    "differs_by": differs,
+                                }
+                            )
+                            break
+        return out
+
+    def _split(
+        self, lc: Lifecycle, splits: list[tuple[dict[str, Any], str, dict[str, Any]]]
+    ) -> list[Lifecycle] | None:
+        """Cut a lifecycle at the split gaps. None when no piece could keep the identity."""
+        base = (lc.first_trade.cite if lc.first_trade else "").split("#L")[0]
+
+        def point(raw: dict[str, Any], known_at: str) -> tuple[str, Cited]:
+            return raw["date"], Cited(float(raw["close"]), known_at, f"{base}#L{raw['line']}")
+
+        assert lc.first_trade is not None and lc.last_trade is not None
+        assert lc.first_day is not None and lc.last_day is not None
+        ordered = sorted(splits, key=lambda item: item[0]["before"]["date"])
+        edges: list[tuple[tuple[str, Cited], tuple[str, Cited]]] = []
+        start = (lc.first_day, lc.first_trade)
+        for gap, _, _ in ordered:
+            edges.append((start, point(gap["before"], gap["known_at"])))
+            start = point(gap["after"], gap["known_at"])
+        edges.append((start, (lc.last_day, lc.last_trade)))
+
+        def orphan(first: str, last: str) -> bool:
+            for gap, side, _ in ordered:
+                if side == "before" and last <= gap["before"]["date"]:
+                    return True
+                if side == "after" and first >= gap["after"]["date"]:
+                    return True
+            return False
+
+        if all(orphan(first[0], last[0]) for first, last in edges):
+            return None
+        pieces = []
+        for index, ((first_day, first), (last_day, last)) in enumerate(edges):
+            final = index == len(edges) - 1
+            piece = replace(
+                lc,
+                entity=f"{lc.entity}#seg:{first_day}",
+                first_trade=first,
+                first_day=first_day,
+                last_trade=last,
+                last_day=last_day,
+                history=_slice_history(lc.history, first_day, last_day, index == 0),
+                gaps=[g for g in lc.gaps if first_day <= g["before"]["date"] < last_day],
+                vendor_entity=lc.entity,
+                segment=(first_day, last_day),
+                flags=[],
+                excluded=False,
+            )
+            if not final:
+                piece.status, piece.delisted_at = "split", None
+            if orphan(first_day, last_day):
+                piece.cik, piece.figi, piece.name, piece.type, piece.exchange = (
+                    None,
+                    "",
+                    "",
+                    "",
+                    "",
+                )
+            pieces.append(piece)
+        return pieces
+
+    def _piece_checks(
+        self,
+        piece: Lifecycle,
+        filer: Filer | None,
+        span: FilerSpan | None,
+        terminal: Filing | None,
+    ) -> list[dict[str, Any]]:
+        """EDGAR span and vendor-type checks on a piece that holds the file's identity."""
+        rule = self.identity_rule
+        scope = ("piece", piece.entity)
+        out = []
+        if piece.cik is not None and span is not None:
+            if span.first_filed and piece.first_day:
+                if piece.first_day < shift(span.first_filed, -rule.edgar_start_slack_days):
+                    out.append(
+                        self._finding(
+                            "edgar_span_conflict",
+                            scope,
+                            detail="priced_span_starts_before_first_filing",
+                            cik=piece.cik.value,
+                            first_filed=span.first_filed,
+                            first_trade_date=piece.first_day,
+                        )
+                    )
+        if piece.cik is not None and terminal is not None and piece.last_day:
+            if piece.last_day > shift(terminal.filed, rule.edgar_terminal_slack_days):
+                out.append(
+                    self._finding(
+                        "edgar_span_conflict",
+                        scope,
+                        detail="priced_span_continues_after_terminal_filing",
+                        cik=piece.cik.value,
+                        terminal_form=terminal.form,
+                        terminal_filed=terminal.filed,
+                        terminal_cite=terminal.cite,
+                        last_trade_date=piece.last_day,
+                    )
+                )
+        vtype = piece.type.upper()
+        if vtype:
+            edgar_name = filer.name if (filer and piece.cik) else ""
+            edgar_fund = bool(piece.cik) and (
+                fund_like_name(edgar_name) or (span is not None and span.fund_forms > 0)
+            )
+            edgar_operating = (
+                bool(piece.cik)
+                and span is not None
+                and span.operating
+                and not fund_like_name(edgar_name)
+            )
+            detail = None
+            if vtype in rule.fund_types and edgar_operating:
+                detail = "vendor_type_fund_but_edgar_operating_issuer"
+            elif vtype == "CS" and (fund_like_name(piece.name) or edgar_fund):
+                detail = "vendor_type_cs_but_fund_evidence"
+            if detail is not None:
+                out.append(
+                    self._finding(
+                        "vendor_type_conflict",
+                        scope,
+                        detail=detail,
+                        vendor_type=piece.type,
+                        vendor_name=piece.name,
+                        edgar_name=edgar_name or None,
+                        edgar_periodic_forms=None if span is None else span.periodic_forms,
+                        edgar_fund_forms=None if span is None else span.fund_forms,
+                    )
+                )
+        return out
+
     def _security(self, chain: list[Lifecycle], flags: list[str]) -> None:
         sid = security_id(chain[0].anchor)
         if sid in self.securities:  # two lifecycles with one anchor: never silently merged
             sid = security_id(chain[0].anchor + "|" + chain[0].entity)
             flags = [*flags, "anchor_collision"]
+        for lc in chain:
+            flags = [*flags, *(f for f in lc.flags if f not in flags)]
         security = Security(sid, chain[0].anchor, chain, flags=list(flags))
+        security.excluded = any(lc.excluded for lc in chain)
         ciks = [lc.cik for lc in chain if lc.cik is not None]
         security.cik = ciks[-1] if ciks else None
         self._tickers(security)
@@ -898,14 +1370,19 @@ class SecurityMaster:
             raise KeyError(f"no security {sid} as of {self.as_of or 'now'}") from None
 
     def universe(self, on: str) -> list[Security]:
+        """Listed on ``on``. A security the identity rule excludes is never a member."""
         return sorted(
-            (s for s in self.securities.values() if s.listed_on(on)),
+            (s for s in self.securities.values() if s.listed_on(on) and not s.excluded),
             key=lambda s: (s.ticker_on(on) or "", s.security_id),
         )
 
     def resolve(self, ticker: str, on: str) -> list[Security]:
         ticker = ticker.upper()
-        return [s for s in self.securities.values() if (s.ticker_on(on) or "").upper() == ticker]
+        return [
+            s
+            for s in self.securities.values()
+            if not s.excluded and (s.ticker_on(on) or "").upper() == ticker
+        ]
 
     def review_queue(self) -> list[dict[str, Any]]:
         out = []
@@ -990,3 +1467,50 @@ class SecurityMaster:
             "needs_review": len(queue),
             "review_queue": queue,
         }
+
+    def defect_report(self) -> dict[str, Any]:
+        """Every vendor file the identity rule flagged, with reason codes, gap rows, the
+        action taken and the securities it became, under the rule's digest. A pure function
+        of the visible rows: the same logs and ``as_of`` give the same report digest."""
+        rule = self.identity_rule
+        owner = {lc.entity: s.security_id for s in self.securities.values() for lc in s.lifecycles}
+        files = []
+        for entity in sorted(self.identity):
+            entry = self.identity[entity]
+            findings = [
+                {**f, "security_ids": sorted({owner[e] for e in f["pieces"] if e in owner})}
+                for f in entry["findings"]
+            ]
+            actions = sorted({f["action"] for f in findings})
+            primary = next(a for a in ("excluded", "split", "needs_review") if a in actions)
+            files.append(
+                {
+                    **entry,
+                    "findings": findings,
+                    "pieces": [
+                        {**p, "security_id": owner.get(p["entity"])} for p in entry["pieces"]
+                    ],
+                    "reasons": sorted({f["code"] for f in findings}),
+                    "actions": actions,
+                    "action": primary,
+                }
+            )
+        body: dict[str, Any] = {
+            "version": DEFECT_REPORT_VERSION,
+            "as_of": self.as_of,
+            "rule_ref": rule.ref,
+            "rule_digest": rule.digest,
+            "rule": rule.content(),
+            "files_scanned": self.scanned,
+            "files_flagged": len(files),
+            "by_reason": {
+                code: sum(1 for f in files if code in f["reasons"]) for code in sorted(rule.actions)
+            },
+            "by_action": {
+                action: sum(1 for f in files if f["action"] == action)
+                for action in ("split", "excluded", "needs_review")
+            },
+            "files": files,
+        }
+        body["report_digest"] = digest(body)
+        return body

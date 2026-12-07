@@ -14,10 +14,12 @@ import pytest
 from secmaster_fixture import (
     EDGAR_AT,
     FILERS,
+    LIFECYCLES,
     ROOT,
     USER_AGENT,
     VENDOR_AT,
     Clock,
+    dense_rows,
     edgar_transport,
     write_library,
 )
@@ -143,8 +145,10 @@ def test_every_base_fact_carries_known_at_a_cite_and_a_confidence(built):
         for r in service.log(VENDOR_CONNECTOR_ID).rows()
         if r.field == "vendor.last_trade" and r.entity.endswith("CASHT@delisted:2015-06-30")
     )
+    edges = next(lc[-1] for lc in LIFECYCLES if lc[-2] == "CASHT_day_delisted_2015-06-30.csv")
+    line = len(dense_rows(edges)) + 1  # the header is line 1
     assert dict(last.attributes)["cite"] == (
-        "historicaldata.net:day_by_symbol/CASHT_day_delisted_2015-06-30.csv#L3"
+        f"historicaldata.net:day_by_symbol/CASHT_day_delisted_2015-06-30.csv#L{line}"
     )
     filing = next(
         r
