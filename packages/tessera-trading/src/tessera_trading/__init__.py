@@ -106,13 +106,24 @@ class DeflatedSharpe(_Card):
     non_normality: Text
 
 
+class HoldoutSnapshot(_Card):
+    """A reference to the snapshot cut for the sealed window: its id and digest, never data."""
+
+    snapshot_id: Annotated[str, StringConstraints(min_length=1, max_length=200)]
+    digest: Sha256
+
+
 class SealedHoldout(_Card):
     """The sealed window, cut out at ingest and claimed at most once. The core check requires
-    every walk-forward lock to carry a holdout partition inside this window."""
+    every walk-forward lock to carry a holdout partition inside this window.
+
+    ``snapshot`` pins the snapshot cut for that window. Only a gate stage's holdout input that
+    is exactly this snapshot is exempt from the fold-end bound; without a pin nothing is."""
 
     description: Text
     start: Day
     end: Day
+    snapshot: HoldoutSnapshot | None = None
 
 
 class Scoring(_Card):
@@ -343,5 +354,6 @@ def split_policy(
         "holdout": {
             "start": experiment["sealed_holdout"]["start"],
             "end": experiment["sealed_holdout"]["end"],
+            "snapshot": experiment["sealed_holdout"].get("snapshot"),
         },
     }

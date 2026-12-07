@@ -225,10 +225,13 @@ def check_spec_availability(connection, spec: Any, required_checks: Iterable[str
     * when the module's instance config binds a locked plan (``experiment_ref``) whose dates
       name test days, ``as_of`` must not be after the first test day (H-2).
 
-    A stage bound to a purged walk-forward split lock (``gate_evidence``) refuses any input,
-    other than its sealed holdout input, available after the fold's last training session
-    (H-2). Without ``as_of`` and without such a module, nothing changes. Availability here is
-    declared by uploads and specs, not proven by a control-plane-held log."""
+    A stage bound to a purged walk-forward split lock (``gate_evidence``) refuses any input
+    available after the fold's last training session (H-2). The one exemption is the stage's
+    ``evaluation.holdout.input`` when it is a snapshot input whose id and digest equal the
+    snapshot pinned in the module's locked plan (``sealed_holdout.snapshot``); a holdout name
+    the spec author chooses on its own exempts nothing (review R-6). Without ``as_of`` and
+    without such a module, nothing changes. Availability here is declared by uploads and
+    specs, not proven by a control-plane-held log."""
     as_of = getattr(spec, "as_of", None)
     strict = LOOKAHEAD_CHECK in set(required_checks)
     if as_of is None:
@@ -251,10 +254,11 @@ def _check_inputs(connection, spec: Any, as_of: str, *, strict: bool, seen: set,
     )
 
     stages = tuple(getattr(spec, "stages", ()))
-    bounds = _fold_bounds(connection, stages)
+    exempt = _exempt_holdouts(connection, spec, stages)
+    bounds = _fold_bounds(connection, stages, exempt)
     for stage in stages:
         fold_end = bounds.get(stage.key)
-        holdout = _holdout_input(stage)
+        holdout = exempt.get(stage.key)
         for item in getattr(stage, "inputs", ()) or ():
             name = getattr(item, "name", "?")
             if isinstance(item, StageOutputSource | StageSource):
@@ -301,11 +305,14 @@ def _check_inputs(connection, spec: Any, as_of: str, *, strict: bool, seen: set,
                 )
 
 
-def _fold_bounds(connection, stages: tuple) -> dict[str, tuple[datetime, str, str]]:
+def _fold_bounds(
+    connection, stages: tuple, exempt: Mapping[str, str]
+) -> dict[str, tuple[datetime, str, str]]:
     """Each stage's fold-end bound: its own lock's, and the earliest of every fold-bound stage it
     feeds, through any chain of stage inputs (review F-M2). A stage-output input is derived from
-    its upstream stage's inputs, so those inputs are bound too; a stage's sealed holdout input
-    is exempt along with whatever only feeds it."""
+    its upstream stage's inputs, so those inputs are bound too. Only the plan-pinned holdout
+    snapshot (``exempt``) is exempt, and a snapshot is never a stage output, so every upstream
+    stage stays bound (review R-6)."""
     from .campaign_models import StageOutputSource, StageSource
 
     by_key = {stage.key: stage for stage in stages}
@@ -323,7 +330,7 @@ def _fold_bounds(connection, stages: tuple) -> dict[str, tuple[datetime, str, st
             if key in seen or key not in by_key:
                 continue
             seen.add(key)
-            holdout = _holdout_input(by_key[key])
+            holdout = exempt.get(key)
             for item in getattr(by_key[key], "inputs", ()) or ():
                 if not isinstance(item, StageOutputSource | StageSource):
                     continue
@@ -371,6 +378,49 @@ def _holdout_input(stage: Any) -> str | None:
     evaluation = getattr(stage, "evaluation", None)
     holdout = getattr(evaluation, "holdout", None)
     return getattr(holdout, "input", None)
+
+
+def _exempt_holdouts(connection, spec: Any, stages: tuple) -> dict[str, str]:
+    """Stage key -> the input name exempt from the fold-end bound (review R-6).
+
+    Admission cannot read which dates a snapshot's rows cover, so the spec author's
+    ``evaluation.holdout.input`` is not trusted on its own: it is exempt only when it names a
+    snapshot input whose id and digest equal the holdout snapshot pinned in the module's locked
+    plan. No pin, an unreadable plan or any other input exempts nothing (fail closed)."""
+    from .campaign_models import SnapshotSource
+
+    named: dict[str, Any] = {}
+    for stage in stages:
+        name = _holdout_input(stage)
+        item = next(
+            (
+                item
+                for item in getattr(stage, "inputs", ()) or ()
+                if isinstance(item, SnapshotSource) and item.name == name
+            ),
+            None,
+        )
+        if name is not None and item is not None:
+            named[stage.key] = item
+    if not named:
+        return {}
+    pin = _pinned_holdout_snapshot(connection, getattr(spec, "module_id", None))
+    if pin is None:
+        return {}
+    return {key: item.name for key, item in named.items() if (item.snapshot_id, item.digest) == pin}
+
+
+def _pinned_holdout_snapshot(connection, module_id: str | None) -> tuple[str, str] | None:
+    """The (snapshot id, digest) the module's locked plan pins as its sealed holdout, or None."""
+    from .research_split_checks import declared_split_policy
+
+    if module_id is None:
+        return None
+    try:
+        pin = declared_split_policy(connection, module_id).get("holdout_snapshot")
+    except Exception:  # noqa: BLE001 - no readable pin means no exemption, never a wider one
+        return None
+    return pin if isinstance(pin, tuple) and len(pin) == 2 else None
 
 
 def _fold_train_end(connection, stage: Any) -> tuple[datetime, str] | None:

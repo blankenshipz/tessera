@@ -41,6 +41,24 @@ def _fail(reason: str, detail: str) -> RequiredCheckRefused:
     return RequiredCheckRefused(REQUIRED_CHECK_FAILED, PURGED_WALK_FORWARD, f"{reason}: {detail}")
 
 
+def _holdout_snapshot_pin(value: Any) -> tuple[str, str] | None:
+    """The plan's optional sealed-holdout snapshot reference (review R-6): a snapshot id and
+    digest, never data. Absent is None; a malformed pin fails closed."""
+    if value is None:
+        return None
+    snapshot_id = value.get("snapshot_id") if isinstance(value, dict) else None
+    digest = value.get("digest") if isinstance(value, dict) else None
+    if (
+        not isinstance(snapshot_id, str)
+        or not snapshot_id
+        or not isinstance(digest, str)
+        or len(digest) != 64
+        or any(char not in "0123456789abcdef" for char in digest)
+    ):
+        raise _fail("split_policy_unavailable", "the sealed holdout snapshot pin is malformed")
+    return snapshot_id, digest
+
+
 def declared_split_policy(connection: sqlite3.Connection, module_id: str | None) -> dict[str, Any]:
     """The pinned module's declared split parameters, read through its locked plan."""
     from .research_experiments import locked_experiment_extension
@@ -86,6 +104,7 @@ def declared_split_policy(connection: sqlite3.Connection, module_id: str | None)
     if not years or not window[0] <= window[1] or not first <= last:
         raise _fail("split_policy_unavailable", "the declared policy ranges are inconsistent")
     return {
+        "holdout_snapshot": _holdout_snapshot_pin(policy["holdout"].get("snapshot")),
         "embargo_sessions": embargo,
         "label_horizon_sessions": horizon,
         "holdout_window": window,

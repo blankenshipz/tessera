@@ -52,6 +52,29 @@
       "title": "DelistingPolicyRef",
       "type": "object"
     },
+    "HoldoutSnapshot": {
+      "additionalProperties": false,
+      "description": "A reference to the snapshot cut for the sealed window: its id and digest, never data.",
+      "properties": {
+        "snapshot_id": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Snapshot Id",
+          "type": "string"
+        },
+        "digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Digest",
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot_id",
+        "digest"
+      ],
+      "title": "HoldoutSnapshot",
+      "type": "object"
+    },
     "Labels": {
       "additionalProperties": false,
       "properties": {
@@ -255,7 +278,7 @@
     },
     "SealedHoldout": {
       "additionalProperties": false,
-      "description": "The sealed window, cut out at ingest and claimed at most once. The core check requires\nevery walk-forward lock to carry a holdout partition inside this window.",
+      "description": "The sealed window, cut out at ingest and claimed at most once. The core check requires\nevery walk-forward lock to carry a holdout partition inside this window.\n\n``snapshot`` pins the snapshot cut for that window. Only a gate stage's holdout input that\nis exactly this snapshot is exempt from the fold-end bound; without a pin nothing is.",
       "properties": {
         "description": {
           "maxLength": 4000,
@@ -272,6 +295,17 @@
           "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
           "title": "End",
           "type": "string"
+        },
+        "snapshot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HoldoutSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
