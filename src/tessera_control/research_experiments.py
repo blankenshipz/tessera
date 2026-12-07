@@ -202,20 +202,29 @@ class Experiment(StrictResearchRequest):
         return value
 
 
-def _module_for_namespace(namespace: str):
-    from .research_modules import _MODULES, module_namespace
+def _extension_model_for_namespace(namespace: str) -> tuple[str, Any] | None:
+    """(module id, extension hook owner) for a namespace: a registered module first, else an
+    installed, loadable module that is not registered. The installed fallback is read for
+    validation only; it is never registered, enabled or configured here."""
+    from .research_modules import _MODULES, discover_installed, module_namespace
 
     for recorded in _MODULES.values():
         if module_namespace(recorded.manifest.module_id) == namespace:
-            return recorded
+            return recorded.manifest.module_id, recorded.target
+    for item in discover_installed():
+        if module_namespace(item["manifest"].module_id) == namespace:
+            return item["manifest"].module_id, item["target"]
     return None
 
 
 def validate_experiment_content(payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
     """Validate new experiment content; returns (canonical content, content digest).
 
-    Namespaced metric categories must be registered now; each extension must belong to an
-    active module that declares ``experiment_extension_model()`` and must validate against it.
+    Namespaced metric categories must be registered now; each extension must belong to a
+    registered module, or else to an installed, loadable module (not yet enabled), that
+    declares ``experiment_extension_model()``, and must validate against it. Validating
+    against an installed module neither registers nor enables it, so a plan can be locked
+    before the module that will use it is enabled; broken or absent packages still refuse.
     """
     if len(json.dumps(payload, separators=(",", ":"))) > MAX_CONTENT_BYTES:
         raise ValueError("experiment content is too large")
@@ -231,16 +240,16 @@ def validate_experiment_content(payload: dict[str, Any]) -> tuple[dict[str, Any]
                     item.pop(field, None)
     extensions: dict[str, Any] = {}
     for namespace, data in content.extensions.items():
-        recorded = _module_for_namespace(namespace)
-        if recorded is None:
+        owner = _extension_model_for_namespace(namespace)
+        if owner is None:
             raise ValueError(
-                f"no active module owns the experiment extension namespace {namespace!r}"
+                "no registered or installed module owns the experiment extension "
+                f"namespace {namespace!r}"
             )
-        hook = getattr(recorded.target, "experiment_extension_model", None)
+        module_id, target = owner
+        hook = getattr(target, "experiment_extension_model", None)
         if not callable(hook):
-            raise ValueError(
-                f"module {recorded.manifest.module_id} declares no experiment extension"
-            )
+            raise ValueError(f"module {module_id} declares no experiment extension")
         model = hook()
         extensions[namespace] = model.model_validate(data).model_dump(mode="json")
     value["extensions"] = extensions

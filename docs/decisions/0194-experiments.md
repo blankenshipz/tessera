@@ -57,6 +57,10 @@ now share one API and one set of agent tools.
 A module extends a plan or gate experiment with vocabulary only. An extension
 namespace must be the namespace of an active module that exposes
 `experiment_extension_model()`, and the data must validate against that model.
+When no registered module owns the namespace, an installed, loadable module
+whose namespace matches is used for that validation only (it is not registered,
+enabled or configured), so a fresh instance can lock the plan its module's
+enable proposal will name; a broken or absent package still refuses.
 A module cannot change the experiment's lifecycle, governance or binding.
 
 The content digest is the canonical digest of the validated content. Existing
@@ -91,7 +95,7 @@ Rules:
   carries a reason (at least 10 characters). Content equal to the current lock
   is refused.
 * Locking re-validates the content (the extension's module must still be
-  active) and checks that the version it amends is still the current lock (no
+  registered or installed) and checks that the version it amends is still the current lock (no
   stale decisions).
 * The latest locked version is **current**; an older locked version is
   **superseded**.

@@ -80,9 +80,16 @@ def test_every_check_trading_requires_is_one_core_can_verify():
     assert required <= set(verifiable_checks())
 
 
-def test_an_extension_validates_against_the_trading_model():
-    with pytest.raises(ValueError, match="no active module"):
-        validate_experiment_content(content(extensions={"trading": _trading_experiment()}))
+def test_an_extension_validates_against_the_trading_model(monkeypatch):
+    from tessera_control import research_modules
+
+    # Not registered and (whatever this environment has installed) not discoverable.
+    with monkeypatch.context() as patch:
+        patch.setattr(research_modules, "_entry_points", lambda group: [])
+        research_modules._DISCOVERY.clear()
+        with pytest.raises(ValueError, match="no registered or installed module owns"):
+            validate_experiment_content(content(extensions={"trading": _trading_experiment()}))
+    research_modules._DISCOVERY.clear()
     register_module(trading())
     value, _ = validate_experiment_content(
         content(

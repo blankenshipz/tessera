@@ -136,7 +136,7 @@ def test_content_digest_is_canonical_and_order_independent():
         ),
         ({"dates": {"start": "2026-02-30", "end": "2026-12-31"}}, "real day"),
         ({"metric_categories": ["synthetic.rank_ic"]}, "category"),
-        ({"extensions": {"nobody": {}}}, "no active module"),
+        ({"extensions": {"nobody": {}}}, "no registered or installed module owns"),
         ({"unknown_field": 1}, "Extra"),
         ({"what_a_pass_would_not_show": ""}, "what_a_pass_would_not_show"),
     ],
@@ -485,12 +485,14 @@ def _synthetic_experiment(**changes):
     }
 
 
-def test_an_extension_needs_its_module_active_and_validates_against_it():
+def test_an_extension_needs_its_module_active_and_validates_against_it(monkeypatch):
     from synthetic_module_fixture import synthetic
 
+    from tessera_control import research_modules
     from tessera_control.research_modules import register_module
 
-    with pytest.raises(ValueError, match="no active module"):
+    monkeypatch.setattr(research_modules, "_entry_points", lambda group: [])
+    with pytest.raises(ValueError, match="no registered or installed module owns"):
         validate_experiment_content(content(extensions={"synthetic": _synthetic_experiment()}))
     register_module(synthetic())
     value, _ = validate_experiment_content(
@@ -502,6 +504,35 @@ def test_an_extension_needs_its_module_active_and_validates_against_it():
     assert value["extensions"]["synthetic"]["embargo_sessions"] == 9
     with pytest.raises(ValueError):
         validate_experiment_content(content(extensions={"synthetic": {"embargo_sessions": 1}}))
+
+
+def test_an_extension_validates_against_an_installed_module_that_is_not_enabled(monkeypatch):
+    """Bootstrap (ADR 0194): a plan's extension validates against an installed, loadable
+    module before it is enabled, so the plan can be locked first. Validation only: nothing is
+    registered or enabled. An absent or broken package still refuses."""
+    from importlib.metadata import EntryPoint
+
+    from tessera_control import research_modules
+
+    plan = content(extensions={"synthetic": _synthetic_experiment()})
+    broken = EntryPoint(
+        name="synthetic", value="tessera_no_such_module_xyz", group="tessera.research_modules"
+    )
+    monkeypatch.setattr(research_modules, "_entry_points", lambda group: [broken])
+    with pytest.raises(ValueError, match="no registered or installed module owns"):
+        validate_experiment_content(plan)
+    research_modules._DISCOVERY.clear()
+    monkeypatch.setattr(research_modules, "_entry_points", lambda group: [])
+    with pytest.raises(ValueError, match="no registered or installed module owns"):
+        validate_experiment_content(plan)
+
+    install_synthetic(monkeypatch)
+    value, _ = validate_experiment_content(plan)
+    assert value["extensions"]["synthetic"]["embargo_sessions"] == 9
+    assert research_modules.module_ids() == ()
+    with pytest.raises(ValueError, match="embargo_sessions"):
+        validate_experiment_content(content(extensions={"synthetic": {"embargo_sessions": 1}}))
+    assert research_modules.module_ids() == ()
 
 
 def test_synthetic_reads_its_experiment_from_a_locked_experiment_ref(tmp_path):
