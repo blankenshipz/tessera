@@ -8,6 +8,7 @@ nothing touches the network.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 
 import httpx
@@ -351,3 +352,44 @@ def test_every_route_refuses_when_the_trading_module_is_off(tmp_path, monkeypatc
             )
             assert response.status_code == 409, (method, route.path, response.status_code)
             assert response.json()["code"] == "trading_module_disabled", (method, route.path)
+
+
+def test_final_return_takes_a_plan_pin_digest_and_a_locked_plan_overrides_the_caller(
+    tmp_path, monkeypatch, trading
+):
+    """Change 4, D-1 and re-review M2: the API cannot choose a policy or accept_assumed freely
+    once the Trading module has a locked plan."""
+    from tessera_trading_securitymaster import api as api_module
+
+    env, client, owner = _world(tmp_path, monkeypatch)
+    reader = _agent(env, ["data:read", "data:propose"], "reader")
+    proposed = _post(client, "/builds", {"vendor": {}}, reader, "b1").json()
+    ran = _post(
+        client, f"/builds/{proposed['id']}/run", {"expected_digest": proposed["digest"]}, owner, "r"
+    )
+    assert ran.status_code == 200, ran.text
+    sid = client.get(
+        PREFIX + "/resolve", headers=reader, params={"ticker": "CASHT", "on": "2010-01-04"}
+    ).json()["matches"][0]["security_id"]
+    path = f"{PREFIX}/securities/{sid}/final-return"
+    synthetic = hashlib.sha256(b"synthetic-policy").hexdigest()
+
+    unpinned = client.get(path, headers=reader, params={"plan_pin_digest": synthetic})
+    assert unpinned.status_code == 409 and unpinned.json()["code"] == "policy_unpinned"
+    default = client.get(path, headers=reader, params={"plan_pin_digest": DEFAULT_POLICY.digest})
+    assert default.json()["code"] == "policy_is_resolver_default"
+    malformed = client.get(path, headers=reader, params={"plan_pin_digest": "not-a-digest"})
+    assert malformed.status_code == 422
+    diagnostic = client.get(path, headers=reader, params={"policy_ref": DEFAULT_POLICY.ref})
+    assert diagnostic.json()["diagnostic_only"] is True and diagnostic.json()["experimental"]
+
+    pin = {"policy_digest": synthetic, "accept_assumed": False}
+    monkeypatch.setattr(api_module, "locked_plan_pin", lambda _path: pin)
+    chosen = client.get(path, headers=reader, params={"policy_ref": DEFAULT_POLICY.ref})
+    assert chosen.status_code == 409 and chosen.json()["code"] == "policy_digest_mismatch"
+    accepting = client.get(
+        path, headers=reader, params={"plan_pin_digest": synthetic, "accept_assumed": True}
+    )
+    assert accepting.json()["code"] == "accept_assumed_not_planned"
+    bound = client.get(path, headers=reader)
+    assert bound.status_code == 409 and bound.json()["code"] == "policy_unpinned"

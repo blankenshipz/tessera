@@ -101,15 +101,19 @@ def register_secmaster_tools(server, client, actions: frozenset[str] | None = No
             security_id: str,
             as_of: str | None = None,
             policy_ref: str | None = None,
-            accept_assumed: bool = False,
+            accept_assumed: bool | None = None,
+            plan_pin_digest: str | None = None,
             as_of_cursor: str | None = None,
         ) -> dict:
-            """Final return of an ended security under the plan's pinned policy (``policy_ref``
-            is required), using only facts known at ``as_of``. An assumed value is withheld
-            unless ``accept_assumed``."""
-            query = {"as_of": as_of, "policy_ref": policy_ref}
-            if accept_assumed:
-                query["accept_assumed"] = True
+            """Final return of an ended security, using only facts known at ``as_of``. With a
+            locked Trading plan the plan's pinned policy and ``accept_assumed`` apply and a
+            differing request value is refused; without one, ``policy_ref`` or
+            ``plan_pin_digest`` is required and the result is diagnostic only."""
+            query: dict = {"as_of": as_of, "policy_ref": policy_ref}
+            if plan_pin_digest is not None:
+                query["plan_pin_digest"] = plan_pin_digest
+            if accept_assumed is not None:
+                query["accept_assumed"] = accept_assumed
             return await get(f"/securities/{_seg(security_id)}/final-return", as_of_cursor, **query)
 
     if has("tessera_trading_secmaster_audit"):

@@ -56,9 +56,15 @@ def add_parser(subcommands) -> argparse.ArgumentParser:
     final = actions.add_parser("final-return", help="final return under a pinned policy")
     final.add_argument("security_id")
     final.add_argument("--as-of")
-    final.add_argument("--policy-ref", help="required: the plan's pinned name@digest")
+    final.add_argument("--policy-ref", help="diagnostic: a name@digest policy (no locked plan)")
     final.add_argument(
-        "--accept-assumed", action="store_true", help="return assumed values (the plan accepts)"
+        "--plan-pin-digest", help="the plan's delisting_policy_ref.policy_digest (sha256)"
+    )
+    final.add_argument(
+        "--accept-assumed",
+        action="store_true",
+        default=None,
+        help="return assumed values (the plan accepts)",
     )
     audit = actions.add_parser("audit", help="coverage audit report")
     audit.add_argument("--as-of")
@@ -103,9 +109,16 @@ def _service(state_dir: Path):
         entry = config.connectors.get(connector_id)
         return None if entry is None else dict(entry.settings)
 
-    from .service import SecmasterService
+    from tessera_control.store import _database_path
 
-    return SecmasterService(LocalDatedDataStorage(config.data_root), settings=settings)
+    from .service import SecmasterService, locked_plan_pin
+
+    database_path = _database_path(state_dir)
+    return SecmasterService(
+        LocalDatedDataStorage(config.data_root),
+        settings=settings,
+        plan_pin=lambda: locked_plan_pin(database_path),
+    )
 
 
 def run(arguments: argparse.Namespace) -> int:
@@ -142,7 +155,11 @@ def run(arguments: argparse.Namespace) -> int:
             raise SystemExit("events needs a security id, or --ticker and --on")
     elif action == "final-return":
         result = service.final_return(
-            arguments.security_id, arguments.as_of, arguments.policy_ref, arguments.accept_assumed
+            arguments.security_id,
+            arguments.as_of,
+            arguments.policy_ref,
+            arguments.accept_assumed,
+            plan_pin_digest=arguments.plan_pin_digest,
         )
     elif action == "audit":
         result = service.audit(arguments.as_of)

@@ -25,6 +25,8 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
+from tessera_trading.delisting import RESOLVER_DEFAULT_DIGEST, policy_file_digest
+
 from tessera_control.connector_kit import (
     Connector,
     ConnectorError,
@@ -42,6 +44,7 @@ from ._scope import (
     MASTER_CONNECTOR_ID,
     MODULE_SCOPE,
     REVIEW_CONNECTOR_ID,
+    TRADING_MODULE_ID,
     VENDOR_CONNECTOR_ID,
     canonical,
     day_time,
@@ -221,9 +224,13 @@ class SecmasterService:
         settings: Callable[[str], Mapping[str, Any] | None] = lambda _cid: None,
         clock: Callable[[], str] = utc_now,
         connector_factory: Callable[[str, Mapping[str, Any]], Connector] | None = None,
+        plan_pin: Callable[[], Mapping[str, Any] | None] = lambda: None,
     ):
+        """``plan_pin`` returns the ``delisting_policy_ref`` of the Trading module's locked plan,
+        or ``None`` when no locked plan is configured (see ``locked_plan_pin``)."""
         require_trading_scope()
         self.storage = storage
+        self._plan_pin = plan_pin
         self._settings = settings
         self.clock = clock
         self._factory = connector_factory or _default_factory
@@ -271,7 +278,64 @@ class SecmasterService:
             )
         return sorted(out, key=lambda item: item["approved_known_at"])
 
+    def approved_policy_by_digest(self, pinned: str, as_of: str | None = None) -> FinalReturnPolicy:
+        """The owner-approved policy whose content digests to ``pinned`` (D-2, D-3, D-6).
+
+        Only owner approvals in the review log count; built-in policies are not a pool here.
+        The digest is recomputed from the stored bytes and from the parsed content, and both
+        must equal the pin and the ``policy_digest`` stored with the approval.
+        """
+        if pinned == RESOLVER_DEFAULT_DIGEST or pinned == DEFAULT_POLICY.digest:
+            raise SecmasterError(
+                "policy_is_resolver_default",
+                "the pin names the built-in textbook-default policy; an owner-chosen policy "
+                "needs its own policy_id",
+            )
+        review = self._maybe(REVIEW_CONNECTOR_ID)
+        found = None
+        if review is not None:
+            for view in review.as_of(as_of or "2999-12-31T23:59:59Z", fields=["policy.approved"]):
+                raw = str(view.row.value)
+                stored = view.row.dimension
+                recomputed = policy_file_digest(raw.encode("utf-8"))
+                if pinned not in (stored, recomputed):
+                    continue
+                policy = policy_from(json.loads(raw))
+                if not (stored == recomputed == policy.digest == pinned):
+                    raise SecmasterError(
+                        "policy_digest_mismatch",
+                        f"the plan pins {pinned}; the approval stores {stored}, its content "
+                        f"digests to {recomputed}",
+                    )
+                found = policy
+        if found is None:
+            raise SecmasterError("policy_unpinned", f"no owner-approved policy digests to {pinned}")
+        return found
+
+    def final_return_pinned(
+        self, sid: str, as_of: str | None, pin: Mapping[str, Any] | None
+    ) -> dict[str, Any]:
+        """The final return under the plan's ``delisting_policy_ref`` (D-1).
+
+        The policy is found by digest among owner-approved policies only, and
+        ``accept_assumed`` comes from the pin, never from the caller. The result echoes the
+        digest used so a mismatch with the plan is visible.
+        """
+        pinned = str((pin or {}).get("policy_digest") or "")
+        if not pinned:
+            raise SecmasterError("policy_unpinned", "the plan pins no delisting policy digest")
+        policy = self.approved_policy_by_digest(pinned, as_of)
+        result = self._final_return(sid, as_of, policy, (pin or {}).get("accept_assumed") is True)
+        return result | {"policy_digest": policy.digest, "policy_ref": policy.ref}
+
     def policy(self, ref: str | None, as_of: str | None = None) -> FinalReturnPolicy:
+        """The policy a ``name@digest`` ref pins, from built-in and approved policies.
+
+        ``ref=None`` falls back to the latest approved policy, or the built-in default when
+        none is approved (D-4). Only master builds, audits and other reads that produce no
+        return use that fallback; a final return never does (``final_return`` requires a ref
+        or a plan pin, and ``final_return_pinned`` resolves owner approvals only).
+        """
         known = {p["policy_ref"]: policy_from(p["policy"]) for p in self.approved_policies(as_of)}
         if ref is None:
             if not known:
@@ -354,22 +418,61 @@ class SecmasterService:
         sid: str,
         as_of: str | None = None,
         policy_ref: str | None = None,
-        accept_assumed: bool = False,
+        accept_assumed: bool | None = None,
+        plan_pin_digest: str | None = None,
     ) -> dict[str, Any]:
-        """The final return under the policy the plan pins (``policy_ref`` is required).
+        """The final return of an ended security under a digest-pinned policy.
 
-        No default policy and no "latest approved" fallback: a delisting return is a
-        pre-registered choice, so the caller names the exact digest-pinned policy. An
-        ``assumed`` value (a policy number standing in for unknown terms or a missing price) is
-        withheld, with status ``needs_review``, unless ``accept_assumed`` is set; the plan's
-        ``delisting_policy_ref.accept_assumed`` is what justifies setting it.
+        When the Trading module has a locked plan, its ``delisting_policy_ref`` decides: the
+        policy is resolved by digest from owner-approved policies only, a ``policy_ref`` or
+        ``plan_pin_digest`` naming another digest is refused (``policy_digest_mismatch``), and
+        ``accept_assumed`` comes from the plan only (a differing request value is refused).
+
+        Without a locked plan, ``plan_pin_digest`` resolves the same way (with
+        ``accept_assumed`` from the request); otherwise ``policy_ref`` is required and may
+        name a built-in. That path is diagnostic only and, like every output here, is flagged
+        experimental. An ``assumed`` value is withheld (``needs_review``) unless accepted.
         """
+        pin = self._plan_pin()
+        if pin is not None:
+            pinned = str(pin.get("policy_digest") or "")
+            for named in (
+                plan_pin_digest,
+                (policy_ref or "").partition("@")[2] if policy_ref else None,
+            ):
+                if named and named != pinned:
+                    raise SecmasterError(
+                        "policy_digest_mismatch",
+                        f"the locked plan pins {pinned}; the request names {named}",
+                    )
+            planned = pin.get("accept_assumed") is True
+            if accept_assumed is not None and accept_assumed != planned:
+                raise SecmasterError(
+                    "accept_assumed_not_planned",
+                    f"the locked plan sets accept_assumed={str(planned).lower()}",
+                )
+            return self.final_return_pinned(sid, as_of, pin) | {"plan_bound": True}
+        if plan_pin_digest:
+            unbound = {"policy_digest": plan_pin_digest, "accept_assumed": bool(accept_assumed)}
+            return self.final_return_pinned(sid, as_of, unbound) | {
+                "plan_bound": False,
+                "diagnostic_only": True,
+            }
         if not policy_ref:
             raise SecmasterError(
                 "policy_ref_required",
                 "name the delisting policy the plan pins (name@digest); there is no default",
             )
         policy = self.policy(policy_ref, as_of)
+        return self._final_return(sid, as_of, policy, bool(accept_assumed)) | {
+            "policy_digest": policy.digest,
+            "plan_bound": False,
+            "diagnostic_only": True,
+        }
+
+    def _final_return(
+        self, sid: str, as_of: str | None, policy: FinalReturnPolicy, accept_assumed: bool
+    ) -> dict[str, Any]:
         master = self.master(as_of, policy)
         if sid not in master.securities:
             raise NotFoundError("security_unknown", f"no security {sid} as of {as_of or 'now'}")
@@ -744,6 +847,7 @@ for _name in (
     "resolve",
     "security",
     "final_return",
+    "final_return_pinned",
     "audit",
     "review_queue",
     "status",
@@ -766,3 +870,42 @@ def _default_factory(connector_id: str, settings: Mapping[str, Any]) -> Connecto
     if connector_id == EDGAR_CONNECTOR_ID:
         return EdgarFilingsConnector.from_operator(settings, {})
     raise SecmasterError("connector_unknown", connector_id)
+
+
+def locked_plan_pin(database_path: Any) -> Mapping[str, Any] | None:
+    """The ``delisting_policy_ref`` of the Trading module's locked plan, read the way core's
+    ``plan_scoring_terms`` reads the plan; ``None`` when the module's config binds no plan.
+
+    A config that names a plan which cannot be read (superseded, missing) refuses rather than
+    falling back to caller-chosen terms.
+    """
+    from tessera_control.research_experiments import check_experiment_binding
+    from tessera_control.research_module_state import get_state
+    from tessera_control.research_modules import module_namespace
+    from tessera_control.store import Conflict, _connect
+
+    path = Path(database_path)
+    if not path.exists():
+        return None
+    connection = _connect(path)
+    try:
+        state = get_state(connection, TRADING_MODULE_ID) or {}
+        config = state.get("config") or {}
+        ref = config.get("experiment_ref") if isinstance(config, Mapping) else None
+        if not isinstance(ref, str) or "@" not in ref:
+            return None
+        experiment_id, plan_digest = ref.split("@", 1)
+        try:
+            version = check_experiment_binding(connection, experiment_id, plan_digest)
+            extensions = json.loads(version["content_json"]).get("extensions") or {}
+        except (Conflict, ValueError, TypeError) as error:
+            raise SecmasterError(
+                "plan_unreadable", f"the module's locked plan cannot be read: {error}"
+            ) from None
+    finally:
+        connection.close()
+    extension = extensions.get(module_namespace(TRADING_MODULE_ID))
+    pin = extension.get("delisting_policy_ref") if isinstance(extension, Mapping) else None
+    if not isinstance(pin, Mapping):
+        raise SecmasterError("policy_unpinned", "the locked plan has no delisting_policy_ref")
+    return dict(pin)

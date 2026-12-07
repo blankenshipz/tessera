@@ -30,7 +30,13 @@ from tessera_control.research_read_cursor import (
 from tessera_control.store import Conflict, NotFound
 
 from ._scope import CONNECTOR_IDS, trading_scope_problem
-from .service import NotFoundError, SecmasterError, SecmasterService, flagged
+from .service import (
+    NotFoundError,
+    SecmasterError,
+    SecmasterService,
+    flagged,
+    locked_plan_pin,
+)
 
 PREFIX = "/trading/data/secmaster"
 READ_SCOPE = "data:read"
@@ -56,6 +62,10 @@ CONFLICT_CODES: dict[str, str] = {
     "policy_unknown": "no built-in or approved policy has that ref",
     "policy_digest_mismatch": "the ref's digest does not match the policy content",
     "policy_ref_required": "final-return needs the plan's pinned policy ref; there is no default",
+    "policy_unpinned": "no owner-approved policy has the pinned digest",
+    "policy_is_resolver_default": "the pin names the built-in default policy, not an owner choice",
+    "accept_assumed_not_planned": "accept_assumed differs from the locked plan's value",
+    "plan_unreadable": "the Trading module's locked plan cannot be read",
     "proposal_invalid": "the proposal body does not validate",
     "proposal_not_pending": "the proposal was already decided or withdrawn",
     "proposal_digest_stale": "expected_digest does not match the proposal",
@@ -174,7 +184,11 @@ def _service(store) -> SecmasterService:
         entry = config.connectors.get(connector_id)
         return None if entry is None else dict(entry.settings)
 
-    return SecmasterService(store.storage(), settings=settings)
+    return SecmasterService(
+        store.storage(),
+        settings=settings,
+        plan_pin=lambda: locked_plan_pin(store.database_path),
+    )
 
 
 def _call(fn, *args, **kwargs):
@@ -266,6 +280,10 @@ def build_router() -> APIRouter:
             "policy_unknown",
             "policy_digest_mismatch",
             "policy_ref_required",
+            "policy_unpinned",
+            "policy_is_resolver_default",
+            "accept_assumed_not_planned",
+            "plan_unreadable",
             CURSOR_MOVED,
             CURSOR_UNSTABLE,
         ),
@@ -276,15 +294,20 @@ def build_router() -> APIRouter:
         store: Store,
         as_of: Instant | None = None,
         policy_ref: PolicyRef | None = None,
-        accept_assumed: bool = False,
+        accept_assumed: bool | None = None,
+        plan_pin_digest: Digest | None = None,
         as_of_cursor: AsOfCursor = None,
     ):
-        """The final return under the plan's pinned policy, from facts known at ``as_of`` only.
-        ``policy_ref`` is required; an assumed value is withheld unless ``accept_assumed``."""
+        """The final return from facts known at ``as_of`` only. With a locked Trading plan, its
+        pinned policy (owner-approved, by digest) and ``accept_assumed`` apply and a differing
+        request value is refused. Without one, ``plan_pin_digest`` or ``policy_ref`` is required
+        and the result is diagnostic only. The result echoes the policy digest used."""
         return _read(
             store,
             actor,
-            lambda s: s.final_return(security_id, as_of, policy_ref, accept_assumed),
+            lambda s: s.final_return(
+                security_id, as_of, policy_ref, accept_assumed, plan_pin_digest=plan_pin_digest
+            ),
             as_of_cursor,
         )
 

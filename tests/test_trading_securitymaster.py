@@ -555,3 +555,122 @@ def test_core_never_imports_or_names_the_security_master():
 def test_no_vendor_data_ships_in_the_package():
     files = [p for p in PKG.rglob("*") if p.is_file()]
     assert not [p for p in files if p.suffix in (".csv", ".zip", ".parquet")]
+
+
+# -- change 4, D-1..D-3, D-6: the plan's pin, resolved from owner-approved policies only -------
+
+EXAMPLE_POLICY = FinalReturnPolicy(
+    policy_id="example-policy",
+    description="Synthetic policy with round fake numbers.",
+    performance_return=-0.5,
+    voluntary_return=-0.5,
+    unknown_return=-0.5,
+)
+
+
+def _pin(policy_digest, accept_assumed=False):
+    return {"policy_digest": policy_digest, "accept_assumed": accept_assumed}
+
+
+def _bound(service, pin):
+    """The same storage, seen by a service whose Trading module has a locked plan."""
+    return SecmasterService(service.storage, plan_pin=lambda: pin)
+
+
+def test_a_pin_resolves_only_an_owner_approved_policy_by_digest(built):
+    service, _ = built
+    sid = _by_symbol(service, "BKRP", "2008-01-02")
+    # Built-ins are not a pool for the plan path: the conservative built-in is unapproved.
+    with pytest.raises(SecmasterError, match="policy_unpinned"):
+        service.final_return_pinned(sid, None, _pin(CONSERVATIVE_POLICY.digest))
+    with pytest.raises(SecmasterError, match="policy_unpinned"):
+        service.final_return_pinned(sid, None, _pin(EXAMPLE_POLICY.digest))
+    service.approve_policy(by="owner", content=EXAMPLE_POLICY.content())
+    result = service.final_return_pinned(sid, None, _pin(EXAMPLE_POLICY.digest, True))
+    assert result["final_return"] == -0.5 and result["status"] == "assumed"
+    assert result["policy_digest"] == EXAMPLE_POLICY.digest
+    assert result["experimental"] is True
+
+
+def test_a_pin_of_the_resolver_default_is_refused_even_when_an_owner_approved_it(built):
+    service, _ = built
+    sid = _by_symbol(service, "BKRP", "2008-01-02")
+    service.approve_policy(by="owner", content=DEFAULT_POLICY.content())
+    with pytest.raises(SecmasterError, match="policy_is_resolver_default"):
+        service.final_return_pinned(sid, None, _pin(DEFAULT_POLICY.digest, True))
+
+
+def test_accept_assumed_comes_from_the_pin_only(built):
+    service, _ = built
+    sid = _by_symbol(service, "BKRP", "2008-01-02")
+    service.approve_policy(by="owner", content=EXAMPLE_POLICY.content())
+    withheld = service.final_return_pinned(sid, None, _pin(EXAMPLE_POLICY.digest, False))
+    assert withheld["final_return"] is None and withheld["status"] == "needs_review"
+    bound = _bound(service, _pin(EXAMPLE_POLICY.digest, False))
+    with pytest.raises(SecmasterError, match="accept_assumed_not_planned"):
+        bound.final_return(sid, accept_assumed=True)
+    assert bound.final_return(sid)["final_return"] is None
+    accepting = _bound(service, _pin(EXAMPLE_POLICY.digest, True))
+    assert accepting.final_return(sid)["final_return"] == -0.5
+
+
+def test_stored_policy_content_that_no_longer_matches_its_digest_is_refused(built):
+    service, _ = built
+    sid = _by_symbol(service, "BKRP", "2008-01-02")
+    service.approve_policy(by="owner", content=EXAMPLE_POLICY.content())
+    tampered = EXAMPLE_POLICY.content() | {"performance_return": -0.1}
+    service.storage.log("trading.secmaster.review").append(
+        [
+            NewObservation(
+                "secmaster:policy",
+                "policy.approved",
+                "2030-01-01T00:00:00Z",
+                "2030-01-01T00:00:00Z",
+                "trading.secmaster.review",
+                "0" * 64,
+                value=json.dumps(tampered, sort_keys=True, separators=(",", ":")),
+                dimension=EXAMPLE_POLICY.digest,
+            )
+        ],
+        recorded_at="2030-01-01T00:00:00Z",
+    )
+    with pytest.raises(SecmasterError, match="policy_digest_mismatch"):
+        service.final_return_pinned(sid, None, _pin(EXAMPLE_POLICY.digest, True))
+
+
+def test_a_locked_plan_decides_the_policy_and_a_differing_request_is_refused(built):
+    service, _ = built
+    sid = _by_symbol(service, "BKRP", "2008-01-02")
+    service.approve_policy(by="owner", content=EXAMPLE_POLICY.content())
+    bound = _bound(service, _pin(EXAMPLE_POLICY.digest, True))
+    with pytest.raises(SecmasterError, match="policy_digest_mismatch"):
+        bound.final_return(sid, policy_ref=DEFAULT_POLICY.ref)
+    with pytest.raises(SecmasterError, match="policy_digest_mismatch"):
+        bound.final_return(sid, plan_pin_digest=CONSERVATIVE_POLICY.digest)
+    result = bound.final_return(sid, policy_ref=EXAMPLE_POLICY.ref, accept_assumed=True)
+    assert result["plan_bound"] is True and result["policy_digest"] == EXAMPLE_POLICY.digest
+    assert result["final_return"] == -0.5
+    # A locked plan pinning an unapproved or default policy refuses; no fallback.
+    with pytest.raises(SecmasterError, match="policy_unpinned"):
+        _bound(service, _pin(CONSERVATIVE_POLICY.digest)).final_return(sid)
+    with pytest.raises(SecmasterError, match="policy_is_resolver_default"):
+        _bound(service, _pin(DEFAULT_POLICY.digest)).final_return(sid)
+
+
+def test_without_a_locked_plan_final_return_is_diagnostic_and_experimental(built):
+    service, _ = built
+    sid = _by_symbol(service, "BKRP", "2008-01-02")
+    result = service.final_return(sid, policy_ref=DEFAULT_POLICY.ref, accept_assumed=True)
+    assert result["plan_bound"] is False and result["diagnostic_only"] is True
+    assert result["experimental"] is True and result["policy_digest"] == DEFAULT_POLICY.digest
+    service.approve_policy(by="owner", content=EXAMPLE_POLICY.content())
+    pinned = service.final_return(sid, plan_pin_digest=EXAMPLE_POLICY.digest)
+    assert pinned["diagnostic_only"] is True and pinned["final_return"] is None
+    with pytest.raises(SecmasterError, match="policy_is_resolver_default"):
+        service.final_return(sid, plan_pin_digest=DEFAULT_POLICY.digest)
+
+
+def test_no_control_database_means_no_locked_plan(tmp_path):
+    from tessera_trading_securitymaster.service import locked_plan_pin
+
+    assert locked_plan_pin(tmp_path / "absent.sqlite3") is None

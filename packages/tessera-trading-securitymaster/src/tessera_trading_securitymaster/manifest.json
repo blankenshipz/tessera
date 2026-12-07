@@ -335,9 +335,15 @@
    "input_schema": {
     "properties": {
      "accept_assumed": {
-      "default": false,
-      "title": "Accept Assumed",
-      "type": "boolean"
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Accept Assumed"
      },
      "as_of": {
       "anyOf": [
@@ -363,6 +369,18 @@
       ],
       "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
       "title": "As Of Cursor"
+     },
+     "plan_pin_digest": {
+      "anyOf": [
+       {
+        "pattern": "^[a-f0-9]{64}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Plan Pin Digest"
      },
      "policy_ref": {
       "anyOf": [
@@ -397,6 +415,7 @@
    "permission": "read",
    "preview_commit": false,
    "refusal_codes": [
+    "accept_assumed_not_planned",
     "cursor_moved",
     "cursor_unstable",
     "data_not_configured",
@@ -404,9 +423,12 @@
     "invalid",
     "invalid_request",
     "not_found",
+    "plan_unreadable",
     "policy_digest_mismatch",
+    "policy_is_resolver_default",
     "policy_ref_required",
     "policy_unknown",
+    "policy_unpinned",
     "security_unknown",
     "trading_module_disabled"
    ],
