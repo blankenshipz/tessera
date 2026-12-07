@@ -377,7 +377,8 @@ def _fold_train_end(connection, stage: Any) -> tuple[datetime, str] | None:
     """The instant a purged walk-forward fold's training ends, from the stage's split lock.
 
     Day keys end at the next midnight UTC after the last training day; timestamp keys at the
-    last training key. None when the stage binds no lock or the lock is not a policy fold."""
+    last training key. None when the stage binds no lock or the lock is not a policy fold. A
+    bound lock that cannot be found is refused, not read as no bound (review R-11)."""
     import json
     from datetime import timedelta
 
@@ -388,10 +389,13 @@ def _fold_train_end(connection, stage: Any) -> tuple[datetime, str] | None:
         row = connection.execute(
             "SELECT partitions_json FROM gate_split_locks WHERE id=?", (evidence.split_lock_id,)
         ).fetchone()
-    except sqlite3.OperationalError:  # no gate-evidence tables: nothing to bind
-        return None
+    except sqlite3.OperationalError:  # no gate-evidence tables: the lock cannot exist
+        row = None
     if row is None:
-        return None
+        raise AvailabilityRefused(
+            PLAN_UNRESOLVABLE,
+            f"stage {stage.key!r}: split lock {evidence.split_lock_id!r} is not recorded",
+        )
     partitions = json.loads(row[0])
     if not isinstance(partitions, Mapping):
         # The platform stores a summary list in ``partitions_json``; the member keys live in
@@ -452,7 +456,8 @@ def _check_plan_window(connection, spec: Any, as_of: str) -> None:
             PLAN_UNRESOLVABLE, f"the module's bound plan cannot be read: {error}"
         ) from None
     days = [str(day) for day in dates.get("test_dates") or []]
-    declared = _declared_first_test_day(connection, module_id)
+    gated = any(getattr(stage, "gate_evidence", None) for stage in getattr(spec, "stages", ()))
+    declared = _declared_first_test_day(connection, module_id, gated=gated)
     if declared is not None:
         days.append(declared)
     if not days:
@@ -465,16 +470,22 @@ def _check_plan_window(connection, spec: Any, as_of: str) -> None:
         )
 
 
-def _declared_first_test_day(connection, module_id: str) -> str | None:
+def _declared_first_test_day(connection, module_id: str, *, gated: bool) -> str | None:
     """January 1 of the module's declared first test year (its ``split_policy`` hook, read
     through the locked plan), or None for a module that declares no split policy. A plan the
-    hook cannot read is refused rather than skipped (review F-M2)."""
+    hook cannot read is refused rather than skipped (review F-M2); so is a module that cannot
+    be found when a stage carries ``gate_evidence`` (review R-10)."""
     from .research_modules import get_module
     from .research_split_checks import RequiredCheckRefused, declared_split_policy
 
     try:
         hook = getattr(get_module(module_id).target, "split_policy", None)
-    except Exception:  # noqa: BLE001 - an unregistered module declares nothing
+    except Exception as error:  # noqa: BLE001 - an unregistered module declares nothing
+        if gated:
+            raise AvailabilityRefused(
+                PLAN_UNRESOLVABLE,
+                f"module {module_id!r} of a gate stage cannot be resolved: {error!r}",
+            ) from None
         return None
     if not callable(hook):
         return None

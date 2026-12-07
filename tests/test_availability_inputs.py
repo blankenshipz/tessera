@@ -313,3 +313,38 @@ def test_a_plan_whose_split_policy_cannot_be_read_is_refused_not_skipped(env, mo
     pinned = {"module_id": "tessera.trading", "module_digest": "e" * 64}
     spec = _with_inputs(env, as_of="2026-01-01T00:00:00Z").model_copy(update=pinned)
     assert _refused(_db(env), spec) == PLAN_UNRESOLVABLE
+
+
+def test_a_gate_stage_with_an_unregistered_module_is_refused_not_skipped(env, monkeypatch):
+    """Review R-10: with a gate stage bound, a module whose split policy hook cannot be found
+    leaves no declared bound; that is refused, not read as "declares nothing"."""
+    import tessera_control.research_modules as research_modules
+
+    _bind_plan(monkeypatch, lambda connection, module_id: {"test_years": [2027]})
+
+    def unregistered(module_id):
+        raise KeyError(module_id)
+
+    monkeypatch.setattr(research_modules, "get_module", unregistered)
+    pinned = {"module_id": "tessera.trading", "module_digest": "e" * 64}
+    early = b'{"available_at": "2025-12-01T00:00:00Z"}'
+    gate = _with_inputs(env, as_of="2026-01-01T00:00:00Z", **_gate(env)).model_copy(update=pinned)
+    assert _refused(_db(env, locks=[_fold_lock()], manifest=early), gate) == PLAN_UNRESOLVABLE
+    # Without a gate stage an unregistered module still declares nothing.
+    plain = _with_inputs(env, as_of="2026-01-01T00:00:00Z").model_copy(update=pinned)
+    check_spec_availability(_db(env, manifest=early), plain, STRICT)
+
+
+def test_a_fold_stage_whose_split_lock_is_missing_is_refused(env):
+    """Review R-11: a gate stage naming a lock that is not stored has no readable fold end;
+    the as-of check refuses it on its own instead of leaving the inputs unbound."""
+    early = b'{"available_at": "2025-12-01T00:00:00Z"}'
+    spec = _with_inputs(env, **_gate(env))
+    assert _refused(_db(env, manifest=early), spec, ()) == PLAN_UNRESOLVABLE
+    no_tables = sqlite3.connect(":memory:")
+    no_tables.execute("CREATE TABLE snapshot_files (snapshot_id, relative_path, content)")
+    no_tables.execute(
+        "INSERT INTO snapshot_files VALUES (?, 'dataset-manifest.json', ?)",
+        (env.snapshot_id, early),
+    )
+    assert _refused(no_tables, spec, ()) == PLAN_UNRESOLVABLE
