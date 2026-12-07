@@ -114,3 +114,88 @@ def test_a_trading_gate_score_needs_the_pinned_policy_as_a_producing_input():
     score_terms.check_pinned_inputs(
         {"io": [{"direction": "input", "sha256": SYNTHETIC_POLICY_DIGEST}]}, pinned
     )
+
+
+# --- next-steps M3: a policy file that uses no security-master output ---------------------
+
+
+def _example_policy():
+    _delisting()
+    from tessera_trading.policy_digest import EXAMPLE_POLICY
+
+    return EXAMPLE_POLICY
+
+
+def test_a_price_only_policy_is_canonical_json_with_a_deterministic_digest():
+    delisting = _delisting()
+    policy = _example_policy()
+    content = policy.canonical_bytes()
+    assert (
+        content == json.dumps(json.loads(content), sort_keys=True, separators=(",", ":")).encode()
+    )
+    assert policy.digest == delisting.policy_file_digest(content)
+    assert policy.digest == hashlib.sha256(content).hexdigest()
+    rebuilt = delisting.PriceOnlyDelistingPolicy(**json.loads(content))
+    assert rebuilt.digest == policy.digest
+    assert delisting.load_price_only_policy(content) == policy
+    assert json.loads(content)["inputs"] == "price_data_only"
+
+
+def test_a_price_only_policy_applies_one_strict_rule_from_prices_alone():
+    policy = _example_policy()
+    assert policy.final_return(policy.missing_sessions - 1) is None
+    assert policy.final_return(policy.missing_sessions) == policy.disappearance_return
+    assert policy.final_return(policy.missing_sessions + 100) == policy.disappearance_return
+
+
+def test_a_price_only_policy_refuses_flattering_or_security_master_fields():
+    delisting = _delisting()
+    base = json.loads(_example_policy().canonical_bytes())
+    for bad in (
+        base | {"disappearance_return": 0.5},
+        base | {"missing_sessions": 0},
+        base | {"inputs": "security_master"},
+        base | {"acquired_terms_unknown_return": 0.0},
+    ):
+        content = json.dumps(bad, sort_keys=True, separators=(",", ":")).encode()
+        with pytest.raises(ValueError, match="delisting_policy_invalid"):
+            delisting.load_price_only_policy(content)
+
+
+def test_a_reformatted_policy_file_is_refused_not_redigested():
+    delisting = _delisting()
+    content = _example_policy().canonical_bytes()
+    with pytest.raises(ValueError, match="delisting_policy_not_canonical"):
+        delisting.load_price_only_policy(json.dumps(json.loads(content), indent=2).encode())
+    with pytest.raises(ValueError, match="delisting_policy_not_canonical"):
+        delisting.load_price_only_policy(content + b"\n")
+
+
+def test_the_digest_helper_prints_the_pin_for_a_canonical_file(tmp_path, capsys):
+    _delisting()
+    from tessera_trading.policy_digest import main
+
+    assert main(["--example"]) == 0
+    content = capsys.readouterr().out.encode()
+    assert content == _example_policy().canonical_bytes()
+    path = tmp_path / "policy.json"
+    path.write_bytes(content)
+    assert main([str(path)]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.strip() == _example_policy().digest
+    assert "EXAMPLE" in captured.err
+
+    path.write_bytes(json.dumps(json.loads(content), indent=2).encode())
+    assert main([str(path)]) == 2
+    assert "delisting_policy_not_canonical" in capsys.readouterr().err
+
+
+def test_a_locked_plan_pinning_a_price_only_policy_loads_and_binds_the_gate_input():
+    delisting = _delisting()
+    policy = _example_policy()
+    plan = _locked(policy.digest)
+    assert _load(plan)["delisting_policy_ref"]["policy_digest"] == policy.digest
+    assert delisting.require_pinned_policy(plan, policy.canonical_bytes()) == policy.digest
+    assert trading().gate_pinned_inputs(CONFIG, resolve=lambda *_args: dict(plan)) == {
+        "delisting_policy": policy.digest
+    }
