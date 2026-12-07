@@ -23,7 +23,8 @@ from dataclasses import dataclass
 from typing import Any
 
 SCORING_KEY = "scoring"
-PLAN_EVIDENCE_CLASSES = ("replay", "revised", "live")
+# No ``live``: a gate score needs a clock-sealed run, which does not exist yet (GB-m4).
+PLAN_EVIDENCE_CLASSES = ("replay", "revised")
 
 SCORING_TERMS_MISSING = "scoring_terms_missing"
 SCORE_TERMS_DIFFER = "score_terms_differ_from_plan"

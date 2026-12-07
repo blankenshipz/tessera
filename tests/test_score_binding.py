@@ -252,6 +252,37 @@ def test_a_gate_score_needs_a_pre_registered_bootstrap(monkeypatch, missing):
     assert refused.value.code == "scoring_terms_missing"
 
 
+def test_a_plan_with_live_evidence_cannot_gate_score(monkeypatch):
+    """GB-m4: core accepts only ``replay`` and ``revised`` evidence for a gate score."""
+    from tessera_control import research_experiments, research_module_state
+    from tessera_control.score_terms import ScoreTermsRefused, plan_scoring_terms
+
+    scoring = {
+        "bps_per_turn": 5.0,
+        "kill_threshold": 0.0,
+        "evidence_class": "live",
+        "periods_per_year": 252,
+        "n_resamples": 200,
+        "seed": 0,
+    }
+    plan = {"extensions": {"synthetic": {"scoring": scoring}}}
+    monkeypatch.setattr(
+        research_module_state,
+        "get_state",
+        lambda _c, _m: {"config": {"experiment_ref": "rexp_x@" + "a" * 64}},
+    )
+    monkeypatch.setattr(
+        research_experiments,
+        "check_experiment_binding",
+        lambda _c, _e, _d: {"content_json": json.dumps(plan)},
+    )
+    with pytest.raises(ScoreTermsRefused) as refused:
+        plan_scoring_terms(None, "tessera.synthetic")
+    assert refused.value.code == "scoring_terms_missing"
+    scoring["evidence_class"] = "revised"
+    assert plan_scoring_terms(None, "tessera.synthetic").evidence_class == "revised"
+
+
 def test_a_losing_series_cannot_launder_its_kill_rule(tmp_path, monkeypatch):
     bound = Bound(tmp_path, monkeypatch)
     bound.receipt_outputs = [periods_digest(LOSING)]
