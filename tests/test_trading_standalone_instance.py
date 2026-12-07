@@ -19,6 +19,7 @@ fresh interpreter (``TESSERA_STANDALONE_INNER=1``). Run by name:
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -36,11 +37,6 @@ PACKAGE = ROOT / "packages" / "tessera-trading"
 INNER = os.environ.get("TESSERA_STANDALONE_INNER") == "1"
 MODULE = "tessera.trading"
 NAMES = ("lift_vs_baseline", "lift_vs_null")
-GAP = "no active module owns the experiment extension namespace 'trading'"
-GAP_REASON = (
-    "product gap: a fresh instance cannot create a plan with a 'trading' extension until the "
-    "module is active (ADR 0194 section 1), and enabling the module needs a locked plan"
-)
 # A synthetic delisting-policy file (canonical JSON); not anyone's policy.
 POLICY = b'{"policy_id":"synthetic-policy","version":"v0"}'
 BLOCKED = (
@@ -119,9 +115,6 @@ def test_fresh_trading_only_instance_from_plan_lock_to_receipt_bound_gate_score(
         timeout=600,
     )
     assert result.returncode == 0, (result.stdout + result.stderr)[-6000:]
-    if "1 xfailed" in result.stdout:
-        # Steps up to the gap passed in the fresh interpreter; the rest cannot run yet.
-        pytest.xfail(GAP_REASON)
     assert "1 passed" in result.stdout, result.stdout[-3000:]
 
 
@@ -141,6 +134,7 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
     from tessera_control import availability, research_modules
     from tessera_control.api import create_app
     from tessera_control.migrations import LATEST_SCHEMA_VERSION
+    from tessera_control.research_experiments import locked_experiment_extension
     from tessera_control.research_module_state import get_state
     from tessera_control.score_terms import periods_bytes
     from tessera_control.store import _connect
@@ -180,7 +174,7 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
         "kind": "stage",
         "name": "delisting_policy",
         "stage": "policy",
-        "paths": ["policy.json"],
+        "outputs": ["policy"],
     }
 
     def extension(**changes):
@@ -201,6 +195,7 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
         body = plan_content(
             dates={"start": "2004-01-01", "end": "2006-12-31", "test_dates": ["2005-01-03"]},
             extensions={"trading": ext},
+            kill_conditions=[{"metric": NAMES[1], "comparison": "le", "threshold": 0}],
             title=f"Synthetic Trading plan {key}",
         )
         created = _post(client, "/experiments", {"content": body}, human, key)
@@ -225,24 +220,27 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
             return proposal
         return _approve(client, proposal.json(), owner, key + "-a")
 
-    # 2. The EXAMPLE plan and a DRAFT plan cannot enable the module. Today neither can any
-    # plan: a Trading extension needs an *active* module (ADR 0194 section 1) and enabling
-    # needs a locked plan, so a fresh instance cannot get past this step through the API.
-    for status in ("EXAMPLE", "DRAFT", "LOCKED"):
+    # 2. The EXAMPLE plan and a DRAFT plan cannot enable the module. The Trading extension
+    # validates against the installed (not enabled) module, so the experiment can be created;
+    # whether it is refused at create/lock or at enable, it is refused for its own status.
+    # The API reports only ``module_config_refused``; the module's own hook, run over the same
+    # database, shows the reason is the plan's status.
+    reasons = {"EXAMPLE": "must not be the EXAMPLE", "DRAFT": "must have status LOCKED"}
+    for status, reason in reasons.items():
         attempt = lock_plan(status.lower(), extension(status=status))
-        if isinstance(attempt, tuple):
-            assert status == "LOCKED", attempt
-            break
-        assert attempt.status_code == 400, attempt.text
-        detail = attempt.json()["detail"]
-        if GAP in detail:
-            connection = _connect(database)
-            try:
-                assert get_state(connection, MODULE) is None
-            finally:
-                connection.close()
-            pytest.xfail(GAP_REASON)
-        assert status in detail, detail
+        assert isinstance(attempt, tuple), attempt.text
+        refused = configure("enable", f"en-{status.lower()}", attempt)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["code"] == "module_config_refused", refused.text
+        connection = _connect(database)
+        try:
+            with pytest.raises(ValueError, match=reason):
+                tessera_trading.validate_instance_config(
+                    {"experiment_ref": f"{attempt[0]}@{attempt[1]}"},
+                    resolve=functools.partial(locked_experiment_extension, connection),
+                )
+        finally:
+            connection.close()
     connection = _connect(database)
     try:
         assert get_state(connection, MODULE) is None
@@ -335,7 +333,8 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
     world.tick_all(campaign["id"])
     assert world.status(campaign["id"]) == "succeeded", dump(world, campaign["id"])
     receipt_row = world.row(
-        "SELECT receipt_json FROM campaign_receipts WHERE campaign_id=?", campaign["id"]
+        "SELECT receipt_json, receipt_digest FROM campaign_receipts WHERE campaign_id=?",
+        campaign["id"],
     )
     assert receipt_row is not None
     receipt = json.loads(receipt_row["receipt_json"])
@@ -351,9 +350,10 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
     assert (refused.status_code, refused.json()["code"]) == (409, "score_output_unbound")
     recorded = score(returns, "s")
     assert recorded.status_code == 201, recorded.text
-    binding = recorded.json()["binding"]
-    assert binding["plan_digest"] == plan[1]
-    assert any(isinstance(v, str) and len(v) == 64 for v in binding.values()), binding
+    stored = recorded.json()
+    assert stored["campaign_id"] == campaign["id"]
+    assert stored["receipt_digest"] == receipt_row["receipt_digest"]
+    assert stored["binding"] == {"experiment_id": plan[0], "plan_digest": plan[1]}
 
     # 6a. A different bps_per_turn from the plan's.
     refused = _post(
