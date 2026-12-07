@@ -89,6 +89,17 @@ class Bound:
             "_campaign_gate_stage_keys",
             lambda _spec_json: self.gate_stage_keys,
         )
+        if with_module:
+            self.count_run()
+
+    def count_run(self):
+        """What the runner's completion does: count the campaign on the module's programs."""
+        connection = _connect(self.env.state / "tessera.sqlite3")
+        try:
+            attempt_ledger.record_campaign_run_attempts(connection, self.campaign)
+            connection.commit()
+        finally:
+            connection.close()
 
     def _campaign(self):
         submitted = self.env.submit()
@@ -441,3 +452,17 @@ def test_a_stored_gate_score_shows_the_plan_it_was_bound_to(tmp_path, monkeypatc
     diagnostic = bound.score(LOSING, key="d", role="diagnostic", bps_per_turn=0.0)
     assert diagnostic.status_code == 201, diagnostic.text
     assert diagnostic.json()["binding"] is None
+
+
+def test_a_gate_score_needs_the_run_counted_in_the_programs_family(tmp_path, monkeypatch):
+    """GB-B1: the program's family must hold the ``attempt`` entry the runner wrote for this
+    campaign and receipt, so the deflated Sharpe's N includes the run being scored."""
+    bound = Bound(tmp_path, monkeypatch, with_module=False)
+    bound._pin_module()
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "campaign_not_in_program")
+    assert "not counted" in refused.json()["detail"]
+    bound.count_run()
+    recorded = bound.score(WINNING, key="ok")
+    assert recorded.status_code == 201, recorded.text

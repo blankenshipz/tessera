@@ -101,6 +101,21 @@ def _campaign_gate_stage_keys(spec_json: str) -> frozenset[str]:
     return gate_stage_keys(spec)
 
 
+def _family_counted_campaign(
+    connection, program_id: str, campaign_id: str, receipt_digest: str
+) -> bool:
+    """Whether a program in ``program_id``'s family holds the ``attempt`` entry
+    ``record_campaign_run_attempts`` wrote for this ``(campaign_id, receipt_digest)``."""
+    programs = family_program_ids(connection, program_id)
+    marks = ",".join("?" for _ in programs)
+    found = connection.execute(
+        f"""SELECT 1 FROM research_attempt_entries WHERE kind='attempt' AND campaign_id=?
+        AND receipt_digest=? AND program_id IN ({marks}) LIMIT 1""",  # noqa: S608 - placeholders
+        (campaign_id, receipt_digest, *programs),
+    ).fetchone()
+    return found is not None
+
+
 def _with_result_digest(score: dict[str, Any]) -> dict[str, Any]:
     """A score with ``result_digest``: the digest a compute of the same inputs names."""
     return {
@@ -516,6 +531,15 @@ class AttemptLedgerStore(ExternalAgentStore):
                     f"campaign {campaign_id} has no verified receipt",
                 )
             receipt_digest = verified.digest
+            if role == "gate" and not _family_counted_campaign(
+                connection, program_id, campaign_id, receipt_digest
+            ):
+                # N must include the run being scored (GB-B1).
+                raise AttemptLedgerRefused(
+                    CAMPAIGN_NOT_IN_PROGRAM,
+                    f"campaign {campaign_id}'s run is not counted as an attempt in the "
+                    "program's family",
+                )
             if role == "gate":
                 try:
                     plan = plan_scoring_terms(connection, module_id)
