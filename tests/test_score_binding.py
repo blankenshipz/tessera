@@ -479,3 +479,21 @@ def test_the_gate_stage_rule_reads_the_stored_campaign_spec(tmp_path, monkeypatc
     refused = bound.score(WINNING)
     assert (refused.status_code, refused.json()["code"]) == (409, "score_output_unbound")
     assert "not a gate stage" in refused.json()["detail"]
+
+
+def test_a_gate_score_refuses_a_spec_that_also_bound_another_version_of_the_plan(
+    tmp_path, monkeypatch
+):
+    """GB-M1: the config digest matches and the current plan is bound as gate, but the spec also
+    bound another version of the same plan; the run's terms are then ambiguous, so refuse."""
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)
+    gate = {"experiment_id": experiment_id, "content_digest": digest, "role": "gate"}
+    older = {"experiment_id": experiment_id, "content_digest": "f" * 64, "role": "plan"}
+    bound.receipt_experiments = [older, gate]
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_plan_mismatch")
+    bound.receipt_experiments = [{**gate, "role": "plan"}, gate]
+    recorded = bound.score(WINNING, key="ok")
+    assert recorded.status_code == 201, recorded.text
