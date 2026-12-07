@@ -32,6 +32,14 @@ from urllib.parse import parse_qs, urlencode
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 from tessera_connector_edgar import EdgarCompanyFactsConnector, filing_known_at
+from tessera_connector_edgar.filings import ACCESSION_PATTERN as _ACCESSION
+from tessera_connector_edgar.filings import DATE_PATTERN as _DATE
+from tessera_connector_edgar.filings import DOCUMENT_PATTERN as _DOC  # noqa: F401 (re-export)
+from tessera_connector_edgar.filings import MAX_PAGES_PER_CIK, SubmissionsReader, iter_filings
+from tessera_connector_edgar.filings import PAGE_PATTERN as _PAGE  # noqa: F401 (re-export)
+from tessera_connector_edgar.filings import filing_items as _items  # noqa: F401 (re-export)
+from tessera_connector_edgar.filings import load_json as _json
+from tessera_connector_edgar.filings import parse_cik as _cik
 
 from tessera_control.connector_kit import (
     ConnectorError,
@@ -47,7 +55,6 @@ from .terms import html_to_text, parse_terms
 
 DEFAULT_WWW_URL = "https://www.sec.gov"
 MAX_CIKS = 200
-MAX_PAGES_PER_CIK = 20
 MAX_DOCUMENTS = 200
 # Forms kept as filing rows. 8-Ks only with the items below.
 ENDING_FORMS = frozenset(
@@ -77,10 +84,21 @@ EIGHT_K_ITEMS = frozenset({"1.01", "1.03", "2.01", "3.01", "5.01"})
 DOCUMENT_FORMS = frozenset(
     {"8-K", "8-K/A", "DEFM14A", "DEFM14C", "S-4", "S-4/A", "SC TO-T", "10-12B", "10-12G"}
 )
-_ACCESSION = re.compile(r"^[0-9]{10}-[0-9]{2}-[0-9]{6}$")
-_PAGE = re.compile(r"^CIK[0-9]{10}-submissions-[0-9]{3}\.json$")
-_DOC = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(htm|html|txt)$")
-_DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+# The submissions helpers (and the names above them: _cik, _items, _json, the patterns,
+# MAX_PAGES_PER_CIK) live in tessera_connector_edgar.filings and are re-exported here so
+# the old import paths keep working.
+__all__ = [
+    "DEFAULT_WWW_URL",
+    "DOCUMENT_FORMS",
+    "EIGHT_K_ITEMS",
+    "ENDING_FORMS",
+    "MAX_CIKS",
+    "MAX_DOCUMENTS",
+    "MAX_PAGES_PER_CIK",
+    "EdgarFilingsConnector",
+    "EdgarFilingsRequest",
+    "keep_filing",
+]
 
 
 class EdgarFilingsRequest(BaseModel):
@@ -91,22 +109,6 @@ class EdgarFilingsRequest(BaseModel):
     include_older_pages: bool = True
     documents: bool = False
     max_documents: int = Field(default=50, ge=0, le=MAX_DOCUMENTS)
-
-
-def _cik(value: Any) -> int:
-    try:
-        number = int(str(value).strip().removeprefix("CIK"))
-    except (TypeError, ValueError):
-        raise ConnectorError(f"{value!r} is not a CIK") from None
-    if not 0 < number < 10**10:
-        raise ConnectorError(f"{value!r} is not a CIK")
-    return number
-
-
-def _items(text: Any) -> tuple[str, ...]:
-    if not isinstance(text, str) or not text:
-        return ()
-    return tuple(sorted({part.strip() for part in text.split(",") if part.strip()}))
 
 
 def keep_filing(form: str, items: tuple[str, ...]) -> bool:
@@ -161,23 +163,14 @@ class EdgarFilingsConnector(EdgarCompanyFactsConnector):
                 url = f"{self.www_base_url}/files/company_tickers.json"
                 yield RawPayload(url, self._get(client, url), context.now(), "application/json")
             wanted: list[tuple[int, dict[str, str]]] = []
+            reader = SubmissionsReader(self.base_url, lambda url: self._get(client, url))
             for raw_cik in dict.fromkeys(parsed.ciks):
                 number = _cik(raw_cik)
-                url = f"{self.base_url}/submissions/CIK{number:010d}.json"
-                content = self._get(client, url)
-                yield RawPayload(url, content, context.now(), "application/json")
-                document = _json(content, url)
-                tables = [document.get("filings", {}).get("recent", {})]
-                if parsed.include_older_pages:
-                    pages = document.get("filings", {}).get("files", []) or []
-                    for page in pages[:MAX_PAGES_PER_CIK]:
-                        name = page.get("name") if isinstance(page, dict) else None
-                        if not isinstance(name, str) or not _PAGE.match(name):
-                            raise ConnectorError("unexpected submissions page name")
-                        page_url = f"{self.base_url}/submissions/{name}"
-                        page_content = self._get(client, page_url)
-                        yield RawPayload(page_url, page_content, context.now(), "application/json")
-                        tables.append(_json(page_content, page_url))
+                tables: list[Mapping[str, Any]] = []
+                pages = reader.pages(number, include_older_pages=parsed.include_older_pages)
+                for url, content, table in pages:
+                    yield RawPayload(url, content, context.now(), "application/json")
+                    tables.append(table)
                 if parsed.documents:
                     for filing in _filings(tables):
                         if filing["form"] in DOCUMENT_FORMS and filing["document"]:
@@ -245,44 +238,9 @@ class EdgarFilingsConnector(EdgarCompanyFactsConnector):
             raise ConnectorError("unexpected EDGAR payload reference")
 
 
-def _json(content: bytes, where: str) -> dict[str, Any]:
-    try:
-        document = json.loads(content)
-    except ValueError:
-        raise ConnectorError(f"{where}: not JSON") from None
-    if not isinstance(document, dict):
-        raise ConnectorError(f"{where}: not a JSON object")
-    return document
-
-
 def _filings(tables: Iterable[Mapping[str, Any]]) -> Iterator[dict[str, Any]]:
     """Rows of the column-oriented filings tables, only the forms kept."""
-    for table in tables:
-        if not table:
-            continue
-        columns = ("accessionNumber", "filingDate", "form")
-        if not all(isinstance(table.get(c), list) for c in columns):
-            raise ConnectorError("a submissions filings table lacks its columns")
-        size = len(table["accessionNumber"])
-        for column in (*columns, "items", "primaryDocument"):
-            if column in table and len(table[column]) != size:
-                raise ConnectorError("a submissions filings table has ragged columns")
-        for i in range(size):
-            form = str(table["form"][i])
-            items = _items((table.get("items") or [""] * size)[i])
-            if not keep_filing(form, items):
-                continue
-            accession, filed = str(table["accessionNumber"][i]), str(table["filingDate"][i])
-            if not _ACCESSION.match(accession) or not _DATE.match(filed):
-                raise ConnectorError("a submissions filing has a bad accession or date")
-            document = str((table.get("primaryDocument") or [""] * size)[i] or "")
-            yield {
-                "accession": accession,
-                "document": document if _DOC.match(document) else "",
-                "filed": filed,
-                "form": form,
-                "items": items,
-            }
+    return iter_filings(tables, keep=keep_filing)
 
 
 def _base_form(form: str) -> str:
