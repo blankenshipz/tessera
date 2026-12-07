@@ -348,3 +348,32 @@ def test_a_fold_stage_whose_split_lock_is_missing_is_refused(env):
         (env.snapshot_id, early),
     )
     assert _refused(no_tables, spec, ()) == PLAN_UNRESOLVABLE
+
+
+def _holdout_names_training_input(env):
+    stage = _stage(env, "s2", **_gate(env))
+    stage["inputs"][0]["data_class"] = "private_derived"
+    stage["evaluation"] = {
+        "final": True,
+        "holdout": {
+            "input": "code",
+            "partition_digest": env.snapshot_digest,
+            "claim_scope": "final",
+        },
+    }
+    spec = _spec(env, stage)
+    spec["as_of"] = "2026-03-01T00:00:00Z"
+    return parse_spec(spec)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="R-6 open: admission cannot read a snapshot's row date range, so it cannot tell "
+    "the sealed-window snapshot from a training input named as the holdout (plan Q1)",
+)
+def test_a_holdout_claim_on_a_training_input_does_not_escape_the_fold_end_bound(env):
+    """Review R-6: the input exempt from the fold-end bound is whatever the stage's own
+    ``evaluation.holdout.input`` names. Naming the fold's training input there must not lift
+    the bound off it."""
+    late = _db(env, locks=[_fold_lock()], manifest=b'{"available_at": "2026-02-01T00:00:00Z"}')
+    assert _refused(late, _holdout_names_training_input(env), ()) == AS_OF_AFTER_FOLD_TRAIN_END
