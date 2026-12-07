@@ -1,0 +1,374 @@
+"""A fresh Trading-only instance, from plan lock to a receipt-bound gate score (change 3).
+
+The outer test starts a fresh interpreter (the ``PROBE`` pattern of
+``test_trading_optional_absent``) whose import path holds core's ``src``, the
+``tessera-trading`` package source and the third-party libraries only: the installed
+``tessera*`` distributions are left off the path, every other optional distribution is blocked,
+and ``tessera.research_modules`` discovers Trading from a temporary ``dist-info`` whose
+``entry_points.txt`` is built from ``packages/tessera-trading/pyproject.toml``. No ``pip`` and no
+patched discovery. Inside, :func:`test_inner_trading_only_instance` drives a new state directory
+through the HTTP API: no Salad provider, Trading discovered but not enabled, EXAMPLE and DRAFT
+plans refused, a synthetic plan locked by the owner and the module enabled, a module-pinned
+campaign with gate stages and split locks run on the local worker to a real receipt, and a gate
+score recorded with only ``periods`` and ``campaign_id`` and bound to that receipt and plan.
+
+Synthetic tickers, round fake numbers, no provider or paid call. The inner test runs only in the
+fresh interpreter (``TESSERA_STANDALONE_INNER=1``). Run by name:
+``pytest tests/test_trading_standalone_instance.py``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import sysconfig
+import tomllib
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+TESTS = ROOT / "tests"
+PACKAGE = ROOT / "packages" / "tessera-trading"
+INNER = os.environ.get("TESSERA_STANDALONE_INNER") == "1"
+MODULE = "tessera.trading"
+NAMES = ("lift_vs_baseline", "lift_vs_null")
+GAP = "no active module owns the experiment extension namespace 'trading'"
+GAP_REASON = (
+    "product gap: a fresh instance cannot create a plan with a 'trading' extension until the "
+    "module is active (ADR 0194 section 1), and enabling the module needs a locked plan"
+)
+# A synthetic delisting-policy file (canonical JSON); not anyone's policy.
+POLICY = b'{"policy_id":"synthetic-policy","version":"v0"}'
+BLOCKED = (
+    "tessera_trading_",  # the historicaldata and securitymaster distributions
+    "tessera_connector_",
+    "tessera_storage_",
+)
+
+# Installs the import blocker, then runs the inner test with pytest in this interpreter.
+PROBE = r"""
+import sys
+
+BLOCKED = tuple(sys.argv[1].split(","))
+
+class Block:
+    def find_spec(self, name, path=None, target=None):
+        if name.startswith(BLOCKED):
+            raise ModuleNotFoundError("No module named " + repr(name))
+
+sys.meta_path.insert(0, Block())
+import pytest
+
+inner = sys.argv[2] + "::test_inner_trading_only_instance"
+sys.exit(pytest.main(["-p", "no:cacheprovider", "-q", "-x", inner]))
+"""
+
+
+def _dist_info(site: Path) -> None:
+    """A ``dist-info`` for tessera-trading built from its ``pyproject.toml``, as an install
+    would write it (only the files ``importlib.metadata`` reads)."""
+    project = tomllib.loads((PACKAGE / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    info = site / f"{project['name'].replace('-', '_')}-{project['version']}.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: {project['name']}\nVersion: {project['version']}\n"
+    )
+    lines = []
+    for group, entries in project["entry-points"].items():
+        lines.append(f"[{group}]")
+        lines.extend(f"{name} = {value}" for name, value in entries.items())
+    (info / "entry_points.txt").write_text("\n".join(lines) + "\n")
+
+
+def _site(tmp_path: Path) -> Path:
+    """Third-party libraries, core's packages and tessera_trading only, each linked in."""
+    site = tmp_path / "site"
+    site.mkdir()
+    purelib = Path(sysconfig.get_paths()["purelib"])
+    for entry in purelib.iterdir():
+        lowered = entry.name.lower()
+        if lowered.startswith(("tessera", "__editable__", "_virtualenv")) or entry.suffix == ".pth":
+            continue
+        (site / entry.name).symlink_to(entry)
+    for entry in (ROOT / "src").iterdir():
+        if entry.is_dir() and entry.name.startswith("tessera_") and entry.suffix == "":
+            (site / entry.name).symlink_to(entry)
+    (site / "tessera_trading").symlink_to(PACKAGE / "src" / "tessera_trading")
+    _dist_info(site)
+    return site
+
+
+@pytest.mark.skipif(INNER, reason="the outer launcher does not run inside the fresh interpreter")
+def test_fresh_trading_only_instance_from_plan_lock_to_receipt_bound_gate_score(tmp_path):
+    site = _site(tmp_path)
+    result = subprocess.run(
+        [sys.executable, "-S", "-c", PROBE, ",".join(BLOCKED), str(Path(__file__))],
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+        env={
+            "PYTHONPATH": os.pathsep.join([str(TESTS), str(site)]),
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "TESSERA_STANDALONE_INNER": "1",
+        },
+        timeout=600,
+    )
+    assert result.returncode == 0, (result.stdout + result.stderr)[-6000:]
+    if "1 xfailed" in result.stdout:
+        # Steps up to the gap passed in the fresh interpreter; the rest cannot run yet.
+        pytest.xfail(GAP_REASON)
+    assert "1 passed" in result.stdout, result.stdout[-3000:]
+
+
+# --- the inner test: runs only in the fresh interpreter ------------------------------------
+
+
+@pytest.mark.skipif(not INNER, reason="runs only in the fresh interpreter the outer test starts")
+def test_inner_trading_only_instance(tmp_path, monkeypatch):
+    import tessera_trading
+    from campaign_runner_harness import dump
+    from fastapi.testclient import TestClient
+    from test_campaign_code_receipts import _spec, _stage
+    from test_research_experiments import content as plan_content
+    from test_research_module_governance import DESKTOP_OWNER_LABEL, _approve, _post
+    from test_research_split_checks import PLAN, _fold, _lock, _locked, _world
+
+    from tessera_control import availability, research_modules
+    from tessera_control.api import create_app
+    from tessera_control.migrations import LATEST_SCHEMA_VERSION
+    from tessera_control.research_module_state import get_state
+    from tessera_control.score_terms import periods_bytes
+    from tessera_control.store import _connect
+
+    assert Path(tessera_trading.__file__).resolve().is_relative_to(PACKAGE / "src")
+    assert not [m for m in sys.modules if m.startswith(BLOCKED)]
+    monkeypatch.setattr(
+        availability, "snapshot_available_at", lambda connection, sid: "2004-06-01T00:00:00Z"
+    )
+
+    # 1. A new state directory, created and migrated; Trading discovered, not enabled.
+    world = _world(tmp_path)
+    env = world.env
+    database = env.state / "tessera.sqlite3"
+    connection = _connect(database)
+    try:
+        version = connection.execute("SELECT schema_version FROM schema_meta").fetchone()[0]
+        assert version == LATEST_SCHEMA_VERSION
+        assert get_state(connection, MODULE) is None
+    finally:
+        connection.close()
+    discovered = {item["plugin_name"]: item for item in research_modules.discover_all()}
+    assert set(discovered) == {"trading"}, discovered
+    assert discovered["trading"]["broken"] is None
+    assert discovered["trading"]["manifest"].module_id == MODULE
+    client = TestClient(create_app(env.state), raise_server_exceptions=False)
+    name, value = (env.state / "owner.header").read_text().strip().split(": ", 1)
+    owner = {name: value, "X-Tessera-Automation": DESKTOP_OWNER_LABEL}
+    _assert_no_salad(env, client, owner)
+    env.human()
+    human = {"Authorization": "Bearer synthetic-human-token-" + "x" * 30}
+
+    # The plan pins a synthetic delisting-policy file by its sha256. An upstream stage writes it;
+    # each gate stage receives it as a stage input, so the receipt records the file's own sha256.
+    policy_digest = hashlib.sha256(POLICY).hexdigest()
+    policy_input = {
+        "kind": "stage",
+        "name": "delisting_policy",
+        "stage": "policy",
+        "paths": ["policy.json"],
+    }
+
+    def extension(**changes):
+        example = tessera_trading.example_experiment()
+        return (
+            example
+            | {
+                "status": "LOCKED",
+                "status_note": "Synthetic test experiment.",
+                "delisting_policy_ref": {"policy_digest": policy_digest, "accept_assumed": False},
+                "walk_forward": {**example["walk_forward"], **PLAN["walk_forward"]},
+                "sealed_holdout": {**example["sealed_holdout"], **PLAN["sealed_holdout"]},
+            }
+            | changes
+        )
+
+    def lock_plan(key, ext):
+        body = plan_content(
+            dates={"start": "2004-01-01", "end": "2006-12-31", "test_dates": ["2005-01-03"]},
+            extensions={"trading": ext},
+            title=f"Synthetic Trading plan {key}",
+        )
+        created = _post(client, "/experiments", {"content": body}, human, key)
+        if created.status_code != 201:
+            return created
+        version = created.json()["version"]
+        locked = _post(
+            client,
+            f"/experiments/versions/{version['id']}/lock",
+            {"expected_content_digest": version["content_digest"]},
+            owner,
+            key + "-lock",
+        )
+        if locked.status_code != 200:
+            return locked
+        return created.json()["id"], version["content_digest"]
+
+    def configure(action, key, plan):
+        config = {"experiment_ref": f"{plan[0]}@{plan[1]}"}
+        proposal = _post(client, f"/modules/{MODULE}/{action}", {"config": config}, human, key)
+        if proposal.status_code not in (200, 201, 202):
+            return proposal
+        return _approve(client, proposal.json(), owner, key + "-a")
+
+    # 2. The EXAMPLE plan and a DRAFT plan cannot enable the module. Today neither can any
+    # plan: a Trading extension needs an *active* module (ADR 0194 section 1) and enabling
+    # needs a locked plan, so a fresh instance cannot get past this step through the API.
+    for status in ("EXAMPLE", "DRAFT", "LOCKED"):
+        attempt = lock_plan(status.lower(), extension(status=status))
+        if isinstance(attempt, tuple):
+            assert status == "LOCKED", attempt
+            break
+        assert attempt.status_code == 400, attempt.text
+        detail = attempt.json()["detail"]
+        if GAP in detail:
+            connection = _connect(database)
+            try:
+                assert get_state(connection, MODULE) is None
+            finally:
+                connection.close()
+            pytest.xfail(GAP_REASON)
+        assert status in detail, detail
+    connection = _connect(database)
+    try:
+        assert get_state(connection, MODULE) is None
+    finally:
+        connection.close()
+
+    # 3. A synthetic plan locked through the owner API; the module enabled against it.
+    plan = lock_plan("p1", extension())
+    assert isinstance(plan, tuple), plan.text
+    enabled = configure("enable", "en", plan)
+    assert enabled.status_code == 200, enabled.text
+    connection = _connect(database)
+    try:
+        status = get_state(connection, MODULE)
+    finally:
+        connection.close()
+    assert status and status["enabled"]
+
+    created = _post(
+        client, "/attempt-programs", {"name": "alpha", "module_id": MODULE}, owner, "prog"
+    )
+    assert created.status_code == 201, created.text
+    program = created.json()["id"]
+    env.agent(["experiments:propose", "experiments:read"], name="scorer")
+    proposer = {
+        "Authorization": "Bearer synthetic-scorer-token-" + "x" * 30,
+        "X-Agent-Destination": "planner.local",
+    }
+
+    # 4. A module-pinned campaign: one gate stage per plan test year, each with its split lock
+    # and the pinned delisting policy as an input, run on the local worker to a receipt.
+    test_years = PLAN["walk_forward"]["test_years"]
+    locks = {year: _lock(env, _fold(year=year)) for year in test_years}
+
+    def spec(*, extra_inputs=(), provider=None):
+        criteria = [
+            {"metric": n, "comparison": "gt", "threshold": 0, "stage_key": "gate0"} for n in NAMES
+        ][:1] + [{"metric": NAMES[1], "comparison": "gt", "threshold": 0}]
+        gate, gate_digest = _locked(env, "gate", {"criteria": criteria})
+        outputs = [
+            {"name": "result", "path": "data.json", "kind": "metrics", "max_bytes": 1024},
+            {"name": "returns", "path": "periods.json", "kind": "other", "max_bytes": 16384},
+        ]
+        policy_outputs = [
+            {"name": "policy", "path": "policy.json", "kind": "other", "max_bytes": 1024}
+        ]
+        stages = [_stage(env, key="policy", outputs=policy_outputs)]
+        for index, year in enumerate(test_years):
+            stage = _stage(
+                env,
+                key=f"gate{index}",
+                outputs=outputs,
+                metrics=[{"name": n, "path": "data.json", "json_pointer": f"/{n}"} for n in NAMES],
+                gate_evidence={
+                    "split_lock_id": locks[year],
+                    "seed": 7,
+                    "metrics": [{"name": n, "partition": "test", "unit": "ratio"} for n in NAMES],
+                },
+            )
+            stage["inputs"].extend([policy_input, *extra_inputs])
+            if provider is not None:
+                stage["provider"] = provider
+            stages.append(stage)
+        return _spec(env, *stages) | {
+            "module_id": MODULE,
+            "module_digest": status["module_digest"],
+            "config_digest": status["config_digest"],
+            "as_of": "2004-12-31T00:00:00Z",
+            "experiments": [
+                {"experiment_id": plan[0], "content_digest": plan[1], "role": "plan"},
+                {
+                    "experiment_id": gate,
+                    "content_digest": gate_digest,
+                    "role": "gate",
+                    "stage_keys": ["gate0"],
+                },
+            ],
+        }
+
+    returns = [
+        {"period": f"d{i:02d}", "gross_return": 0.004 + 0.001 * (i % 3), "turnover": 0.1}
+        for i in range(60)
+    ]
+    outputs = {
+        "data.json": json.dumps(dict.fromkeys(NAMES, 1.0)),
+        "periods.json": periods_bytes(returns).decode("ascii"),
+    }
+    campaign = world.campaign(spec())
+    world.scenarios = [(0, {"policy.json": POLICY.decode()})] + [(0, outputs)] * len(test_years)
+    world.tick_all(campaign["id"])
+    assert world.status(campaign["id"]) == "succeeded", dump(world, campaign["id"])
+    receipt_row = world.row(
+        "SELECT receipt_json FROM campaign_receipts WHERE campaign_id=?", campaign["id"]
+    )
+    assert receipt_row is not None
+    receipt = json.loads(receipt_row["receipt_json"])
+    assert receipt["config_digest"] == status["config_digest"]
+
+    # 5. A gate score from only the periods and the campaign id, bound to the receipt and plan.
+    def score(periods, key):
+        body = {"periods": periods, "campaign_id": campaign["id"]}
+        return _post(client, f"/attempt-programs/{program}/scores", body, proposer, key)
+
+    changed = [dict(item, gross_return=item["gross_return"] + 0.01) for item in returns]
+    refused = score(changed, "s-changed")
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_output_unbound")
+    recorded = score(returns, "s")
+    assert recorded.status_code == 201, recorded.text
+    binding = recorded.json()["binding"]
+    assert binding["plan_digest"] == plan[1]
+    assert any(isinstance(v, str) and len(v) == 64 for v in binding.values()), binding
+
+    # 6a. A different bps_per_turn from the plan's.
+    refused = _post(
+        client,
+        f"/attempt-programs/{program}/scores",
+        {"periods": returns, "campaign_id": campaign["id"], "bps_per_turn": 1.0},
+        proposer,
+        "s-bps",
+    )
+    assert refused.status_code in (409, 422), refused.text
+    if refused.status_code == 409:
+        assert refused.json()["code"] == "score_terms_differ_from_plan"
+
+
+def _assert_no_salad(env, client, owner) -> None:
+    from tessera_control import campaign_providers
+
+    assert not [p for p in campaign_providers.provider_ids() if "salad" in p.lower()]
