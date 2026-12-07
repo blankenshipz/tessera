@@ -516,7 +516,7 @@ class AttemptLedgerStore(ExternalAgentStore):
                 except ScoreTermsRefused as error:
                     raise AttemptLedgerRefused(error.code, str(error)) from None
                 plan_digest = plan.plan_digest
-        else:
+        if role != "gate":
             if terms["bps_per_turn"] is None:
                 raise StoreError("score_input_invalid: a diagnostic score names its bps_per_turn")
             terms["evidence_class"] = terms["evidence_class"] or "replay"

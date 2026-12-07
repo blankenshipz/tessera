@@ -270,3 +270,15 @@ def test_a_gate_score_needs_the_receipt_to_bind_the_plan_as_its_gate(tmp_path, m
     bound.receipt_experiments = [diagnostic, {**diagnostic, "role": "gate"}]
     recorded = bound.score(WINNING, key="s3")
     assert recorded.status_code == 201, recorded.text
+
+
+def test_a_diagnostic_score_naming_a_campaign_gets_diagnostic_defaults(tmp_path, monkeypatch):
+    """R-8: a diagnostic score that names a campaign and omits evidence_class is scored as
+    ``replay``, not refused as invalid input."""
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(LOSING)]
+    recorded = bound.score(LOSING, role="diagnostic", bps_per_turn=0.0)
+    assert recorded.status_code == 201, recorded.text
+    stored = recorded.json()
+    assert stored["role"] == "diagnostic" and stored["evidence_class"] == "replay"
+    assert stored["campaign_id"] == bound.campaign
