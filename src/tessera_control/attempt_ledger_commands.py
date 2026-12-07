@@ -488,6 +488,12 @@ class AttemptLedgerStore(ExternalAgentStore):
                     CAMPAIGN_NOT_IN_PROGRAM,
                     f"campaign {campaign_id} is not pinned to the program's module",
                 )
+            if role == "gate" and (program.module_id is None or not module_id):
+                # A module-less program has its own family, so its N would restart (R-3).
+                raise AttemptLedgerRefused(
+                    CAMPAIGN_NOT_IN_PROGRAM,
+                    "a gate score needs a program and a campaign pinned to the same module",
+                )
             verified = load_verified_receipt(connection, campaign_id)
             if verified is None:
                 raise AttemptLedgerRefused(

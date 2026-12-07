@@ -40,7 +40,9 @@ WINNING = [
 
 
 class Bound:
-    def __init__(self, tmp_path, monkeypatch, *, scoring=None, with_module=True):
+    def __init__(
+        self, tmp_path, monkeypatch, *, scoring=None, with_module=True, program_module=True
+    ):
         self.env, self.client, self.owner, self.human = _world(tmp_path)
         database = self.env.state / "tessera.sqlite3"
         if scoring is not None:
@@ -54,7 +56,10 @@ class Bound:
             "en",
         ).json()
         assert _approve(self.client, enable, self.owner, "en-a").status_code == 200
-        self.program = _post(self.client, "/attempt-programs", {"name": "alpha"}, self.owner, "p")
+        program = {"name": "alpha"}
+        if program_module:
+            program["module_id"] = "tessera.synthetic"
+        self.program = _post(self.client, "/attempt-programs", program, self.owner, "p")
         self.program = self.program.json()["id"]
         self.proposer = _agent(self.env, ["experiments:propose", "experiments:read"], "scorer")
         self.campaign = self._campaign()
@@ -187,11 +192,24 @@ def test_the_returns_must_be_an_output_of_the_receipt(tmp_path, monkeypatch):
     assert refused.json()["code"] == "score_output_unbound"
 
 
-def test_a_campaign_with_no_module_has_no_plan_terms(tmp_path, monkeypatch):
+def test_a_campaign_with_no_module_cannot_be_gate_scored(tmp_path, monkeypatch):
     bound = Bound(tmp_path, monkeypatch, with_module=False)
     bound.receipt_outputs = [periods_digest(WINNING)]
     refused = bound.score(WINNING)
-    assert (refused.status_code, refused.json()["code"]) == (409, "scoring_terms_missing")
+    assert (refused.status_code, refused.json()["code"]) == (409, "campaign_not_in_program")
+    (tmp_path / "bare").mkdir(mode=0o700)
+    bound = Bound(tmp_path / "bare", monkeypatch, with_module=False, program_module=False)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "campaign_not_in_program")
+
+
+def test_a_module_less_program_cannot_gate_score_a_module_campaign(tmp_path, monkeypatch):
+    """R-3: a module-less program has its own family, so N would restart; refused."""
+    bound = Bound(tmp_path, monkeypatch, program_module=False)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "campaign_not_in_program")
 
 
 def test_the_harness_must_pass_its_own_checks_under_the_plans_terms(tmp_path, monkeypatch):
