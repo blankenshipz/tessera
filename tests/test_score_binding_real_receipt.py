@@ -9,6 +9,7 @@ only; no provider or paid call."""
 
 from __future__ import annotations
 
+import copy
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -17,7 +18,7 @@ from campaign_fixture import declare_snapshot_public
 from campaign_runner_harness import dump
 from fastapi.testclient import TestClient
 from synthetic_module_fixture import install_synthetic, synthetic, synthetic_plan_content
-from test_campaign_code_receipts import _spec, _stage
+from test_campaign_code_receipts import _receipt, _spec, _stage
 from test_research_experiments import content as plan_content
 from test_research_module_governance import DESKTOP_OWNER_LABEL, _approve, _post
 from test_research_split_checks import PLAN, _fold, _lock, _locked, _world
@@ -31,10 +32,15 @@ from tessera_control.licensed_inputs import _snapshot_labeller
 from tessera_control.licensed_labels import is_experimental_label
 from tessera_control.research_module_state import get_state
 from tessera_control.research_modules import register_module, reset_modules
-from tessera_control.score_terms import periods_bytes
+from tessera_control.score_terms import (
+    ScoreTermsRefused,
+    periods_bytes,
+    periods_digest,
+    producing_attempt,
+)
 from tessera_control.snapshot_releases import SnapshotReleaseStore
 from tessera_control.snapshots import SnapshotStore
-from tessera_control.store import _connect, canonical_digest
+from tessera_control.store import StoreError, _connect, canonical_digest
 from tessera_control.workspace import capture_workspace, inventory_digest
 
 MODULE = "tessera.synthetic"
@@ -276,8 +282,9 @@ def test_b2_returns_from_a_failed_attempt_are_refused(tmp_path):
     cid = real.run(real.spec(), [(9, _outputs())] * 5)
     assert real.world.status(cid) != "succeeded", dump(real.world, cid)
     refused = real.score(cid)
-    assert refused.status_code == 409, refused.text
-    assert refused.json()["code"] in ("score_output_unbound", "receipt_missing")
+    # The failed campaign has a verified terminal receipt, so the refusal is producing_attempt's.
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_output_unbound")
+    assert "status 'failed', not 'succeeded'" in refused.json()["detail"]
 
 
 def test_m1_a_receipt_is_refused_after_the_plan_is_relocked_and_the_config_repointed(tmp_path):
@@ -288,3 +295,54 @@ def test_m1_a_receipt_is_refused_after_the_plan_is_relocked_and_the_config_repoi
     real.configure("configure", "cf")
     refused = real.score(cid)
     assert (refused.status_code, refused.json()["code"]) == (409, "score_plan_mismatch")
+
+
+def test_b2_a_gate_stage_cannot_be_retried_into_a_scoreable_receipt(tmp_path):
+    """Review m-2: a real retry of the gate stage. A gate stage cannot set
+    ``retry.max_attempts`` above 1 (one seed binds once per variant and lock), so the only real
+    retry is an infrastructure retry: attempt 1 writes the winning returns and is killed
+    (exit 137); attempt 2 is refused because the variant already bound the lock and seed. The
+    receipt is real and verified, and the winning returns from it are refused."""
+    real = Real(tmp_path)
+    retried = real.spec()
+    retried["stages"][0]["retry"] = {"max_attempts": 2, "transient_exit_codes": [7]}
+    with pytest.raises(StoreError, match="gate_evidence requires retry.max_attempts of 1"):
+        real.world.campaign(retried)
+    spec = real.spec()
+    spec["stages"][0]["retry"] = {"infra_retries": 1}
+    cid = real.run(spec, [(137, _outputs())])
+    attempts = [(row["attempt"], row["status"]) for row in real.world.attempts(cid)]
+    assert attempts == [(1, "failed_transient"), (2, "failed_permanent")], dump(real.world, cid)
+    assert real.world.status(cid) == "failed"
+    refused = real.score(cid)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_output_unbound")
+    assert "status 'failed', not 'succeeded'" in refused.json()["detail"]
+
+
+def test_b2_a_superseded_attempt_on_a_real_receipt_is_refused(tmp_path):
+    """Review m-2: since a real gate stage cannot retry to success (above), the superseded case
+    is checked on a real succeeded receipt with one attempt inserted before its final one. Real:
+    the campaign run, its verified receipt and its final attempt (returns ``OTHER``). Derived:
+    attempt 1, a copy of the final attempt marked failed whose output is the winning returns.
+    ``producing_attempt`` is called on that receipt directly, since a changed receipt no longer
+    verifies through the API."""
+    other = [dict(period, gross_return=0.003 + 0.001 * (i % 4)) for i, period in enumerate(WINNING)]
+    real = Real(tmp_path)
+    cid = real.run(real.spec(), [(0, _outputs(other))])
+    assert real.world.status(cid) == "succeeded", dump(real.world, cid)
+    accepted = real.score(cid, other)
+    assert accepted.status_code == 201, accepted.text
+    assert real.score(cid, key="w").json()["code"] == "score_output_unbound"
+
+    receipt = _receipt(real.world, cid)
+    (stage,) = [s for s in receipt["stages"] if s["stage_key"] == "gate"]
+    final = stage["attempts"][-1]
+    first = copy.deepcopy(final) | {"attempt": 1, "status": "failed_transient", "exit_code": 7}
+    for item in first["io"]:
+        if item["direction"] == "output" and item["sha256"] == periods_digest(other):
+            item["sha256"] = periods_digest(WINNING)
+    stage["attempts"] = [first, final | {"attempt": 2}]
+    keys = frozenset({"gate"})
+    with pytest.raises(ScoreTermsRefused, match="superseded attempt"):
+        producing_attempt(receipt, periods_digest(WINNING), keys)
+    assert producing_attempt(receipt, periods_digest(other), keys)[1]["attempt"] == 2
