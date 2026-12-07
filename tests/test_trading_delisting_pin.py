@@ -90,3 +90,27 @@ def test_require_pinned_policy_accepts_only_the_pinned_file():
         delisting.require_pinned_policy(plan, b'{"policy_id":"other-policy"}')
     with pytest.raises(ValueError, match="delisting_policy_placeholder"):
         delisting.require_pinned_policy(_locked(delisting.PLACEHOLDER_DIGEST), content)
+
+
+def test_the_gate_pinned_inputs_hook_names_the_plans_policy_digest():
+    """D-7: core binds a gate score to the producing attempt's inputs through this hook."""
+    hook = trading().gate_pinned_inputs
+    plan = _locked(SYNTHETIC_POLICY_DIGEST)
+    assert hook(CONFIG, resolve=lambda *_args: dict(plan)) == {
+        "delisting_policy": SYNTHETIC_POLICY_DIGEST
+    }
+    with pytest.raises(ValueError, match="delisting_policy_placeholder"):
+        hook(CONFIG, resolve=lambda *_args: _locked(_delisting().PLACEHOLDER_DIGEST))
+
+
+def test_a_trading_gate_score_needs_the_pinned_policy_as_a_producing_input():
+    score_terms = pytest.importorskip("tessera_control.score_terms")
+    pinned = trading().gate_pinned_inputs(
+        CONFIG, resolve=lambda *_args: _locked(SYNTHETIC_POLICY_DIGEST)
+    )
+    other = hashlib.sha256(b"synthetic-other-policy").hexdigest()
+    with pytest.raises(score_terms.ScoreTermsRefused, match="score_pinned_input_missing"):
+        score_terms.check_pinned_inputs({"io": [{"direction": "input", "sha256": other}]}, pinned)
+    score_terms.check_pinned_inputs(
+        {"io": [{"direction": "input", "sha256": SYNTHETIC_POLICY_DIGEST}]}, pinned
+    )

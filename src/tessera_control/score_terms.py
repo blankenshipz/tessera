@@ -32,6 +32,7 @@ SCORE_OUTPUT_UNBOUND = "score_output_unbound"
 CAMPAIGN_REQUIRED = "campaign_required"
 CAMPAIGN_NOT_IN_PROGRAM = "campaign_not_in_program"
 SCORE_PLAN_MISMATCH = "score_plan_mismatch"
+SCORE_PINNED_INPUT_MISSING = "score_pinned_input_missing"
 
 
 class ScoreTermsRefused(ValueError):  # noqa: N818 - condition name
@@ -154,6 +155,74 @@ def producing_attempt(
         if reasons
         else "the returns are not an output of the campaign's verified receipt",
     )
+
+
+def _input_digests(attempt: Mapping[str, Any]) -> set[str]:
+    found: set[str] = set()
+    for item in attempt.get("io") or ():
+        if isinstance(item, Mapping) and item.get("direction") == "input":
+            digest = item.get("sha256")
+            if isinstance(digest, str):
+                found.add(digest)
+    return found
+
+
+def plan_pinned_inputs(connection, module_id: str) -> dict[str, str]:
+    """The input digests the module's locked plan pins for its gate stage (D-7).
+
+    Read through the module's optional ``gate_pinned_inputs(config, *, resolve)`` hook, over
+    the locked plan its config names (like ``split_policy``). A module without the hook pins
+    nothing. A hook that fails, or returns anything but name -> sha256 pairs, fails closed."""
+    from .research_experiments import locked_experiment_extension
+    from .research_module_state import get_state
+    from .research_modules import get_module
+
+    try:
+        target = get_module(module_id).target
+    except Exception:  # noqa: BLE001 - an unregistered module cannot vouch for its pins
+        raise ScoreTermsRefused(
+            SCORE_PINNED_INPUT_MISSING, f"module {module_id} is not registered"
+        ) from None
+    hook = getattr(target, "gate_pinned_inputs", None)
+    if not callable(hook):
+        return {}
+    config = (get_state(connection, module_id) or {}).get("config") or {}
+
+    def resolve(experiment_id: str, content_digest: str, namespace: str) -> dict[str, Any]:
+        return locked_experiment_extension(connection, experiment_id, content_digest, namespace)
+
+    try:
+        pinned = hook(config, resolve=resolve)
+    except Exception as error:  # noqa: BLE001 - any failure to read the plan fails closed
+        raise ScoreTermsRefused(
+            SCORE_PINNED_INPUT_MISSING,
+            f"the module's pinned inputs cannot be read: {str(error)[:200]}",
+        ) from None
+    if not isinstance(pinned, Mapping) or not all(
+        isinstance(name, str)
+        and isinstance(digest, str)
+        and len(digest) == 64
+        and all(char in "0123456789abcdef" for char in digest)
+        for name, digest in pinned.items()
+    ):
+        raise ScoreTermsRefused(
+            SCORE_PINNED_INPUT_MISSING, "the module's pinned inputs are not name -> sha256 pairs"
+        )
+    return dict(pinned)
+
+
+def check_pinned_inputs(attempt: Mapping[str, Any], pinned: Mapping[str, str]) -> None:
+    """Refuse a gate score unless the producing attempt received every pinned digest as an
+    input (D-7). This proves the pinned file was delivered to the attempt, not that the
+    stage's code applied it."""
+    received = _input_digests(attempt)
+    missing = sorted(name for name, digest in pinned.items() if digest not in received)
+    if missing:
+        raise ScoreTermsRefused(
+            SCORE_PINNED_INPUT_MISSING,
+            "the producing gate attempt did not receive the plan's pinned input(s): "
+            + ", ".join(missing),
+        )
 
 
 def check_receipt_plan(connection, module_id: str, receipt: Mapping[str, Any], plan) -> None:

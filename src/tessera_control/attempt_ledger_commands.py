@@ -54,9 +54,11 @@ from .score_terms import (
     CAMPAIGN_NOT_IN_PROGRAM,
     CAMPAIGN_REQUIRED,
     ScoreTermsRefused,
+    check_pinned_inputs,
     check_receipt_plan,
     gate_stage_keys,
     periods_digest,
+    plan_pinned_inputs,
     plan_scoring_terms,
     producing_attempt,
     resolve_terms,
@@ -545,11 +547,12 @@ class AttemptLedgerStore(ExternalAgentStore):
                     plan = plan_scoring_terms(connection, module_id)
                     terms = resolve_terms(terms, plan)
                     check_receipt_plan(connection, module_id, verified.receipt, plan)
-                    producing_attempt(
+                    _stage, producer = producing_attempt(
                         verified.receipt,
                         periods_digest(body["periods"]),
                         _campaign_gate_stage_keys(row["spec_json"]),
                     )
+                    check_pinned_inputs(producer, plan_pinned_inputs(connection, module_id))
                 except ScoreTermsRefused as error:
                     raise AttemptLedgerRefused(error.code, str(error)) from None
                 plan_digest = plan.plan_digest

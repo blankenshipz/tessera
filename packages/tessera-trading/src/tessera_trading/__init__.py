@@ -33,7 +33,7 @@ from pydantic import (
 
 from tessera_control.research_models import StrictResearchRequest
 from tessera_control.research_modules import MetricVocabularyEntry, ResearchModuleManifest
-from tessera_trading.delisting import delisting_pin_problem
+from tessera_trading.delisting import delisting_pin_problem, pinned_inputs
 from tessera_trading.scoring import periods_bytes, write_periods_output  # noqa: F401 - re-export
 
 MODULE_ID = "tessera.trading"
@@ -304,6 +304,17 @@ def validate_instance_config(config: dict[str, Any], *, resolve: ExperimentResol
     with a valid, non-EXAMPLE ``trading`` extension.
     """
     load_experiment(config, resolve=resolve)
+
+
+def gate_pinned_inputs(
+    config: TradingModuleConfig | dict | None = None, *, resolve: ExperimentResolver | None = None
+) -> dict[str, str]:
+    """Core gate-score hook (D-7): the input digests the gate stage must have received.
+
+    The locked plan's delisting-policy file, by its digest. Core refuses a gate score whose
+    producing attempt did not list that digest as an input; that proves the pinned file was
+    delivered to the stage, not that the stage's code applied it."""
+    return pinned_inputs(load_experiment(config, resolve=resolve))
 
 
 def split_policy_kind() -> str:

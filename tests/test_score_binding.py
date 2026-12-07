@@ -18,6 +18,7 @@ from tessera_control.research_module_state import get_state
 from tessera_control.research_modules import reset_modules
 from tessera_control.score_terms import (
     ScoreTermsRefused,
+    check_pinned_inputs,
     gate_stage_keys,
     periods_digest,
     producing_attempt,
@@ -71,6 +72,7 @@ class Bound:
         self.proposer = _agent(self.env, ["experiments:propose", "experiments:read"], "scorer")
         self.campaign = self._campaign()
         self.receipt_outputs: list[str] = []
+        self.receipt_inputs: list[str] = []
         self.receipt_config_digest: str | None = self._current_config_digest()
         self.receipt_experiments: list[dict] | None = None
         self.receipt_status = "succeeded"
@@ -132,6 +134,7 @@ class Bound:
         if self.receipt_outputs is None:
             return None
         io = [{"direction": "output", "sha256": digest} for digest in self.receipt_outputs]
+        io += [{"direction": "input", "sha256": digest} for digest in self.receipt_inputs]
         attempts = [
             {"attempt": n + 1, "status": status, "io": []}
             for n, status in enumerate(self.receipt_attempts)
@@ -528,3 +531,70 @@ def test_a_gate_score_refuses_a_spec_that_also_bound_another_version_of_the_plan
     bound.receipt_experiments = [gate]
     recorded = bound.score(WINNING, key="ok")
     assert recorded.status_code == 201, recorded.text
+
+
+PINNED = "c" * 64
+
+
+def _pin(monkeypatch, hook):
+    from tessera_control.research_modules import get_module
+
+    monkeypatch.setattr(
+        get_module("tessera.synthetic").target, "gate_pinned_inputs", hook, raising=False
+    )
+
+
+def test_a_gate_score_needs_the_plans_pinned_inputs_on_the_producing_attempt(tmp_path, monkeypatch):
+    """D-7: every digest the module's locked plan pins must be an input of the producing
+    gate attempt; an output digest or an input of another attempt does not count."""
+    bound = Bound(tmp_path, monkeypatch)
+    seen = {}
+
+    def hook(config, *, resolve):
+        seen["config"], seen["resolve"] = config, resolve
+        return {"delisting_policy": PINNED}
+
+    _pin(monkeypatch, hook)
+    bound.receipt_outputs = [periods_digest(WINNING), PINNED]
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_pinned_input_missing")
+    assert "delisting_policy" in refused.json()["detail"]
+    assert seen["config"] == bound.env.synthetic_config and callable(seen["resolve"])
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    bound.receipt_inputs = [PINNED]
+    recorded = bound.score(WINNING, key="ok")
+    assert recorded.status_code == 201, recorded.text
+
+
+@pytest.mark.parametrize("pinned", [ValueError("plan unreadable"), {"delisting_policy": "x"}])
+def test_a_failing_or_malformed_pin_hook_fails_closed(tmp_path, monkeypatch, pinned):
+    bound = Bound(tmp_path, monkeypatch)
+
+    def hook(_config, *, resolve):
+        if isinstance(pinned, Exception):
+            raise pinned
+        return pinned
+
+    _pin(monkeypatch, hook)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    bound.receipt_inputs = [PINNED]
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_pinned_input_missing")
+
+
+def test_a_module_without_the_pin_hook_pins_nothing(tmp_path, monkeypatch):
+    from tessera_control.research_modules import get_module
+
+    bound = Bound(tmp_path, monkeypatch)
+    assert not hasattr(get_module("tessera.synthetic").target, "gate_pinned_inputs")
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    recorded = bound.score(WINNING)
+    assert recorded.status_code == 201, recorded.text
+
+
+def test_check_pinned_inputs_reads_only_inputs():
+    attempt = {"io": [{"direction": "output", "sha256": PINNED}]}
+    with pytest.raises(ScoreTermsRefused, match="score_pinned_input_missing"):
+        check_pinned_inputs(attempt, {"policy": PINNED})
+    check_pinned_inputs({"io": [{"direction": "input", "sha256": PINNED}]}, {"policy": PINNED})
+    check_pinned_inputs({"io": []}, {})

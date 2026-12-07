@@ -40,6 +40,11 @@ def delisting_pin_problem(experiment: Mapping[str, Any]) -> str | None:
     return None
 
 
+def pinned_inputs(experiment: Mapping[str, Any]) -> dict[str, str]:
+    """The inputs a gate stage must receive under this plan (D-7): the pinned policy file."""
+    return {"delisting_policy": _pinned_digest(experiment)}
+
+
 def require_pinned_policy(experiment: Mapping[str, Any], content: bytes) -> str:
     """Refuse a policy file that is not the one the plan pins; return its digest."""
     problem = delisting_pin_problem(experiment)
