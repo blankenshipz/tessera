@@ -1,0 +1,8 @@
+{
+  "schema": "tessera.campaign-providers.v1",
+  "local_docker": {
+    "worker_principal_id": "<worker-principal-id>",
+    "worker_slots": 1,
+    "max_scratch_bytes": 268435456
+  }
+}

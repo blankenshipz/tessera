@@ -50,6 +50,9 @@ on one, and installs, migrates, starts and passes its tests without them.
    Disable it the same way (`POST /modules/tessera.trading/disable`, then approve), or remove
    the distribution. Restart so the tool sets and routes follow.
 
+For a separate instance that runs core and Trading only, with no Salad provider, see
+[A standalone Trading instance](trading-standalone-instance.md).
+
 **Off switch for a deployment.** `TESSERA_TRADING_PLUGINS=off` (also `0`, `false`, `no`,
 `disabled`) stops core loading any Trading plugin at all, even when installed and enabled:
 no route, tool, command or connector. It is read at start; unset it and restart to undo it.
