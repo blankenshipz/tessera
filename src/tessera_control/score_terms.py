@@ -64,19 +64,26 @@ class PlanScoringTerms:
         }
 
 
-def periods_digest(periods: list[Mapping[str, Any]]) -> str:
-    """sha256 of the canonical JSON (sorted keys, compact separators) of the returns list; the
-    campaign stage that produces the returns writes its output file as exactly these bytes."""
+def periods_bytes(periods: list[Mapping[str, Any]]) -> bytes:
+    """The canonical bytes of a returns list: each row's ``period``, ``gross_return`` and
+    ``turnover`` only, the two numbers as floats (so ``0`` is written ``0.0``, as the score API
+    parses it), as JSON with sorted keys, compact separators and ASCII escapes. A campaign stage
+    that produces the returns writes its output file as exactly these bytes (GB-m1)."""
     rows = [
         {
-            "period": item["period"],
-            "gross_return": item["gross_return"],
-            "turnover": item["turnover"],
+            "period": str(item["period"]),
+            "gross_return": float(item["gross_return"]),
+            "turnover": float(item["turnover"]),
         }
         for item in periods
     ]
     encoded = json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    return encoded.encode("utf-8")
+
+
+def periods_digest(periods: list[Mapping[str, Any]]) -> str:
+    """sha256 of ``periods_bytes``: the digest a gate score's returns output must carry."""
+    return hashlib.sha256(periods_bytes(periods)).hexdigest()
 
 
 def _output_digests(attempt: Mapping[str, Any]) -> set[str]:

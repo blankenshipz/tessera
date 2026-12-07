@@ -268,3 +268,27 @@ def test_a_plan_that_is_not_locked_is_not_loaded_whatever_the_core_lock_says():
             module.load_experiment(config, resolve=lambda *_args, plan=plan: dict(plan))
     locked = _example_plan() | {"status": "LOCKED"}
     assert module.load_experiment(config, resolve=lambda *_args: dict(locked))["status"] == "LOCKED"
+
+
+def test_the_periods_writer_writes_the_bytes_a_gate_score_binds_to(tmp_path):
+    """GB-m1: a stage writing its returns with ``write_periods_output`` produces a file whose
+    sha256 is ``periods_digest`` of the rows the score API parses (integers become floats)."""
+    import io
+
+    from tessera_control.attempt_ledger_api import PeriodReturnBody
+    from tessera_control.score_terms import periods_digest
+
+    module = trading()
+    rows = [
+        {"period": "d01", "gross_return": 0.01, "turnover": 0},
+        {"period": "d02", "gross_return": -1, "turnover": 1},
+    ]
+    parsed = [PeriodReturnBody.model_validate(row).model_dump() for row in rows]
+    path = tmp_path / "returns.json"
+    returned = module.write_periods_output(rows, path)
+    written = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert written == returned == periods_digest(parsed)
+    assert b'"turnover":0.0' in path.read_bytes()
+    buffer = io.BytesIO()
+    module.write_periods_output(rows, buffer)
+    assert buffer.getvalue() == module.periods_bytes(rows) == path.read_bytes()

@@ -113,7 +113,9 @@ exactly; a different value is refused with `score_terms_differ_from_plan`; a
 campaign with no module or plan terms gets `scoring_terms_missing`); its
 returns must be an output of that receipt (`score_output_unbound`: the output
 file is the canonical JSON of the returns list, and its sha256 is
-`periods_digest`); and the planted-signal and null battery must pass under the
+`periods_digest`; `score_terms.periods_bytes` gives those bytes, with both
+numbers as floats so an integer `0` is written `0.0`, and a Trading stage
+writes them with `tessera_trading.write_periods_output`); and the planted-signal and null battery must pass under the
 plan's own terms (`honesty_battery_failed`). The plan digest is part of the
 score's `input_digest`. A `diagnostic` score may choose its own terms and is
 never gate evidence.
