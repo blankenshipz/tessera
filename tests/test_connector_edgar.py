@@ -204,13 +204,16 @@ def test_http_refusals_and_bad_payloads_halt_with_no_rows(tmp_path):
     assert len(log) == 0
 
 
-def test_the_package_is_separate_and_registers_one_connector():
+def test_the_package_is_separate_and_registers_its_public_connectors():
     import tomllib
 
     package = EDGAR_SRC.parent
     project = tomllib.loads((package / "pyproject.toml").read_text())
     points = project["project"]["entry-points"]["tessera.research_connectors"]
-    assert points == {"edgar_companyfacts": "tessera_connector_edgar:EdgarCompanyFactsConnector"}
+    assert points == {
+        "edgar_companyfacts": "tessera_connector_edgar:EdgarCompanyFactsConnector",
+        "edgar_submissions": "tessera_connector_edgar:EdgarSubmissionsConnector",
+    }
     root = tomllib.loads((package.parents[1] / "pyproject.toml").read_text())
     # Core never depends on, or ships, the EDGAR connector.
     assert "tessera-connector-edgar" not in json.dumps(root["project"])

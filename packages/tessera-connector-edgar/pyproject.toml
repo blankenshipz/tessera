@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tessera-connector-edgar"
 version = "0.1.0"
-description = "Tessera research connector for SEC EDGAR XBRL company facts (public data). Optional; not part of tessera-control."
+description = "Tessera research connector for SEC EDGAR XBRL company facts and submissions (public data). Optional; not part of tessera-control."
 requires-python = ">=3.11"
 license = "MIT"
 authors = [{name = "Zach Blankenship"}]
@@ -16,6 +16,7 @@ dependencies = ["tessera-control", "httpx>=0.27,<1"]
 # until a caller asks; it ships no data and needs no key, only a declared User-Agent.
 [project.entry-points."tessera.research_connectors"]
 edgar_companyfacts = "tessera_connector_edgar:EdgarCompanyFactsConnector"
+edgar_submissions = "tessera_connector_edgar:EdgarSubmissionsConnector"
 
 [tool.setuptools.packages.find]
 where = ["src"]

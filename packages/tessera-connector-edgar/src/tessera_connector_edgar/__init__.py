@@ -29,7 +29,13 @@ from tessera_control.connector_kit import (
 )
 from tessera_control.dated_rows import format_utc, parse_utc
 
-__all__ = ["EdgarCompanyFactsConnector", "filing_known_at"]
+__all__ = [
+    "EdgarCompanyFactsConnector",
+    "EdgarSubmissionsConnector",
+    "EdgarSubmissionsRequest",
+    "SubmissionsReader",
+    "filing_known_at",
+]
 
 DEFAULT_BASE_URL = "https://data.sec.gov"
 MIN_INTERVAL_SECONDS = 0.1  # SEC fair access: at most 10 requests per second
@@ -227,3 +233,11 @@ def _cik(value: Any) -> int:
     if not 0 < number < 10**10:
         raise ConnectorError(f"{value!r} is not a CIK")
     return number
+
+
+# Public submissions (filing list) reader; imported last because it builds on the above.
+from .filings import (  # noqa: E402
+    EdgarSubmissionsConnector,
+    EdgarSubmissionsRequest,
+    SubmissionsReader,
+)
