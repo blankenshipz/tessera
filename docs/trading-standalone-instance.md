@@ -4,9 +4,11 @@ A separate Tessera control instance that runs core plus the optional Trading mod
 nothing else: no Salad provider and no other optional distribution. **This page describes the
 trading module branch. Its schema numbers are not final until the branch is
 merged: an instance created from this branch cannot be migrated across that merge.** Pin the
-instance to one commit for a whole season (see [Pin one commit](#pin-one-commit-for-a-season)).
+instance to one commit for a whole season (see [Pin one commit](#pin-one-commit-for-a-season-not-verified-by-the-test)).
 
-Every step below is checked by `tests/test_trading_standalone_instance.py`. That test starts a fresh interpreter holding only core's `src`,
+Sections marked **(verified)** are checked by `tests/test_trading_standalone_instance.py`;
+sections and commands marked **(not verified by the test)** are operator steps the test does
+not run. The test starts a fresh interpreter holding only core's `src`,
 `packages/tessera-trading/src` and third-party libraries (every other optional distribution is
 blocked) and drives a new state directory through the HTTP API. Run it by name:
 
@@ -18,7 +20,7 @@ A plan's `trading` extension is validated against the installed Trading package 
 module is enabled (validation only; ADR 0194 section 1), so a fresh instance locks its plan
 first and then enables the module against it.
 
-## 1. Install core and Trading from one commit
+## 1. Install core and Trading from one commit (not verified by the test)
 
 There is no Trading extra on `tessera-control`, by design: core has no dependency on Trading,
 and a path-based extra cannot be installed from an index. Install each distribution
@@ -36,11 +38,11 @@ Install nothing else. In particular do not install `tessera-trading-historicalda
 `tessera-trading-securitymaster`, a connector package or a storage plugin unless the season
 needs it; the test blocks all of them. Do not install the `salad` extra.
 
-The test does not run `pip`. It reproduces what the install writes: a `dist-info` whose
+The test does not run `pip` or these commands. It reproduces what the install writes: a `dist-info` whose
 `entry_points.txt` is built from `packages/tessera-trading/pyproject.toml`, so
 `importlib.metadata` discovers the module the way it does after a real install.
 
-## 2. Settings that are part of the instance
+## 2. Settings that are part of the instance (partly verified)
 
 - **`TESSERA_TRADING_PLUGINS`.** Leave it unset (or set it to anything other than `off`, `0`,
   `false`, `no`, `disabled`). Set to one of those it stops core loading any Trading plugin at
@@ -49,14 +51,15 @@ The test does not run `pip`. It reproduces what the install writes: a `dist-info
 - **Licensed-data guards.** They are unconditional. No setting, flag or environment variable
   turns them on or off; there is nothing to configure ([Platform storage](platform-storage.md)).
   A stage that sends a licensed-labelled input to a provider that is not registered here as the
-  operator's own capacity is refused.
+  operator's own capacity is refused with `licensed_input_refused` (verified, see step 6).
 - **No Salad provider.** A provider is registered only from the operator's provider file. The
   example [`examples/trading-standalone.operator.example.json`](examples/trading-standalone.operator.example.json)
   has one operator-owned worker provider (`local_docker`) and no `salad_profiles`, Salad
-  setting or plugin section. Replace `<worker-principal-id>` with the enrolled worker principal
+  setting or plugin section; the test loads it with the providers file loader and model
+  and checks that (verified). Replace `<worker-principal-id>` with the enrolled worker principal
   ([campaign providers](campaign-providers.md#self-hosted-provider)) and keep the file owner-only
   (`0600`).
-- **Resources for larger stages.** These are operator settings, never plan settings:
+- **Resources for larger stages (not verified by the test).** These are operator settings, never plan settings:
   - in the poller config (`tessera.worker.development-poll.v1`) of the worker that serves
     `local-docker`: `memory_bytes`, `scratch_bytes` and `max_scratch_bytes`;
   - in the provider file's `local_docker` entry: `max_scratch_bytes` (and `worker_slots`).
@@ -76,11 +79,13 @@ umask 077
   --port 8765 --campaign-providers /private/path/trading.operator.json
 ```
 
-The test checks, on the new state directory: the schema is at the latest version; the only
+The test creates and migrates its state directory through the test fixture, not these
+commands. It checks, on the new state directory: the schema is at the latest version; the only
 discovered research module is `tessera.trading`, not broken and not enabled; and no provider
 whose id contains `salad` is registered.
 
-To confirm the same on a running instance, use the existing read commands:
+To confirm the same on a running instance, use the existing read commands (not verified by
+the test):
 
 - `tessera modules list` and `tessera modules show tessera.trading` (or `GET /modules`,
   `GET /modules/tessera.trading`): the module is discovered and its enabled state.
@@ -113,21 +118,34 @@ Enabling against an `EXAMPLE` or `DRAFT` plan is refused with `module_config_ref
 
 ## 6. Run a campaign on the local worker (verified in-process)
 
-The test submits a campaign pinned to the module (`module_id`, `module_digest`,
+The test submits (through the campaign store, not the CLI) a campaign pinned to the module (`module_id`, `module_digest`,
 `config_digest`) with the plan and a gate experiment, one gate stage per plan test year, each
 with that year's split lock and the plan's pinned delisting-policy file delivered as a stage
 input. It runs the campaign to a terminal receipt with the test suite's in-process worker
 harness and writes split locks directly, so this page gives no operator command for those two
-parts.
+parts (not verified as operator steps).
+
+Refusals at submit (verified):
+
+- a gate stage with an `-experimental` input (for example a `secmaster-experimental` cut) is
+  refused with `experimental_input_refused`;
+- a stage with a licensed-labelled input placed on the provider id `salad`, which this instance
+  does not register, is refused with `licensed_input_refused`. The test calls the input check
+  that submit, approve and the runner's reserve share directly, because a spec that names
+  `salad` for a local-docker stage already fails spec validation.
 
 ## 7. Record a gate score bound to the receipt (verified)
 
 `POST /attempt-programs/{program}/scores` with only `periods` and `campaign_id`. The stored
 score carries the receipt digest, its binding carries the plan's id and content digest, and
-it uses the plan's scoring terms. Changed returns are refused with `score_output_unbound`; a `bps_per_turn` other
-than the plan's is refused.
+it uses the plan's scoring terms. Refusals (verified):
 
-## Pin one commit for a season
+- returns that differ from the campaign's own output: `score_output_unbound`;
+- a `bps_per_turn` other than the plan's: `score_terms_differ_from_plan`;
+- a campaign whose gate stages ran without the plan's pinned delisting-policy input:
+  `score_pinned_input_missing`.
+
+## Pin one commit for a season (not verified by the test)
 
 An instance stays on one commit for a whole season. Install from `<season-commit>` only, do not
 upgrade mid-season, and record the commit with the season's results. A gate-path fix that lands
