@@ -367,8 +367,8 @@ def test_a_gate_score_is_bound_to_the_config_its_receipt_ran_under(tmp_path, mon
     assert (refused.status_code, refused.json()["code"]) == (409, "score_plan_mismatch")
 
 
-def test_a_gate_score_needs_the_receipt_to_bind_the_plan_as_its_gate(tmp_path, monkeypatch):
-    """R-1: when the receipt echoes experiment bindings, one must be the plan's gate binding."""
+def test_a_gate_score_needs_the_receipt_to_bind_the_plan(tmp_path, monkeypatch):
+    """R-1: when the receipt echoes experiment bindings, one must be the plan's own binding."""
     bound = Bound(tmp_path, monkeypatch)
     bound.receipt_outputs = [periods_digest(WINNING)]
     experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)
@@ -380,7 +380,7 @@ def test_a_gate_score_needs_the_receipt_to_bind_the_plan_as_its_gate(tmp_path, m
     bound.receipt_experiments = [diagnostic]
     refused = bound.score(WINNING, key="s2")
     assert refused.json()["code"] == "score_plan_mismatch"
-    bound.receipt_experiments = [diagnostic, {**diagnostic, "role": "gate"}]
+    bound.receipt_experiments = [diagnostic, {**diagnostic, "role": "plan"}]
     recorded = bound.score(WINNING, key="s3")
     assert recorded.status_code == 201, recorded.text
 
@@ -515,16 +515,16 @@ def test_the_gate_stage_rule_reads_the_stored_campaign_spec(tmp_path, monkeypatc
 def test_a_gate_score_refuses_a_spec_that_also_bound_another_version_of_the_plan(
     tmp_path, monkeypatch
 ):
-    """GB-M1: the config digest matches and the current plan is bound as gate, but the spec also
+    """GB-M1: the config digest matches and the current plan is bound, but the spec also
     bound another version of the same plan; the run's terms are then ambiguous, so refuse."""
     bound = Bound(tmp_path, monkeypatch)
     bound.receipt_outputs = [periods_digest(WINNING)]
     experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)
-    gate = {"experiment_id": experiment_id, "content_digest": digest, "role": "gate"}
+    gate = {"experiment_id": experiment_id, "content_digest": digest, "role": "plan"}
     older = {"experiment_id": experiment_id, "content_digest": "f" * 64, "role": "plan"}
     bound.receipt_experiments = [older, gate]
     refused = bound.score(WINNING)
     assert (refused.status_code, refused.json()["code"]) == (409, "score_plan_mismatch")
-    bound.receipt_experiments = [{**gate, "role": "plan"}, gate]
+    bound.receipt_experiments = [gate]
     recorded = bound.score(WINNING, key="ok")
     assert recorded.status_code == 201, recorded.text
