@@ -63,8 +63,11 @@ def test_a_label_is_experimental_only_by_its_suffix():
     assert not is_experimental_label("historicaldata-net-license")
     assert not is_experimental_label("experimental-thing")
     assert not is_experimental_label("us-gov-public")
-    # The security master's label before the rename is still experimental (GB-m2).
+    # Legacy naming rule (GB-m2): the security master's label before the rename, and any other
+    # label ending in ``-derived``, is still experimental.
     assert is_experimental_label("secmaster-derived")
+    assert is_experimental_label("vendor-derived")
+    assert not is_experimental_label("derived-thing")
 
 
 def test_a_gate_stage_reading_a_security_master_snapshot_is_refused(env):
