@@ -32,17 +32,22 @@ PUBLIC_LICENCE_LABELS = frozenset(
 #: sample is signed off. The suffix is a naming rule so core names no optional module.
 EXPERIMENTAL_LABEL_SUFFIX = "-experimental"
 
+#: Labels written before the experimental suffix rule that still mark experimental data: the
+#: security master labelled its outputs ``secmaster-derived`` before the rename (GB-m2).
+LEGACY_EXPERIMENTAL_LABELS = frozenset({"secmaster-derived"})
+
 
 def is_licensed_label(label: str) -> bool:
     return label not in PUBLIC_LICENCE_LABELS
 
 
 def is_experimental_label(label: str) -> bool:
-    return label.endswith(EXPERIMENTAL_LABEL_SUFFIX)
+    return label.endswith(EXPERIMENTAL_LABEL_SUFFIX) or label in LEGACY_EXPERIMENTAL_LABELS
 
 
 __all__ = [
     "EXPERIMENTAL_LABEL_SUFFIX",
+    "LEGACY_EXPERIMENTAL_LABELS",
     "PUBLIC_LICENCE_LABELS",
     "is_experimental_label",
     "is_licensed_label",

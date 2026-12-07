@@ -63,6 +63,8 @@ def test_a_label_is_experimental_only_by_its_suffix():
     assert not is_experimental_label("historicaldata-net-license")
     assert not is_experimental_label("experimental-thing")
     assert not is_experimental_label("us-gov-public")
+    # The security master's label before the rename is still experimental (GB-m2).
+    assert is_experimental_label("secmaster-derived")
 
 
 def test_a_gate_stage_reading_a_security_master_snapshot_is_refused(env):
@@ -72,6 +74,15 @@ def test_a_gate_stage_reading_a_security_master_snapshot_is_refused(env):
         _check(env, spec, "s1")
     assert EXPERIMENTAL_INPUT_REFUSED in str(caught.value)
     assert caught.value.labels == ["secmaster-experimental"]
+
+
+def test_a_gate_stage_reading_legacy_security_master_data_is_refused(env):
+    """GB-m2: data labelled ``secmaster-derived`` before the rename is still experimental."""
+    _declare_cut(env, env.snapshot_id, ["secmaster-derived"])
+    spec = spec_of(env, [stage("s1", [snap(env, "a", env.snapshot_id)], **GATE)])
+    with pytest.raises(ExperimentalInputRefused) as caught:
+        _check(env, spec, "s1")
+    assert caught.value.labels == ["secmaster-derived"]
 
 
 def test_a_diagnostic_stage_on_the_same_data_is_not_refused_by_this_rule(env):
