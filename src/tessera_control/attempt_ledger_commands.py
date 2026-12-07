@@ -46,18 +46,19 @@ from .attempt_ledger import (
     score_result_as_dict,
     spend_test,
 )
+from .campaign_models import parse_spec_json
 from .campaign_receipt_read import load_verified_receipt
 from .external_agents import ExternalAgentStore
 from .research_module_commands import _audit, _owner_rooted
 from .score_terms import (
     CAMPAIGN_NOT_IN_PROGRAM,
     CAMPAIGN_REQUIRED,
-    SCORE_OUTPUT_UNBOUND,
     ScoreTermsRefused,
     check_receipt_plan,
+    gate_stage_keys,
     periods_digest,
     plan_scoring_terms,
-    receipt_output_digests,
+    producing_attempt,
     resolve_terms,
 )
 from .scoring_harness import CostModel, ScoringRefused, score_period_returns
@@ -88,6 +89,15 @@ _DIGESTED = (
     "input_digest",
     "result",
 )
+
+
+def _campaign_gate_stage_keys(spec_json: str) -> frozenset[str]:
+    """The campaign's gate stage keys; an unparseable spec has none, so nothing is gate-scored."""
+    try:
+        spec = parse_spec_json(spec_json)
+    except (TypeError, ValueError):
+        return frozenset()
+    return gate_stage_keys(spec)
 
 
 def _with_result_digest(score: dict[str, Any]) -> dict[str, Any]:
@@ -506,13 +516,11 @@ class AttemptLedgerStore(ExternalAgentStore):
                     plan = plan_scoring_terms(connection, module_id)
                     terms = resolve_terms(terms, plan)
                     check_receipt_plan(connection, module_id, verified.receipt, plan)
-                    if periods_digest(body["periods"]) not in receipt_output_digests(
-                        verified.receipt
-                    ):
-                        raise ScoreTermsRefused(
-                            SCORE_OUTPUT_UNBOUND,
-                            "the returns are not an output of the campaign's verified receipt",
-                        )
+                    producing_attempt(
+                        verified.receipt,
+                        periods_digest(body["periods"]),
+                        _campaign_gate_stage_keys(row["spec_json"]),
+                    )
                 except ScoreTermsRefused as error:
                     raise AttemptLedgerRefused(error.code, str(error)) from None
                 plan_digest = plan.plan_digest

@@ -4,6 +4,7 @@ review F-B1). Synthetic module and synthetic returns only."""
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 from synthetic_module_fixture import insert_locked_synthetic_plan, install_synthetic
@@ -15,7 +16,13 @@ from tessera_control.campaign_receipt_read import VerifiedReceipt
 from tessera_control.evaluation_models import reset_metric_categories
 from tessera_control.research_module_state import get_state
 from tessera_control.research_modules import reset_modules
-from tessera_control.score_terms import periods_digest
+from tessera_control.score_terms import (
+    ScoreTermsRefused,
+    gate_stage_keys,
+    periods_digest,
+    producing_attempt,
+    receipt_output_digests,
+)
 from tessera_control.store import _connect
 
 
@@ -66,10 +73,22 @@ class Bound:
         self.receipt_outputs: list[str] = []
         self.receipt_config_digest: str | None = self._current_config_digest()
         self.receipt_experiments: list[dict] | None = None
+        self.receipt_status = "succeeded"
+        # The status of each attempt of the one producing stage, in order.
+        self.receipt_attempts: list[str] = ["succeeded"]
+        self.producing_index = -1
+        self.receipt_stage_key = "gate"
+        self.gate_stage_keys = frozenset({"gate"})
         if with_module:
             self._pin_module()
         monkeypatch.setattr(attempt_ledger_commands, "load_verified_receipt", self._receipt)
         monkeypatch.setattr(attempt_ledger, "load_verified_receipt", self._receipt)
+        # The synthetic campaign spec has no gate_evidence stage; the stub names its gate keys.
+        monkeypatch.setattr(
+            attempt_ledger_commands,
+            "_campaign_gate_stage_keys",
+            lambda _spec_json: self.gate_stage_keys,
+        )
 
     def _campaign(self):
         submitted = self.env.submit()
@@ -102,7 +121,13 @@ class Bound:
         if self.receipt_outputs is None:
             return None
         io = [{"direction": "output", "sha256": digest} for digest in self.receipt_outputs]
-        receipt = {"stages": [{"attempts": [{"io": io}]}]}
+        attempts = [
+            {"attempt": n + 1, "status": status, "io": []}
+            for n, status in enumerate(self.receipt_attempts)
+        ]
+        attempts[self.producing_index]["io"] = io
+        stage = {"stage_key": self.receipt_stage_key, "attempts": attempts}
+        receipt = {"status": self.receipt_status, "stages": [stage]}
         if self.receipt_config_digest is not None:
             receipt["config_digest"] = self.receipt_config_digest
         if self.receipt_experiments is not None:
@@ -282,3 +307,62 @@ def test_a_diagnostic_score_naming_a_campaign_gets_diagnostic_defaults(tmp_path,
     stored = recorded.json()
     assert stored["role"] == "diagnostic" and stored["evidence_class"] == "replay"
     assert stored["campaign_id"] == bound.campaign
+
+
+@pytest.mark.parametrize(
+    ("change", "detail"),
+    [
+        ({"receipt_status": "failed"}, "not 'succeeded'"),
+        ({"receipt_attempts": ["failed"]}, "has status 'failed'"),
+        ({"receipt_attempts": ["failed", "succeeded"], "producing_index": 0}, "superseded"),
+        ({"receipt_stage_key": "explore"}, "not a gate stage"),
+    ],
+)
+def test_only_a_final_succeeded_gate_attempt_can_be_scored(tmp_path, monkeypatch, change, detail):
+    """R-2: the returns must come from the final, succeeded attempt of a gate stage of a
+    succeeded campaign; any other output is refused, naming the failed condition."""
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    for name, value in change.items():
+        setattr(bound, name, value)
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_output_unbound")
+    assert detail in refused.json()["detail"]
+    # A retried gate stage whose final attempt succeeded is scored.
+    bound.receipt_status, bound.receipt_attempts = "succeeded", ["failed", "succeeded"]
+    bound.receipt_stage_key, bound.producing_index = "gate", -1
+    recorded = bound.score(WINNING, key="ok")
+    assert recorded.status_code == 201, recorded.text
+
+
+def test_producing_attempt_returns_the_final_gate_attempt():
+    receipt = {
+        "status": "succeeded",
+        "stages": [
+            {
+                "stage_key": "gate",
+                "attempts": [
+                    {"attempt": 1, "status": "failed", "io": []},
+                    {
+                        "attempt": 2,
+                        "status": "succeeded",
+                        "io": [{"direction": "output", "sha256": "a" * 64}],
+                    },
+                ],
+            }
+        ],
+    }
+    key, attempt = producing_attempt(receipt, "a" * 64, {"gate"})
+    assert (key, attempt["attempt"]) == ("gate", 2)
+    assert receipt_output_digests(receipt) == {"a" * 64}
+    with pytest.raises(ScoreTermsRefused, match="not a gate stage"):
+        producing_attempt(receipt, "a" * 64, set())
+
+
+def test_gate_stage_keys_reuses_the_gate_stage_rule():
+    gate = SimpleNamespace(key="gate", gate_evidence=object())
+    bound = SimpleNamespace(key="bound", gate_evidence=None)
+    other = SimpleNamespace(key="explore", gate_evidence=None)
+    binding = SimpleNamespace(role="gate", stage_keys=["bound"])
+    spec = SimpleNamespace(stages=[gate, bound, other], experiments=[binding])
+    assert gate_stage_keys(spec) == {"gate", "bound"}

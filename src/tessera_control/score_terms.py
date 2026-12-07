@@ -74,16 +74,74 @@ def periods_digest(periods: list[Mapping[str, Any]]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _output_digests(attempt: Mapping[str, Any]) -> set[str]:
+    found: set[str] = set()
+    for item in attempt.get("io") or ():
+        if isinstance(item, Mapping) and item.get("direction") == "output":
+            digest = item.get("sha256")
+            if isinstance(digest, str):
+                found.add(digest)
+    return found
+
+
 def receipt_output_digests(receipt: Mapping[str, Any]) -> set[str]:
+    """Every output digest of every attempt of every stage. Kept for one release; a gate score
+    binds through ``producing_attempt``, which also checks status, finality and stage role."""
     found: set[str] = set()
     for stage in receipt.get("stages") or ():
         for attempt in (stage or {}).get("attempts") or ():
-            for item in (attempt or {}).get("io") or ():
-                if isinstance(item, Mapping) and item.get("direction") == "output":
-                    digest = item.get("sha256")
-                    if isinstance(digest, str):
-                        found.add(digest)
+            if isinstance(attempt, Mapping):
+                found |= _output_digests(attempt)
     return found
+
+
+def gate_stage_keys(spec: Any) -> frozenset[str]:
+    """The keys of a parsed campaign spec's gate stages (``experimental_inputs.is_gate_stage``)."""
+    from .experimental_inputs import is_gate_stage
+
+    return frozenset(
+        stage.key for stage in getattr(spec, "stages", None) or () if is_gate_stage(spec, stage)
+    )
+
+
+def producing_attempt(
+    receipt: Mapping[str, Any], digest: str, gate_stage_keys: frozenset[str] | set[str]
+) -> tuple[str, Mapping[str, Any]]:
+    """The (stage key, attempt) whose output is ``digest``, for a gate score (R-2).
+
+    Accepted only when the receipt succeeded, the output belongs to the stage's final attempt,
+    that attempt succeeded, and the stage is a gate stage of the campaign spec. Otherwise
+    ``score_output_unbound``, naming the first condition that failed."""
+    if receipt.get("status") != "succeeded":
+        raise ScoreTermsRefused(
+            SCORE_OUTPUT_UNBOUND,
+            f"the campaign's receipt has status {receipt.get('status')!r}, not 'succeeded'",
+        )
+    reasons: list[str] = []
+    for stage in receipt.get("stages") or ():
+        if not isinstance(stage, Mapping):
+            continue
+        attempts = [item for item in stage.get("attempts") or () if isinstance(item, Mapping)]
+        key = stage.get("stage_key")
+        for index, attempt in enumerate(attempts):
+            if digest not in _output_digests(attempt):
+                continue
+            if index != len(attempts) - 1:
+                reasons.append(f"stage {key!r}: the output is from a superseded attempt")
+            elif attempt.get("status") != "succeeded":
+                reasons.append(
+                    f"stage {key!r}: the producing attempt has status {attempt.get('status')!r}"
+                )
+            elif key not in gate_stage_keys:
+                reasons.append(f"stage {key!r} is not a gate stage of the campaign")
+            else:
+                return key, attempt
+    raise ScoreTermsRefused(
+        SCORE_OUTPUT_UNBOUND,
+        "; ".join(reasons)
+        if reasons
+        else "the returns are not an output of the campaign's verified receipt",
+    )
 
 
 def check_receipt_plan(connection, module_id: str, receipt: Mapping[str, Any], plan) -> None:
