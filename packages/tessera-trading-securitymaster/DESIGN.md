@@ -108,6 +108,25 @@ ref (`policy_unknown`). Bases: `owner_final_price`, `deal_cash`, `deal_stock`, `
 policy ref, the cites used, `inputs_known_at` (latest `known_at` of an input) and
 `needs_review`.
 
+### Plan pin on the gate path
+
+`final_return_pinned` (and `final_return` when the Trading module has a locked plan) resolves
+the plan's `delisting_policy_ref.policy_digest` among **owner-approved** policies only; the
+built-ins are not a pool there. It refuses a pin no approval digests to (`policy_unpinned`),
+the `textbook-default` digest even if an owner approved that content
+(`policy_is_resolver_default`: those numbers need another `policy_id`, which changes the
+digest), an approval whose stored bytes or parsed content no longer digest to the pin
+(`policy_digest_mismatch`), and a request `accept_assumed` that differs from the plan's. The
+plan itself refuses the all-zero placeholder and the default digest when it is locked.
+
+A gate plan need not use this service at all: `tessera_trading.delisting.
+PriceOnlyDelistingPolicy` defines a policy from price data alone (no security-master output),
+and `python -m tessera_trading.policy_digest FILE` prints its canonical digest for the plan.
+That file does not validate as a `FinalReturnPolicy`, so it is never resolved here. Either way,
+core refuses a gate score whose producing attempt did not receive the pinned file
+(`score_pinned_input_missing`). This proves the file was delivered, **not** that the stage's
+code applied it.
+
 Prices come from `trading.historicaldata.archive` (`close`, dimension `1d`), read as of `T`.
 
 ## Authority

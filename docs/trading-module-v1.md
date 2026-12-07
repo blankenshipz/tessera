@@ -88,6 +88,47 @@ Plugins use only public interfaces: `ResearchDataStore.authorize(actor, level)` 
 load is skipped and reported by name and error class only. Each plugin refuses with
 `trading_module_disabled` until the module is enabled.
 
+## Delisting policy pin (gate path)
+
+A LOCKED plan's `delisting_policy_ref.policy_digest` names one policy file by the sha256 of
+its bytes. The file is canonical JSON (sorted keys, compact separators, ASCII, no trailing
+newline), so the digest is deterministic.
+
+A gate policy may use **no security-master output**. `tessera_trading.delisting.
+PriceOnlyDelistingPolicy` is that format: one `disappearance_return` (between -1 and 0)
+applied, from price data alone, to every security whose prices stop at least
+`missing_sessions` sessions before the window ends. No reason, deal term or filing is read.
+To get the digest to paste into the plan:
+
+```bash
+python -m tessera_trading.policy_digest --example > example-policy.json   # EXAMPLE values only
+python -m tessera_trading.policy_digest my-policy.json                    # prints the sha256
+```
+
+The helper refuses a file that is not canonical (a reformatted file would deliver a different
+digest), the all-zero placeholder and the resolver default. The `example-policy` file has
+placeholder values and must not be pinned; an owner writes their own policy, which is not
+part of this repository.
+
+What the gate path refuses:
+
+* a LOCKED plan pinning the all-zero placeholder (`delisting_policy_placeholder`) or the
+  security master's built-in `textbook-default` digest
+  (`delisting_policy_is_resolver_default`), at propose, approve and every activation;
+* in the security master, a pin that no owner-approved policy digests to (`policy_unpinned`),
+  the built-in default even if approved (`policy_is_resolver_default`; use another
+  `policy_id`), and an approval whose stored content no longer digests to its pin
+  (`policy_digest_mismatch`); `accept_assumed` comes from the plan only;
+* in core, a gate score whose producing attempt did not receive the pinned file as an input
+  with that sha256 (`score_pinned_input_missing`). Stage code can also call
+  `require_pinned_policy(plan, content)`, which refuses bytes that differ from the pin
+  (`delisting_policy_digest_mismatch`); core does not run it for the stage.
+
+What it does **not** prove: that the stage's code read or applied the policy. It proves only
+that the plan names one owner-chosen policy by digest and that exactly that file was delivered
+to the attempt that produced the scored output. Whether the returns honour it rests on the
+stage code, which the platform does not inspect.
+
 ## Licensed data
 
 Trading data is **licensed** (labels `historicaldata-net-license`, `secmaster-experimental`).
