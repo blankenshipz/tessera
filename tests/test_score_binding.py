@@ -366,3 +366,32 @@ def test_gate_stage_keys_reuses_the_gate_stage_rule():
     binding = SimpleNamespace(role="gate", stage_keys=["bound"])
     spec = SimpleNamespace(stages=[gate, bound, other], experiments=[binding])
     assert gate_stage_keys(spec) == {"gate", "bound"}
+
+
+def test_a_stored_gate_score_shows_the_plan_it_was_bound_to(tmp_path, monkeypatch):
+    """R-7: the plan digest and experiment id are readable on the stored score and covered
+    by its result digest; a diagnostic score has no binding."""
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)
+    computed = bound.score(WINNING, key="c", compute=True)
+    assert computed.status_code == 200, computed.text
+    expected = {"plan_digest": digest, "experiment_id": experiment_id}
+    assert computed.json()["binding"] == expected
+    recorded = bound.score(WINNING, expected_result_digest=computed.json()["result_digest"])
+    assert recorded.status_code == 201, recorded.text
+    stored = recorded.json()
+    assert stored["binding"] == expected and "binding" not in stored["result"]
+    connection = _connect(bound.env.state / "tessera.sqlite3")
+    try:
+        row = connection.execute(
+            "SELECT result_json FROM research_attempt_program_scores WHERE id=?", (stored["id"],)
+        ).fetchone()
+    finally:
+        connection.close()
+    assert json.loads(row["result_json"])["binding"] == expected
+    listed = bound.client.get(f"/attempt-programs/{bound.program}/scores", headers=bound.proposer)
+    assert listed.json()["scores"][0]["binding"] == expected
+    diagnostic = bound.score(LOSING, key="d", role="diagnostic", bps_per_turn=0.0)
+    assert diagnostic.status_code == 201, diagnostic.text
+    assert diagnostic.json()["binding"] is None

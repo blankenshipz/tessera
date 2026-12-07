@@ -88,6 +88,7 @@ _DIGESTED = (
     "n_trials",
     "input_digest",
     "result",
+    "binding",
 )
 
 
@@ -472,6 +473,7 @@ class AttemptLedgerStore(ExternalAgentStore):
         campaign_id = body.get("campaign_id")
         receipt_digest = None
         plan_digest = None
+        binding = None
         terms = {
             "bps_per_turn": body.get("bps_per_turn"),
             "kill_threshold": body.get("kill_threshold"),
@@ -524,6 +526,7 @@ class AttemptLedgerStore(ExternalAgentStore):
                 except ScoreTermsRefused as error:
                     raise AttemptLedgerRefused(error.code, str(error)) from None
                 plan_digest = plan.plan_digest
+                binding = {"plan_digest": plan.plan_digest, "experiment_id": plan.experiment_id}
         if role != "gate":
             if terms["bps_per_turn"] is None:
                 raise StoreError("score_input_invalid: a diagnostic score names its bps_per_turn")
@@ -587,6 +590,7 @@ class AttemptLedgerStore(ExternalAgentStore):
             ),
             "input_digest": input_digest,
             "result": score_result_as_dict(scored),
+            "binding": binding,
         }
         return scored, _with_result_digest(computed)
 
@@ -623,6 +627,7 @@ class AttemptLedgerStore(ExternalAgentStore):
                 actor=live,
                 input_digest=computed["input_digest"],
                 campaign_id=body.get("campaign_id"),
+                binding=computed["binding"],
             )
             stored = _with_result_digest(recorded)
             if stored["result_digest"] != computed["result_digest"]:  # pragma: no cover

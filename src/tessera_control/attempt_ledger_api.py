@@ -232,6 +232,13 @@ class EnrollmentProposalListOut(_Out):
     cursor: str
 
 
+class ScoreBindingOut(_Out):
+    """The locked plan a gate score was bound to (R-7)."""
+
+    plan_digest: str
+    experiment_id: str
+
+
 class ScoreOut(_Out):
     """A recorded score. ``result`` is the scoring harness report (``scoring_harness``);
     ``result_digest`` is what a compute of the same inputs at the same N names."""
@@ -246,6 +253,7 @@ class ScoreOut(_Out):
     n_trials: int
     input_digest: str
     result: dict[str, Any]
+    binding: ScoreBindingOut | None = None
     result_digest: str
     created_at: str
     created_by: str
@@ -267,6 +275,7 @@ class ScoreComputeOut(_Out):
     n_trials: int
     input_digest: str
     result: dict[str, Any]
+    binding: ScoreBindingOut | None = None
     result_digest: str
 
 

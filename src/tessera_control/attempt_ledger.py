@@ -105,7 +105,6 @@ class AttemptLedgerCorrupt(Conflict, ValueError):  # noqa: N818 - matches Confli
         super().__init__(f"{CHAIN_BROKEN}: {detail}")
 
 
-
 # -- actor checks (enforced in these functions, not only at the HTTP layer) -------------------
 
 READ_SCOPE = "experiments:read"
@@ -166,9 +165,7 @@ def require_ledger_owner(connection: sqlite3.Connection, actor: Mapping[str, Any
     _require_instance_org(actor)
     require_decision_actor(dict(actor), forbidden=Forbidden)
     if actor.get("kind") == "local_owner":
-        if actor.get("parent_id") is not None or actor.get(AUTOMATION_KEY) != (
-            DESKTOP_OWNER_LABEL
-        ):
+        if actor.get("parent_id") is not None or actor.get(AUTOMATION_KEY) != (DESKTOP_OWNER_LABEL):
             raise Forbidden(
                 "An attempt-ledger decision by the root owner credential must come "
                 "from the desktop (automation label desktop-owner) or a human_session."
@@ -196,15 +193,13 @@ RESEARCH_ATTEMPT_PROGRAMS_TABLE_SQL = """CREATE TABLE research_attempt_programs 
             UNIQUE (org_id, name)
         )"""
 
-RESEARCH_ATTEMPT_PROGRAM_EXPERIMENTS_TABLE_SQL = (
-    """CREATE TABLE research_attempt_program_experiments (
+RESEARCH_ATTEMPT_PROGRAM_EXPERIMENTS_TABLE_SQL = """CREATE TABLE research_attempt_program_experiments (
             program_id TEXT NOT NULL REFERENCES research_attempt_programs(id),
             experiment_id TEXT NOT NULL REFERENCES experiment_definitions(id),
             enrolled_at TEXT NOT NULL,
             enrolled_by TEXT NOT NULL,
             PRIMARY KEY (program_id, experiment_id)
         )"""
-)
 
 RESEARCH_ATTEMPT_ENTRIES_TABLE_SQL = """CREATE TABLE research_attempt_entries (
             id TEXT PRIMARY KEY CHECK (id GLOB 'rattempt_*'),
@@ -230,8 +225,7 @@ RESEARCH_ATTEMPT_ENTRIES_TABLE_SQL = """CREATE TABLE research_attempt_entries (
             UNIQUE (program_id, seq)
         )"""
 
-RESEARCH_ATTEMPT_ENROLLMENT_PROPOSALS_TABLE_SQL = (
-    """CREATE TABLE research_attempt_enrollment_proposals (
+RESEARCH_ATTEMPT_ENROLLMENT_PROPOSALS_TABLE_SQL = """CREATE TABLE research_attempt_enrollment_proposals (
             id TEXT PRIMARY KEY CHECK (id GLOB 'renroll_*'),
             program_id TEXT NOT NULL REFERENCES research_attempt_programs(id),
             experiment_id TEXT NOT NULL REFERENCES experiment_definitions(id),
@@ -243,7 +237,6 @@ RESEARCH_ATTEMPT_ENROLLMENT_PROPOSALS_TABLE_SQL = (
             decided_by TEXT,
             CHECK ((status = 'proposed') = (decided_at IS NULL))
         )"""
-)
 
 RESEARCH_ATTEMPT_PROGRAM_SCORES_TABLE_SQL = """CREATE TABLE research_attempt_program_scores (
             id TEXT PRIMARY KEY CHECK (id GLOB 'rscore_*'),
@@ -1532,6 +1525,8 @@ def score_result_as_dict(result: Any) -> dict[str, Any]:
 
 
 def _row_score(row: Mapping[str, Any]) -> dict[str, Any]:
+    result = json.loads(row["result_json"])
+    binding = result.pop("binding", None) if isinstance(result, dict) else None
     return {
         "id": row["id"],
         "program_id": row["program_id"],
@@ -1542,7 +1537,9 @@ def _row_score(row: Mapping[str, Any]) -> dict[str, Any]:
         "receipt_digest": row["receipt_digest"],
         "n_trials": int(row["n_trials"]),
         "input_digest": row["input_digest"],
-        "result": json.loads(row["result_json"]),
+        "result": result,
+        # R-7: the plan a gate score was bound to; absent (None) for diagnostic scores.
+        "binding": binding,
         "created_at": row["created_at"],
         "created_by": row["created_by"],
     }
@@ -1576,9 +1573,13 @@ def record_score(
     actor: Mapping[str, Any],
     input_digest: str,
     campaign_id: str | None = None,
+    binding: Mapping[str, Any] | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
-    """Append a computed score. This does not spend an ErrorBudget slice."""
+    """Append a computed score. This does not spend an ErrorBudget slice.
+
+    ``binding`` (a gate score's ``plan_digest`` and ``experiment_id``, R-7) is stored in
+    ``result_json`` under ``binding`` so an auditor can read it back; no column is added."""
     require_ledger_proposer(connection, actor)
     create_attempt_ledger_schema(connection)
     get_program(connection, program_id)
@@ -1598,6 +1599,8 @@ def record_score(
     ).fetchone()
     seq = 1 if last is None or last["seq"] is None else int(last["seq"]) + 1
     body = score_result_as_dict(result)
+    if binding is not None:
+        body = {**body, "binding": dict(binding)}
     n = (
         int(result.deflated.n_trials)
         if result.deflated is not None
@@ -1781,4 +1784,3 @@ def record_run_attempt(
             )
         )
     return written
-
