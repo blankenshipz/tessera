@@ -119,6 +119,24 @@ def test_fresh_trading_only_instance_from_plan_lock_to_receipt_bound_gate_score(
     assert "1 passed" in result.stdout, result.stdout[-3000:]
 
 
+@pytest.mark.skipif(INNER, reason="the outer launcher does not run inside the fresh interpreter")
+def test_the_standalone_operator_example_loads_and_has_no_salad_provider(tmp_path):
+    from tessera_control.campaign_provider_worker import ProvidersFile
+    from tessera_control.campaign_providers import load_providers_file
+
+    example = ROOT / "docs" / "examples" / "trading-standalone.operator.example.json"
+    copy = tmp_path / "providers.json"  # the loader reads only an owner-only (0600) file
+    copy.write_bytes(example.read_bytes())
+    copy.chmod(0o600)
+    document = load_providers_file(copy)
+    parsed = ProvidersFile.model_validate(document)
+    assert parsed.local_docker is not None
+    assert parsed.local_docker.worker_principal_id == "<worker-principal-id>"
+    assert parsed.self_hosted == []
+    assert not [key for key in document if "salad" in key.lower()]
+    assert parsed.salad_profiles is None and parsed.salad_credential_directory is None
+
+
 # --- the inner test: runs only in the fresh interpreter ------------------------------------
 
 
