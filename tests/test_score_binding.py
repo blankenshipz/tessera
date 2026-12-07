@@ -74,7 +74,15 @@ class Bound:
         self.receipt_outputs: list[str] = []
         self.receipt_inputs: list[str] = []
         self.receipt_config_digest: str | None = self._current_config_digest()
+        # A real receipt echoes the spec's experiment bindings; by default the stub binds the
+        # module's locked plan (role "plan"), which every gate score requires (review m-3).
         self.receipt_experiments: list[dict] | None = None
+        ref = (self.env.synthetic_config or {}).get("experiment_ref")
+        if isinstance(ref, str) and "@" in ref:
+            experiment_id, digest = ref.split("@", 1)
+            self.receipt_experiments = [
+                {"experiment_id": experiment_id, "content_digest": digest, "role": "plan"}
+            ]
         self.receipt_status = "succeeded"
         # The status of each attempt of the one producing stage, in order.
         self.receipt_attempts: list[str] = ["succeeded"]
@@ -370,8 +378,19 @@ def test_a_gate_score_is_bound_to_the_config_its_receipt_ran_under(tmp_path, mon
     assert (refused.status_code, refused.json()["code"]) == (409, "score_plan_mismatch")
 
 
+def test_a_gate_score_refuses_a_receipt_without_experiment_bindings(tmp_path, monkeypatch):
+    """Review m-3: the config digest alone does not bind the plan; a receipt that carries no
+    ``experiments`` section is refused rather than treated as binding it."""
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    bound.receipt_experiments = None
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_plan_mismatch")
+    assert "no experiment bindings" in refused.json()["detail"]
+
+
 def test_a_gate_score_needs_the_receipt_to_bind_the_plan(tmp_path, monkeypatch):
-    """R-1: when the receipt echoes experiment bindings, one must be the plan's own binding."""
+    """R-1: the receipt's experiment bindings must include the plan's own binding."""
     bound = Bound(tmp_path, monkeypatch)
     bound.receipt_outputs = [periods_digest(WINNING)]
     experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)

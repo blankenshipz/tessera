@@ -230,10 +230,11 @@ def check_receipt_plan(connection, module_id: str, receipt: Mapping[str, Any], p
 
     The receipt's ``config_digest`` must equal the module's current config digest (the config
     whose ``experiment_ref`` named ``plan``); a receipt without one is refused, never treated as
-    matching. When the receipt echoes experiment bindings, one of them must be the plan's own
-    plan binding (``role == "plan"``, same experiment id and content digest: admission requires a
-    binding's role to equal the experiment's kind, so a plan is never bound as ``gate``), and none
-    may name another version of that plan."""
+    matching. The receipt must also carry its ``experiments`` bindings, one of which must be the
+    plan's own plan binding (``role == "plan"``, same experiment id and content digest: admission
+    requires a binding's role to equal the experiment's kind, so a plan is never bound as
+    ``gate``), and none may name another version of that plan. A receipt without the section is
+    refused, never treated as binding the plan (review m-3)."""
     from .research_module_state import get_state
 
     current = (get_state(connection, module_id) or {}).get("config_digest")
@@ -248,7 +249,9 @@ def check_receipt_plan(connection, module_id: str, receipt: Mapping[str, Any], p
             "the campaign ran under a module config other than the one that binds the plan",
         )
     if "experiments" not in receipt:
-        return
+        raise ScoreTermsRefused(
+            SCORE_PLAN_MISMATCH, "the campaign's receipt carries no experiment bindings"
+        )
     bindings = receipt.get("experiments")
     if not isinstance(bindings, list) or not any(
         isinstance(item, Mapping)
