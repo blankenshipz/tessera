@@ -466,3 +466,16 @@ def test_a_gate_score_needs_the_run_counted_in_the_programs_family(tmp_path, mon
     bound.count_run()
     recorded = bound.score(WINNING, key="ok")
     assert recorded.status_code == 201, recorded.text
+
+
+def test_the_gate_stage_rule_reads_the_stored_campaign_spec(tmp_path, monkeypatch):
+    """GB-B2: without the stub, the gate stages come from ``is_gate_stage`` on the campaign's
+    stored spec. The synthetic spec has no gate stage, so its output is not gate evidence."""
+    real = attempt_ledger_commands._campaign_gate_stage_keys
+    bound = Bound(tmp_path, monkeypatch)
+    monkeypatch.setattr(attempt_ledger_commands, "_campaign_gate_stage_keys", real)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    bound.receipt_stage_key = "train"
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_output_unbound")
+    assert "not a gate stage" in refused.json()["detail"]
