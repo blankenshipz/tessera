@@ -15,7 +15,9 @@ that requires ``purged_walk_forward`` is admitted only when:
   walk-forward start and end, the test years and the sealed window; there is exactly one lock
   per declared test year and no other; each fold tests one declared year; every session lies in
   the declared range; and the locks agree on one calendar (no session dropped or invented
-  between two folds). A calendar pinned by digest in the plan is not yet checked.
+  between two folds); each fold tests every session of its year on that calendar
+  (``fold_year_incomplete``); and every lock carries the same sealed holdout
+  (``holdout_inconsistent``). A calendar pinned by digest in the plan is not yet checked.
 
 Everything else fails closed with ``required_check_failed: purged_walk_forward: <reason>``.
 """
@@ -135,6 +137,21 @@ def plan_reconciliation_problem(
             return (
                 "calendar_inconsistent",
                 f"split lock {lock_id} is missing sessions another lock has",
+            )
+    for year, lock_id in per_year.items():
+        whole = [key for key in union if int(key[:4]) == year]
+        if sorted(locks[lock_id].get("test", ())) != whole:
+            return (
+                "fold_year_incomplete",
+                f"split lock {lock_id} does not test every session of {year}",
+            )
+    holdouts = {lock_id: sorted(members.get("holdout", ())) for lock_id, members in locks.items()}
+    first_id, first_holdout = next(iter(holdouts.items()))
+    for lock_id, holdout in holdouts.items():
+        if holdout != first_holdout:
+            return (
+                "holdout_inconsistent",
+                f"split locks {first_id} and {lock_id} carry different sealed holdouts",
             )
     return None
 

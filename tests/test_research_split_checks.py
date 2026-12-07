@@ -40,6 +40,9 @@ PLAN = {
     "sealed_holdout": {"start": "2007-01-01", "end": "2007-12-31"},
 }
 
+# The sealed holdout every fold shares, clear of any embargo of up to four sessions.
+SEALED = [d for d in DAYS if "2007-01-08" <= d <= "2007-12-31"]
+
 
 @pytest.fixture(autouse=True)
 def _clean():
@@ -66,8 +69,9 @@ def _fold(embargo=3, horizon=1, year=2005, holdout=True):
     )
     parts = {name: list(part.keys) for name, part in built.partitions().items()}
     if holdout:
-        used = {key for name, keys in parts.items() if name != "policy" for key in keys}
-        parts["holdout"] = [d for d in DAYS if "2007-01-01" <= d <= "2007-12-31" and d not in used]
+        # One sealed holdout for every fold (R-9): the sealed window after the last fold's
+        # embargo, which takes the first sessions of 2007.
+        parts["holdout"] = SEALED
     return parts
 
 
@@ -347,6 +351,33 @@ def test_two_folds_on_different_calendars_are_refused(tmp_path):
     second["holdout"] = [d for d in DAYS if "2007-01-01" <= d <= "2007-12-31" and d not in used]
     reason = _reason(env, _ns([_lock(env, first), _lock(env, second)]))
     assert reason == "calendar_inconsistent"
+
+
+def test_a_fold_that_tests_part_of_its_year_is_refused(tmp_path):
+    """Review R-5: a fold's test partition covers every union-calendar session of its year."""
+    env = _world(tmp_path).env
+    _enable_synthetic(env, walk_forward={**PLAN["walk_forward"], "test_years": [2005, 2006]})
+    built = purged_walk_forward(
+        DAYS,
+        test_start="2005-01-01",
+        test_end="2005-06-30",
+        embargo_sessions=3,
+        label_horizon=1,
+    )
+    half = {name: list(part.keys) for name, part in built.partitions().items()}
+    half["holdout"] = _fold()["holdout"]
+    reason = _reason(env, _ns([_lock(env, half), _lock(env, _fold(year=2006))]))
+    assert reason == "fold_year_incomplete"
+
+
+def test_locks_with_different_sealed_holdouts_are_refused(tmp_path):
+    """Review R-9: every lock carries the same sealed holdout."""
+    env = _world(tmp_path).env
+    _enable_synthetic(env, walk_forward={**PLAN["walk_forward"], "test_years": [2005, 2006]})
+    first, second = _fold(year=2005), _fold(year=2006)
+    second["holdout"] = [d for d in second["holdout"] if d <= "2007-06-30"]
+    reason = _reason(env, _ns([_lock(env, first), _lock(env, second)]))
+    assert reason == "holdout_inconsistent"
 
 
 def test_a_synthetic_campaign_meeting_every_required_check_is_admitted(tmp_path, monkeypatch):
