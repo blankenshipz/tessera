@@ -74,6 +74,7 @@ SCORE_REFUSALS = frozenset(
         "scoring_terms_missing",
         "score_terms_differ_from_plan",
         "score_output_unbound",
+        "score_plan_mismatch",
         "honesty_battery_failed",
     }
 )

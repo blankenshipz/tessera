@@ -13,6 +13,7 @@ from test_research_module_governance import _approve, _post, _world
 from tessera_control import attempt_ledger, attempt_ledger_commands
 from tessera_control.campaign_receipt_read import VerifiedReceipt
 from tessera_control.evaluation_models import reset_metric_categories
+from tessera_control.research_module_state import get_state
 from tessera_control.research_modules import reset_modules
 from tessera_control.score_terms import periods_digest
 from tessera_control.store import _connect
@@ -58,6 +59,8 @@ class Bound:
         self.proposer = _agent(self.env, ["experiments:propose", "experiments:read"], "scorer")
         self.campaign = self._campaign()
         self.receipt_outputs: list[str] = []
+        self.receipt_config_digest: str | None = self._current_config_digest()
+        self.receipt_experiments: list[dict] | None = None
         if with_module:
             self._pin_module()
         monkeypatch.setattr(attempt_ledger_commands, "load_verified_receipt", self._receipt)
@@ -83,11 +86,22 @@ class Bound:
         finally:
             connection.close()
 
+    def _current_config_digest(self):
+        connection = _connect(self.env.state / "tessera.sqlite3")
+        try:
+            return get_state(connection, "tessera.synthetic")["config_digest"]
+        finally:
+            connection.close()
+
     def _receipt(self, _connection, _campaign_id):
         if self.receipt_outputs is None:
             return None
         io = [{"direction": "output", "sha256": digest} for digest in self.receipt_outputs]
         receipt = {"stages": [{"attempts": [{"io": io}]}]}
+        if self.receipt_config_digest is not None:
+            receipt["config_digest"] = self.receipt_config_digest
+        if self.receipt_experiments is not None:
+            receipt["experiments"] = self.receipt_experiments
         return VerifiedReceipt(receipt, "d" * 64, "2026-01-01T00:00:00Z")
 
     def score(self, periods, *, key="s", compute=False, **terms):
@@ -207,3 +221,34 @@ def test_a_diagnostic_score_may_choose_terms_and_is_not_gate_evidence(tmp_path, 
         bound.client, f"/attempt-programs/{bound.program}/scores", no_cost, bound.proposer, "d2"
     )
     assert refused.status_code == 422 or refused.json()["code"] == "invalid_request"
+
+
+def test_a_gate_score_is_bound_to_the_config_its_receipt_ran_under(tmp_path, monkeypatch):
+    """R-1: a campaign that ran under another config (another plan) is not scored under the
+    module's current plan, and a receipt that names no config digest never matches."""
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    bound.receipt_config_digest = "e" * 64
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_plan_mismatch")
+    bound.receipt_config_digest = None
+    refused = bound.score(WINNING, key="s2")
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_plan_mismatch")
+
+
+def test_a_gate_score_needs_the_receipt_to_bind_the_plan_as_its_gate(tmp_path, monkeypatch):
+    """R-1: when the receipt echoes experiment bindings, one must be the plan's gate binding."""
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)
+    other = {"experiment_id": experiment_id, "content_digest": "f" * 64, "role": "gate"}
+    bound.receipt_experiments = [other]
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_plan_mismatch")
+    diagnostic = {"experiment_id": experiment_id, "content_digest": digest, "role": "diagnostic"}
+    bound.receipt_experiments = [diagnostic]
+    refused = bound.score(WINNING, key="s2")
+    assert refused.json()["code"] == "score_plan_mismatch"
+    bound.receipt_experiments = [diagnostic, {**diagnostic, "role": "gate"}]
+    recorded = bound.score(WINNING, key="s3")
+    assert recorded.status_code == 201, recorded.text

@@ -30,6 +30,7 @@ SCORE_TERMS_DIFFER = "score_terms_differ_from_plan"
 SCORE_OUTPUT_UNBOUND = "score_output_unbound"
 CAMPAIGN_REQUIRED = "campaign_required"
 CAMPAIGN_NOT_IN_PROGRAM = "campaign_not_in_program"
+SCORE_PLAN_MISMATCH = "score_plan_mismatch"
 
 
 class ScoreTermsRefused(ValueError):  # noqa: N818 - condition name
@@ -83,6 +84,41 @@ def receipt_output_digests(receipt: Mapping[str, Any]) -> set[str]:
                     if isinstance(digest, str):
                         found.add(digest)
     return found
+
+
+def check_receipt_plan(connection, module_id: str, receipt: Mapping[str, Any], plan) -> None:
+    """Refuse a gate score unless the receipt ran under the plan it is scored against (R-1).
+
+    The receipt's ``config_digest`` must equal the module's current config digest (the config
+    whose ``experiment_ref`` named ``plan``); a receipt without one is refused, never treated as
+    matching. When the receipt echoes experiment bindings, one of them must be the plan's own
+    gate binding (``role == "gate"``, same experiment id and content digest)."""
+    from .research_module_state import get_state
+
+    current = (get_state(connection, module_id) or {}).get("config_digest")
+    recorded = receipt.get("config_digest")
+    if not isinstance(recorded, str) or not recorded:
+        raise ScoreTermsRefused(
+            SCORE_PLAN_MISMATCH, "the campaign's receipt names no module config digest"
+        )
+    if not isinstance(current, str) or recorded != current:
+        raise ScoreTermsRefused(
+            SCORE_PLAN_MISMATCH,
+            "the campaign ran under a module config other than the one that binds the plan",
+        )
+    if "experiments" not in receipt:
+        return
+    bindings = receipt.get("experiments")
+    if not isinstance(bindings, list) or not any(
+        isinstance(item, Mapping)
+        and item.get("role") == "gate"
+        and item.get("experiment_id") == plan.experiment_id
+        and item.get("content_digest") == plan.plan_digest
+        for item in bindings
+    ):
+        raise ScoreTermsRefused(
+            SCORE_PLAN_MISMATCH, "the campaign's receipt does not bind the plan as its gate"
+        )
 
 
 def _number(value: Any, name: str, *, minimum: float | None = None) -> float:

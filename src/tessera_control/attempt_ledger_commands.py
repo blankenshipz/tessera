@@ -54,6 +54,7 @@ from .score_terms import (
     CAMPAIGN_REQUIRED,
     SCORE_OUTPUT_UNBOUND,
     ScoreTermsRefused,
+    check_receipt_plan,
     periods_digest,
     plan_scoring_terms,
     receipt_output_digests,
@@ -498,6 +499,7 @@ class AttemptLedgerStore(ExternalAgentStore):
                 try:
                     plan = plan_scoring_terms(connection, module_id)
                     terms = resolve_terms(terms, plan)
+                    check_receipt_plan(connection, module_id, verified.receipt, plan)
                     if periods_digest(body["periods"]) not in receipt_output_digests(
                         verified.receipt
                     ):
