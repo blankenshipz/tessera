@@ -21,6 +21,7 @@ from .attempt_ledger import (
     RECEIPT_MISSING,
     AttemptLedgerRefused,
     AttemptProgram,
+    _family_exclusions,
     budget_as_dict,
     create_program,
     decide_enrollment,
@@ -107,15 +108,21 @@ def _family_counted_campaign(
     connection, program_id: str, campaign_id: str, receipt_digest: str
 ) -> bool:
     """Whether a program in ``program_id``'s family holds the ``attempt`` entry
-    ``record_campaign_run_attempts`` wrote for this ``(campaign_id, receipt_digest)``."""
+    ``record_campaign_run_attempts`` wrote for this ``(campaign_id, receipt_digest)``.
+
+    An entry the owner excluded does not count: ``n_trials`` drops it, so a run it
+    names cannot be gate-scored at the lower *N* (the same family exclusions apply)."""
     programs = family_program_ids(connection, program_id)
     marks = ",".join("?" for _ in programs)
-    found = connection.execute(
-        f"""SELECT 1 FROM research_attempt_entries WHERE kind='attempt' AND campaign_id=?
-        AND receipt_digest=? AND program_id IN ({marks}) LIMIT 1""",  # noqa: S608 - placeholders
+    rows = connection.execute(
+        f"""SELECT id FROM research_attempt_entries WHERE kind='attempt' AND campaign_id=?
+        AND receipt_digest=? AND program_id IN ({marks})""",  # noqa: S608 - placeholders
         (campaign_id, receipt_digest, *programs),
-    ).fetchone()
-    return found is not None
+    ).fetchall()
+    if not rows:
+        return False
+    excluded_entries, _ = _family_exclusions(connection, programs)
+    return any(row[0] not in excluded_entries for row in rows)
 
 
 def _with_result_digest(score: dict[str, Any]) -> dict[str, Any]:

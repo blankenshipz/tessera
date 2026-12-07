@@ -502,6 +502,34 @@ def test_a_gate_score_needs_the_run_counted_in_the_programs_family(tmp_path, mon
     assert recorded.status_code == 201, recorded.text
 
 
+def test_an_owner_excluded_run_is_not_the_scored_run(tmp_path, monkeypatch):
+    """Review m-1: ``n_trials`` drops an excluded ``attempt`` entry, so the scored run must not
+    be counted through it; otherwise the owner could exclude the run and gate-score it at a
+    lower N."""
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    accepted = bound.score(WINNING, key="before")
+    assert accepted.status_code == 201, accepted.text
+    budget_path = f"/attempt-programs/{bound.program}/budget"
+    n_before = bound.client.get(budget_path, headers=bound.owner).json()["n_trials"]
+    attempts = bound.client.get(
+        f"/attempt-programs/{bound.program}/attempts", headers=bound.owner
+    ).json()["attempts"]
+    run = [a for a in attempts if a["kind"] == "attempt" and a["campaign_id"] == bound.campaign]
+    assert len(run) == 1
+    excluded = _post(
+        bound.client,
+        f"/attempt-programs/{bound.program}/exclusions",
+        {"entry_id": run[0]["id"], "reason": "synthetic exclusion of the scored run"},
+        bound.owner,
+        "x",
+    )
+    assert excluded.status_code == 201, excluded.text
+    assert bound.client.get(budget_path, headers=bound.owner).json()["n_trials"] == n_before - 1
+    refused = bound.score(WINNING, key="after")
+    assert (refused.status_code, refused.json()["code"]) == (409, "campaign_not_in_program")
+
+
 def test_the_gate_stage_rule_reads_the_stored_campaign_spec(tmp_path, monkeypatch):
     """GB-B2: without the stub, the gate stages come from ``is_gate_stage`` on the campaign's
     stored spec. The synthetic spec has no gate stage, so its output is not gate evidence."""
