@@ -724,8 +724,9 @@ EXPERIMENTAL_NOTE = (
 
 
 def flagged(result: Any) -> Any:
-    """Mark a security-master result experimental (every output carries the flag)."""
-    if isinstance(result, dict) and "experimental" not in result:
+    """Mark a security-master result experimental (every output carries the flag, even one
+    that already said ``experimental: False``)."""
+    if isinstance(result, dict):
         return {**result, "experimental": True, "experimental_note": EXPERIMENTAL_NOTE}
     return result
 

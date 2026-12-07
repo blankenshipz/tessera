@@ -61,3 +61,9 @@ def test_flagging_leaves_the_result_otherwise_untouched_and_is_idempotent():
     assert out["a"] == 1 and out["experimental"] is True
     assert flagged(out) == out
     assert flagged([1]) == [1]
+
+
+def test_flagging_overrides_a_result_that_claims_not_experimental():
+    """GB-n1: the flag is set unconditionally."""
+    out = flagged({"a": 1, "experimental": False})
+    assert out["experimental"] is True and out["experimental_note"] == EXPERIMENTAL_NOTE
