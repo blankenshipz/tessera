@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 from test_research_experiments import _created, _lock, _world, content
-from trading_package import install_trading, trading
+from trading_package import SYNTHETIC_POLICY_REF, install_trading, trading
 
 from tessera_control.evaluation_models import registered_metric_categories, reset_metric_categories
 from tessera_control.research_experiments import (
@@ -44,6 +44,7 @@ def _trading_experiment(**changes):
         "status": "LOCKED",
         "status_note": "Synthetic test experiment.",
         "embargo_sessions": 9,
+        "delisting_policy_ref": dict(SYNTHETIC_POLICY_REF),
         **changes,
     }
 

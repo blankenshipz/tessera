@@ -7,6 +7,7 @@ source on ``sys.path`` and add its entry point through ``research_modules._entry
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import sys
 from importlib.metadata import EntryPoint
@@ -50,11 +51,20 @@ def install_trading(monkeypatch, *extra: EntryPoint) -> ModuleType:
     return module
 
 
+SYNTHETIC_POLICY_DIGEST = hashlib.sha256(b"synthetic-policy").hexdigest()
+SYNTHETIC_POLICY_REF = {"policy_digest": SYNTHETIC_POLICY_DIGEST, "accept_assumed": False}
+
+
 def trading_plan_content(**changes) -> dict:
-    """A synthetic (non-EXAMPLE) Trading plan extension."""
+    """A synthetic (non-EXAMPLE) Trading plan extension.
+
+    It pins a synthetic delisting-policy digest: a LOCKED plan may not pin the EXAMPLE's
+    all-zero placeholder or the resolver default.
+    """
     return trading().example_experiment() | {
         "status": "LOCKED",
         "status_note": "Synthetic test experiment.",
+        "delisting_policy_ref": dict(SYNTHETIC_POLICY_REF),
         **changes,
     }
 

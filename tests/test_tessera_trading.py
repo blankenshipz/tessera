@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
-from trading_package import TRADING_SRC, install_trading, trading
+from trading_package import SYNTHETIC_POLICY_REF, TRADING_SRC, install_trading, trading
 
 from tessera_control import research_modules
 from tessera_control.evaluation_models import MetricGate, reset_metric_categories
@@ -266,7 +266,10 @@ def test_a_plan_that_is_not_locked_is_not_loaded_whatever_the_core_lock_says():
         plan = _example_plan() | {"status": status}
         with pytest.raises(ValueError):
             module.load_experiment(config, resolve=lambda *_args, plan=plan: dict(plan))
-    locked = _example_plan() | {"status": "LOCKED"}
+    locked = _example_plan() | {
+        "status": "LOCKED",
+        "delisting_policy_ref": dict(SYNTHETIC_POLICY_REF),
+    }
     assert module.load_experiment(config, resolve=lambda *_args: dict(locked))["status"] == "LOCKED"
 
 
