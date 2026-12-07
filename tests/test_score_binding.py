@@ -22,7 +22,6 @@ from tessera_control.score_terms import (
     gate_stage_keys,
     periods_digest,
     producing_attempt,
-    receipt_output_digests,
 )
 from tessera_control.store import _connect
 
@@ -464,7 +463,6 @@ def test_producing_attempt_returns_the_final_gate_attempt():
     }
     key, attempt = producing_attempt(receipt, "a" * 64, {"gate"})
     assert (key, attempt["attempt"]) == ("gate", 2)
-    assert receipt_output_digests(receipt) == {"a" * 64}
     with pytest.raises(ScoreTermsRefused, match="not a gate stage"):
         producing_attempt(receipt, "a" * 64, set())
 

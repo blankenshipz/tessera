@@ -97,17 +97,6 @@ def _output_digests(attempt: Mapping[str, Any]) -> set[str]:
     return found
 
 
-def receipt_output_digests(receipt: Mapping[str, Any]) -> set[str]:
-    """Every output digest of every attempt of every stage. Kept for one release; a gate score
-    binds through ``producing_attempt``, which also checks status, finality and stage role."""
-    found: set[str] = set()
-    for stage in receipt.get("stages") or ():
-        for attempt in (stage or {}).get("attempts") or ():
-            if isinstance(attempt, Mapping):
-                found |= _output_digests(attempt)
-    return found
-
-
 def gate_stage_keys(spec: Any) -> frozenset[str]:
     """The keys of a parsed campaign spec's gate stages (``experimental_inputs.is_gate_stage``)."""
     from .experimental_inputs import is_gate_stage
