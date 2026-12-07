@@ -19,6 +19,7 @@ fresh interpreter (``TESSERA_STANDALONE_INNER=1``). Run by name:
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import hashlib
 import json
@@ -127,12 +128,16 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
     from campaign_runner_harness import dump
     from fastapi.testclient import TestClient
     from test_campaign_code_receipts import _spec, _stage
+    from test_license_labels import extra_snapshot, snap
     from test_research_experiments import content as plan_content
     from test_research_module_governance import DESKTOP_OWNER_LABEL, _approve, _post
     from test_research_split_checks import PLAN, _fold, _lock, _locked, _world
 
     from tessera_control import availability, research_modules
     from tessera_control.api import create_app
+    from tessera_control.campaign_models import normalize, parse_spec
+    from tessera_control.campaign_store import CampaignStore, LicenseRefused
+    from tessera_control.experimental_inputs import ExperimentalInputRefused
     from tessera_control.migrations import LATEST_SCHEMA_VERSION
     from tessera_control.research_experiments import locked_experiment_extension
     from tessera_control.research_module_state import get_state
@@ -275,7 +280,7 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
     test_years = PLAN["walk_forward"]["test_years"]
     locks = {year: _lock(env, _fold(year=year)) for year in test_years}
 
-    def spec(*, extra_inputs=(), provider=None):
+    def spec(*, extra_inputs=(), provider=None, pinned=True):
         criteria = [
             {"metric": n, "comparison": "gt", "threshold": 0, "stage_key": "gate0"} for n in NAMES
         ][:1] + [{"metric": NAMES[1], "comparison": "gt", "threshold": 0}]
@@ -300,7 +305,7 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
                     "metrics": [{"name": n, "partition": "test", "unit": "ratio"} for n in NAMES],
                 },
             )
-            stage["inputs"].extend([policy_input, *extra_inputs])
+            stage["inputs"].extend([*([policy_input] if pinned else []), *extra_inputs])
             if provider is not None:
                 stage["provider"] = provider
             stages.append(stage)
@@ -356,16 +361,83 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
     assert stored["binding"] == {"experiment_id": plan[0], "plan_digest": plan[1]}
 
     # 6a. A different bps_per_turn from the plan's.
+    plan_bps = extension()["scoring"]["bps_per_turn"]
     refused = _post(
         client,
         f"/attempt-programs/{program}/scores",
-        {"periods": returns, "campaign_id": campaign["id"], "bps_per_turn": 1.0},
+        {"periods": returns, "campaign_id": campaign["id"], "bps_per_turn": plan_bps + 1.0},
         proposer,
         "s-bps",
     )
-    assert refused.status_code in (409, 422), refused.text
-    if refused.status_code == 409:
-        assert refused.json()["code"] == "score_terms_differ_from_plan"
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_terms_differ_from_plan")
+
+    # 6b. A licensed-labelled input on a stage sent to the third-party provider id ``salad``
+    # (not registered on this instance) is refused by the check that submit, approve and the
+    # runner's reserve all run. A spec naming ``salad`` for this docker stage fails spec
+    # validation first (no such runtime), so the stage is moved after parsing.
+    licensed = extra_snapshot(env)
+    _declare_cut(database, licensed, "synthetic-vendor-licence")
+    parsed = normalize(parse_spec(spec(extra_inputs=[snap(env, "licensed", licensed)])))
+    parsed = dataclasses.replace(
+        parsed,
+        stages=tuple(
+            dataclasses.replace(s, provider="salad") if s.key == "gate0" else s
+            for s in parsed.stages
+        ),
+    )
+    connection = _connect(database)
+    try:
+        with pytest.raises(LicenseRefused) as caught:
+            CampaignStore.check_stage_inputs(
+                connection,
+                parsed.stage("gate0"),
+                None,
+                spec=parsed,
+                scope=(env.owner["org_id"], env.project["id"]),
+            )
+    finally:
+        connection.close()
+    assert caught.value.code == "licensed_input_refused"
+    assert caught.value.labels == ["synthetic-vendor-licence"]
+
+    # 6c. A gate stage that did not receive the plan's pinned delisting policy: the campaign
+    # runs, but its returns cannot be gate-scored.
+    unpinned = world.campaign(spec(pinned=False))
+    world.scenarios = [(0, {"policy.json": POLICY.decode()})] + [(0, outputs)] * len(test_years)
+    world.tick_all(unpinned["id"])
+    assert world.status(unpinned["id"]) == "succeeded", dump(world, unpinned["id"])
+    refused = _post(
+        client,
+        f"/attempt-programs/{program}/scores",
+        {"periods": returns, "campaign_id": unpinned["id"]},
+        proposer,
+        "s-unpinned",
+    )
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_pinned_input_missing")
+
+    # 6d. An ``-experimental`` input in a gate stage is refused at submit.
+    # Last, as it labels the fixture's own (public) snapshot.
+    _declare_cut(database, env.snapshot_id, "secmaster-experimental")
+    with pytest.raises(ExperimentalInputRefused) as caught:
+        env.submit(spec=spec(extra_inputs=[snap(env, "experimental", env.snapshot_id)]))
+    assert "experimental_input_refused" in str(caught.value)
+    assert caught.value.labels == ["secmaster-experimental"]
+
+
+def _declare_cut(database, snapshot_id, label) -> None:
+    """A dated-rows cut manifest whose one synthetic source declares ``label``. (Not imported
+    from ``test_licensed_inputs``: importing that module registers a Salad provider.)"""
+    from tessera_control.store import _connect
+
+    source = {"connector_id": "synthetic.feed", "licence_label": label, "known_at_basis": "x"}
+    connection = _connect(database)
+    try:
+        connection.execute(
+            "INSERT INTO snapshot_files (snapshot_id, relative_path, content) VALUES (?,?,?)",
+            (snapshot_id, "dated-rows.json", json.dumps({"sources": [source]}).encode()),
+        )
+    finally:
+        connection.close()
 
 
 def _assert_no_salad(env, client, owner) -> None:
