@@ -228,13 +228,27 @@
           "minimum": 1,
           "title": "Periods Per Year",
           "type": "integer"
+        },
+        "n_resamples": {
+          "maximum": 5000,
+          "minimum": 20,
+          "title": "N Resamples",
+          "type": "integer"
+        },
+        "seed": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "title": "Seed",
+          "type": "integer"
         }
       },
       "required": [
         "bps_per_turn",
         "kill_threshold",
         "evidence_class",
-        "periods_per_year"
+        "periods_per_year",
+        "n_resamples",
+        "seed"
       ],
       "title": "Scoring",
       "type": "object"

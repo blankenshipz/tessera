@@ -152,8 +152,8 @@ def register_attempt_tools(
             bps_per_turn: float | None = None,
             kill_threshold: float | None = None,
             periods_per_year: int | None = None,
-            n_resamples: int = 1000,
-            seed: int = 0,
+            n_resamples: int | None = None,
+            seed: int | None = None,
         ) -> dict[str, Any]:
             """Compute a score without recording it; the same inputs give the same result.
 
@@ -214,8 +214,8 @@ def register_attempt_tools(
             bps_per_turn: float | None = None,
             kill_threshold: float | None = None,
             periods_per_year: int | None = None,
-            n_resamples: int = 1000,
-            seed: int = 0,
+            n_resamples: int | None = None,
+            seed: int | None = None,
             expected_result_digest: str | None = None,
         ) -> dict[str, Any]:
             """Record a score for a run under an explicit turn-cost model.

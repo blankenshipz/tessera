@@ -61,6 +61,9 @@ class Scoring(_Card):
     kill_threshold: Annotated[float, Field(ge=-1000, le=1000)]
     evidence_class: Literal["replay", "revised"]
     periods_per_year: Annotated[int, Field(ge=1, le=100_000)]
+    # The bootstrap is pre-registered too, so a caller cannot search seeds (R-4).
+    n_resamples: Annotated[int, Field(ge=20, le=5000)]
+    seed: Annotated[int, Field(ge=0, le=2**32 - 1)]
 
 
 class SyntheticExperiment(_Card):
@@ -147,6 +150,8 @@ def example_experiment() -> dict[str, Any]:
                 "kill_threshold": 0.0,
                 "evidence_class": "replay",
                 "periods_per_year": 252,
+                "n_resamples": 200,
+                "seed": 0,
             },
             "required_checks": list(REQUIRED_CHECKS),
             "kill_rule": "EXAMPLE: stop when the net result is not above zero.",

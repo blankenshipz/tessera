@@ -138,8 +138,6 @@ class Bound:
         body = {
             "periods": periods,
             "campaign_id": self.campaign,
-            "n_resamples": 40,
-            "seed": 1,
             **terms,
         }
         path = f"/attempt-programs/{self.program}/scores" + ("/compute" if compute else "")
@@ -174,9 +172,18 @@ def test_a_gate_score_takes_its_terms_from_the_locked_plan(tmp_path, monkeypatch
     assert stored["result"]["kill"]["threshold"] == plan["kill_threshold"]
     assert stored["evidence_class"] == plan["evidence_class"]
     assert stored["result"]["periods_per_year"] == 252
+    assert stored["result"]["interval"]["n_resamples"] == 200
     assert stored["campaign_id"] == bound.campaign and stored["receipt_digest"] == "d" * 64
     # Repeating the plan's own values is allowed and gives the same score.
-    again = bound.score(WINNING, key="s2", compute=True, bps_per_turn=5.0, evidence_class="replay")
+    again = bound.score(
+        WINNING,
+        key="s2",
+        compute=True,
+        bps_per_turn=5.0,
+        evidence_class="replay",
+        n_resamples=200,
+        seed=0,
+    )
     assert again.status_code == 200, again.text
 
 
@@ -188,6 +195,9 @@ def test_a_gate_score_takes_its_terms_from_the_locked_plan(tmp_path, monkeypatch
         {"evidence_class": "live"},
         {"evidence_class": "revised"},
         {"periods_per_year": 12},
+        # R-4: the bootstrap is pre-registered, so a caller cannot search seeds.
+        {"n_resamples": 40},
+        {"seed": 1},
     ],
 )
 def test_a_gate_score_cannot_choose_its_own_terms(tmp_path, monkeypatch, terms):
@@ -195,6 +205,40 @@ def test_a_gate_score_cannot_choose_its_own_terms(tmp_path, monkeypatch, terms):
     bound.receipt_outputs = [periods_digest(LOSING)]
     refused = bound.score(LOSING, **terms)
     assert (refused.status_code, refused.json()["code"]) == (409, "score_terms_differ_from_plan")
+
+
+@pytest.mark.parametrize("missing", ["n_resamples", "seed"])
+def test_a_gate_score_needs_a_pre_registered_bootstrap(monkeypatch, missing):
+    """R-4: a plan without the bootstrap terms gets no silent default. Module enable already
+    refuses such a plan, so this reads the core check directly."""
+    from tessera_control import research_experiments, research_module_state
+    from tessera_control.score_terms import ScoreTermsRefused, plan_scoring_terms
+
+    scoring = {
+        "bps_per_turn": 5.0,
+        "kill_threshold": 0.0,
+        "evidence_class": "replay",
+        "periods_per_year": 252,
+        "n_resamples": 200,
+        "seed": 0,
+    }
+    plan = {"extensions": {"synthetic": {"scoring": scoring}}}
+    monkeypatch.setattr(
+        research_module_state,
+        "get_state",
+        lambda _c, _m: {"config": {"experiment_ref": "rexp_x@" + "a" * 64}},
+    )
+    monkeypatch.setattr(
+        research_experiments,
+        "check_experiment_binding",
+        lambda _c, _e, _d: {"content_json": json.dumps(plan)},
+    )
+    terms = plan_scoring_terms(None, "tessera.synthetic")
+    assert (terms.n_resamples, terms.seed) == (200, 0)
+    del scoring[missing]
+    with pytest.raises(ScoreTermsRefused) as refused:
+        plan_scoring_terms(None, "tessera.synthetic")
+    assert refused.value.code == "scoring_terms_missing"
 
 
 def test_a_losing_series_cannot_launder_its_kill_rule(tmp_path, monkeypatch):
@@ -243,6 +287,8 @@ def test_the_harness_must_pass_its_own_checks_under_the_plans_terms(tmp_path, mo
         "kill_threshold": 500.0,
         "evidence_class": "replay",
         "periods_per_year": 252,
+        "n_resamples": 200,
+        "seed": 0,
     }
     bound = Bound(tmp_path, monkeypatch, scoring=scoring)
     bound.receipt_outputs = [periods_digest(WINNING)]

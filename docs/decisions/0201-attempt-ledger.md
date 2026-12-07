@@ -106,7 +106,8 @@ does not invent it. Dated-row cuts use a plain mapping interface (`known_at`,
 
 A `gate` score (the default role) is bound to the locked plan and a verified
 receipt (`score_terms`): it names a `campaign_id` whose receipt verifies; its
-cost, kill threshold, evidence class and annualisation are the `scoring` terms
+cost, kill threshold, evidence class, annualisation and bootstrap
+(`n_resamples`, `seed`) are the `scoring` terms
 of the pinned module's locked plan (a request may omit them or repeat them
 exactly; a different value is refused with `score_terms_differ_from_plan`; a
 campaign with no module or plan terms gets `scoring_terms_missing`); its

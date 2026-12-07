@@ -1139,10 +1139,12 @@ def _score_body(
     kill_threshold,
     periods_per_year=None,
 ):
-    """A gate score leaves cost, threshold, evidence class and annualisation to the locked plan
-    (None is omitted); a diagnostic score names its own."""
-    body = {"periods": periods, "role": role, "n_resamples": n_resamples, "seed": seed}
+    """A gate score leaves cost, threshold, evidence class, annualisation and the bootstrap's
+    resamples and seed to the locked plan (None is omitted); a diagnostic score names its own."""
+    body = {"periods": periods, "role": role}
     optional = {
+        "n_resamples": n_resamples,
+        "seed": seed,
         "evidence_class": evidence_class,
         "bps_per_turn": bps_per_turn,
         "kill_threshold": kill_threshold,

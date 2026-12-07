@@ -108,9 +108,10 @@ class ComputeScore(BaseModel):
     """Inputs of a score (compute; the record takes the same plus a digest).
 
     A ``gate`` score (the default role) names its ``campaign_id`` and takes cost, kill threshold,
-    evidence class and annualisation from the locked plan: omit them, or repeat them exactly. A
-    ``diagnostic`` score may choose them (``bps_per_turn`` is then required) and is never gate
-    evidence."""
+    evidence class, annualisation and the bootstrap's ``n_resamples`` and ``seed`` from the locked
+    plan: omit them, or repeat them exactly. A ``diagnostic`` score may choose them
+    (``bps_per_turn`` is then required; the bootstrap defaults to 1000 resamples, seed 0) and is
+    never gate evidence."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -119,8 +120,8 @@ class ComputeScore(BaseModel):
     bps_per_turn: Annotated[float, Field(ge=0)] | None = None
     role: Literal["gate", "diagnostic"] = "gate"
     campaign_id: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
-    n_resamples: Annotated[int, Field(strict=True, ge=20, le=5000)] = 1000
-    seed: Annotated[int, Field(strict=True, ge=0)] = 0
+    n_resamples: Annotated[int, Field(strict=True, ge=20, le=5000)] | None = None
+    seed: Annotated[int, Field(strict=True, ge=0)] | None = None
     kill_threshold: float | None = None
     periods_per_year: Annotated[int, Field(strict=True, ge=1, le=100000)] | None = None
 

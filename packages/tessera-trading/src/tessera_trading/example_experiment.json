@@ -59,7 +59,9 @@
     "bps_per_turn": 5.0,
     "kill_threshold": 0.0,
     "evidence_class": "replay",
-    "periods_per_year": 252
+    "periods_per_year": 252,
+    "n_resamples": 1000,
+    "seed": 0
   },
   "deflated_sharpe": {
     "method": "EXAMPLE: Bailey and Lopez de Prado (2014)",

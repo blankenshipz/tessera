@@ -45,6 +45,8 @@ class PlanScoringTerms:
     kill_threshold: float
     evidence_class: str
     periods_per_year: int
+    n_resamples: int
+    seed: int
     experiment_id: str
     plan_digest: str
 
@@ -54,6 +56,8 @@ class PlanScoringTerms:
             "kill_threshold": self.kill_threshold,
             "evidence_class": self.evidence_class,
             "periods_per_year": self.periods_per_year,
+            "n_resamples": self.n_resamples,
+            "seed": self.seed,
             "experiment_id": self.experiment_id,
             "plan_digest": self.plan_digest,
         }
@@ -179,6 +183,19 @@ def check_receipt_plan(connection, module_id: str, receipt: Mapping[str, Any], p
         )
 
 
+def _integer(value: Any, name: str, minimum: int, maximum: int | None) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < minimum
+        or (maximum is not None and value > maximum)
+    ):
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING, f"the plan's scoring.{name} is missing or invalid"
+        )
+    return value
+
+
 def _number(value: Any, name: str, *, minimum: float | None = None) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
         raise ScoreTermsRefused(SCORING_TERMS_MISSING, f"the plan's scoring.{name} is not a number")
@@ -239,6 +256,9 @@ def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
         kill_threshold=_number(terms.get("kill_threshold"), "kill_threshold"),
         evidence_class=evidence,
         periods_per_year=per_year,
+        # The bootstrap is pre-registered too, so a caller cannot search seeds (R-4).
+        n_resamples=_integer(terms.get("n_resamples"), "n_resamples", 20, 5000),
+        seed=_integer(terms.get("seed"), "seed", 0, None),
         experiment_id=experiment_id,
         plan_digest=digest,
     )
@@ -251,6 +271,8 @@ def resolve_terms(requested: Mapping[str, Any], plan: PlanScoringTerms) -> dict[
         "kill_threshold": plan.kill_threshold,
         "evidence_class": plan.evidence_class,
         "periods_per_year": plan.periods_per_year,
+        "n_resamples": plan.n_resamples,
+        "seed": plan.seed,
     }
     for key, value in chosen.items():
         asked = requested.get(key)

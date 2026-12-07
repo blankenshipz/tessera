@@ -466,8 +466,9 @@ class AttemptLedgerStore(ExternalAgentStore):
         A ``gate`` score is bound to the locked plan and a verified receipt: it needs a
         ``campaign_id`` whose receipt verifies, takes cost, kill threshold, evidence class and
         annualisation from the plan's scoring terms (a different requested value is refused), and
-        its returns must be an output of that campaign. A ``diagnostic`` score may choose its own
-        terms and is never gate evidence."""
+        its returns must be an output of that campaign. The bootstrap's ``n_resamples`` and ``seed``
+        are plan terms too, so a caller cannot search seeds. A ``diagnostic`` score may choose its
+        own terms and is never gate evidence."""
         program = self._program(connection, program_id)
         role = body.get("role") or "gate"
         campaign_id = body.get("campaign_id")
@@ -479,6 +480,8 @@ class AttemptLedgerStore(ExternalAgentStore):
             "kill_threshold": body.get("kill_threshold"),
             "evidence_class": body.get("evidence_class"),
             "periods_per_year": body.get("periods_per_year"),
+            "n_resamples": body.get("n_resamples"),
+            "seed": body.get("seed"),
         }
         if role == "gate" and campaign_id is None:
             raise AttemptLedgerRefused(
@@ -535,6 +538,8 @@ class AttemptLedgerStore(ExternalAgentStore):
                 0.0 if terms["kill_threshold"] is None else terms["kill_threshold"]
             )
             terms["periods_per_year"] = terms["periods_per_year"] or 252
+            terms["n_resamples"] = terms["n_resamples"] or 1000
+            terms["seed"] = terms["seed"] or 0
         if role == "gate":
             from .scoring_harness import HONESTY_FAILED, honesty_check
 
@@ -555,8 +560,8 @@ class AttemptLedgerStore(ExternalAgentStore):
                 evidence_class=terms["evidence_class"],
                 n_trials=n,
                 role=role,
-                n_resamples=body.get("n_resamples", 1000),
-                seed=body.get("seed", 0),
+                n_resamples=terms["n_resamples"],
+                seed=terms["seed"],
                 kill_threshold=terms["kill_threshold"],
                 periods_per_year=terms["periods_per_year"],
             )
@@ -573,8 +578,8 @@ class AttemptLedgerStore(ExternalAgentStore):
                 "evidence_class": terms["evidence_class"],
                 "periods_per_year": terms["periods_per_year"],
                 "role": role,
-                "n_resamples": body.get("n_resamples", 1000),
-                "seed": body.get("seed", 0),
+                "n_resamples": terms["n_resamples"],
+                "seed": terms["seed"],
                 "kill_threshold": terms["kill_threshold"],
                 **({} if plan_digest is None else {"plan_digest": plan_digest}),
             }

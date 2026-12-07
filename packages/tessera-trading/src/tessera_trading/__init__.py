@@ -122,6 +122,9 @@ class Scoring(_Card):
     # ``live`` is only for a clock-sealed forward run, which v1 does not have.
     evidence_class: Literal["replay", "revised"]
     periods_per_year: Annotated[int, Field(ge=1, le=100_000)]
+    # The bootstrap is pre-registered too, so a caller cannot search seeds (R-4).
+    n_resamples: Annotated[int, Field(ge=20, le=5000)]
+    seed: Annotated[int, Field(ge=0, le=2**32 - 1)]
 
 
 class DelistingPolicyRef(_Card):
