@@ -42,7 +42,9 @@ from .research_modules import ModuleId, check_spec_module
 from .salad_workload_contract import WorkloadContractV1
 from .store import canonical_digest
 
-Key = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,31}$")]
+# The campaign stage/output key pattern; a plan that names a stage reuses it.
+KEY_PATTERN = r"^[a-z][a-z0-9_-]{0,31}$"
+Key = Annotated[str, StringConstraints(pattern=KEY_PATTERN)]
 MetricName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_.]{0,63}$")]
 Identifier = Annotated[str, StringConstraints(min_length=1, max_length=200)]
 PinnedImage = Annotated[

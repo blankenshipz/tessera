@@ -33,6 +33,7 @@ from pydantic import (
     model_validator,
 )
 
+from tessera_control.campaign_models import Key
 from tessera_control.research_models import StrictResearchRequest
 from tessera_control.research_modules import (
     InstanceConfigRefused,
@@ -234,6 +235,8 @@ class Scoring(_OmitNone):
     diagnostics: Annotated[list[ScoringDiagnostic], Field(min_length=1, max_length=32)] | None = (
         None
     )
+    # The campaign stage whose output is the gate score's returns; absent means any gate stage.
+    gate_stage: Key | None = None
 
     @model_validator(mode="after")
     def _distinct_names(self) -> Scoring:

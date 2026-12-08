@@ -325,6 +325,19 @@
           ],
           "default": null,
           "title": "Diagnostics"
+        },
+        "gate_stage": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gate Stage"
         }
       },
       "required": [

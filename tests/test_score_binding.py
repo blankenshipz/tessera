@@ -1017,6 +1017,37 @@ def test_an_unknown_series_kind_fails_closed(monkeypatch, series):
     assert "scoring.series is invalid" in str(refused.value)
 
 
+# H3 (R2): the plan may name the scored stage.
+
+
+def test_the_plans_gate_stage_is_read(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch, scoring=_example_scoring() | {"gate_stage": "aggregate"})
+    terms = _read_terms(bound)
+    assert terms.gate_stage == "aggregate"
+    assert terms.as_dict()["gate_stage"] == "aggregate"
+    assert _terms_of(monkeypatch, _example_scoring() | {"gate_stage": "s" * 32}).gate_stage == (
+        "s" * 32
+    )
+
+
+@pytest.mark.parametrize(
+    "stage", ["", "Aggregate", "1stage", "has space", "s" * 33, "a.b", "stage\n", 7, None, ["a"]]
+)
+def test_a_malformed_gate_stage_fails_closed(monkeypatch, stage):
+    with pytest.raises(ScoreTermsRefused) as refused:
+        _terms_of(monkeypatch, _example_scoring() | {"gate_stage": stage})
+    assert refused.value.code == "scoring_terms_missing"
+    assert "the plan's scoring.gate_stage is invalid" in str(refused.value)
+
+
+def test_a_plan_without_gate_stage_reads_as_before(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch, scoring=_example_scoring())
+    terms = _read_terms(bound)
+    assert terms.gate_stage is None
+    assert "gate_stage" not in terms.as_dict()
+    assert _terms_of(monkeypatch, _example_scoring()).gate_stage is None
+
+
 # C2: a gate score of a reference-adjusted series.
 
 REFERENCED = [row | {"reference_return": 0.001, "reference_scale": 0.5} for row in WINNING]

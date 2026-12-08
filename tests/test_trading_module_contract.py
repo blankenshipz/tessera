@@ -296,6 +296,61 @@ def test_unknown_keys_in_a_criterion_are_refused():
             module.TradingExperiment.model_validate(_with_scoring(**scoring))
 
 
+# -- gate v2 (R2): the plan may name the scored stage -----------------------------------------
+
+
+def test_a_plan_without_gate_stage_dumps_the_same_scoring_keys():
+    module = trading()
+    plan = _trading_experiment()
+    assert "gate_stage" not in plan["scoring"]
+    dumped = module.TradingExperiment.model_validate(plan).model_dump(mode="json")
+    assert set(dumped["scoring"]) == _SCORING_KEYS
+    assert "gate_stage" not in dumped["scoring"]
+    from synthetic_module_fixture import synthetic
+
+    stand_in = synthetic()
+    example = stand_in.example_experiment()
+    dumped = stand_in.SyntheticExperiment.model_validate(example).model_dump(mode="json")
+    assert "gate_stage" not in dumped["scoring"]
+
+
+def test_gate_stage_validates_and_round_trips():
+    module = trading()
+    for stage in ("aggregate", "a", "example_stage-2", "s" * 32):
+        plan = _with_scoring(gate_stage=stage)
+        dumped = module.TradingExperiment.model_validate(plan).model_dump(mode="json")
+        assert dumped["scoring"] == plan["scoring"]
+        assert dumped["scoring"]["gate_stage"] == stage
+        assert module.TradingExperiment.model_validate(dumped).model_dump(mode="json") == dumped
+    schema = module.experiment_json_schema()
+    assert "gate_stage" in schema["$defs"]["Scoring"]["properties"]
+    from synthetic_module_fixture import synthetic
+
+    stand_in = synthetic()
+    example = stand_in.example_experiment()
+    synthetic_plan = {**example, "scoring": {**example["scoring"], "gate_stage": "aggregate"}}
+    assert (
+        stand_in.SyntheticExperiment.model_validate(synthetic_plan).model_dump(mode="json")
+        == synthetic_plan
+    )
+
+
+@pytest.mark.parametrize(
+    "stage", ["", "Aggregate", "1stage", "has space", "s" * 33, "a.b", "stage\n", 7, ["a"]]
+)
+def test_a_malformed_gate_stage_is_refused(stage):
+    with pytest.raises(ValueError):
+        trading().TradingExperiment.model_validate(_with_scoring(gate_stage=stage))
+    from synthetic_module_fixture import synthetic
+
+    stand_in = synthetic()
+    example = stand_in.example_experiment()
+    with pytest.raises(ValueError):
+        stand_in.SyntheticExperiment.model_validate(
+            {**example, "scoring": {**example["scoring"], "gate_stage": stage}}
+        )
+
+
 def test_trading_reads_its_experiment_from_a_locked_experiment_ref(tmp_path):
     module = trading()
     register_module(module)

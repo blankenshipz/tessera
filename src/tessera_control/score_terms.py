@@ -124,6 +124,8 @@ class PlanScoringTerms:
     criteria: tuple[StatisticCriterion, ...] = ()
     declarations: tuple[PlanDeclaration, ...] = ()
     diagnostics: tuple[PlanDiagnostic, ...] = ()
+    # The stage whose output must be the returns; ``None`` means any gate stage.
+    gate_stage: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -145,6 +147,8 @@ class PlanScoringTerms:
             out["declarations"] = [item.as_dict() for item in self.declarations]
         if self.diagnostics:
             out["diagnostics"] = [item.as_dict() for item in self.diagnostics]
+        if self.gate_stage is not None:
+            out["gate_stage"] = self.gate_stage
         return out
 
 
@@ -800,6 +804,19 @@ def _plan_series(terms: Mapping[str, Any]) -> str:
     return value["kind"]
 
 
+def _plan_gate_stage(terms: Mapping[str, Any]) -> str | None:
+    """The optional ``scoring.gate_stage``: absent means any gate stage; present, it must be a
+    campaign stage key (the campaign ``Key`` pattern), else the plan's terms are invalid."""
+    from .campaign_models import KEY_PATTERN
+
+    if "gate_stage" not in terms:
+        return None
+    value = terms["gate_stage"]
+    if not isinstance(value, str) or re.fullmatch(KEY_PATTERN, value) is None:
+        raise _invalid("gate_stage")
+    return value
+
+
 def _plan_criteria(terms: Mapping[str, Any]) -> tuple[StatisticCriterion, ...]:
     key = "criteria"
     entries = _entries(
@@ -948,6 +965,7 @@ def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
         criteria=_plan_criteria(terms),
         declarations=_plan_declarations(terms),
         diagnostics=_plan_diagnostics(terms),
+        gate_stage=_plan_gate_stage(terms),
     )
 
 
