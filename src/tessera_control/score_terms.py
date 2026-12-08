@@ -741,9 +741,16 @@ def check_pinned_inputs_all(
     receipt: Mapping[str, Any],
     gate_stage_keys: frozenset[str] | set[str],
     pinned: Mapping[str, str],
+    *,
+    producer_exempt_outside: frozenset[str] | set[str] | None = None,
 ) -> None:
     """Refuse a gate score unless every gate stage's final attempt succeeded and received
     every pinned digest as an input (spec 24.5).
+
+    When ``producer_exempt_outside`` is given (the true gate stages), a stage outside it whose
+    final succeeded attempt output a pinned digest produced that pin, so it owes no delivery of
+    that pin (review F2-fix1: the upstream stage writing the pinned policy). It still owes every
+    other pin; a gate stage is never exempt.
 
     A gate stage the receipt does not record, a final attempt that did not succeed, or a
     missing pin fails closed with ``score_pinned_input_missing`` naming the stage and pins.
@@ -778,6 +785,8 @@ def check_pinned_inputs_all(
                 + ", ".join(sorted(pinned)),
             )
         received = _input_digests(final)
+        if producer_exempt_outside is not None and key not in producer_exempt_outside:
+            received |= _output_digests(final)
         missing = sorted(name for name, digest in pinned.items() if digest not in received)
         if missing:
             raise ScoreTermsRefused(

@@ -621,7 +621,9 @@ class AttemptLedgerStore(ExternalAgentStore):
                     pinned = plan_pinned_inputs(connection, module_id)
                     # C4 and C5 also bind every stage feeding a gate stage (review F2-M2).
                     fed_keys = feeding_stage_keys(parsed_spec, gate_keys)
-                    check_pinned_inputs_all(verified.receipt, fed_keys, pinned)
+                    check_pinned_inputs_all(
+                        verified.receipt, fed_keys, pinned, producer_exempt_outside=gate_keys
+                    )
                     declarations = check_declarations(
                         plan, verified.receipt, fed_keys, submitted_declarations, pinned
                     )

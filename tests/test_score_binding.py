@@ -1450,6 +1450,33 @@ def test_an_upstream_stage_feeding_a_gate_stage_needs_the_pinned_input(tmp_path,
     assert recorded.status_code == 201, recorded.text
 
 
+def test_the_upstream_stage_that_writes_the_pinned_file_owes_only_other_pins(
+    tmp_path, monkeypatch
+):
+    # The upstream stage that outputs the pinned policy is its producer, not a receiver
+    # (review F2-fix1); it still owes any other pin, and a gate stage never gets the exemption.
+    bound = Bound(tmp_path, monkeypatch)
+    _with_upstream_fit(bound, monkeypatch)
+    other = "e" * 64
+    _pin(monkeypatch, lambda _config, *, resolve: {"delisting_policy": PINNED})
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    bound.receipt_inputs = [PINNED]
+    bound.other_stages = [{"stage_key": "fit", "outputs": [PINNED]}]
+    recorded = bound.score(WINNING)
+    assert recorded.status_code == 201, recorded.text
+    _pin(monkeypatch, lambda _config, *, resolve: {"delisting_policy": PINNED, "other": other})
+    bound.receipt_inputs = [PINNED, other]
+    refused = bound.score(WINNING, key="two")
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_pinned_input_missing")
+    assert "'fit'" in refused.json()["detail"] and "other" in refused.json()["detail"]
+    assert "delisting_policy" not in refused.json()["detail"]
+    bound.gate_stage_keys = frozenset({"gate", "fit"})
+    bound.other_stages = [{"stage_key": "fit", "outputs": [PINNED], "inputs": [other]}]
+    refused = bound.score(WINNING, key="three")
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_pinned_input_missing")
+    assert "'fit'" in refused.json()["detail"]
+
+
 def test_feeding_stage_keys_closes_over_stage_inputs():
     def stage(key, *feeds, gate=None):
         inputs = [SimpleNamespace(kind="stage", name=f"i{n}", stage=s) for n, s in enumerate(feeds)]
