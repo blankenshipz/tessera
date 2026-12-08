@@ -4,6 +4,7 @@ read-only lock plan of the attempt ledger."""
 from __future__ import annotations
 
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -272,3 +273,86 @@ def test_mcp_client_pins_reads_and_relays_stable_refusal_codes(tmp_path):
     )
     assert seen[1].endswith(f"/attempt-programs/{program}/enrollment-proposals/renroll_" + "b" * 32)
     assert seen[2].endswith(f"/attempt-programs/{program}/scores/compute")
+
+
+def _score_client(tmp_path, handler):
+    reference = tmp_path / "token"
+    reference.write_text("synthetic-agent-token")
+    reference.chmod(0o600)
+    return ControlClient(
+        Config("http://127.0.0.1:8765", reference, "proj1", "dest"), httpx.MockTransport(handler)
+    )
+
+
+def test_the_score_body_omits_absent_evidence_and_declarations(tmp_path):
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    client = _score_client(tmp_path, handler)
+    program = "rprog_" + "a" * 32
+    asyncio.run(
+        client.compute_attempt_score(program, [], None, None, "gate", "c1", None, None, None)
+    )
+    series = {"example_statistic": [{"period": "p1", "value": 0.5}]}
+    declaration = {"name": "example_exclusion", "stage_key": "fold0"}
+    asyncio.run(
+        client.compute_attempt_score(
+            program,
+            [],
+            None,
+            None,
+            "gate",
+            "c1",
+            None,
+            None,
+            None,
+            evidence_series=series,
+            declarations=[declaration],
+        )
+    )
+    asyncio.run(
+        client.propose_attempt_score(
+            program,
+            [],
+            None,
+            1.0,
+            "diagnostic",
+            None,
+            None,
+            None,
+            None,
+            "k1",
+            label="example_label",
+        )
+    )
+    assert bodies[0] == {"periods": [], "role": "gate", "campaign_id": "c1"}
+    assert bodies[1]["evidence_series"] == series
+    assert bodies[1]["declarations"] == [declaration]
+    assert "label" not in bodies[1]
+    assert bodies[2] == {
+        "periods": [],
+        "role": "diagnostic",
+        "bps_per_turn": 1.0,
+        "label": "example_label",
+    }
+
+
+@pytest.mark.parametrize(
+    "code", ["score_evidence_unbound", "score_declaration_missing", "score_series_incomplete"]
+)
+def test_a_new_score_refusal_code_is_relayed(tmp_path, code):
+    def handler(request):
+        return httpx.Response(409, json={"detail": code + ": synthetic prose", "code": code})
+
+    client = _score_client(tmp_path, handler)
+    with pytest.raises(ControlRefusal) as refused:
+        asyncio.run(
+            client.compute_attempt_score(
+                "rprog_" + "a" * 32, [], None, None, "gate", "c1", None, None, None
+            )
+        )
+    assert refused.value.reason == code
+    assert "synthetic prose" not in str(refused.value)

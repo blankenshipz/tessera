@@ -76,6 +76,17 @@ SCORE_REFUSALS = frozenset(
         "score_output_unbound",
         "score_plan_mismatch",
         "score_pinned_input_missing",
+        "score_input_invalid",
+        "score_series_incomplete",
+        "score_series_unplanned",
+        "score_evidence_missing",
+        "score_evidence_unplanned",
+        "score_evidence_unbound",
+        "score_evidence_misaligned",
+        "score_declaration_missing",
+        "score_declaration_unbound",
+        "score_declaration_rule_mismatch",
+        "score_declaration_basis_mismatch",
         "honesty_battery_failed",
     }
 )
@@ -946,6 +957,9 @@ class ControlClient:
         seed,
         kill_threshold,
         periods_per_year=None,
+        evidence_series=None,
+        declarations=None,
+        label=None,
     ):
         body = _score_body(
             periods,
@@ -957,6 +971,9 @@ class ControlClient:
             seed,
             kill_threshold,
             periods_per_year,
+            evidence_series=evidence_series,
+            declarations=declarations,
+            label=label,
         )
         return await self._request(
             "POST",
@@ -990,6 +1007,9 @@ class ControlClient:
         idempotency_key,
         expected_result_digest=None,
         periods_per_year=None,
+        evidence_series=None,
+        declarations=None,
+        label=None,
     ):
         body = _score_body(
             periods,
@@ -1001,6 +1021,9 @@ class ControlClient:
             seed,
             kill_threshold,
             periods_per_year,
+            evidence_series=evidence_series,
+            declarations=declarations,
+            label=label,
         )
         if expected_result_digest is not None:
             body["expected_result_digest"] = expected_result_digest
@@ -1139,9 +1162,15 @@ def _score_body(
     seed,
     kill_threshold,
     periods_per_year=None,
+    *,
+    evidence_series=None,
+    declarations=None,
+    label=None,
 ):
     """A gate score leaves cost, threshold, evidence class, annualisation and the bootstrap's
-    resamples and seed to the locked plan (None is omitted); a diagnostic score names its own."""
+    resamples and seed to the locked plan (None is omitted); a diagnostic score names its own.
+    ``evidence_series`` (criterion name to per-period values), ``declarations`` (stage
+    declaration files) and ``label`` (a diagnostic's label) are sent only when given."""
     body = {"periods": periods, "role": role}
     optional = {
         "n_resamples": n_resamples,
@@ -1151,6 +1180,9 @@ def _score_body(
         "kill_threshold": kill_threshold,
         "periods_per_year": periods_per_year,
         "campaign_id": campaign_id,
+        "evidence_series": evidence_series,
+        "declarations": declarations,
+        "label": label,
     }
     body.update({key: value for key, value in optional.items() if value is not None})
     return body
