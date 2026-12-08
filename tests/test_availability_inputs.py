@@ -738,3 +738,79 @@ def test_the_plans_holdout_snapshot_pin_is_read_strictly():
     for bad in ({"snapshot_id": "snap_x"}, {"snapshot_id": "", "digest": "a" * 64}, "snap_x"):
         with pytest.raises(RequiredCheckRefused):
             _holdout_snapshot_pin(bad)
+
+
+def _walk_forward_lock(lock_id, *, train_first, train_last, test_start, test_last):
+    lock_id, raw = _fold_lock(
+        train_last=train_last, test_start=test_start, test_last=test_last, lock_id=lock_id
+    )
+    partitions = json.loads(raw)
+    partitions["train"] = {"keys": [train_first, train_last]}
+    return (lock_id, json.dumps(partitions))
+
+
+def _walk_forward_fold(env, key, lock_id, train_cut, test_cut):
+    gate = _gate(env)
+    gate["gate_evidence"]["split_lock_id"] = lock_id
+    gate["gate_evidence"]["test_inputs"] = [test_cut]
+    stage = _stage(env, key, **gate)
+    stage["inputs"].extend(
+        [_snap(env, train_cut, f"snap_{train_cut}"), _snap(env, test_cut, f"snap_{test_cut}")]
+    )
+    return stage
+
+
+def _two_fold_walk_forward(env, monkeypatch, *, fold_b=None, extra_stages=(), snapshots=None):
+    """Two consecutive declared test years and a sealed window after them; each fold has a
+    training cut available at its training end and a test cut available at its test end."""
+    policy = {"test_years": [2026, 2027], "holdout_window": ("2028-01-01", "2028-12-31")}
+    _bind_plan(monkeypatch, lambda connection, module_id: policy)
+    connection = _db(
+        env,
+        locks=[
+            _walk_forward_lock(
+                "lock_a",
+                train_first="2020-01-02",
+                train_last="2025-12-24",
+                test_start="2026-01-02",
+                test_last="2026-12-31",
+            ),
+            _walk_forward_lock(
+                "lock_b",
+                train_first="2020-01-02",
+                train_last="2026-12-24",
+                test_start="2027-01-04",
+                test_last="2027-12-31",
+            ),
+        ],
+        manifest=_manifest("2025-06-01T00:00:00Z"),
+        snapshots={
+            "snap_train_a": _manifest("2025-12-24T12:00:00Z"),
+            "snap_test_a": _manifest("2026-12-31T12:00:00Z"),
+            "snap_train_b": _manifest("2026-12-24T12:00:00Z"),
+            "snap_test_b": _manifest("2027-12-31T12:00:00Z"),
+            **(snapshots or {}),
+        },
+    )
+    aggregate = _stage(
+        env,
+        "aggregate",
+        inputs=_feeds("fold_a") + _feeds("fold_b"),
+        **_lock_set_gate(),
+    )
+    aggregate["gate_evidence"]["split_lock_ids"] = ["lock_a", "lock_b"]
+    stages = (
+        _walk_forward_fold(env, "fold_a", "lock_a", "train_a", "test_a"),
+        fold_b or _walk_forward_fold(env, "fold_b", "lock_b", "train_b", "test_b"),
+        aggregate,
+        *extra_stages,
+    )
+    raw = _spec(env, *stages)
+    raw["as_of"] = "2028-01-01T00:00:00Z"
+    return connection, parse_spec(raw).model_copy(update=PINNED)
+
+
+def test_g0_an_honest_two_fold_walk_forward_is_admitted(env, monkeypatch):
+    """G-0: refused before the per-stage bounds; see the change plan, sections 7 and 12.1."""
+    connection, spec = _two_fold_walk_forward(env, monkeypatch)
+    check_spec_availability(connection, spec, STRICT)
