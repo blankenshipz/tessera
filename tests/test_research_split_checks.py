@@ -59,9 +59,9 @@ def _world(tmp_path):
     return world
 
 
-def _fold(embargo=3, horizon=1, year=2005, holdout=True):
+def _fold(embargo=3, horizon=1, year=2005, holdout=True, days=DAYS):
     built = purged_walk_forward(
-        DAYS,
+        days,
         test_start=f"{year}-01-01",
         test_end=f"{year}-12-31",
         embargo_sessions=embargo,
@@ -170,16 +170,22 @@ def _enable_synthetic(env, **plan_changes):
     return recorded, config_digest, (plan, plan_digest)
 
 
-def _ns(lock_ids, module_id="tessera.synthetic"):
+def _ns(lock_ids, module_id="tessera.synthetic", partition="test"):
+    """A spec stub: a string is a single-lock stage, a list is a stage naming a lock set."""
     from types import SimpleNamespace as NS
+
+    def gate(lock):
+        metrics = [NS(name="example.metric", partition=partition, unit="ratio")]
+        if isinstance(lock, list):
+            return NS(
+                split_lock_id=None, split_lock_ids=lock, lock_ids=tuple(lock), metrics=metrics
+            )
+        return NS(split_lock_id=lock, split_lock_ids=None, lock_ids=(lock,), metrics=metrics)
 
     return NS(
         module_id=module_id,
         experiments=[],
-        stages=[
-            NS(key=f"s{i}", gate_evidence=NS(split_lock_id=lock, lock_ids=(lock,)))
-            for i, lock in enumerate(lock_ids)
-        ],
+        stages=[NS(key=f"s{i}", gate_evidence=gate(lock)) for i, lock in enumerate(lock_ids)],
     )
 
 
@@ -315,6 +321,84 @@ def test_every_plan_test_year_needs_exactly_one_lock(tmp_path):
     assert _reason(env, _ns([first, _lock(env, _fold(year=2005, embargo=4))])) == (
         "fold_year_duplicated"
     )
+
+
+def _two_years(env):
+    """Synthetic enabled with test years 2005 and 2006, and one fold lock for each."""
+    two = {"test_years": [2005, 2006]}
+    _enable_synthetic(env, walk_forward={**PLAN["walk_forward"], **two})
+    return sorted([_lock(env, _fold(year=2005)), _lock(env, _fold(year=2006))])
+
+
+def test_a_stage_naming_every_fold_lock_is_admitted(tmp_path):
+    env = _world(tmp_path).env
+    first, second = folds = _two_years(env)
+    _passes(env, _ns([first, second, folds]))
+    # The fold locks are the union over all stages, so the lock-set stage alone suffices.
+    _passes(env, _ns([folds]))
+
+
+# A calendar from 2003, so a plan may test 2004, 2005 and 2006 (a 2004 fold needs 2003 to train).
+DAYS_2003 = [
+    (date(2003, 1, 1) + timedelta(days=n)).isoformat()
+    for n in range(5 * 366)
+    if (date(2003, 1, 1) + timedelta(days=n)).weekday() < 5
+]
+THREE_YEARS = {"start": "2003-01-01", "end": "2006-12-31", "test_years": [2004, 2005, 2006]}
+
+
+def _three_folds(env):
+    _enable_synthetic(env, walk_forward=THREE_YEARS)
+    return sorted(_lock(env, _fold(year=year, days=DAYS_2003)) for year in (2004, 2005, 2006))
+
+
+def test_a_lock_set_missing_a_plan_year_is_refused(tmp_path):
+    env = _world(tmp_path).env
+    folds = _three_folds(env)
+    _passes(env, _ns([*folds, folds]))
+    # Every plan year has its fold lock (the single-lock stages), but the set omits one.
+    reason = _reason(env, _ns([*folds, folds[:2]]))
+    assert reason == "fold_set_incomplete"
+
+
+def test_a_second_stage_with_the_full_set_is_refused(tmp_path):
+    env = _world(tmp_path).env
+    folds = _two_years(env)
+    assert _reason(env, _ns([folds, list(folds)])) == "fold_set_duplicated"
+
+
+def test_a_lock_set_metric_off_the_test_partition_is_refused(tmp_path):
+    env = _world(tmp_path).env
+    folds = _two_years(env)
+    assert _reason(env, _ns([folds], partition="train")) == "fold_set_partition"
+
+
+def test_two_single_lock_stages_may_share_a_fold_lock(tmp_path):
+    env = _world(tmp_path).env
+    first, second = folds = _two_years(env)
+    _passes(env, _ns([first, first, second, folds]))
+
+
+def test_a_lock_set_alone_still_needs_every_plan_year(tmp_path):
+    env = _world(tmp_path).env
+    _enable_synthetic(env, walk_forward=THREE_YEARS)
+    folds = sorted(_lock(env, _fold(year=year, days=DAYS_2003)) for year in (2005, 2006))
+    assert _reason(env, _ns([folds])) == "fold_year_missing"
+
+
+def test_fold_years_reads_the_stored_locks(tmp_path):
+    from tessera_control.research_split_checks import fold_years
+
+    env = _world(tmp_path).env
+    folds = _two_years(env)
+    connection = _connect(env.state / "tessera.sqlite3")
+    try:
+        assert fold_years(connection, folds) == frozenset({2005, 2006})
+        with pytest.raises(RequiredCheckRefused) as refused:
+            fold_years(connection, [*folds, "split_lock_nope"])
+    finally:
+        connection.close()
+    assert str(refused.value).split(": ")[2] == "split_lock_missing"
 
 
 def test_a_fold_that_tests_a_year_the_plan_does_not_name_is_refused(tmp_path):

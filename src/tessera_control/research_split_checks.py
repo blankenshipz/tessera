@@ -17,7 +17,11 @@ that requires ``purged_walk_forward`` is admitted only when:
   the declared range; and the locks agree on one calendar (no session dropped or invented
   between two folds); each fold tests every session of its year on that calendar
   (``fold_year_incomplete``); and every lock carries the same sealed holdout
-  (``holdout_inconsistent``). A calendar pinned by digest in the plan is not yet checked.
+  (``holdout_inconsistent``). A calendar pinned by digest in the plan is not yet checked;
+* a stage whose ``gate_evidence`` names a lock set (``split_lock_ids``, the stage that measures
+  every fold) names exactly the full set of fold locks above (``fold_set_incomplete``), at most
+  one stage does (``fold_set_duplicated``), and each of its declared metrics is on the ``test``
+  partition (``fold_set_partition``). Two single-lock stages may still share a fold lock.
 
 Everything else fails closed with ``required_check_failed: purged_walk_forward: <reason>``.
 """
@@ -218,6 +222,60 @@ def verify_purged_walk_forward(connection: sqlite3.Connection, spec: Any) -> Non
     problem = plan_reconciliation_problem(verified, declared)
     if problem is not None:
         raise _fail(problem[0], problem[1])
+    _check_lock_set_stages(spec, set(verified))
+
+
+def _check_lock_set_stages(spec: Any, fold_locks: set[str]) -> None:
+    """The lock-set rules: the one stage that measures every fold names every fold lock and
+    measures the ``test`` partition only (fail closed)."""
+    full_stage: str | None = None
+    for stage in getattr(spec, "stages", ()) or ():
+        gate = getattr(stage, "gate_evidence", None)
+        lock_set = getattr(gate, "split_lock_ids", None) if gate is not None else None
+        if lock_set is None:
+            continue
+        key = getattr(stage, "key", "?")
+        named = set(lock_set)
+        if named != fold_locks:
+            missing, extra = sorted(fold_locks - named), sorted(named - fold_locks)
+            raise _fail(
+                "fold_set_incomplete",
+                f"stage {key} names split locks {sorted(named)}; missing {missing}, extra {extra}",
+            )
+        if full_stage is not None:
+            raise _fail(
+                "fold_set_duplicated",
+                f"stages {full_stage} and {key} both name every fold lock",
+            )
+        full_stage = key
+        metrics = getattr(gate, "metrics", None)
+        if not metrics:
+            raise _fail("fold_set_partition", f"stage {key} declares no test-partition metric")
+        for metric in metrics:
+            if getattr(metric, "partition", None) != "test":
+                raise _fail(
+                    "fold_set_partition",
+                    f"stage {key} measures metric {getattr(metric, 'name', '?')} "
+                    "off the test partition",
+                )
+
+
+def fold_years(connection: sqlite3.Connection, lock_ids: Any) -> frozenset[int]:
+    """The test years the given fold locks cover, read from the stored, digest-verified locks.
+
+    A missing or altered lock raises ``split_lock_missing``; a lock whose policy record names
+    no single test year raises ``split_lock_malformed`` (fail closed)."""
+    years: set[int] = set()
+    for lock_id in lock_ids:
+        members = verified_lock_members(connection, lock_id)
+        if members is None:
+            raise _fail("split_lock_missing", f"split lock {lock_id} is missing or altered")
+        record = lock_policy_record(members)
+        start, end = record.get("test_start", ""), record.get("test_end", "")
+        if len(start) < 4 or start[:4] != end[:4] or not start[:4].isdigit():
+            raise _fail("split_lock_malformed", f"split lock {lock_id} names no single test year")
+        years.add(int(start[:4]))
+    return frozenset(years)
 
 
 register_check_verifier(PURGED_WALK_FORWARD, verify_purged_walk_forward)
