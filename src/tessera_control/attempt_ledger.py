@@ -1542,6 +1542,31 @@ def score_result_as_dict(result: Any) -> dict[str, Any]:
         body["book_gross_returns"] = list(result.book_gross_returns)
         body["reference_returns"] = list(result.reference_returns)
         body["reference_scales"] = scales
+    # Statistic criteria and the combined verdict are recorded only when the plan declares
+    # criteria, for the same reason.
+    criteria = tuple(getattr(result, "criteria", ()) or ())
+    if criteria:
+        body["criteria"] = [
+            {
+                "name": item.name,
+                "statistic": item.statistic,
+                "estimate": item.estimate,
+                "interval": {
+                    "estimate": item.interval.estimate,
+                    "low": item.interval.low,
+                    "high": item.interval.high,
+                    "level": item.interval.level,
+                    "n_resamples": item.interval.n_resamples,
+                    "block_size": item.interval.block_size,
+                    "method": item.interval.method,
+                },
+                "kill_when": item.kill_when,
+                "threshold": item.threshold,
+                "fired": item.fired,
+            }
+            for item in criteria
+        ]
+        body["killed"] = result.killed
     return body
 
 

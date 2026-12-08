@@ -10,7 +10,9 @@ from tessera_control.scoring_harness import (
     MemoryDatedRows,
     PeriodReturn,
     ScoringRefused,
+    StatisticCriterion,
     cut_as_of,
+    evaluate_criterion,
     honesty_battery,
     kill_nonpositive_net_sharpe,
     long_top_half,
@@ -393,3 +395,193 @@ def test_the_reference_leg_is_not_costed():
 def test_an_unknown_series_kind_is_refused():
     with pytest.raises(ValueError):
         score_period_returns(_THREE_KEY, cost_model=TEN_BPS, series="relative")
+
+
+# -- statistic criteria and the combined verdict ----------------------------------------------
+
+
+def _criterion(**overrides):
+    terms = {
+        "name": "example_statistic",
+        "statistic": "mean",
+        "level": 0.9,
+        "block_size": None,
+        "kill_when": "interval_low_le",
+        "threshold": 0.0,
+    }
+    terms.update(overrides)
+    return StatisticCriterion(**terms)
+
+
+# Twenty synthetic periods. The winning returns have a clearly positive net Sharpe after cost.
+_WIN_ROWS = [
+    {"period": f"p{i:02d}", "gross_return": 0.01 + (0.002 if i % 2 else -0.002), "turnover": 0.1}
+    for i in range(20)
+]
+_LOSE_ROWS = [{**row, "gross_return": -row["gross_return"]} for row in _WIN_ROWS]
+_POSITIVE = [0.1 + (0.01 if i % 2 else -0.01) for i in range(20)]
+_NEGATIVE = [-value for value in _POSITIVE]
+# Mean 0.01, but a wide, irregular spread: the lower bound sits below zero while the estimate
+# is above. Round, obviously synthetic values.
+_NEAR_ZERO = [float(x) / 10 for x in "3 -2 1 -4 2 0 -1 4 -3 1 2 -2 -1 3 -4 1 0 2 -3 3".split()]
+
+
+def test_a_criterion_on_a_clearly_positive_series_does_not_fire():
+    for kill_when in ("interval_low_le", "estimate_le"):
+        result = evaluate_criterion(
+            _POSITIVE, _criterion(kill_when=kill_when), n_resamples=200, seed=3
+        )
+        assert result.estimate == pytest.approx(0.1)
+        assert result.interval.low > 0.0
+        assert result.fired is False
+
+
+def test_a_criterion_on_a_zero_mean_series_fires_on_the_lower_bound():
+    low = evaluate_criterion(_NEAR_ZERO, _criterion(), n_resamples=200, seed=3)
+    assert low.estimate == pytest.approx(0.01)
+    assert low.interval.low <= 0.0
+    assert low.fired is True
+    # The same series under the estimate rule does not fire: the bound did the work.
+    estimate = evaluate_criterion(
+        _NEAR_ZERO, _criterion(kill_when="estimate_le"), n_resamples=200, seed=3
+    )
+    assert estimate.fired is False
+
+
+def test_a_clearly_negative_series_fires():
+    for kill_when in ("interval_low_le", "estimate_le"):
+        result = evaluate_criterion(
+            _NEGATIVE, _criterion(kill_when=kill_when), n_resamples=200, seed=3
+        )
+        assert result.estimate < 0.0
+        assert result.fired is True
+
+
+def test_the_interval_is_deterministic_for_a_seed_and_differs_for_another():
+    first = evaluate_criterion(_NEAR_ZERO, _criterion(), n_resamples=200, seed=5)
+    again = evaluate_criterion(_NEAR_ZERO, _criterion(), n_resamples=200, seed=5)
+    other = evaluate_criterion(_NEAR_ZERO, _criterion(), n_resamples=200, seed=6)
+    assert first == again
+    assert (first.interval.low, first.interval.high) != (other.interval.low, other.interval.high)
+    assert first.interval.level == 0.9
+    assert first.interval.n_resamples == 200
+
+
+def test_killed_is_true_when_only_the_criterion_fires():
+    result = score_period_returns(
+        _WIN_ROWS,
+        cost_model=TEN_BPS,
+        n_resamples=200,
+        seed=3,
+        criteria=[(_criterion(), _NEGATIVE)],
+    )
+    assert result.kill.fired is False
+    assert result.criteria[0].fired is True
+    assert result.killed is True
+
+
+def test_killed_is_true_when_only_the_sharpe_rule_fires():
+    result = score_period_returns(
+        _LOSE_ROWS,
+        cost_model=TEN_BPS,
+        n_resamples=200,
+        seed=3,
+        criteria=[(_criterion(), _POSITIVE)],
+    )
+    assert result.kill.fired is True
+    assert result.criteria[0].fired is False
+    assert result.killed is True
+    assert result.detects_edge is False
+
+
+def test_detects_edge_is_false_when_a_criterion_fires():
+    clean = score_period_returns(
+        _WIN_ROWS,
+        cost_model=TEN_BPS,
+        n_resamples=200,
+        seed=3,
+        criteria=[(_criterion(), _POSITIVE)],
+    )
+    assert clean.killed is False
+    assert clean.detects_edge is True
+    fired = score_period_returns(
+        _WIN_ROWS,
+        cost_model=TEN_BPS,
+        n_resamples=200,
+        seed=3,
+        criteria=[(_criterion(), _NEGATIVE)],
+    )
+    assert fired.interval == clean.interval
+    assert fired.detects_edge is False
+
+
+def test_a_result_without_criteria_has_no_criteria_or_killed_key():
+    from tessera_control.attempt_ledger import score_result_as_dict
+
+    plain = score_period_returns(_WIN_ROWS, cost_model=TEN_BPS, n_resamples=50, seed=3)
+    assert plain.criteria == ()
+    assert plain.killed is plain.kill.fired
+    body = score_result_as_dict(plain)
+    assert "criteria" not in body
+    assert "killed" not in body
+    judged = score_result_as_dict(
+        score_period_returns(
+            _WIN_ROWS,
+            cost_model=TEN_BPS,
+            n_resamples=50,
+            seed=3,
+            criteria=[(_criterion(), _NEGATIVE)],
+        )
+    )
+    assert judged["killed"] is True
+    assert judged["detects_edge"] is False
+    [entry] = judged["criteria"]
+    assert entry["name"] == "example_statistic"
+    assert entry["fired"] is True
+    assert entry["kill_when"] == "interval_low_le"
+    assert set(entry["interval"]) == set(judged["interval"])
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [float("nan")] + _POSITIVE[1:],
+        [float("inf")] + _POSITIVE[1:],
+        ["0.1"] + _POSITIVE[1:],
+        _POSITIVE[:-1],
+    ],
+)
+def test_a_malformed_criterion_series_is_refused(values):
+    with pytest.raises(ValueError):
+        score_period_returns(
+            _WIN_ROWS,
+            cost_model=TEN_BPS,
+            n_resamples=50,
+            criteria=[(_criterion(), values)],
+        )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"statistic": "median"},
+        {"kill_when": "estimate_ge"},
+        {"level": 0.5},
+        {"level": 1.0},
+        {"block_size": 0},
+        {"threshold": float("nan")},
+    ],
+)
+def test_a_malformed_criterion_is_refused(overrides):
+    with pytest.raises(ValueError):
+        _criterion(**overrides)
+
+
+def test_two_criteria_with_one_name_are_refused():
+    with pytest.raises(ValueError):
+        score_period_returns(
+            _WIN_ROWS,
+            cost_model=TEN_BPS,
+            n_resamples=50,
+            criteria=[(_criterion(), _POSITIVE), (_criterion(), _POSITIVE)],
+        )

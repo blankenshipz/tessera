@@ -55,6 +55,15 @@ SCORE_SERIES_INCOMPLETE = "score_series_incomplete"
 SeriesKind = Literal["absolute", "reference_adjusted", "reference_unit_scale"]
 SERIES_KINDS = ("absolute", "reference_adjusted", "reference_unit_scale")
 
+# A statistic criterion bootstraps a plan-named per-period series (for example a per-period
+# rank correlation) with the plan's resamples and seed. ``interval_low_le`` fires when the
+# interval's lower bound is at or below the threshold; ``estimate_le`` when the point estimate
+# is. A non-finite estimate or bound always fires.
+CriterionStatistic = Literal["mean"]
+CRITERION_STATISTICS = ("mean",)
+KillWhen = Literal["interval_low_le", "estimate_le"]
+KILL_WHEN = ("interval_low_le", "estimate_le")
+
 
 class ScoringRefused(ValueError):  # noqa: N818 - condition name
     def __init__(self, code: str, detail: str) -> None:
@@ -126,6 +135,104 @@ class KillDecision:
 
 
 @dataclass(frozen=True)
+class StatisticCriterion:
+    """A plan-declared criterion on a named per-period series (not the returns)."""
+
+    name: str
+    statistic: CriterionStatistic
+    level: float
+    block_size: int | None
+    kill_when: KillWhen
+    threshold: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError("a criterion needs a name")
+        if self.statistic not in CRITERION_STATISTICS:
+            raise ValueError(f"statistic must be one of {CRITERION_STATISTICS}")
+        if self.kill_when not in KILL_WHEN:
+            raise ValueError(f"kill_when must be one of {KILL_WHEN}")
+        if (
+            isinstance(self.level, bool)
+            or not isinstance(self.level, int | float)
+            or not 0.5 < float(self.level) < 1.0
+        ):
+            raise ValueError("level must be in (0.5, 1)")
+        if self.block_size is not None and (
+            isinstance(self.block_size, bool)
+            or not isinstance(self.block_size, int)
+            or self.block_size < 1
+        ):
+            raise ValueError("block_size must be null or an integer >= 1")
+        if (
+            isinstance(self.threshold, bool)
+            or not isinstance(self.threshold, int | float)
+            or not math.isfinite(self.threshold)
+        ):
+            raise ValueError("threshold must be a finite number")
+
+
+@dataclass(frozen=True)
+class CriterionResult:
+    name: str
+    statistic: CriterionStatistic
+    estimate: float
+    interval: BootstrapInterval
+    kill_when: KillWhen
+    threshold: float
+    fired: bool
+
+
+def _mean(values: Sequence[float]) -> float:
+    return sum(values) / len(values)
+
+
+_CRITERION_STATISTIC = {"mean": _mean}
+
+
+def evaluate_criterion(
+    values: Sequence[float],
+    criterion: StatisticCriterion,
+    *,
+    n_resamples: int,
+    seed: int,
+) -> CriterionResult:
+    """Bootstrap the criterion's statistic over ``values`` and decide whether it fires.
+
+    Fails closed: a value that is not a finite number is refused; a non-finite estimate or
+    bound fires."""
+    series: list[float] = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValueError(f"criterion {criterion.name!r} has a non-numeric value")
+        if not math.isfinite(value):
+            raise ValueError(f"criterion {criterion.name!r} has a non-finite value")
+        series.append(float(value))
+    interval = moving_block_bootstrap_interval(
+        series,
+        statistic=_CRITERION_STATISTIC[criterion.statistic],
+        level=float(criterion.level),
+        n_resamples=n_resamples,
+        block_size=criterion.block_size,
+        seed=seed,
+    )
+    estimate = interval.estimate
+    threshold = float(criterion.threshold)
+    observed = interval.low if criterion.kill_when == "interval_low_le" else estimate
+    finite = all(math.isfinite(x) for x in (estimate, interval.low, interval.high))
+    fired = (not finite) or (not math.isfinite(observed)) or observed <= threshold
+    return CriterionResult(
+        name=criterion.name,
+        statistic=criterion.statistic,
+        estimate=estimate,
+        interval=interval,
+        kill_when=criterion.kill_when,
+        threshold=threshold,
+        fired=bool(fired),
+    )
+
+
+@dataclass(frozen=True)
 class ScoreResult:
     evidence_class: EvidenceClass
     cost_model: CostModel
@@ -147,15 +254,23 @@ class ScoreResult:
     book_gross_returns: tuple[float, ...] = ()
     reference_returns: tuple[float, ...] = ()
     reference_scales: tuple[float, ...] = ()
+    # One result per plan-declared statistic criterion; empty when the plan declares none.
+    criteria: tuple[CriterionResult, ...] = ()
 
     @property
     def ci_excludes_zero(self) -> bool:
         return self.interval.low > 0.0 or self.interval.high < 0.0
 
     @property
+    def killed(self) -> bool:
+        """The combined verdict: the net-Sharpe kill rule fired or any criterion fired."""
+        return self.kill.fired or any(item.fired for item in self.criteria)
+
+    @property
     def detects_edge(self) -> bool:
-        """A gate-style claim: net Sharpe above the kill threshold and the CI above 0."""
-        return (not self.kill.fired) and self.interval.low > 0.0
+        """A gate-style claim: nothing killed it (neither the net-Sharpe rule nor a criterion)
+        and the CI is above 0."""
+        return (not self.killed) and self.interval.low > 0.0
 
 
 # -- dated-row cuts (plain interface; no dependency on the connectors kit) -------------------
@@ -373,6 +488,7 @@ def score_period_returns(
     kill_threshold: float = NO_EDGE_NET_SHARPE,
     periods_per_year: int = DEFAULT_PERIODS_PER_YEAR,
     series: SeriesKind = "absolute",
+    criteria: Sequence[tuple[StatisticCriterion, Sequence[float]]] = (),
 ) -> ScoreResult:
     """Score a series of period gross returns under an explicit turn-cost model.
 
@@ -382,7 +498,11 @@ def score_period_returns(
     ``series`` picks the scored gross: ``absolute`` (the gross return; reference fields are
     ignored), ``reference_adjusted`` (``gross_return - reference_scale * reference_return``) or
     ``reference_unit_scale`` (scale 1). Cost is charged on turnover only, never on the
-    reference leg."""
+    reference leg.
+
+    ``criteria`` pairs each statistic criterion with its per-period values (one per period, in
+    the periods' order). Each is bootstrapped with this call's ``n_resamples`` and ``seed``;
+    names must be unique."""
     if series not in SERIES_KINDS:
         raise ValueError(f"series must be one of {SERIES_KINDS}")
     if evidence_class not in EVIDENCE_CLASSES:
@@ -429,6 +549,23 @@ def score_period_returns(
     deflated = None
     if n_trials is not None:
         deflated = deflated_sharpe_ratio(net, n_trials=n_trials)
+    criterion_results: list[CriterionResult] = []
+    seen: set[str] = set()
+    for pair in criteria:
+        criterion, values = pair
+        if not isinstance(criterion, StatisticCriterion):
+            raise ValueError("each criterion must be a StatisticCriterion")
+        if criterion.name in seen:
+            raise ValueError(f"criterion {criterion.name!r} is given twice")
+        seen.add(criterion.name)
+        values = list(values)
+        if len(values) != len(parsed):
+            raise ValueError(
+                f"criterion {criterion.name!r} has {len(values)} values for {len(parsed)} periods"
+            )
+        criterion_results.append(
+            evaluate_criterion(values, criterion, n_resamples=n_resamples, seed=seed)
+        )
     return ScoreResult(
         evidence_class=evidence_class,
         cost_model=cost_model,
@@ -454,6 +591,7 @@ def score_period_returns(
         book_gross_returns=() if series == "absolute" else book,
         reference_returns=references,
         reference_scales=scales,
+        criteria=tuple(criterion_results),
     )
 
 
