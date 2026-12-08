@@ -128,6 +128,16 @@ def test_the_plan_pins_the_delisting_policy_by_digest():
         )
 
 
+def test_the_delisting_ref_description_no_longer_names_the_security_master():
+    # The pinned policy may be price-only; the schema must not say the security master
+    # has to apply it. Every gate stage receives and applies it instead.
+    schema = trading().experiment_json_schema()
+    description = " ".join(schema["$defs"]["DelistingPolicyRef"]["description"].split())
+    assert "security master must use" not in description
+    assert "every gate stage must receive and apply" in description
+    assert "need not involve the security master" in description
+
+
 def test_trading_reads_its_experiment_from_a_locked_experiment_ref(tmp_path):
     module = trading()
     register_module(module)

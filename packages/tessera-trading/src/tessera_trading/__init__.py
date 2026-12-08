@@ -141,8 +141,10 @@ class Scoring(_Card):
 
 
 class DelistingPolicyRef(_Card):
-    """The delisting-return policy the security master must use, pinned by digest. Its values
-    are policy data on the instance, never in this plan."""
+    """The delisting-return policy every gate stage must receive and apply, pinned by the
+    sha256 of its canonical file. Core refuses a gate score unless every gate stage received
+    that file; the policy may be price-only and need not involve the security master. Its
+    values are policy data on the instance, never in this plan."""
 
     policy_digest: Sha256
     accept_assumed: StrictBool = False

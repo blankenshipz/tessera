@@ -81,8 +81,9 @@ class PriceOnlyDelistingPolicy(BaseModel):
     """A delisting policy that reads price data only, never the security master.
 
     ``disappearance_return`` is applied to every security whose price series ends at least
-    ``missing_sessions`` trading sessions before the window's last session. It must not be
-    positive: a missing explanation never flatters a backtest.
+    ``missing_sessions`` trading sessions before the last session of the data the stage holds
+    (the plan names that end). It must not be positive: a missing explanation never flatters
+    a backtest.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -105,7 +106,8 @@ class PriceOnlyDelistingPolicy(BaseModel):
 
     def final_return(self, sessions_missing: int) -> float | None:
         """The terminal return for a series that stopped ``sessions_missing`` sessions before
-        the window's end, or ``None`` if that is not (yet) a disappearance."""
+        the last session of the data the stage holds, or ``None`` if that is not (yet) a
+        disappearance."""
         return self.disappearance_return if sessions_missing >= self.missing_sessions else None
 
 

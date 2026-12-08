@@ -33,7 +33,7 @@
     },
     "DelistingPolicyRef": {
       "additionalProperties": false,
-      "description": "The delisting-return policy the security master must use, pinned by digest. Its values\nare policy data on the instance, never in this plan.",
+      "description": "The delisting-return policy every gate stage must receive and apply, pinned by the\nsha256 of its canonical file. Core refuses a gate score unless every gate stage received\nthat file; the policy may be price-only and need not involve the security master. Its\nvalues are policy data on the instance, never in this plan.",
       "properties": {
         "policy_digest": {
           "pattern": "^[0-9a-f]{64}$",
