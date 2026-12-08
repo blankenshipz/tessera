@@ -814,3 +814,19 @@ def test_g0_an_honest_two_fold_walk_forward_is_admitted(env, monkeypatch):
     """G-0: refused before the per-stage bounds; see the change plan, sections 7 and 12.1."""
     connection, spec = _two_fold_walk_forward(env, monkeypatch)
     check_spec_availability(connection, spec, STRICT)
+
+
+def test_g0_the_second_folds_test_cut_as_its_training_input_is_refused(env, monkeypatch):
+    """The second fold reads its own test cut without declaring it as a test input."""
+    fold_b = _walk_forward_fold(env, "fold_b", "lock_b", "train_b", "test_b")
+    del fold_b["gate_evidence"]["test_inputs"]
+    connection, spec = _two_fold_walk_forward(env, monkeypatch, fold_b=fold_b)
+    assert _refused(connection, spec) == AS_OF_AFTER_FOLD_TRAIN_END
+
+
+def test_g0_a_test_cut_on_a_stage_with_no_lock_is_refused(env, monkeypatch):
+    """A further stage with no lock, feeding nothing, holds the first fold's test cut."""
+    loose = _stage(env, "loose")
+    loose["inputs"].append(_snap(env, "test_a", "snap_test_a"))
+    connection, spec = _two_fold_walk_forward(env, monkeypatch, extra_stages=(loose,))
+    assert _refused(connection, spec) == INPUT_AFTER_PLAN_TEST_START
