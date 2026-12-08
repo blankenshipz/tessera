@@ -357,6 +357,70 @@ def test_the_fold_end_bound_reaches_a_data_prep_stage_that_feeds_the_gate_stage(
     check_spec_availability(early, spec, STRICT)
 
 
+def _lock_set_gate():
+    gate = _gate(None)
+    del gate["gate_evidence"]["split_lock_id"]
+    gate["gate_evidence"]["split_lock_ids"] = ["lock_fold1", "lock_fold2"]
+    return gate
+
+
+def _lock_set_db(env, available_at):
+    return _db(
+        env,
+        locks=[
+            _fold_lock(test_last="2026-02-27", lock_id="lock_fold1"),
+            _fold_lock(
+                train_last="2026-02-25",
+                test_start="2026-03-02",
+                test_last="2026-03-27",
+                lock_id="lock_fold2",
+            ),
+        ],
+        manifest=_manifest(available_at),
+    )
+
+
+def test_a_lock_set_stage_is_bound_by_its_latest_test_end(env):
+    """12.1 row 4: the aggregating stage's inputs are capped by the latest test end."""
+    spec = _with_inputs(env, as_of="2026-04-01T00:00:00Z", **_lock_set_gate())
+    check_spec_availability(_lock_set_db(env, "2026-03-28T00:00:00Z"), spec)
+    with pytest.raises(AvailabilityRefused) as caught:
+        check_spec_availability(_lock_set_db(env, "2026-03-29T00:00:00Z"), spec)
+    assert caught.value.code == AS_OF_AFTER_FOLD_TEST_END
+    assert "2026-03-28T00:00:00Z" in str(caught.value)
+
+
+def test_a_stage_feeding_only_the_lock_set_stage_takes_its_bound(env):
+    prep = _stage(env, "s1")
+    agg = _stage(
+        env,
+        "s2",
+        inputs=[{"kind": "stage", "name": "prep", "stage": "s1", "outputs": ["result"]}],
+        **_lock_set_gate(),
+    )
+    raw = _spec(env, prep, agg)
+    raw["as_of"] = "2026-04-01T00:00:00Z"
+    spec = parse_spec(raw)
+    check_spec_availability(_lock_set_db(env, "2026-03-28T00:00:00Z"), spec)
+    with pytest.raises(AvailabilityRefused) as caught:
+        check_spec_availability(_lock_set_db(env, "2026-03-29T00:00:00Z"), spec)
+    assert caught.value.code == AS_OF_AFTER_FOLD_TEST_END
+    assert "'s1'" in str(caught.value) and "feeds gate stage 's2'" in str(caught.value)
+
+
+def test_a_lock_set_with_a_lock_that_is_not_a_policy_fold_is_refused(env):
+    lock_id, raw = _fold_lock(test_last="2026-02-27", lock_id="lock_fold2")
+    partitions = json.loads(raw)
+    partitions["policy"] = {"keys": ["kind=fixed"]}
+    connection = _db(
+        env,
+        locks=[_fold_lock(), (lock_id, json.dumps(partitions))],
+        manifest=_manifest("2026-01-15T00:00:00Z"),
+    )
+    spec = _with_inputs(env, **_lock_set_gate())
+    assert _refused(connection, spec, ()) == AS_OF_AFTER_FOLD_TEST_END
+
+
 def test_a_stage_that_feeds_no_fold_stage_keeps_only_the_as_of_bound(env):
     other = _stage(env, "s0")
     gate = _stage(env, "s2", **_gate(env))

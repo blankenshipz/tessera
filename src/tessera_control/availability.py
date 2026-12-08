@@ -322,6 +322,12 @@ def _check_inputs(connection, spec: Any, as_of: str, *, strict: bool, seen: set,
                 feeds = (
                     f" (it feeds gate stage {fold_end[2]!r})" if fold_end[2] != stage.key else ""
                 )
+                if fold_end[3] == "test":
+                    raise AvailabilityRefused(
+                        AS_OF_AFTER_FOLD_TEST_END,
+                        f"stage {stage.key!r}{feeds} input {name!r} is available at "
+                        f"{available_at}, after the latest fold test end {fold_end[1]}",
+                    )
                 raise AvailabilityRefused(
                     AS_OF_AFTER_FOLD_TRAIN_END,
                     f"stage {stage.key!r}{feeds} input {name!r} is available at "
@@ -329,19 +335,20 @@ def _check_inputs(connection, spec: Any, as_of: str, *, strict: bool, seen: set,
                 )
 
 
-def _fold_bounds(connection, stages: tuple) -> dict[str, tuple[datetime, str, str]]:
-    """Each stage's fold-end bound: its own lock's, and the earliest of every fold-bound stage it
+def _fold_bounds(connection, stages: tuple) -> dict[str, tuple[datetime, str, str, str]]:
+    """Each stage's bound as ``(instant, text, origin stage key, kind)``: its own (a fold's
+    training end, or a lock set's latest test end), and the earliest of every bound stage it
     feeds, through any chain of stage inputs (review F-M2). A stage-output input is derived from
     its upstream stage's inputs, so those inputs are bound too. Nothing is exempt."""
     from .campaign_models import StageOutputSource, StageSource
 
     by_key = {stage.key: stage for stage in stages}
-    bounds: dict[str, tuple[datetime, str, str]] = {}
+    bounds: dict[str, tuple[datetime, str, str, str]] = {}
     for stage in stages:
-        own = _fold_train_end(connection, stage)
+        own = _stage_bound(connection, stage)
         if own is None:
             continue
-        origin = (own[0], own[1], stage.key)
+        origin = (own[0], own[1], stage.key, own[2])
         stack, seen = [stage.key], set()
         if stage.key not in bounds or origin[0] < bounds[stage.key][0]:
             bounds[stage.key] = origin
@@ -393,21 +400,35 @@ def _artifact_as_of(connection, item: Any, as_of: str, *, strict, seen, depth) -
     return source_as_of
 
 
-def _fold_train_end(connection, stage: Any) -> tuple[datetime, str] | None:
-    """The instant a purged walk-forward fold's training ends, from the stage's split lock.
+def _stage_bound(connection, stage: Any) -> tuple[datetime, str, str] | None:
+    """A stage's own bound from its split lock(s), as ``(instant, text, kind)``.
 
-    Day keys end at the next midnight UTC after the last training day; timestamp keys at the
-    last training key. None when the stage binds no lock or the lock is not a policy fold. A
-    bound lock that cannot be found is refused, not read as no bound (review R-11).
-
-    A stage bound to a lock set (``split_lock_ids``) takes the earliest training end of its
-    locks: a conservative interim bound until the per-stage bounds replace it."""
+    A single-lock stage: the fold's training end (kind ``"train"``); None when the stage binds
+    no lock or its lock is not a policy fold. A stage bound to a lock set (``split_lock_ids``):
+    the latest test end of its locks (kind ``"test"``); every lock in the set must be a policy
+    fold, else the stage is refused. Day keys end at the next midnight UTC after the last key;
+    timestamp keys at the last key. A bound lock that cannot be found is refused, not read as
+    no bound (review R-11)."""
     evidence = getattr(stage, "gate_evidence", None)
     if evidence is None:
         return None
-    windows = [_lock_window(connection, lock_id, stage.key) for lock_id in evidence.lock_ids]
-    known = [window[0] for window in windows if window is not None]
-    return min(known, key=lambda end: end[0]) if known else None
+    if getattr(evidence, "split_lock_ids", None) is None:
+        window = _lock_window(connection, evidence.split_lock_id, stage.key)
+        if window is None:
+            return None
+        return (window[0][0], window[0][1], "train")
+    ends = []
+    for lock_id in evidence.lock_ids:
+        window = _lock_window(connection, lock_id, stage.key)
+        if window is None:
+            raise AvailabilityRefused(
+                AS_OF_AFTER_FOLD_TEST_END,
+                f"stage {stage.key!r}: split lock {lock_id!r} in its lock set is not a "
+                "policy fold",
+            )
+        ends.append(window[1])
+    latest = max(ends, key=lambda end: end[0])
+    return (latest[0], latest[1], "test")
 
 
 _Window = tuple[tuple[datetime, str], tuple[datetime, str]]
