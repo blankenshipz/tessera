@@ -125,6 +125,11 @@ def test_fresh_trading_only_instance_from_plan_lock_to_receipt_bound_gate_score(
 
 
 @pytest.mark.skipif(INNER, reason="the outer launcher does not run inside the fresh interpreter")
+def test_fresh_trading_only_instance_runs_a_two_year_walk_forward(tmp_path):
+    _run_inner(tmp_path, "test_inner_two_year_walk_forward")
+
+
+@pytest.mark.skipif(INNER, reason="the outer launcher does not run inside the fresh interpreter")
 def test_the_standalone_operator_example_loads_and_has_no_salad_provider(tmp_path):
     from tessera_control.campaign_provider_worker import ProvidersFile
     from tessera_control.campaign_providers import load_providers_file
@@ -497,6 +502,289 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
         env.submit(spec=spec(extra_inputs=[snap(env, "experimental", env.snapshot_id)]))
     assert "experimental_input_refused" in str(caught.value)
     assert caught.value.labels == ["secmaster-experimental"]
+
+
+@pytest.mark.skipif(not INNER, reason="runs only in the fresh interpreter the outer test starts")
+def test_inner_two_year_walk_forward(tmp_path, monkeypatch):
+    """A two-year walk-forward: one stage per fold with a dated training and test cut, and an
+    aggregating stage over both fold locks, admitted and run to ``succeeded``. A separate
+    state directory from :func:`test_inner_trading_only_instance`, whose one-year plan and
+    final ``-experimental`` label it leaves untouched."""
+    from campaign_runner_harness import dump
+
+    from tessera_control.score_terms import periods_bytes
+
+    instance = _two_year_instance(tmp_path, monkeypatch)
+    world = instance.world
+
+    def returns(base):
+        return [
+            {"period": f"d{i:02d}", "gross_return": base + 0.001 * (i % 3), "turnover": 0.1}
+            for i in range(60)
+        ]
+
+    def outputs(base):
+        return {
+            "data.json": json.dumps(dict.fromkeys(NAMES, 1.0)),
+            "periods.json": periods_bytes(returns(base)).decode("ascii"),
+        }
+
+    campaign = world.campaign(_two_year_spec(instance))
+    world.scenarios = [
+        (0, {"policy.json": POLICY.decode()}),
+        (0, outputs(0.001)),
+        (0, outputs(0.002)),
+        (0, outputs(0.004)),
+    ]
+    world.tick_all(campaign["id"])
+    assert world.status(campaign["id"]) == "succeeded", dump(world, campaign["id"])
+    assert world.stages(campaign["id"]) == dict.fromkeys(
+        ("policy", "gate0", "gate1", "aggregate"), "succeeded"
+    )
+
+
+def _two_year_instance(tmp_path, monkeypatch):
+    """Steps 1 and 3 of the one-year inner test in short form, for a two-year plan: a new
+    state directory, a Trading plan locked through the API with ``scoring.gate_stage`` naming
+    the aggregating stage, the module enabled, a program and a scorer agent, one split lock per
+    test year, and a training and a test cut per fold dated from that fold's stored lock."""
+    from types import SimpleNamespace
+
+    import tessera_trading
+    from fastapi.testclient import TestClient
+    from test_research_experiments import content as plan_content
+    from test_research_module_governance import DESKTOP_OWNER_LABEL, _approve, _post
+    from test_research_split_checks import PLAN, _fold, _lock, _world
+
+    from tessera_control import availability
+    from tessera_control.api import create_app
+    from tessera_control.research_module_state import get_state
+    from tessera_control.store import _connect
+
+    world = _world(tmp_path)
+    env = world.env
+    database = env.state / "tessera.sqlite3"
+    client = TestClient(create_app(env.state), raise_server_exceptions=False)
+    name, value = (env.state / "owner.header").read_text().strip().split(": ", 1)
+    owner = {name: value, "X-Tessera-Automation": DESKTOP_OWNER_LABEL}
+    env.human()
+    human = {"Authorization": "Bearer synthetic-human-token-" + "x" * 30}
+
+    years = [2005, 2006]
+    example = tessera_trading.example_experiment()
+    extension = example | {
+        "status": "LOCKED",
+        "status_note": "Synthetic two-year test experiment.",
+        "delisting_policy_ref": {
+            "policy_digest": hashlib.sha256(POLICY).hexdigest(),
+            "accept_assumed": False,
+        },
+        "walk_forward": {**example["walk_forward"], **PLAN["walk_forward"], "test_years": years},
+        "sealed_holdout": {**example["sealed_holdout"], **PLAN["sealed_holdout"]},
+        "scoring": {**example["scoring"], "gate_stage": "aggregate"},
+    }
+    extension["sealed_holdout"].pop("snapshot", None)
+    body = plan_content(
+        dates={"start": "2004-01-01", "end": "2006-12-31", "test_dates": ["2005-01-03"]},
+        extensions={"trading": extension},
+        kill_conditions=[{"metric": NAMES[1], "comparison": "le", "threshold": 0}],
+        title="Synthetic two-year Trading plan",
+    )
+    created = _post(client, "/experiments", {"content": body}, human, "two")
+    assert created.status_code == 201, created.text
+    version = created.json()["version"]
+    locked = _post(
+        client,
+        f"/experiments/versions/{version['id']}/lock",
+        {"expected_content_digest": version["content_digest"]},
+        owner,
+        "two-lock",
+    )
+    assert locked.status_code == 200, locked.text
+    plan = (created.json()["id"], version["content_digest"])
+    config = {"experiment_ref": f"{plan[0]}@{plan[1]}"}
+    proposal = _post(client, f"/modules/{MODULE}/enable", {"config": config}, human, "two-en")
+    assert proposal.status_code in (200, 201, 202), proposal.text
+    enabled = _approve(client, proposal.json(), owner, "two-en-a")
+    assert enabled.status_code == 200, enabled.text
+
+    created = _post(
+        client, "/attempt-programs", {"name": "two-year", "module_id": MODULE}, owner, "two-p"
+    )
+    assert created.status_code == 201, created.text
+    program = created.json()["id"]
+    env.agent(["experiments:propose", "experiments:read"], name="scorer")
+    proposer = {
+        "Authorization": "Bearer synthetic-scorer-token-" + "x" * 30,
+        "X-Agent-Destination": "planner.local",
+    }
+
+    locks = {year: _lock(env, _fold(year=year)) for year in years}
+    dates = {env.snapshot_id: "2004-06-01T00:00:00Z"}
+    cuts = {}
+    connection = _connect(database)
+    try:
+        status = get_state(connection, MODULE)
+        for year in years:
+            last = {}
+            for partition in ("train", "test"):
+                last[partition] = connection.execute(
+                    "SELECT MAX(member_key) FROM gate_split_lock_members "
+                    "WHERE lock_id=? AND partition=?",
+                    (locks[year], partition),
+                ).fetchone()[0]
+            for partition in ("train", "test"):
+                ident, digest = _dated_cut(connection, env, f"{partition}-{year}")
+                dates[ident] = f"{last[partition]}T12:00:00Z"
+                cuts[(year, partition)] = (ident, digest)
+    finally:
+        connection.close()
+    assert status and status["enabled"]
+    monkeypatch.setattr(
+        availability, "snapshot_available_at", lambda connection, sid: dates.get(sid)
+    )
+    return SimpleNamespace(
+        world=world,
+        env=env,
+        client=client,
+        owner=owner,
+        human=human,
+        proposer=proposer,
+        program=program,
+        plan=plan,
+        status=status,
+        locks=locks,
+        cuts=cuts,
+        dates=dates,
+        years=years,
+    )
+
+
+def _dated_cut(connection, env, name) -> tuple[str, str]:
+    """A cut snapshot: the fixture snapshot's row and files under a new id, its manifest given
+    one synthetic exclusion so it has its own digest, recomputed the way the runner verifies it.
+    (``extra_snapshot`` stores a random digest, which the runner's integrity check refuses.)"""
+    import uuid
+
+    manifest = json.loads(
+        connection.execute(
+            "SELECT manifest_json FROM source_snapshots WHERE id=?", (env.snapshot_id,)
+        ).fetchone()[0]
+    )
+    manifest["exclusions"] = [
+        *manifest["exclusions"],
+        {"relative_path": f"synthetic-{name}", "reason": "synthetic cut marker"},
+    ]
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+    ident, digest = "snapshot_" + uuid.uuid4().hex, hashlib.sha256(canonical.encode()).hexdigest()
+    connection.execute(
+        "INSERT INTO source_snapshots SELECT ?, project_id, ?, ?, created_at, "
+        "actor_principal_id FROM source_snapshots WHERE id=?",
+        (ident, digest, canonical, env.snapshot_id),
+    )
+    connection.execute(
+        "INSERT INTO snapshot_files (snapshot_id, relative_path, content) "
+        "SELECT ?, relative_path, content FROM snapshot_files WHERE snapshot_id=?",
+        (ident, env.snapshot_id),
+    )
+    return ident, digest
+
+
+def _two_year_spec(instance, *, swap_test_cut=False) -> dict:
+    """Stages ``policy``, ``gate0``/``gate1`` (one fold lock each, seed 7, a ``train`` and a
+    ``test`` cut, the latter declared in ``test_inputs``) and ``aggregate`` over both locks
+    (seed 8, so its anchor binding does not collide with ``gate0``'s on the first lock).
+    ``swap_test_cut`` gives ``gate0`` the other fold's test cut as an ordinary input."""
+    from test_campaign_code_receipts import _spec, _stage
+    from test_license_labels import snap
+    from test_research_split_checks import _locked
+
+    env, years, locks, cuts = instance.env, instance.years, instance.locks, instance.cuts
+    criteria = [{"metric": NAMES[1], "comparison": "gt", "threshold": 0}]
+    gate, gate_digest = _locked(env, "gate", {"criteria": criteria})
+    outputs = [
+        {"name": "result", "path": "data.json", "kind": "metrics", "max_bytes": 1024},
+        {"name": "returns", "path": "periods.json", "kind": "other", "max_bytes": 16384},
+    ]
+    metrics = [{"name": n, "path": "data.json", "json_pointer": f"/{n}"} for n in NAMES]
+    declared = [{"name": n, "partition": "test", "unit": "ratio"} for n in NAMES]
+    policy_input = {
+        "kind": "stage",
+        "name": "delisting_policy",
+        "stage": "policy",
+        "outputs": ["policy"],
+    }
+    policy_outputs = [{"name": "policy", "path": "policy.json", "kind": "other", "max_bytes": 1024}]
+
+    def cut(name, key):
+        # The cuts are copies of the fixture row with no recorded public class.
+        return snap(env, name, *cuts[key]) | {"data_class": "private_derived"}
+
+    stages = [_stage(env, key="policy", outputs=policy_outputs)]
+    for index, year in enumerate(years):
+        stage = _stage(
+            env,
+            key=f"gate{index}",
+            outputs=outputs,
+            metrics=metrics,
+            gate_evidence={
+                "split_lock_id": locks[year],
+                "seed": 7,
+                "metrics": declared,
+                "test_inputs": ["test"],
+            },
+        )
+        stage["inputs"].extend(
+            [
+                policy_input,
+                cut("train", (year, "train")),
+                cut("test", (year, "test")),
+            ]
+        )
+        if swap_test_cut and index == 0:
+            stage["inputs"].append(cut("later_test", (years[1], "test")))
+        stages.append(stage)
+    aggregate = _stage(
+        env,
+        key="aggregate",
+        outputs=outputs,
+        metrics=metrics,
+        gate_evidence={
+            "split_lock_ids": sorted(locks.values()),
+            "seed": 8,
+            "metrics": declared,
+        },
+    )
+    aggregate["inputs"].extend(
+        [
+            policy_input,
+            *(
+                {
+                    "kind": "stage",
+                    "name": f"returns{i}",
+                    "stage": f"gate{i}",
+                    "outputs": ["returns"],
+                }
+                for i in range(len(years))
+            ),
+        ]
+    )
+    stages.append(aggregate)
+    return _spec(env, *stages) | {
+        "module_id": MODULE,
+        "module_digest": instance.status["module_digest"],
+        "config_digest": instance.status["config_digest"],
+        "as_of": "2007-01-01T00:00:00Z",
+        "experiments": [
+            {"experiment_id": instance.plan[0], "content_digest": instance.plan[1], "role": "plan"},
+            {
+                "experiment_id": gate,
+                "content_digest": gate_digest,
+                "role": "gate",
+                "stage_keys": ["aggregate"],
+            },
+        ],
+    }
 
 
 def _declare_cut(database, snapshot_id, label) -> None:
