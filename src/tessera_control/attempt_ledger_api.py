@@ -97,11 +97,17 @@ class RecordAttempt(BaseModel):
 
 
 class PeriodReturnBody(BaseModel):
+    """One period's returns. ``reference_return`` and ``reference_scale`` are the reference leg
+    of a reference-adjusted series (the locked plan's ``scoring.series``); omit both for an
+    absolute series."""
+
     model_config = ConfigDict(extra="forbid")
 
     period: Annotated[str, StringConstraints(min_length=1, max_length=64)]
     gross_return: float
     turnover: Annotated[float, Field(ge=0)]
+    reference_return: Annotated[float, Field(allow_inf_nan=False)] | None = None
+    reference_scale: Annotated[float, Field(allow_inf_nan=False, ge=-100, le=100)] | None = None
 
 
 class ComputeScore(BaseModel):
@@ -111,7 +117,8 @@ class ComputeScore(BaseModel):
     evidence class, annualisation and the bootstrap's ``n_resamples`` and ``seed`` from the locked
     plan: omit them, or repeat them exactly. A ``diagnostic`` score may choose them
     (``bps_per_turn`` is then required; the bootstrap defaults to 1000 resamples, seed 0) and is
-    never gate evidence."""
+    never gate evidence. Which series a gate score scores is the plan's ``scoring.series``, not
+    the request's: every period carries both reference fields, or none does."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -131,6 +138,14 @@ class ComputeScore(BaseModel):
             raise ValueError("a gate score needs a campaign_id")
         if self.role == "diagnostic" and self.bps_per_turn is None:
             raise ValueError("a diagnostic score needs bps_per_turn")
+        carried = {
+            (row.reference_return is not None, row.reference_scale is not None)
+            for row in self.periods
+        }
+        if carried - {(True, True)} and carried - {(False, False)}:
+            raise ValueError(
+                "every period carries both reference_return and reference_scale, or none does"
+            )
         return self
 
 

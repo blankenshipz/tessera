@@ -944,3 +944,70 @@ def test_an_unknown_series_kind_fails_closed(monkeypatch, series):
         _terms_of(monkeypatch, _example_scoring() | {"series": series})
     assert refused.value.code == "scoring_terms_missing"
     assert "scoring.series is invalid" in str(refused.value)
+
+
+# C2: a gate score of a reference-adjusted series.
+
+REFERENCED = [row | {"reference_return": 0.001, "reference_scale": 0.5} for row in WINNING]
+
+
+def _referenced_plan() -> dict:
+    return _example_scoring() | {"series": {"kind": "reference_adjusted"}}
+
+
+def test_a_reference_adjusted_plan_scores_the_adjusted_series(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch, scoring=_referenced_plan())
+    # The bound output is the five-key form of the returns; the three-key form is not it.
+    assert periods_digest(REFERENCED) != periods_digest(WINNING)
+    bound.receipt_outputs = [periods_digest(REFERENCED)]
+    recorded = bound.score(REFERENCED)
+    assert recorded.status_code == 201, recorded.text
+    result = recorded.json()["result"]
+    assert result["series"]["kind"] == "reference_adjusted"
+    assert result["book_gross_returns"][0] == pytest.approx(0.004)
+    assert result["reference_returns"][0] == pytest.approx(0.001)
+    assert result["reference_scales"][0] == pytest.approx(0.5)
+    # Row d00: 0.004 - 0.5 * 0.001 - 0.1 * 5 / 10000; the reference leg is not costed.
+    assert result["gross_returns"][0] == pytest.approx(0.0035)
+    assert result["net_returns"][0] == pytest.approx(0.00345)
+    # The returns must be the five-key output: the three-key bytes of the same rows are not.
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    unbound = bound.score(REFERENCED, key="s2")
+    assert (unbound.status_code, unbound.json()["code"]) == (409, "score_output_unbound")
+
+
+def test_a_reference_adjusted_plan_refuses_three_key_rows(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch, scoring=_referenced_plan())
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_series_incomplete")
+
+
+def test_an_absolute_plan_refuses_reference_rows(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(REFERENCED)]
+    refused = bound.score(REFERENCED)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_series_unplanned")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"series": "absolute"},
+        {"series": {"kind": "reference_adjusted"}},
+        {"periods": REFERENCED[:-1] + WINNING[-1:]},
+        {"periods": [WINNING[0] | {"reference_return": 0.001}] + WINNING[1:]},
+        {"periods": [REFERENCED[0] | {"reference_scale": 101.0}] + REFERENCED[1:]},
+    ],
+)
+def test_a_request_cannot_name_the_series(tmp_path, monkeypatch, change):
+    """The series is the plan's: a request naming it, mixing row forms, or carrying one
+    reference field without the other is refused by the model before any scoring."""
+    bound = Bound(tmp_path, monkeypatch, scoring=_referenced_plan())
+    bound.receipt_outputs = [periods_digest(REFERENCED)]
+    body = {"periods": REFERENCED, "campaign_id": bound.campaign} | change
+    refused = _post(
+        bound.client, f"/attempt-programs/{bound.program}/scores", body, bound.proposer, "c2"
+    )
+    assert refused.status_code == 422 or refused.json()["code"] == "invalid_request"
+    assert refused.status_code not in (200, 201)

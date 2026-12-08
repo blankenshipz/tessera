@@ -36,6 +36,8 @@ CAMPAIGN_REQUIRED = "campaign_required"
 CAMPAIGN_NOT_IN_PROGRAM = "campaign_not_in_program"
 SCORE_PLAN_MISMATCH = "score_plan_mismatch"
 SCORE_PINNED_INPUT_MISSING = "score_pinned_input_missing"
+SCORE_SERIES_INCOMPLETE = "score_series_incomplete"
+SCORE_SERIES_UNPLANNED = "score_series_unplanned"
 
 
 class ScoreTermsRefused(ValueError):  # noqa: N818 - condition name
@@ -174,6 +176,30 @@ def periods_bytes(periods: list[Mapping[str, Any]]) -> bytes:
             row["reference_scale"] = float(item["reference_scale"])
         rows.append(row)
     return _canonical(rows)
+
+
+def check_series(periods: list[Mapping[str, Any]], plan: PlanScoringTerms) -> None:
+    """Refuse returns whose form is not the plan's series. A plan that scores a reference
+    series needs both reference fields on every period (``score_series_incomplete``); an
+    absolute plan refuses periods that carry either (``score_series_unplanned``), so a reference
+    leg is never silently ignored. A ``None`` value counts as absent."""
+    carried = [
+        tuple(isinstance(row, Mapping) and row.get(key) is not None for key in _REFERENCE_KEYS)
+        for row in periods
+    ]
+    if plan.series == "absolute":
+        if any(any(flags) for flags in carried):
+            raise ScoreTermsRefused(
+                SCORE_SERIES_UNPLANNED,
+                "the periods carry a reference leg, but the locked plan scores the absolute series",
+            )
+        return
+    if not carried or not all(all(flags) for flags in carried):
+        raise ScoreTermsRefused(
+            SCORE_SERIES_INCOMPLETE,
+            f"the locked plan scores the {plan.series} series: every period needs "
+            "reference_return and reference_scale",
+        )
 
 
 def periods_digest(periods: list[Mapping[str, Any]]) -> str:

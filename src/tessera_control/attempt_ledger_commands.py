@@ -57,6 +57,7 @@ from .score_terms import (
     ScoreTermsRefused,
     check_pinned_inputs,
     check_receipt_plan,
+    check_series,
     gate_stage_keys,
     periods_digest,
     plan_pinned_inputs,
@@ -499,6 +500,8 @@ class AttemptLedgerStore(ExternalAgentStore):
         receipt_digest = None
         plan_digest = None
         binding = None
+        # A gate score scores the plan's series; a diagnostic stays absolute.
+        series = "absolute"
         terms = {
             "bps_per_turn": body.get("bps_per_turn"),
             "kill_threshold": body.get("kill_threshold"),
@@ -553,6 +556,7 @@ class AttemptLedgerStore(ExternalAgentStore):
                 try:
                     plan = plan_scoring_terms(connection, module_id)
                     terms = resolve_terms(terms, plan)
+                    check_series(body["periods"], plan)
                     check_receipt_plan(connection, module_id, verified.receipt, plan)
                     _stage, producer = producing_attempt(
                         verified.receipt,
@@ -563,6 +567,7 @@ class AttemptLedgerStore(ExternalAgentStore):
                 except ScoreTermsRefused as error:
                     raise AttemptLedgerRefused(error.code, str(error)) from None
                 plan_digest = plan.plan_digest
+                series = plan.series
                 binding = {"plan_digest": plan.plan_digest, "experiment_id": plan.experiment_id}
         if role != "gate":
             if terms["bps_per_turn"] is None:
@@ -598,6 +603,7 @@ class AttemptLedgerStore(ExternalAgentStore):
                 seed=terms["seed"],
                 kill_threshold=terms["kill_threshold"],
                 periods_per_year=terms["periods_per_year"],
+                series=series,
             )
         except (ScoringRefused, ValueError) as error:
             code = getattr(error, "code", None)
@@ -616,6 +622,8 @@ class AttemptLedgerStore(ExternalAgentStore):
                 "seed": terms["seed"],
                 "kill_threshold": terms["kill_threshold"],
                 **({} if plan_digest is None else {"plan_digest": plan_digest}),
+                # Absent for an absolute series, so existing input digests do not move.
+                **({} if series == "absolute" else {"series": series}),
             }
         )
         computed = {  # the fields of ``_DIGESTED``, in a stored score's shape
