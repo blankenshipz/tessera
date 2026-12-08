@@ -154,7 +154,7 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
     from tessera_control import availability, research_modules
     from tessera_control.api import create_app
     from tessera_control.campaign_models import normalize, parse_spec
-    from tessera_control.campaign_store import CampaignStore, LicenseRefused
+    from tessera_control.campaign_store import CampaignStore, Conflict, LicenseRefused
     from tessera_control.experimental_inputs import ExperimentalInputRefused
     from tessera_control.migrations import LATEST_SCHEMA_VERSION
     from tessera_control.research_experiments import locked_experiment_extension
@@ -200,6 +200,19 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
         "outputs": ["policy"],
     }
 
+    # The plan pins a second synthetic snapshot as its sealed holdout, with no claim scope:
+    # from the lock on, no stage of any campaign may read it.
+    sealed = extra_snapshot(env)
+    connection = _connect(database)
+    try:
+        sealed_digest = connection.execute(
+            "SELECT digest FROM source_snapshots WHERE id=?", (sealed,)
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    assert sealed_digest != env.snapshot_digest
+    holdout_pin = {"snapshot_id": sealed, "digest": sealed_digest}
+
     def extension(**changes):
         example = tessera_trading.example_experiment()
         return (
@@ -209,7 +222,11 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
                 "status_note": "Synthetic test experiment.",
                 "delisting_policy_ref": {"policy_digest": policy_digest, "accept_assumed": False},
                 "walk_forward": {**example["walk_forward"], **PLAN["walk_forward"]},
-                "sealed_holdout": {**example["sealed_holdout"], **PLAN["sealed_holdout"]},
+                "sealed_holdout": {
+                    **example["sealed_holdout"],
+                    **PLAN["sealed_holdout"],
+                    "snapshot": holdout_pin,
+                },
             }
             | changes
         )
@@ -433,7 +450,37 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
     )
     assert (refused.status_code, refused.json()["code"]) == (409, "score_pinned_input_missing")
 
-    # 6d. An ``-experimental`` input in a gate stage is refused at submit.
+    # 6d. The plan's pinned holdout snapshot as an ordinary input of a gate stage is refused at
+    # submit, although no campaign has declared it a holdout.
+    sealed_input = snap(env, "sealed", sealed, sealed_digest) | {"data_class": "private_derived"}
+    with pytest.raises(Conflict) as refused:
+        env.submit(spec=spec(extra_inputs=[sealed_input]))
+    assert getattr(refused.value, "code", None) == "plan_sealed_input_refused", str(refused.value)
+
+    # 6e. A final stage declaring it as its holdout is refused too: the plan has no claim scope,
+    # so it authorises no holdout stage.
+    holdout_spec = spec()
+    holdout_spec["stages"].append(
+        _stage(
+            env,
+            key="holdout",
+            metrics=[{"name": "holdout_score", "path": "data.json", "json_pointer": "/score"}],
+            evaluation={
+                "final": True,
+                "holdout": {
+                    "input": "sealed",
+                    "partition_digest": sealed_digest,
+                    "claim_scope": "example/holdout",
+                },
+            },
+        )
+    )
+    holdout_spec["stages"][-1]["inputs"].append(sealed_input)
+    with pytest.raises(Conflict) as refused:
+        env.submit(spec=holdout_spec)
+    assert refused.value.code == "holdout_claim_not_planned", refused.value
+
+    # 6f. An ``-experimental`` input in a gate stage is refused at submit.
     # Last, as it labels the fixture's own (public) snapshot.
     _declare_cut(database, env.snapshot_id, "secmaster-experimental")
     with pytest.raises(ExperimentalInputRefused) as caught:

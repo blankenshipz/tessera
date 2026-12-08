@@ -132,7 +132,10 @@ Refusals at submit (verified):
 - a stage with a licensed-labelled input placed on the provider id `salad`, which this instance
   does not register, is refused with `licensed_input_refused`. The test calls the input check
   that submit, approve and the runner's reserve share directly, because a spec that names
-  `salad` for a local-docker stage already fails spec validation.
+  `salad` for a local-docker stage already fails spec validation;
+- the plan's pinned `sealed_holdout.snapshot` as an input of any stage is refused with
+  `plan_sealed_input_refused`, and a final stage declaring it as its holdout is refused with
+  `holdout_claim_not_planned` because the test's plan sets no `sealed_holdout.claim_scope`.
 
 ## 7. Record a gate score bound to the receipt (verified)
 
