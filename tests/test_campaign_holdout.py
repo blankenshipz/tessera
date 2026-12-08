@@ -1117,8 +1117,20 @@ def test_a_holdout_stage_naming_a_copy_of_the_sealed_snapshot_is_refused(
         world, "rewrapped", {"labels.csv": b"id,label\n1,0\n", "notes.txt": b"other"}
     )
     unrelated = _adopt(world, "unrelated", {"labels.csv": b"id,label\n2,1\n"})
+    # An ordinary holdout with its own labels that merely shares one non-empty
+    # file (under another path) with the sealed snapshot: refused too, fail-closed
+    # (documented over-refusal, trading-module-v1.md).
+    overlapping = _adopt(
+        world,
+        "overlapping",
+        {"labels.csv": b"id,label\n3,1\n", "shared.csv": b"id,label\n1,0\n"},
+    )
     _lock_plan_pinning(world, *labels)
-    for key, copy in (("composed", composed), ("rewrapped", rewrapped)):
+    for key, copy in (
+        ("composed", composed),
+        ("rewrapped", rewrapped),
+        ("overlapping", overlapping),
+    ):
         for scope in ("any-scope-1", "any-scope-2"):
             spec = _spec(env, copy, scope=scope, name=f"{key}-{scope}")
             assert _check(world, spec) == "plan_sealed_input_refused"
