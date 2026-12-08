@@ -343,12 +343,15 @@ class ScoreBindingOut(_Out):
     declarations: list[dict[str, Any]] | None = None
     # The scored stage; present only when the plan names it (``scoring.gate_stage``).
     stage_key: str | None = None
+    # ``[{lock_id, membership_digest}]`` in listed order; present only when the scored stage
+    # names a lock set (``split_lock_ids``).
+    split_locks: list[dict[str, str]] | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent(self, handler):
         # The response shows the stored binding: a key it does not hold stays absent.
         dumped = handler(self)
-        for key in ("evidence", "declarations", "stage_key"):
+        for key in ("evidence", "declarations", "stage_key", "split_locks"):
             if dumped.get(key) is None:
                 dumped.pop(key, None)
         return dumped

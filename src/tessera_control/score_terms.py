@@ -19,6 +19,7 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -48,6 +49,7 @@ SCORE_DECLARATION_RULE_MISMATCH = "score_declaration_rule_mismatch"
 SCORE_DECLARATION_BASIS_MISMATCH = "score_declaration_basis_mismatch"
 SCORE_INPUT_INVALID = "score_input_invalid"
 SCORE_STAGE_NOT_PLANNED = "score_stage_not_planned"
+SCORE_STAGE_PARTIAL = "score_stage_partial"
 
 
 class ScoreTermsRefused(ValueError):  # noqa: N818 - condition name
@@ -559,6 +561,69 @@ def check_scored_stage(stage_key: Any, plan: PlanScoringTerms) -> None:
             f"the returns are an output of stage {stage_key!r}, but the locked plan scores "
             f"stage {plan.gate_stage!r}",
         )
+
+
+def check_scored_stage_folds(
+    connection, module_id: str | None, spec: Any, stage_key: Any
+) -> list[dict[str, str]] | None:
+    """When the campaign's module declares a split policy, the scored stage's fold locks must
+    test exactly the plan's declared test years (R2 rule 2): a single fold's stage in a
+    multi-year plan, a stage without ``gate_evidence``, a policy that cannot be read or a lock
+    that cannot be verified is ``score_stage_partial``. A module without a ``split_policy``
+    hook is not checked.
+
+    Returns ``[{"lock_id", "membership_digest"}]`` in listed order for a stage that names a
+    lock set (``split_lock_ids``), else ``None``."""
+    from .research_modules import get_module
+    from .research_split_checks import declared_split_policy, fold_years
+
+    try:
+        target = get_module(module_id).target
+    except Exception:  # noqa: BLE001 - an unregistered module cannot be checked: fail closed
+        raise ScoreTermsRefused(
+            SCORE_STAGE_PARTIAL, f"module {module_id!r} is not registered"
+        ) from None
+    if not callable(getattr(target, "split_policy", None)):
+        return None
+    stage = next(
+        (item for item in getattr(spec, "stages", None) or () if item.key == stage_key), None
+    )
+    gate = getattr(stage, "gate_evidence", None)
+    if gate is None:
+        raise ScoreTermsRefused(
+            SCORE_STAGE_PARTIAL,
+            f"stage {stage_key!r} names no fold locks (no gate_evidence), so it covers no "
+            "declared test year",
+        )
+    try:
+        lock_ids = tuple(gate.lock_ids)
+        policy = declared_split_policy(connection, module_id)
+        declared = sorted({int(year) for year in policy["test_years"]})
+        covered = sorted(fold_years(connection, lock_ids))
+    except sqlite3.OperationalError:
+        # A locked or broken database is an operational failure, not a partial stage.
+        raise
+    except Exception as error:  # noqa: BLE001 - an unreadable policy or lock fails closed
+        raise ScoreTermsRefused(
+            SCORE_STAGE_PARTIAL,
+            f"the fold years of stage {stage_key!r} cannot be verified: {str(error)[:200]}",
+        ) from None
+    if covered != declared:
+        raise ScoreTermsRefused(
+            SCORE_STAGE_PARTIAL,
+            f"stage {stage_key!r} covers test years {covered}, but the plan declares {declared}",
+        )
+    if getattr(gate, "split_lock_ids", None) is None:
+        return None
+    locks: list[dict[str, str]] = []
+    for lock_id in lock_ids:
+        row = connection.execute(
+            "SELECT membership_digest FROM gate_split_locks WHERE id=?", (lock_id,)
+        ).fetchone()
+        if row is None:  # pragma: no cover - fold_years verified every lock above
+            raise ScoreTermsRefused(SCORE_STAGE_PARTIAL, f"split lock {lock_id} is missing")
+        locks.append({"lock_id": lock_id, "membership_digest": row[0]})
+    return locks
 
 
 def bound_anywhere(receipt: Mapping[str, Any], digest: str) -> bool:
