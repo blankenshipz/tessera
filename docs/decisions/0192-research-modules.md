@@ -11,7 +11,9 @@ plan experiment format with an EXAMPLE experiment); and instance enable/configur
 (schema 94, proposals, owner or delegated approval, control API, propose-only
 MCP tools, and a desktop Modules page). Every hook is optional: omitting it
 reproduces the behaviour from before this ADR, and existing specs, receipts, manifests
-and published JSON Schemas verify identically. The Trading package does not
+and published JSON Schemas verify identically. One later exception: a module
+that owns a locked plan must provide `plan_sealed_inputs` (it returns `[]` to pin
+nothing), or plan seals refuse with `plan_seal_unreadable` (ADR 0068 section 8). The Trading package does not
 fetch, purchase, or vendor-connect, and it does not wire licence or Salad
 policy changes.
 

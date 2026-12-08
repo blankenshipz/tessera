@@ -65,7 +65,7 @@ providers and records stage metrics on the receipt. What was missing was a durab
    the read-only MCP tools `tessera_campaign_holdout` and `tessera_campaign_holdout_claims`.
    Nothing in MCP opens, reopens or releases a claim.
 
-8. **Plan seals (trading gate v2).** A module may expose an optional hook
+8. **Plan seals (trading gate v2).** A module may expose a hook
    `plan_sealed_inputs(extension) -> [{name, snapshot_id, digest}]`, pure over one plan
    extension. Every snapshot pinned that way by **any** locked version, current or superseded,
    of any plan experiment is sealed on the instance, in every project, from the moment the plan
@@ -86,7 +86,16 @@ providers and records stage metrics on the receipt. What was missing was a durab
    - **Fail closed.** A hook that raises or returns another shape, or stored plan content that
      cannot be read, is `plan_seal_unreadable`: submit, approval and release refuse, and a Salad
      route is treated as sealed. A namespace whose module is no longer installed cannot be read
-     and is skipped; uninstalling the module drops its seals, which is the one residual.
+     and is skipped; uninstalling the module drops its seals.
+   - **The hook is required for a module that owns a locked plan.** A loaded owner without
+     `plan_sealed_inputs` whose namespace has a locked version is `plan_seal_unreadable`:
+     campaign submit, approval and release then refuse instance-wide until a version of the
+     module with the hook is installed (a locked version cannot be removed). A module that pins
+     nothing returns `[]`.
+   - **Only the exact pinned pair may be named as a holdout input.** A holdout stage whose named
+     holdout input holds a file of a plan-sealed snapshot is allowed only if that input is
+     exactly the pinned `(snapshot_id, digest)`; a composed copy or a re-wrapped snapshot is
+     `plan_sealed_input_refused`, in any campaign, project and claim scope.
    At submit and approval these are a 409 with `code`; at release the attempt fails with
    `sealed_partition` and the reason starts with the code. The seal is on the pinned bytes: a
    second snapshot cut from the same rows with other bytes is not caught, and the plan author

@@ -4,7 +4,7 @@ Every snapshot pinned as a sealed input by **any** locked version of an experime
 or superseded, is sealed on the instance. History counts so that re-locking a plan without
 the pin cannot unseal it; the locked versions are the record, so there is no table.
 
-Each extension namespace of a locked version is read through its owning module's optional
+Each extension namespace of a locked version is read through its owning module's
 ``plan_sealed_inputs(extension) -> list[{"name", "snapshot_id", "digest"}]`` hook. A namespace
 no registered or installed module owns is skipped (the one residual: uninstalling a module
 drops its seals). An owner without the hook refuses, since a locked version of its namespace

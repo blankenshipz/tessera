@@ -132,7 +132,9 @@ under `evidence` (the framework sees one number per period; it does not prove ho
 was computed); and the planted-signal and null battery must pass under the
 plan's own terms (`honesty_battery_failed`). The plan digest is part of the
 score's `input_digest`. A `diagnostic` score may choose its own terms and is
-never gate evidence.
+never gate evidence. A planned diagnostic, one whose label the plan declares in
+`scoring.diagnostics`, is refused with `score_plan_mismatch` unless the campaign's receipt
+binds the module's current plan, the same binding a gate score requires.
 
 Trading gate v2 adds these rules to a gate score, each failing closed with a 409 and its code:
 

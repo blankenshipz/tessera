@@ -346,6 +346,9 @@ score.
   `[{"label": "zero_cost", "bps_per_turn": 0.0}]`, with an optional `series`. A diagnostic of a
   campaign whose label the locked plan declares takes its cost and series from that entry and
   every other term from the plan; a different requested value is `score_terms_differ_from_plan`.
+  A planned diagnostic is also refused (`score_plan_mismatch`) when the campaign's receipt does
+  not bind the module's current plan, the same binding the gate path requires, so a re-lock
+  cannot score an old campaign's output under the new plan's terms.
   Any other label is ad hoc. The stored result records `diagnostic: {label, planned,
   source_bound}`, where `source_bound` says whether the periods are an output of a final
   succeeded attempt of any stage of the campaign's succeeded receipt. It is information, not a
