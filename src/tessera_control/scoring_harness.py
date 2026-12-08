@@ -448,7 +448,7 @@ def _reference_legs(
     parsed: Sequence[PeriodReturn], series: SeriesKind
 ) -> tuple[tuple[float, ...], tuple[float, ...]]:
     """The reference returns and the scales applied; refused when a needed field is missing,
-    not finite, or the reference leg is identically zero."""
+    not finite, or the reference leg or the scale is identically zero."""
     references: list[float] = []
     scales: list[float] = []
     for item in parsed:
@@ -471,6 +471,9 @@ def _reference_legs(
         scales.append(float(scale))
     if all(value == 0.0 for value in references):
         raise ScoringRefused(SCORE_SERIES_INCOMPLETE, "the reference leg is empty (all zero)")
+    if all(value == 0.0 for value in scales):
+        # An all-zero scale would make the reference-adjusted score the absolute score.
+        raise ScoringRefused(SCORE_SERIES_INCOMPLETE, "the reference scale is empty (all zero)")
     return tuple(references), tuple(scales)
 
 

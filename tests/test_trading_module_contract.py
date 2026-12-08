@@ -27,6 +27,7 @@ from tessera_control.research_modules import (
     unregister_module,
 )
 from tessera_control.split_policy import purged_walk_forward
+from tessera_control.store import canonical_digest
 
 
 @pytest.fixture(autouse=True)
@@ -174,6 +175,19 @@ def test_a_plan_without_the_new_scoring_fields_dumps_the_same_keys():
     example = stand_in.example_experiment()
     dumped = stand_in.SyntheticExperiment.model_validate(example).model_dump(mode="json")
     assert dumped["scoring"] == example["scoring"]
+
+
+# The canonical digest of the whole validated example plan, captured at base commit
+# de26032c. A model change that alters any dumped key or default moves it.
+_EXAMPLE_PLAN_DIGEST = "edb9df42371dfc03937a9af0bf72abcfaa89ba092b2d586e3591d8a55332f0fc"
+
+
+def test_the_whole_example_plan_digest_is_unchanged():
+    module = trading()
+    dumped = module.TradingExperiment.model_validate(module.example_experiment()).model_dump(
+        mode="json"
+    )
+    assert canonical_digest(dumped) == _EXAMPLE_PLAN_DIGEST
 
 
 def test_new_scoring_fields_validate_and_round_trip():

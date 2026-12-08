@@ -391,6 +391,17 @@ def test_an_all_zero_reference_is_refused(series):
     assert "reference leg is empty" in str(caught.value)
 
 
+def test_an_all_zero_reference_scale_is_refused():
+    rows = [{**row, "reference_scale": 0.0} for row in _REFERENCE]
+    with pytest.raises(ScoringRefused) as caught:
+        score_period_returns(rows, cost_model=TEN_BPS, n_resamples=50, series="reference_adjusted")
+    assert caught.value.code == "score_series_incomplete"
+    assert "reference scale is empty" in str(caught.value)
+    # One non-zero scale is enough to score.
+    rows[0]["reference_scale"] = 1.0
+    score_period_returns(rows, cost_model=TEN_BPS, n_resamples=50, series="reference_adjusted")
+
+
 def test_the_reference_leg_is_not_costed():
     # Same book and turnover; only the reference differs. The net difference is exactly the
     # scaled reference difference: no cost is charged on the reference leg.
