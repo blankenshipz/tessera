@@ -573,6 +573,14 @@ def test_inner_two_year_walk_forward(tmp_path, monkeypatch):
     refused = score(0.001, "two-s-fold")
     assert (refused.status_code, refused.json()["code"]) == (409, "score_stage_not_planned")
 
+    # A fold stage given the other fold's test cut as an ordinary (training) input: that cut
+    # becomes available after gate0's training end, so submit refuses it.
+    from tessera_control.availability import AvailabilityRefused
+
+    with pytest.raises(AvailabilityRefused) as caught:
+        instance.env.submit(spec=_two_year_spec(instance, swap_test_cut=True))
+    assert caught.value.code == "as_of_after_fold_train_end", str(caught.value)
+
 
 def _membership_digest(world, lock_id) -> str:
     return world.row("SELECT membership_digest FROM gate_split_locks WHERE id=?", lock_id)[

@@ -139,6 +139,11 @@ Refusals at submit (verified):
   `plan_sealed_input_refused`, and a final stage declaring it as its holdout is refused with
   `holdout_claim_not_planned` because the test's plan sets no `sealed_holdout.claim_scope`.
 
+The test also runs a two-year walk-forward with dated training and test cuts, scores its
+aggregating stage and checks two refusals: one fold's returns posted as the gate score
+(`score_stage_not_planned`) and a fold stage given the other fold's test cut as an ordinary
+input (`as_of_after_fold_train_end`) (verified).
+
 ## 7. Record a gate score bound to the receipt (verified)
 
 `POST /attempt-programs/{program}/scores` with only `periods` and `campaign_id`. The stored
