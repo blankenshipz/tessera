@@ -55,8 +55,10 @@ from .score_terms import (
     CAMPAIGN_NOT_IN_PROGRAM,
     CAMPAIGN_REQUIRED,
     SCORE_EVIDENCE_UNPLANNED,
+    SCORE_INPUT_INVALID,
     ScoreTermsRefused,
     _criterion_dict,
+    check_declarations,
     check_evidence_series,
     check_pinned_inputs_all,
     check_receipt_plan,
@@ -513,6 +515,14 @@ class AttemptLedgerStore(ExternalAgentStore):
             raise AttemptLedgerRefused(
                 SCORE_EVIDENCE_UNPLANNED, "only a gate score applies plan criteria to a series"
             )
+        submitted_declarations = body.get("declarations")
+        # ``[{name, stage_key, digest, ...}]`` per plan declaration and gate stage.
+        declarations: list[dict[str, Any]] = []
+        if role != "gate" and submitted_declarations is not None:
+            # A diagnostic binds no plan declarations: refuse rather than ignore them.
+            raise AttemptLedgerRefused(
+                SCORE_INPUT_INVALID, "only a gate score binds the plan's stage declarations"
+            )
         terms = {
             "bps_per_turn": body.get("bps_per_turn"),
             "kill_threshold": body.get("kill_threshold"),
@@ -576,8 +586,10 @@ class AttemptLedgerStore(ExternalAgentStore):
                     evidence = check_evidence_series(
                         plan, body["periods"], evidence_series, producer
                     )
-                    check_pinned_inputs_all(
-                        verified.receipt, gate_keys, plan_pinned_inputs(connection, module_id)
+                    pinned = plan_pinned_inputs(connection, module_id)
+                    check_pinned_inputs_all(verified.receipt, gate_keys, pinned)
+                    declarations = check_declarations(
+                        plan, verified.receipt, gate_keys, submitted_declarations, pinned
                     )
                 except ScoreTermsRefused as error:
                     raise AttemptLedgerRefused(error.code, str(error)) from None
@@ -593,6 +605,8 @@ class AttemptLedgerStore(ExternalAgentStore):
                         )
                         for criterion in plan.criteria
                     ]
+                if plan.declarations:
+                    binding["declarations"] = declarations
         if role != "gate":
             if terms["bps_per_turn"] is None:
                 raise StoreError("score_input_invalid: a diagnostic score names its bps_per_turn")
@@ -660,6 +674,8 @@ class AttemptLedgerStore(ExternalAgentStore):
                         "criteria": [_criterion_dict(item) for item, _ in criteria],
                     }
                 ),
+                # Present only when the plan declares stage declarations.
+                **({} if not declarations else {"declarations": declarations}),
             }
         )
         computed = {  # the fields of ``_DIGESTED``, in a stored score's shape

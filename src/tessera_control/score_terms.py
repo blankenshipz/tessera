@@ -42,6 +42,11 @@ SCORE_EVIDENCE_MISSING = "score_evidence_missing"
 SCORE_EVIDENCE_UNPLANNED = "score_evidence_unplanned"
 SCORE_EVIDENCE_UNBOUND = "score_evidence_unbound"
 SCORE_EVIDENCE_MISALIGNED = "score_evidence_misaligned"
+SCORE_DECLARATION_MISSING = "score_declaration_missing"
+SCORE_DECLARATION_UNBOUND = "score_declaration_unbound"
+SCORE_DECLARATION_RULE_MISMATCH = "score_declaration_rule_mismatch"
+SCORE_DECLARATION_BASIS_MISMATCH = "score_declaration_basis_mismatch"
+SCORE_INPUT_INVALID = "score_input_invalid"
 
 
 class ScoreTermsRefused(ValueError):  # noqa: N818 - condition name
@@ -365,6 +370,126 @@ def check_evidence_series(
                 "returns",
             )
         found[name] = digest
+    return found
+
+
+def _final_succeeded_outputs(
+    receipt: Mapping[str, Any], stage_key: str
+) -> tuple[set[str] | None, str]:
+    """The output digests of ``stage_key``'s final attempt, or ``(None, reason)`` when the
+    receipt records no attempt for the stage or its final attempt did not succeed."""
+    for stage in receipt.get("stages") or ():
+        if not isinstance(stage, Mapping) or stage.get("stage_key") != stage_key:
+            continue
+        attempts = [item for item in stage.get("attempts") or () if isinstance(item, Mapping)]
+        if not attempts:
+            break
+        final = attempts[-1]
+        if final.get("status") != "succeeded":
+            return None, f"its final attempt has status {final.get('status')!r}"
+        return _output_digests(final), ""
+    return None, "the receipt records no attempt for it"
+
+
+def check_declarations(
+    plan: PlanScoringTerms,
+    receipt: Mapping[str, Any],
+    gate_stage_keys: frozenset[str] | set[str],
+    submitted: list[Mapping[str, Any]] | None,
+    pinned: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    """Bind the plan's ``scoring.declarations`` to every gate stage's output (section 4).
+
+    Every plan declaration needs one submitted declaration per gate stage of the stored spec,
+    not only the producing one (``score_declaration_missing``); its ``declaration_digest`` must
+    be an output of that stage's final succeeded attempt (``score_declaration_unbound``; the
+    ``stage_key`` is inside the bytes, so one stage's file cannot stand for another); its
+    ``kind`` and ``rule_id`` must be the plan's (``score_declaration_rule_mismatch``); and when
+    the plan names a ``basis`` its ``basis_digest`` must be the module's pinned digest of that
+    name (``score_declaration_basis_mismatch``, also when the module pins no such input). A
+    malformed declaration, ``excluded_rows > candidate_rows``, a duplicate, a declaration the
+    plan does not ask for or one for a stage that is not a gate stage is
+    ``score_input_invalid``.
+
+    Returns ``[{name, stage_key, digest, rule_id, candidate_rows, excluded_rows}]`` in plan
+    order, then stage key order; empty when the plan declares nothing. This proves the files
+    were output and are consistent with the plan, not that the rows were in fact left out."""
+    items = list(submitted or ())
+    planned = {item.name: item for item in plan.declarations}
+    if items and not planned:
+        raise ScoreTermsRefused(
+            SCORE_INPUT_INVALID, "the locked plan declares no stage declarations"
+        )
+    by_key: dict[tuple[str, str], tuple[Mapping[str, Any], str]] = {}
+    for item in items:
+        try:
+            digest = declaration_digest(item)
+        except ValueError as error:
+            raise ScoreTermsRefused(SCORE_INPUT_INVALID, str(error)) from None
+        name, stage_key = item["name"], item["stage_key"]
+        if item["excluded_rows"] > item["candidate_rows"]:
+            raise ScoreTermsRefused(
+                SCORE_INPUT_INVALID,
+                f"declaration {name!r} of stage {stage_key!r} excludes more rows than it had "
+                "candidates",
+            )
+        if name not in planned:
+            raise ScoreTermsRefused(
+                SCORE_INPUT_INVALID, f"the locked plan declares no declaration {name!r}"
+            )
+        if stage_key not in gate_stage_keys:
+            raise ScoreTermsRefused(
+                SCORE_INPUT_INVALID,
+                f"declaration {name!r} names stage {stage_key!r}, which is not a gate stage",
+            )
+        if (name, stage_key) in by_key:
+            raise ScoreTermsRefused(
+                SCORE_INPUT_INVALID,
+                f"declaration {name!r} of stage {stage_key!r} is submitted twice",
+            )
+        by_key[(name, stage_key)] = (item, digest)
+    found: list[dict[str, Any]] = []
+    for declared in plan.declarations:
+        for stage_key in sorted(gate_stage_keys):
+            entry = by_key.get((declared.name, stage_key))
+            if entry is None:
+                raise ScoreTermsRefused(
+                    SCORE_DECLARATION_MISSING,
+                    f"gate stage {stage_key!r} has no declaration {declared.name!r}",
+                )
+            item, digest = entry
+            outputs, reason = _final_succeeded_outputs(receipt, stage_key)
+            if outputs is None or digest not in outputs:
+                raise ScoreTermsRefused(
+                    SCORE_DECLARATION_UNBOUND,
+                    f"declaration {declared.name!r} is not an output of gate stage "
+                    f"{stage_key!r}'s final succeeded attempt"
+                    + (f" ({reason})" if reason else ""),
+                )
+            if item["kind"] != declared.kind or item["rule_id"] != declared.rule_id:
+                raise ScoreTermsRefused(
+                    SCORE_DECLARATION_RULE_MISMATCH,
+                    f"declaration {declared.name!r} of stage {stage_key!r} names another kind "
+                    "or rule than the locked plan",
+                )
+            if declared.basis is not None:
+                expected = pinned.get(declared.basis)
+                if expected is None or item.get("basis_digest") != expected:
+                    raise ScoreTermsRefused(
+                        SCORE_DECLARATION_BASIS_MISMATCH,
+                        f"declaration {declared.name!r} of stage {stage_key!r} was not read "
+                        f"from the plan's pinned input {declared.basis!r}",
+                    )
+            found.append(
+                {
+                    "name": declared.name,
+                    "stage_key": stage_key,
+                    "digest": digest,
+                    "rule_id": declared.rule_id,
+                    "candidate_rows": item["candidate_rows"],
+                    "excluded_rows": item["excluded_rows"],
+                }
+            )
     return found
 
 

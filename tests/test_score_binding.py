@@ -1264,3 +1264,209 @@ def test_a_seed_other_than_the_plans_is_refused_with_evidence(tmp_path, monkeypa
         WINNING, seed=plan_seed + 1, evidence_series={"example_statistic": POSITIVE}
     )
     assert (refused.status_code, refused.json()["code"]) == (409, "score_terms_differ_from_plan")
+
+
+# C5: every gate stage's declaration file, bound to that stage and to the plan.
+
+PLAN_DECLARATION = {"name": "example_exclusion", "kind": "row_exclusion", "rule_id": "example-rule"}
+
+
+def _stage_declaration(stage_key, **changes):
+    return _declaration(**({"stage_key": stage_key, "basis_digest": None} | changes))
+
+
+def _declarations_bound(tmp_path, monkeypatch, *, basis=None, stages=("gate",)):
+    declared = dict(PLAN_DECLARATION) | ({} if basis is None else {"basis": basis})
+    bound = Bound(tmp_path, monkeypatch, scoring=_example_scoring() | {"declarations": [declared]})
+    bound.gate_stage_keys = frozenset(stages)
+    return bound
+
+
+def _bind_outputs(bound, declarations):
+    """Make each declaration an output of its own stage (the gate stage also outputs the
+    returns); every other gate stage is a receipt stage of its own."""
+    by_stage: dict[str, list[str]] = {}
+    for item in declarations:
+        by_stage.setdefault(item["stage_key"], []).append(declaration_digest(item))
+    bound.receipt_outputs = [periods_digest(WINNING), *by_stage.pop("gate", [])]
+    bound.other_stages = [
+        {"stage_key": key, "outputs": outputs, "inputs": list(bound.receipt_inputs)}
+        for key, outputs in sorted(by_stage.items())
+    ]
+
+
+def test_a_gate_score_needs_a_declaration_from_every_gate_stage(tmp_path, monkeypatch):
+    bound = _declarations_bound(tmp_path, monkeypatch, stages=("gate", "fold1"))
+    gate, fold = _stage_declaration("gate"), _stage_declaration("fold1")
+    _bind_outputs(bound, [gate, fold])
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_declaration_missing")
+    # The producing stage's declaration alone is not enough: the other gate stage needs one.
+    refused = bound.score(WINNING, key="one", declarations=[gate])
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_declaration_missing")
+    assert "'fold1'" in refused.json()["detail"]
+    recorded = bound.score(WINNING, key="ok", declarations=[gate, fold])
+    assert recorded.status_code == 201, recorded.text
+
+
+def test_a_declaration_not_output_by_its_stage_is_refused(tmp_path, monkeypatch):
+    bound = _declarations_bound(tmp_path, monkeypatch, stages=("gate", "fold1"))
+    gate, fold = _stage_declaration("gate"), _stage_declaration("fold1")
+    # fold1's file is an output of the gate stage, not of fold1.
+    bound.receipt_outputs = [
+        periods_digest(WINNING),
+        declaration_digest(gate),
+        declaration_digest(fold),
+    ]
+    bound.other_stages = [{"stage_key": "fold1", "outputs": []}]
+    refused = bound.score(WINNING, declarations=[gate, fold])
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_declaration_unbound")
+    assert "'fold1'" in refused.json()["detail"]
+    # One stage's file offered for another: the stage key is inside the bytes.
+    bound.other_stages = [{"stage_key": "fold1", "outputs": [declaration_digest(gate)]}]
+    bound.receipt_outputs = [periods_digest(WINNING), declaration_digest(gate)]
+    relabelled = gate | {"stage_key": "fold1"}
+    refused = bound.score(WINNING, key="swap", declarations=[gate, relabelled])
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_declaration_unbound")
+    # An output of a final attempt that did not succeed does not count.
+    bound.other_stages = [
+        {"stage_key": "fold1", "outputs": [declaration_digest(fold)], "status": "failed"}
+    ]
+    refused = bound.score(WINNING, key="failed", declarations=[gate, fold])
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_declaration_unbound")
+
+
+def test_a_declaration_with_another_rule_is_refused(tmp_path, monkeypatch):
+    bound = _declarations_bound(tmp_path, monkeypatch)
+    for n, change in enumerate([{"rule_id": "other-rule"}, {"kind": "other_kind"}]):
+        declaration = _stage_declaration("gate", **change)
+        _bind_outputs(bound, [declaration])
+        refused = bound.score(WINNING, key=f"r{n}", declarations=[declaration])
+        assert (refused.status_code, refused.json()["code"]) == (
+            409,
+            "score_declaration_rule_mismatch",
+        )
+
+
+def test_a_declaration_whose_basis_is_not_the_pinned_input_is_refused(tmp_path, monkeypatch):
+    bound = _declarations_bound(tmp_path, monkeypatch, basis="example_pin")
+    bound.receipt_inputs = [PINNED]
+    # The module pins no input of that name: the basis cannot be checked, so it fails closed.
+    declaration = _stage_declaration("gate", basis_digest=PINNED)
+    _bind_outputs(bound, [declaration])
+    refused = bound.score(WINNING, key="nopin", declarations=[declaration])
+    assert (refused.status_code, refused.json()["code"]) == (
+        409,
+        "score_declaration_basis_mismatch",
+    )
+    _pin(monkeypatch, lambda _config, *, resolve: {"example_pin": PINNED})
+    for n, basis in enumerate([None, "e" * 64]):
+        other = _stage_declaration("gate", basis_digest=basis)
+        _bind_outputs(bound, [other])
+        refused = bound.score(WINNING, key=f"b{n}", declarations=[other])
+        assert (refused.status_code, refused.json()["code"]) == (
+            409,
+            "score_declaration_basis_mismatch",
+        )
+    _bind_outputs(bound, [declaration])
+    recorded = bound.score(WINNING, key="ok", declarations=[declaration])
+    assert recorded.status_code == 201, recorded.text
+
+
+def test_excluded_rows_cannot_exceed_candidates(tmp_path, monkeypatch):
+    bound = _declarations_bound(tmp_path, monkeypatch)
+    declaration = _stage_declaration("gate", candidate_rows=10, excluded_rows=11)
+    _bind_outputs(bound, [declaration])
+    refused = bound.score(WINNING, declarations=[declaration])
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_input_invalid")
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["unplanned_name", "not_a_gate_stage", "duplicate", "wrong_version", "plan_has_none"],
+)
+def test_a_declaration_the_plan_does_not_ask_for_is_refused(tmp_path, monkeypatch, case):
+    gate = _stage_declaration("gate")
+    if case == "plan_has_none":
+        bound = Bound(tmp_path, monkeypatch)
+        submitted = [gate]
+    else:
+        bound = _declarations_bound(tmp_path, monkeypatch)
+        submitted = {
+            "unplanned_name": [gate, _stage_declaration("gate", name="other_exclusion")],
+            "not_a_gate_stage": [gate, _stage_declaration("other")],
+            "duplicate": [gate, gate],
+            "wrong_version": [_stage_declaration("gate", version="other-version")],
+        }[case]
+    _bind_outputs(bound, [gate])
+    refused = bound.score(WINNING, declarations=submitted)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_input_invalid")
+
+
+def test_a_diagnostic_cannot_carry_declarations(tmp_path, monkeypatch):
+    bound = _declarations_bound(tmp_path, monkeypatch)
+    gate = _stage_declaration("gate")
+    _bind_outputs(bound, [gate])
+    refused = bound.score(WINNING, role="diagnostic", bps_per_turn=5.0, declarations=[gate])
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_input_invalid")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"candidate_rows": 10.0},
+        {"excluded_rows": -1},
+        {"excluded_rows": "1"},
+        {"excluded_digest": "A" * 64},
+        {"extra": 1},
+    ],
+)
+def test_a_malformed_declaration_is_refused_by_the_model(tmp_path, monkeypatch, change):
+    bound = _declarations_bound(tmp_path, monkeypatch)
+    gate = _stage_declaration("gate")
+    _bind_outputs(bound, [gate])
+    refused = bound.score(WINNING, declarations=[gate | change])
+    assert refused.status_code == 422 or refused.json()["code"] == "invalid_request"
+    assert refused.status_code not in (200, 201)
+
+
+def test_zero_excluded_rows_is_accepted_and_visible(tmp_path, monkeypatch):
+    bound = _declarations_bound(tmp_path, monkeypatch)
+    declaration = _stage_declaration("gate", excluded_rows=0)
+    _bind_outputs(bound, [declaration])
+    recorded = bound.score(WINNING, declarations=[declaration])
+    assert recorded.status_code == 201, recorded.text
+    [shown] = recorded.json()["binding"]["declarations"]
+    assert (shown["candidate_rows"], shown["excluded_rows"]) == (1000, 0)
+
+
+def test_the_stored_score_lists_the_declarations(tmp_path, monkeypatch):
+    bound = _declarations_bound(tmp_path, monkeypatch, stages=("gate", "fold1"))
+    gate, fold = _stage_declaration("gate"), _stage_declaration("fold1", excluded_rows=20)
+    _bind_outputs(bound, [gate, fold])
+    computed = bound.score(WINNING, compute=True, declarations=[fold, gate])
+    assert computed.status_code == 200, computed.text
+    recorded = bound.score(
+        WINNING,
+        declarations=[gate, fold],
+        expected_result_digest=computed.json()["result_digest"],
+    )
+    assert recorded.status_code == 201, recorded.text
+    stored = recorded.json()
+    expected = [
+        {
+            "name": "example_exclusion",
+            "stage_key": key,
+            "digest": declaration_digest(item),
+            "rule_id": "example-rule",
+            "candidate_rows": 1000,
+            "excluded_rows": item["excluded_rows"],
+        }
+        for key, item in (("fold1", fold), ("gate", gate))
+    ]
+    assert stored["binding"]["declarations"] == expected
+    # A plan without declarations binds none and its input digest does not change.
+    plain = Bound(_subdir(tmp_path, "plain"), monkeypatch)
+    plain.receipt_outputs = [periods_digest(WINNING)]
+    absolute = plain.score(WINNING, compute=True).json()
+    assert "declarations" not in (absolute["binding"] or {})

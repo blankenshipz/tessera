@@ -129,6 +129,27 @@ class SeriesValueBody(BaseModel):
     value: Annotated[float, Field(allow_inf_nan=False)]
 
 
+Sha256Hex = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+DeclarationText = Annotated[str, StringConstraints(min_length=1, max_length=200)]
+
+
+class DeclarationBody(BaseModel):
+    """A gate stage's declaration file, as written (``score_terms.declaration_bytes``): its
+    ``declaration_digest`` must be an output of that stage's final succeeded attempt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: DeclarationText
+    kind: DeclarationText
+    name: DeclarationText
+    rule_id: DeclarationText
+    stage_key: DeclarationText
+    candidate_rows: Annotated[int, Field(strict=True, ge=0)]
+    excluded_rows: Annotated[int, Field(strict=True, ge=0)]
+    excluded_digest: Sha256Hex
+    basis_digest: Sha256Hex | None = None
+
+
 class ComputeScore(BaseModel):
     """Inputs of a score (compute; the record takes the same plus a digest).
 
@@ -142,7 +163,11 @@ class ComputeScore(BaseModel):
     ``evidence_series`` maps each of the locked plan's ``scoring.criteria`` names to its
     per-period values (the periods of the returns, in order). The criterion's level, block
     length, threshold and the bootstrap's resamples and seed are the plan's; the request carries
-    only the values, which must be an output of the attempt that produced the returns."""
+    only the values, which must be an output of the attempt that produced the returns.
+
+    ``declarations`` carries one declaration file per (plan ``scoring.declarations`` entry,
+    gate stage of the campaign); each must be an output of its own stage's final succeeded
+    attempt and match the plan's kind, rule and pinned basis."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -164,6 +189,9 @@ class ComputeScore(BaseModel):
             Field(min_length=1, max_length=8),
         ]
         | None
+    ) = None
+    declarations: (
+        Annotated[list[DeclarationBody], Field(min_length=1, max_length=256)] | None
     ) = None
 
     @model_validator(mode="after")
@@ -289,13 +317,17 @@ class ScoreBindingOut(_Out):
     experiment_id: str
     # ``{criterion name: series digest}``; present only when the plan declares criteria.
     evidence: dict[str, str] | None = None
+    # ``[{name, stage_key, digest, rule_id, candidate_rows, excluded_rows}]``; present only
+    # when the plan declares stage declarations.
+    declarations: list[dict[str, Any]] | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent(self, handler):
         # The response shows the stored binding: a key it does not hold stays absent.
         dumped = handler(self)
-        if dumped.get("evidence") is None:
-            dumped.pop("evidence", None)
+        for key in ("evidence", "declarations"):
+            if dumped.get(key) is None:
+                dumped.pop(key, None)
         return dumped
 
 
