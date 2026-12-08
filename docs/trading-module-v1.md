@@ -331,6 +331,101 @@ score.
 * **Counting is the owner's.** A diagnostic score adds no ledger entry and `n_trials` does not
   count it. Every series a human looked at is recorded by the owner with `record_attempt`.
 
+## Walk-forward input bounds
+
+Admission (`check_spec_availability`, at submit, approval and every other admission path) caps
+each input's declared availability per stage. The bounds apply whenever the spec carries
+`as_of`, which is always under a strict module (a strict module refuses a spec without it,
+`as_of_required`).
+
+A stage with a single `split_lock_id` may declare `gate_evidence.test_inputs: [<input name>, ...]`:
+"this input holds this fold's test-window rows; it is for evaluation". The declaration is part of
+the approved spec, so it is in the spec digest, and it is omitted when absent.
+
+Each input has a *cap*; its `available_at` (snapshot declaration or dated rows; an `artifact`
+input's source `as_of`) must not be after the cap, and never after `as_of`.
+
+| Stage | Input | Cap | Code when later |
+|---|---|---|---|
+| Fold stage (one lock) | not in `test_inputs` | the fold's training end (as today) | `as_of_after_fold_train_end` (existing) |
+| Fold stage (one lock) | in `test_inputs` | the fold's **test end**: next midnight UTC after the lock's last `test` key (day keys), or the last `test` key (timestamp keys) | `as_of_after_fold_test_end` (new) |
+| Any stage feeding a fold stage through stage inputs | every input | the earliest training end of the folds it feeds (as today, `_fold_bounds`) | `as_of_after_fold_train_end` |
+| Aggregating stage (`split_lock_ids`, 12.3) | every non-stage input | the latest test end of its locks | `as_of_after_fold_test_end` |
+| Any other stage, strict campaign whose module declares a split policy | every input | the plan's first test day (the instant `as_of` is bounded by today) | `input_after_plan_test_start` (new) |
+
+In this table, "as today" and "new" are relative to the change that introduced the per-stage
+bounds; "12.3" is the lock-set form of `gate_evidence` (`split_lock_ids`).
+
+Structural rules:
+
+1. `test_inputs` only on a single-lock stage, only names of that stage's `snapshot` inputs,
+   unique. Refused at parse (a 422 like every other spec shape error).
+2. A stage that declares `test_inputs` must not feed, through any chain of stage inputs, another
+   stage that carries a single split lock: `test_input_feeds_fold` (409). Its outputs may feed
+   the aggregating stage and stages with no lock. Without this, fold N's test rows could reach
+   fold N+1's training through an output (their dates overlap by the embargo).
+3. **`as_of` ceiling.** In a strict campaign whose module declares a split policy, `as_of` must
+   not be after the start of the sealed window: `as_of_after_sealed_window_start`. This replaces
+   `as_of_after_plan_test_start` for those campaigns only; a strict module with no split policy
+   keeps that rule and code. Since every input must be available by `as_of`, nothing declared
+   available inside the sealed window is admitted to any stage.
+4. Non-strict campaigns: the first four rows apply whenever the spec carries `as_of`; row five
+   and rule 3 are strict-only.
+5. The sealed snapshot itself is governed by the plan seal (see "Sealed holdout snapshot"), by
+   digest and id, not by dates. There is no date exemption for it.
+
+**What the framework enforces, and what is only declared.**
+
+| Claim | Status |
+|---|---|
+| An input not declared as a test input, on a fold stage or anything upstream of it, has a declared availability no later than the fold's training end | **Enforced** at submit, approval and every other admission path that calls `check_spec_availability` |
+| A test input's declared availability is no later than the end of *that fold's* locked `test` partition; the end is read from the stored, digest-verified lock, not from the spec | **Enforced** |
+| The test-input class cannot be used on a stage without a single fold lock, on a stage output, or on a prior campaign's output | **Enforced** (parse) |
+| A fold's test input cannot reach another fold's stage through outputs | **Enforced** (`test_input_feeds_fold`) |
+| No input declared available inside or after the sealed window is admitted | **Enforced** (`as_of` ceiling) |
+| The pinned sealed snapshot's bytes reach no fold stage | **Enforced** by section 1, by digest |
+| `available_at` is true | **Declared** by whoever built the snapshot (`dataset-manifest.json`), except dated-rows snapshots (ADR 0199), where it is derived from the rows |
+| The snapshot's rows lie inside the window its date implies (a "training cut" holds no test rows; a "test cut" holds nothing later than the test end; neither holds sealed-window rows) | **Declared.** Admission does not read rows. Row-date `coverage` (Q1, section 1.2) is the companion that would turn this into a check; still open |
+| The stage's code uses a test input only to evaluate and never to fit | **Not enforceable.** A stage is one container; it sees all of its inputs (`/inputs/<name>/...`). The record shows which input was declared for which side (the approved spec) and that it was delivered (the receipt lists it as an input of the attempt); it cannot show what the code did with it |
+
+In this table, "section 1" is the plan seal described under "Sealed holdout snapshot", and
+"Q1, section 1.2" is the open question of a row-date `coverage` check.
+
+A stronger arrangement costs nothing new: two stages on the same fold lock, a training stage with
+no `test_inputs` whose output (the fitted model) feeds an evaluating stage that declares them.
+Then "the training stage never received test-window bytes" is enforced. It still does not prove
+the evaluating stage did not refit. The framework permits both shapes and requires neither.
+
+For a pipeline author: one snapshot holding every year cannot be an honest input to any fold.
+Each fold needs a training cut (available by its training end, a few sessions before the test
+year because of the embargo) and a test cut (available by its test end).
+
+## Scored stage
+
+Two rules, both at gate-score time, both fail closed.
+
+1. **Named by the plan.** `scoring.gate_stage: "<stage key>"` (optional, omitted when absent).
+   When the locked plan sets it, the returns must be an output of that stage's final succeeded
+   attempt; any other stage is `score_stage_not_planned`. A gate binding's `stage_keys` keeps its
+   meaning (the stages that are gate evidence).
+2. **Covers every fold.** When the campaign's module declares a split policy, the scored stage's
+   locks must test exactly the plan's declared test years: a single fold's stage in a multi-year
+   plan is `score_stage_partial`. A split policy that cannot be read, or a lock that cannot be
+   verified, is the same refusal. This holds even for a plan that sets no `gate_stage`; admission
+   allows at most one stage to carry the full lock set, so for a walk-forward plan there is
+   exactly one scoreable stage either way.
+
+The stored binding gains `stage_key` when the plan names the scored stage, and
+`split_locks: [{lock_id, membership_digest}]` (in listed order) when the scored stage declares a
+lock set (`split_lock_ids`), so the score itself names every lock it rests on.
+
+A module with no split policy and a plan with no `gate_stage` behaves as before: the returns may
+come from any gate stage. A diagnostic score is unaffected (see "Diagnostics"). The evidence
+series is bound to the same attempt as the returns, so it follows the scored stage.
+
+Known limit: a campaign that lacks the plan's `gate_stage` is admitted and runs, and is refused
+only when scored (`score_stage_not_planned`). An admission-time check is not implemented.
+
 ## Licensed data
 
 Trading data is **licensed** (labels `historicaldata-net-license`, `secmaster-experimental`).
