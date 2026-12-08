@@ -215,6 +215,20 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
     sealed = extra_snapshot(env)
     connection = _connect(database)
     try:
+        # extra_snapshot copies the fixture's manifest, so give the sealed snapshot files of its
+        # own: a plan seals by file hash too, and real holdout data shares none with the code.
+        manifest = json.loads(
+            connection.execute(
+                "SELECT manifest_json FROM source_snapshots WHERE id=?", (sealed,)
+            ).fetchone()[0]
+        )
+        for number, entry in enumerate(manifest["entries"]):
+            entry["sha256"] = hashlib.sha256(f"sealed-holdout-{number}".encode()).hexdigest()
+        connection.execute(
+            "UPDATE source_snapshots SET manifest_json=? WHERE id=?",
+            (json.dumps(manifest), sealed),
+        )
+        connection.commit()
         sealed_digest = connection.execute(
             "SELECT digest FROM source_snapshots WHERE id=?", (sealed,)
         ).fetchone()[0]
