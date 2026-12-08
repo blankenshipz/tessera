@@ -561,7 +561,8 @@ def _declared_gate_evidence(campaign: Mapping, stage_key: str | None):
 def assert_gate_binding_matches(
     connection: sqlite3.Connection, live: Mapping, body: Mapping
 ) -> None:
-    """In the bind_split command: the executed lock, seed and metrics equal the approved spec.
+    """In the bind_split command: the executed lock (or the whole lock set, in its listed
+    order), seed and metrics equal the approved spec.
 
     The runner builds the body from the spec, but the human approved the spec, not the
     runner, so the delegation layer re-checks the body actually executed (ADR 0049).
@@ -593,7 +594,7 @@ def assert_gate_binding_matches(
         key=lambda m: m["name"],
     )
     if (
-        body["split_lock_id"] != gate.split_lock_id
+        tuple(body.get("split_lock_ids") or (body.get("split_lock_id"),)) != gate.lock_ids
         or body["seed"] != gate.seed
         or executed != declared
     ):

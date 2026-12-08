@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -448,3 +449,144 @@ def test_binding_requires_declared_metrics_on_locked_partitions(world):
     bound = world.post(path.format(a2), {**base, "metrics": two})
     assert [m["name"] for m in bound["metrics"]] == ["rmse", "zz"]
     assert world.get(path.format(a2))["metrics"] == bound["metrics"]
+
+
+SINGLE_BINDING_KEYS = {
+    "attempt_id",
+    "project_id",
+    "split_lock_id",
+    "seed",
+    "metrics",
+    "membership_digest",
+    "attempt_state_at_binding",
+    "bound_at",
+    "bound_by_principal_id",
+}
+
+
+def test_a_single_lock_binding_is_stored_exactly_as_before(world):
+    from tessera_control.gate_evidence_models import BindAttemptSplit
+
+    lock = _lock(world, _body(["a"], ["b"]))
+    attempt = world.admitted_attempt()
+    body = {"expected_revision": 1, "split_lock_id": lock["id"], "seed": 0, "metrics": METRICS}
+    # The request dump keeps the single form's bytes, so its idempotency digest is unchanged.
+    dumped = BindAttemptSplit.model_validate(body).model_dump(mode="json")
+    assert dumped == body
+    assert canonical_digest(dumped) == canonical_digest(body)
+    bound = world.post(f"/experiment-attempts/{attempt}/split-binding", body)
+    assert set(bound) == SINGLE_BINDING_KEYS | {"attempt_revision"}
+    assert bound["metrics"] == METRICS
+    assert bound["membership_digest"] == lock["membership_digest"]
+    with world.db() as connection:
+        row = connection.execute(
+            "SELECT lock_id,metrics_json,membership_digest FROM gate_attempt_split_bindings "
+            "WHERE attempt_id=?",
+            (attempt,),
+        ).fetchone()
+        event = connection.execute(
+            "SELECT payload_json FROM events WHERE event_type='gate.attempt_split_bound'"
+        ).fetchone()
+    assert row["lock_id"] == lock["id"]
+    assert row["metrics_json"] == '[{"name":"rmse","partition":"test","unit":"kcal/mol"}]'
+    assert row["membership_digest"] == lock["membership_digest"]
+    assert "lock_ids" not in json.loads(event[0])
+    assert set(world.get(f"/experiment-attempts/{attempt}/split-binding")) == SINGLE_BINDING_KEYS
+
+
+def _two_locks(world, first_test=("t1",), second_test=("t2",)):
+    first = _lock(world, _body(["a1"], list(first_test), name="fold-one"))
+    second = _lock(world, _body(["a2"], list(second_test), name="fold-two"))
+    return sorted((first, second), key=lambda lock: lock["id"])
+
+
+def test_a_lock_set_binding_names_every_lock_and_the_set_digest(world):
+    from tessera_control.gate_evidence_splits import lock_set_digest
+
+    locks = _two_locks(world, ("t1", "t2"), ("t3",))
+    ids = [lock["id"] for lock in locks]
+    attempt = world.admitted_attempt()
+    body = {"expected_revision": 1, "split_lock_ids": ids, "seed": 0, "metrics": METRICS}
+    bound = world.post(f"/experiment-attempts/{attempt}/split-binding", body)
+    expected_digest = lock_set_digest([(lock["id"], lock["membership_digest"]) for lock in locks])
+    assert bound["split_lock_id"] == ids[0]
+    assert bound["split_lock_ids"] == ids
+    assert bound["membership_digest"] == expected_digest
+    counts = {lock["id"]: (2 if lock["name"] == "fold-one" else 1) for lock in locks}
+    assert bound["metrics"] == [
+        {
+            **METRICS[0],
+            "locks": [
+                {
+                    "lock_id": lock["id"],
+                    "membership_digest": lock["membership_digest"],
+                    "member_count": counts[lock["id"]],
+                }
+                for lock in locks
+            ],
+        }
+    ]
+    assert world.get(f"/experiment-attempts/{attempt}/split-binding") == {
+        k: v for k, v in bound.items() if k != "attempt_revision"
+    }
+    with world.db() as connection:
+        row = connection.execute(
+            "SELECT lock_id,membership_digest FROM gate_attempt_split_bindings WHERE attempt_id=?",
+            (attempt,),
+        ).fetchone()
+        event = json.loads(
+            connection.execute(
+                "SELECT payload_json FROM events WHERE event_type='gate.attempt_split_bound'"
+            ).fetchone()[0]
+        )
+    assert (row["lock_id"], row["membership_digest"]) == (ids[0], expected_digest)
+    assert event["lock_ids"] == ids and event["membership_digest"] == expected_digest
+    # One canonical form: a one-lock set, an unsorted set and both forms are refused.
+    path = f"/experiment-attempts/{world.admitted_attempt()}/split-binding"
+    base = {"expected_revision": 1, "seed": 0, "metrics": METRICS}
+    world.post(path, {**base, "split_lock_ids": ids[:1]}, status=422)
+    world.post(path, {**base, "split_lock_ids": ids[::-1]}, status=422)
+    world.post(path, {**base, "split_lock_ids": [ids[0], ids[0]]}, status=422)
+    world.post(path, {**base, "split_lock_ids": ids, "split_lock_id": ids[0]}, status=422)
+    world.post(path, base, status=422)
+
+
+def test_overlapping_test_partitions_are_refused(world):
+    locks = _two_locks(world, ("t1", "shared"), ("shared", "t3"))
+    attempt = world.admitted_attempt()
+    body = {
+        "expected_revision": 1,
+        "split_lock_ids": [lock["id"] for lock in locks],
+        "seed": 0,
+        "metrics": METRICS,
+    }
+    refused = world.post(f"/experiment-attempts/{attempt}/split-binding", body, status=409)
+    assert "split_lock_set_overlap" in refused["detail"]
+    assert world.revision(attempt) == 1
+    world.get(f"/experiment-attempts/{attempt}/split-binding", status=404)
+
+
+def test_a_lock_set_with_a_lock_missing_the_partition_is_refused(world):
+    first = _lock(world, _body(["a1"], ["t1"], name="fold-one"))
+    path = f"/projects/{world.project['id']}/split-locks"
+    second = world.post(path, {"name": "no-test", "partitions": {"train": {"keys": ["a2"]}}})
+    ids = sorted([first["id"], second["id"]])
+    attempt = world.admitted_attempt()
+    body = {"expected_revision": 1, "split_lock_ids": ids, "seed": 0, "metrics": METRICS}
+    refused = world.post(f"/experiment-attempts/{attempt}/split-binding", body, status=409)
+    assert "'test'" in refused["detail"]
+    world.get(f"/experiment-attempts/{attempt}/split-binding", status=404)
+
+
+def test_a_lock_of_another_project_in_the_set_is_refused(world):
+    mine = _lock(world, _body(["a1"], ["t1"], name="fold-one"))
+    other_project = world.post("/projects", {"name": "Another synthetic project"})
+    theirs = world.post(
+        f"/projects/{other_project['id']}/split-locks", _body(["a2"], ["t2"], name="fold-two")
+    )
+    ids = sorted([mine["id"], theirs["id"]])
+    attempt = world.admitted_attempt()
+    body = {"expected_revision": 1, "split_lock_ids": ids, "seed": 0, "metrics": METRICS}
+    refused = world.post(f"/experiment-attempts/{attempt}/split-binding", body, status=409)
+    assert "different project" in refused["detail"]
+    world.get(f"/experiment-attempts/{attempt}/split-binding", status=404)

@@ -650,3 +650,46 @@ def test_stopping_admits_forward_steps_only_for_an_attempt_already_in_flight(tmp
     env.execute("UPDATE campaign_stage_attempts SET status='succeeded' WHERE id='att1'")
     with pytest.raises(Forbidden):
         admitted("s1", 1)  # the attempt finished: nothing more is admitted
+
+
+def test_a_delegated_bind_must_carry_the_specs_whole_lock_set(monkeypatch):
+    """A delegated bind_split executes exactly the approved lock set, in its listed order."""
+    import sqlite3
+
+    from tessera_control.campaign_delegation import DELEGATED_ACTOR_KEY
+    from tessera_control.campaign_models import GateEvidenceSpec
+
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    connection.execute("CREATE TABLE campaigns (id TEXT)")
+    connection.execute(
+        "CREATE TABLE campaign_step_intents (id TEXT, campaign_id TEXT, stage_key TEXT)"
+    )
+    connection.execute("INSERT INTO campaigns VALUES ('c1')")
+    connection.execute("INSERT INTO campaign_step_intents VALUES ('i1','c1','aggregate')")
+    metric = {"name": "example_metric", "partition": "test", "unit": "example_unit"}
+    gate = GateEvidenceSpec.model_validate(
+        {"split_lock_ids": ["lock_a", "lock_b"], "seed": 1, "metrics": [metric]}
+    )
+    monkeypatch.setattr(delegation, "_declared_gate_evidence", lambda campaign, stage: gate)
+    live = {DELEGATED_ACTOR_KEY: {"campaign_id": "c1", "intent_id": "i1"}}
+    body = {"split_lock_ids": ["lock_a", "lock_b"], "seed": 1, "metrics": [metric]}
+    delegation.assert_gate_binding_matches(connection, live, body)
+    for bad in (
+        {"split_lock_id": "lock_a"},
+        {"split_lock_ids": ["lock_a", "lock_c"]},
+        {"split_lock_ids": ["lock_a", "lock_b", "lock_c"]},
+        {"split_lock_ids": ["lock_b", "lock_a"]},
+    ):
+        executed = {k: v for k, v in body.items() if k != "split_lock_ids"} | bad
+        with pytest.raises(Forbidden):
+            delegation.assert_gate_binding_matches(connection, live, executed)
+    single = GateEvidenceSpec.model_validate(
+        {"split_lock_id": "lock_a", "seed": 1, "metrics": [metric]}
+    )
+    monkeypatch.setattr(delegation, "_declared_gate_evidence", lambda campaign, stage: single)
+    with pytest.raises(Forbidden):
+        delegation.assert_gate_binding_matches(connection, live, body)
+    delegation.assert_gate_binding_matches(
+        connection, live, {"split_lock_id": "lock_a", "seed": 1, "metrics": [metric]}
+    )
