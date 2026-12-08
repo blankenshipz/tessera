@@ -58,6 +58,7 @@ from .score_terms import (
     SCORE_INPUT_INVALID,
     ScoreTermsRefused,
     _criterion_dict,
+    bound_anywhere,
     check_declarations,
     check_evidence_series,
     check_pinned_inputs_all,
@@ -70,7 +71,7 @@ from .score_terms import (
     producing_attempt,
     resolve_terms,
 )
-from .scoring_harness import CostModel, ScoringRefused, score_period_returns
+from .scoring_harness import SERIES_KINDS, CostModel, ScoringRefused, score_period_returns
 from .store import (
     LOCAL_ORG_ID,
     Forbidden,
@@ -505,8 +506,22 @@ class AttemptLedgerStore(ExternalAgentStore):
         receipt_digest = None
         plan_digest = None
         binding = None
-        # A gate score scores the plan's series; a diagnostic stays absolute.
-        series = "absolute"
+        label = body.get("label")
+        requested_series = body.get("series")
+        if role == "gate" and (label is not None or requested_series is not None):
+            # A gate score's series is the plan's, and a label marks a diagnostic only.
+            raise AttemptLedgerRefused(
+                SCORE_INPUT_INVALID, "a gate score carries no label and no series"
+            )
+        if label == "gate":
+            raise AttemptLedgerRefused(SCORE_INPUT_INVALID, "a diagnostic label may not be 'gate'")
+        if requested_series is not None and requested_series not in SERIES_KINDS:
+            raise AttemptLedgerRefused(
+                SCORE_INPUT_INVALID, f"series must be one of {', '.join(SERIES_KINDS)}"
+            )
+        # A gate score scores the plan's series; a diagnostic scores the one it asks for.
+        series = "absolute" if requested_series is None else requested_series
+        diagnostic = None
         # ``(criterion, values)`` for each plan criterion; empty when the plan declares none.
         criteria: list[tuple[Any, list[float]]] = []
         evidence_series = body.get("evidence_series")
@@ -607,7 +622,18 @@ class AttemptLedgerStore(ExternalAgentStore):
                     ]
                 if plan.declarations:
                     binding["declarations"] = declarations
+            else:
+                # Information, not a gate: are these returns any final output of the run?
+                diagnostic = {
+                    "label": label,
+                    "planned": False,
+                    "source_bound": bound_anywhere(
+                        verified.receipt, periods_digest(body["periods"])
+                    ),
+                }
         if role != "gate":
+            if diagnostic is None and label is not None:
+                diagnostic = {"label": label, "planned": False, "source_bound": False}
             if terms["bps_per_turn"] is None:
                 raise StoreError("score_input_invalid: a diagnostic score names its bps_per_turn")
             terms["evidence_class"] = terms["evidence_class"] or "replay"
@@ -688,10 +714,10 @@ class AttemptLedgerStore(ExternalAgentStore):
                 int(scored.deflated.n_trials) if scored.deflated is not None else max(counted, 1)
             ),
             "input_digest": input_digest,
-            "result": score_result_as_dict(scored),
+            "result": score_result_as_dict(scored, diagnostic=diagnostic),
             "binding": binding,
         }
-        return scored, _with_result_digest(computed)
+        return scored, _with_result_digest(computed), diagnostic
 
     def compute_score(self, principal, program_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Read-only and deterministic: the score a record would store now, with
@@ -712,7 +738,7 @@ class AttemptLedgerStore(ExternalAgentStore):
 
         def command(connection, live):
             self._require_proposer(connection, live)
-            scored, computed = self._compute_score(connection, program_id, body)
+            scored, computed, diagnostic = self._compute_score(connection, program_id, body)
             if expected is not None and expected != computed["result_digest"]:
                 raise AttemptLedgerRefused(
                     SCORE_RESULT_CHANGED,
@@ -727,6 +753,7 @@ class AttemptLedgerStore(ExternalAgentStore):
                 input_digest=computed["input_digest"],
                 campaign_id=body.get("campaign_id"),
                 binding=computed["binding"],
+                diagnostic=diagnostic,
             )
             stored = _with_result_digest(recorded)
             if stored["result_digest"] != computed["result_digest"]:  # pragma: no cover

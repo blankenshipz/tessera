@@ -1470,3 +1470,237 @@ def test_the_stored_score_lists_the_declarations(tmp_path, monkeypatch):
     plain.receipt_outputs = [periods_digest(WINNING)]
     absolute = plain.score(WINNING, compute=True).json()
     assert "declarations" not in (absolute["binding"] or {})
+
+
+# D1: labelled diagnostics; a diagnostic never carries a binding.
+
+
+def _diagnostic_result(periods=LOSING):
+    from tessera_control.scoring_harness import CostModel, score_period_returns
+
+    return score_period_returns(
+        periods,
+        cost_model=CostModel(bps_per_turn=0.0),
+        evidence_class="replay",
+        n_trials=None,
+        role="diagnostic",
+        n_resamples=40,
+        seed=0,
+    )
+
+
+def test_a_diagnostic_never_carries_a_binding(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(LOSING)]
+    recorded = bound.score(LOSING, role="diagnostic", bps_per_turn=0.0, n_resamples=40)
+    assert recorded.status_code == 201, recorded.text
+    assert recorded.json()["binding"] is None
+    connection = _connect(bound.env.state / "tessera.sqlite3")
+    try:
+        with pytest.raises(attempt_ledger.StoreError) as raised:
+            attempt_ledger.record_score(
+                connection,
+                bound.program,
+                _diagnostic_result(),
+                actor={"role": "human"},
+                input_digest="a" * 64,
+                binding={"plan_digest": "a" * 64, "experiment_id": "example"},
+            )
+        # Nor may a gate result carry diagnostic information.
+        gate_result = SimpleNamespace(role="gate")
+        with pytest.raises(attempt_ledger.StoreError) as labelled:
+            attempt_ledger.record_score(
+                connection,
+                bound.program,
+                gate_result,
+                actor={"role": "human"},
+                input_digest="a" * 64,
+                diagnostic={"label": "x", "planned": False, "source_bound": False},
+            )
+        count = connection.execute(
+            "SELECT COUNT(*) FROM research_attempt_program_scores WHERE program_id=?",
+            (bound.program,),
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    assert raised.value.code == "score_input_invalid"
+    assert labelled.value.code == "score_input_invalid"
+    assert count == 1
+
+
+def test_a_labelled_diagnostic_is_stored_with_its_label(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(LOSING)]
+    computed = bound.score(
+        LOSING, key="c", compute=True, role="diagnostic", bps_per_turn=0.0, label="zero_cost"
+    )
+    assert computed.status_code == 200, computed.text
+    recorded = bound.score(
+        LOSING,
+        role="diagnostic",
+        bps_per_turn=0.0,
+        label="zero_cost",
+        expected_result_digest=computed.json()["result_digest"],
+    )
+    assert recorded.status_code == 201, recorded.text
+    stored = recorded.json()
+    expected = {"label": "zero_cost", "planned": False, "source_bound": True}
+    assert stored["result"]["diagnostic"] == expected
+    assert stored["binding"] is None
+    listed = bound.client.get(f"/attempt-programs/{bound.program}/scores", headers=bound.proposer)
+    assert listed.json()["scores"][0]["result"]["diagnostic"] == expected
+    assert listed.json()["scores"][0]["result_digest"] == computed.json()["result_digest"]
+    # Without a campaign the label is kept and the returns are bound to nothing.
+    body = {"periods": LOSING, "role": "diagnostic", "bps_per_turn": 0.0, "label": "ad_hoc"}
+    loose = _post(
+        bound.client, f"/attempt-programs/{bound.program}/scores", body, bound.proposer, "l"
+    )
+    assert loose.status_code == 201, loose.text
+    assert loose.json()["result"]["diagnostic"] == {
+        "label": "ad_hoc",
+        "planned": False,
+        "source_bound": False,
+    }
+    # An unlabelled diagnostic with no campaign keeps exactly the old result keys.
+    plain = {"periods": LOSING, "role": "diagnostic", "bps_per_turn": 0.0}
+    old = _post(
+        bound.client, f"/attempt-programs/{bound.program}/scores", plain, bound.proposer, "o"
+    )
+    assert old.status_code == 201, old.text
+    assert "diagnostic" not in old.json()["result"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"label": "zero_cost"},
+        {"role": "diagnostic", "bps_per_turn": 0.0, "label": "gate"},
+        {"series": "absolute"},
+        {"label": "Not An Identifier", "role": "diagnostic", "bps_per_turn": 0.0},
+        {"role": "diagnostic", "bps_per_turn": 0.0, "series": "other"},
+    ],
+)
+def test_a_gate_score_cannot_carry_a_label(tmp_path, monkeypatch, change):
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    refused = bound.score(WINNING, **change)
+    assert refused.status_code not in (200, 201)
+    assert refused.status_code == 422 or refused.json()["code"] == "invalid_request"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"label": "zero_cost"},
+        {"series": "reference_adjusted"},
+        {"role": "diagnostic", "bps_per_turn": 0.0, "label": "gate"},
+        {"role": "diagnostic", "bps_per_turn": 0.0, "series": "other"},
+    ],
+)
+def test_the_command_refuses_a_label_or_series_the_model_would_have(tmp_path, monkeypatch, change):
+    """Fail closed below the request model too: the store command checks the same rules."""
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    store = attempt_ledger_commands.AttemptLedgerStore(bound.env.state)
+    connection = _connect(bound.env.state / "tessera.sqlite3")
+    try:
+        body = {"periods": WINNING, "campaign_id": bound.campaign, "role": "gate"} | change
+        with pytest.raises(attempt_ledger_commands.AttemptLedgerRefused) as raised:
+            store._compute_score(connection, bound.program, body)
+    finally:
+        connection.close()
+    assert raised.value.code == "score_input_invalid"
+
+
+def test_a_diagnostic_of_the_gate_series_at_zero_cost_does_not_change_the_gate_score(
+    tmp_path, monkeypatch
+):
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    gate = bound.score(WINNING, key="g")
+    assert gate.status_code == 201, gate.text
+    gate_score = gate.json()
+    diagnostic = bound.score(
+        WINNING, key="d", role="diagnostic", bps_per_turn=0.0, label="zero_cost"
+    )
+    assert diagnostic.status_code == 201, diagnostic.text
+    assert diagnostic.json()["result"]["diagnostic"]["source_bound"] is True
+    assert diagnostic.json()["binding"] is None
+    again = bound.client.get(
+        f"/attempt-programs/{bound.program}/scores/{gate_score['id']}", headers=bound.proposer
+    )
+    assert again.status_code == 200, again.text
+    assert again.json()["result_digest"] == gate_score["result_digest"]
+    assert again.json()["binding"] == gate_score["binding"]
+
+
+def test_a_diagnostic_on_reference_rows_can_score_the_raw_and_unit_scale_series(
+    tmp_path, monkeypatch
+):
+    # The plan is absolute; a diagnostic may still look at the reference-adjusted views.
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(REFERENCED)]
+    results = {}
+    for n, series in enumerate(("absolute", "reference_adjusted", "reference_unit_scale")):
+        recorded = bound.score(
+            REFERENCED,
+            key=f"r{n}",
+            role="diagnostic",
+            bps_per_turn=0.0,
+            n_resamples=40,
+            series=series,
+            label=f"view_{n}",
+        )
+        assert recorded.status_code == 201, recorded.text
+        assert recorded.json()["binding"] is None
+        results[series] = recorded.json()["result"]
+    # Row d00: gross 0.004, reference 0.001 at scale 0.5 (or 1 for the unit scale).
+    assert results["absolute"]["gross_returns"][0] == pytest.approx(0.004)
+    assert "series" not in results["absolute"]
+    assert results["reference_adjusted"]["gross_returns"][0] == pytest.approx(0.0035)
+    assert results["reference_adjusted"]["series"]["kind"] == "reference_adjusted"
+    assert results["reference_unit_scale"]["gross_returns"][0] == pytest.approx(0.003)
+    assert results["reference_unit_scale"]["series"]["kind"] == "reference_unit_scale"
+    for result in results.values():
+        assert result["diagnostic"]["source_bound"] is True
+    # A reference view of three-key rows has no reference leg: refused, not guessed.
+    refused = bound.score(
+        WINNING, key="r9", role="diagnostic", bps_per_turn=0.0, series="reference_adjusted"
+    )
+    # The harness's own refusal (a 400 with its stable code), as for any harness refusal.
+    assert (refused.status_code, refused.json()["code"]) == (400, "score_series_incomplete")
+
+
+def test_source_bound_is_false_for_periods_the_receipt_does_not_hold(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    recorded = bound.score(LOSING, role="diagnostic", bps_per_turn=0.0, n_resamples=40)
+    assert recorded.status_code == 201, recorded.text
+    assert recorded.json()["result"]["diagnostic"] == {
+        "label": None,
+        "planned": False,
+        "source_bound": False,
+    }
+
+
+def test_bound_anywhere_reads_only_final_succeeded_outputs():
+    from tessera_control.score_terms import bound_anywhere
+
+    digest = "a" * 64
+
+    def receipt(status="succeeded", attempts=("succeeded",), index=-1):
+        rows = [{"status": s, "io": []} for s in attempts]
+        rows[index]["io"] = [{"direction": "output", "sha256": digest}]
+        return {"status": status, "stages": [{"stage_key": "any", "attempts": rows}]}
+
+    assert bound_anywhere(receipt(), digest) is True
+    assert bound_anywhere(receipt(status="failed"), digest) is False
+    assert bound_anywhere(receipt(attempts=("failed",)), digest) is False
+    assert bound_anywhere(receipt(attempts=("succeeded", "succeeded"), index=0), digest) is False
+    io = [{"direction": "input", "sha256": digest}]
+    inputs = {
+        "status": "succeeded",
+        "stages": [{"stage_key": "any", "attempts": [{"status": "succeeded", "io": io}]}],
+    }
+    assert bound_anywhere(inputs, digest) is False
+    assert bound_anywhere({"status": "succeeded", "stages": "junk"}, digest) is False

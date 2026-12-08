@@ -45,7 +45,15 @@ from .approval_trust import AUTOMATION_KEY, DESKTOP_OWNER_LABEL, require_decisio
 from .campaign_receipt_read import load_verified_receipt
 from .research_experiments import experiment_versions
 from .research_module_commands import _owner_rooted
-from .store import LOCAL_ORG_ID, Conflict, Forbidden, NotFound, canonical_digest, utc_now
+from .store import (
+    LOCAL_ORG_ID,
+    Conflict,
+    Forbidden,
+    NotFound,
+    StoreError,
+    canonical_digest,
+    utc_now,
+)
 
 GENESIS_HASH = "0" * 64
 PROGRAM_KINDS = ("front_loaded", "equal", "custom")
@@ -1479,8 +1487,13 @@ def decide_enrollment(
     return resolved
 
 
-def score_result_as_dict(result: Any) -> dict[str, Any]:
-    """JSON form of a ``ScoreResult`` (imported lazily to avoid import cycles)."""
+def score_result_as_dict(
+    result: Any, *, diagnostic: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """JSON form of a ``ScoreResult`` (imported lazily to avoid import cycles).
+
+    ``diagnostic`` (``{label, planned, source_bound}``) is recorded under ``diagnostic`` only
+    when given, so existing stored scores and their digests do not move."""
     interval = result.interval
     kill = result.kill
     deflated = result.deflated
@@ -1567,6 +1580,8 @@ def score_result_as_dict(result: Any) -> dict[str, Any]:
             for item in criteria
         ]
         body["killed"] = result.killed
+    if diagnostic is not None:
+        body["diagnostic"] = dict(diagnostic)
     return body
 
 
@@ -1620,12 +1635,24 @@ def record_score(
     input_digest: str,
     campaign_id: str | None = None,
     binding: Mapping[str, Any] | None = None,
+    diagnostic: Mapping[str, Any] | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
     """Append a computed score. This does not spend an ErrorBudget slice.
 
     ``binding`` (a gate score's ``plan_digest`` and ``experiment_id``, R-7) is stored in
-    ``result_json`` under ``binding`` so an auditor can read it back; no column is added."""
+    ``result_json`` under ``binding`` so an auditor can read it back; no column is added.
+    Only a gate score may carry one: a diagnostic with a binding is refused
+    (``score_input_invalid``), and a gate score with ``diagnostic`` information likewise."""
+    role = getattr(result, "role", None)
+    if binding is not None and role != "gate":
+        refused = StoreError("score_input_invalid: only a gate score carries a binding")
+        refused.code = "score_input_invalid"
+        raise refused
+    if diagnostic is not None and role != "diagnostic":
+        refused = StoreError("score_input_invalid: only a diagnostic score carries a label")
+        refused.code = "score_input_invalid"
+        raise refused
     require_ledger_proposer(connection, actor)
     create_attempt_ledger_schema(connection)
     get_program(connection, program_id)
@@ -1644,7 +1671,7 @@ def record_score(
         (program_id,),
     ).fetchone()
     seq = 1 if last is None or last["seq"] is None else int(last["seq"]) + 1
-    body = score_result_as_dict(result)
+    body = score_result_as_dict(result, diagnostic=diagnostic)
     if binding is not None:
         body = {**body, "binding": dict(binding)}
     n = (

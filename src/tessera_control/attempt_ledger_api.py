@@ -167,7 +167,11 @@ class ComputeScore(BaseModel):
 
     ``declarations`` carries one declaration file per (plan ``scoring.declarations`` entry,
     gate stage of the campaign); each must be an output of its own stage's final succeeded
-    attempt and match the plan's kind, rule and pinned basis."""
+    attempt and match the plan's kind, rule and pinned basis.
+
+    A ``diagnostic`` may carry a ``label`` (never ``"gate"``) and choose its ``series``
+    (``absolute`` by default). It never carries a binding; its stored result records
+    ``diagnostic: {label, planned, source_bound}`` when it has a label or a campaign."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -193,11 +197,19 @@ class ComputeScore(BaseModel):
     declarations: (
         Annotated[list[DeclarationBody], Field(min_length=1, max_length=256)] | None
     ) = None
+    label: SeriesName | None = None
+    series: Literal["absolute", "reference_adjusted", "reference_unit_scale"] | None = None
 
     @model_validator(mode="after")
     def _gate_names_its_campaign(self) -> ComputeScore:
         if self.role == "gate" and self.campaign_id is None:
             raise ValueError("a gate score needs a campaign_id")
+        if self.role == "gate" and self.label is not None:
+            raise ValueError("only a diagnostic score carries a label")
+        if self.label == "gate":
+            raise ValueError("a diagnostic label may not be 'gate'")
+        if self.role == "gate" and self.series is not None:
+            raise ValueError("a gate score scores the locked plan's series; omit series")
         if self.role == "diagnostic" and self.bps_per_turn is None:
             raise ValueError("a diagnostic score needs bps_per_turn")
         carried = {

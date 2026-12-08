@@ -542,6 +542,24 @@ def producing_attempt(
     )
 
 
+def bound_anywhere(receipt: Mapping[str, Any], digest: str) -> bool:
+    """Whether ``digest`` is an output of the final, succeeded attempt of any stage of a
+    succeeded receipt. Information for a diagnostic score (``source_bound``), never a gate:
+    anything malformed or unfinished is ``False``."""
+    if not isinstance(receipt, Mapping) or receipt.get("status") != "succeeded":
+        return False
+    for stage in receipt.get("stages") or ():
+        if not isinstance(stage, Mapping):
+            continue
+        attempts = [item for item in stage.get("attempts") or () if isinstance(item, Mapping)]
+        if not attempts:
+            continue
+        final = attempts[-1]
+        if final.get("status") == "succeeded" and digest in _output_digests(final):
+            return True
+    return False
+
+
 def _input_digests(attempt: Mapping[str, Any]) -> set[str]:
     found: set[str] = set()
     for item in attempt.get("io") or ():
