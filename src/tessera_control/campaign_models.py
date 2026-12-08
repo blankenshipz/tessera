@@ -738,12 +738,18 @@ class GateEvidenceSpec(_Strict):
     every fold: 2 to 64 ids, unique and ascending, so each set has one canonical form) is
     set. The absent one is omitted from the dump, so a single-lock spec keeps its digest.
     Readers use ``lock_ids``; ``anchor_lock_id`` is the first listed lock.
+
+    ``test_inputs`` (optional, single-lock stages only, 1 to 8 unique names) names the
+    stage's snapshot inputs that hold this fold's test-window rows, for evaluation. Each is
+    bounded by the fold's test end instead of its training end, and it is omitted from the
+    dump when absent, so a spec that does not use it keeps its digest.
     """
 
     split_lock_id: Identifier | None = None
     split_lock_ids: Annotated[list[Identifier], Field(min_length=2, max_length=64)] | None = None
     seed: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
     metrics: Annotated[list[GateMetricDeclaration], Field(min_length=1, max_length=16)]
+    test_inputs: Annotated[list[Key], Field(min_length=1, max_length=8)] | None = None
 
     @model_validator(mode="after")
     def _one_lock_form(self):
@@ -752,6 +758,12 @@ class GateEvidenceSpec(_Strict):
         ids = self.split_lock_ids
         if ids is not None and ids != sorted(set(ids)):
             raise ValueError("gate_evidence split_lock_ids must be unique and ascending")
+        names = self.test_inputs
+        if names is not None:
+            if len(set(names)) != len(names):
+                raise ValueError("gate_evidence test_inputs must be unique")
+            if ids is not None:
+                raise ValueError("gate_evidence test_inputs need a single split_lock_id")
         return self
 
     @model_serializer(mode="wrap")
@@ -761,6 +773,8 @@ class GateEvidenceSpec(_Strict):
             value.pop("split_lock_id", None)
         if self.split_lock_ids is None:
             value.pop("split_lock_ids", None)
+        if self.test_inputs is None:
+            value.pop("test_inputs", None)
         return value
 
     @property

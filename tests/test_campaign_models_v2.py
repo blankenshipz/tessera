@@ -208,6 +208,35 @@ def test_a_lock_set_round_trips_without_split_lock_id():
     assert normalized.lock_ids == ("lock_a", "lock_b")
 
 
+# Gate-v2 H11a: a single-lock stage may declare its fold's test-window inputs.
+def test_gate_evidence_without_test_inputs_dumps_the_same_bytes():
+    spec = parse_spec(_spec2(_gated(split_lock_id="lock_a")))
+    dumped = spec.model_dump(mode="json")["stages"][0]["gate_evidence"]
+    assert list(dumped) == ["split_lock_id", "seed", "metrics"]
+    assert spec.stages[0].gate_evidence.test_inputs is None
+    assert spec_digest(spec) == SINGLE_LOCK_GATE_DIGEST
+
+
+def test_test_inputs_round_trip():
+    spec = parse_spec(_spec2(_gated(split_lock_id="lock_a", test_inputs=["code"])))
+    dumped = spec.model_dump(mode="json")["stages"][0]["gate_evidence"]
+    assert dumped["test_inputs"] == ["code"]
+    again = parse_spec(spec.model_dump(mode="json"))
+    assert spec_digest(again) == spec_digest(spec) != SINGLE_LOCK_GATE_DIGEST
+    assert again.stages[0].gate_evidence.test_inputs == ["code"]
+    assert normalize(spec).stages[0].gate_evidence.test_inputs == ["code"]
+
+
+def test_test_inputs_on_a_lock_set_are_refused():
+    with pytest.raises(ValidationError, match="test_inputs need a single split_lock_id"):
+        parse_spec(_spec2(_gated(split_lock_ids=["lock_a", "lock_b"], test_inputs=["code"])))
+
+
+def test_repeated_test_inputs_are_refused():
+    with pytest.raises(ValidationError, match="test_inputs must be unique"):
+        parse_spec(_spec2(_gated(split_lock_id="lock_a", test_inputs=["code", "code"])))
+
+
 @pytest.mark.parametrize(
     "lock_form",
     [{}, {"split_lock_id": "lock_a", "split_lock_ids": ["lock_a", "lock_b"]}],
