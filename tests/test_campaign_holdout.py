@@ -1105,6 +1105,29 @@ def test_another_snapshot_holding_a_sealed_file_is_refused(tmp_path, _synthetic_
         assert status == 201
 
 
+def test_a_holdout_stage_naming_a_copy_of_the_sealed_snapshot_is_refused(
+    tmp_path, _synthetic_module
+):
+    """A copy named as the holdout input (any scope, no module) is refused, not opened."""
+    world = _world(tmp_path)
+    env = world.env
+    labels = _labels(world)
+    composed = _compose_from(world, labels)
+    rewrapped = _adopt(
+        world, "rewrapped", {"labels.csv": b"id,label\n1,0\n", "notes.txt": b"other"}
+    )
+    unrelated = _adopt(world, "unrelated", {"labels.csv": b"id,label\n2,1\n"})
+    _lock_plan_pinning(world, *labels)
+    for key, copy in (("composed", composed), ("rewrapped", rewrapped)):
+        for scope in ("any-scope-1", "any-scope-2"):
+            spec = _spec(env, copy, scope=scope, name=f"{key}-{scope}")
+            assert _check(world, spec) == "plan_sealed_input_refused"
+            _refused_code(env, spec, f"{key}-{scope}", "plan_sealed_input_refused")
+    # An ordinary holdout on bytes no plan seals is unaffected (ADR 0068).
+    status, _ = _submit(env, _spec(env, unrelated, name="ordinary"), "ordinary")
+    assert status == 201
+
+
 def test_an_artifact_holding_a_sealed_file_is_refused(tmp_path, _synthetic_module):
     import hashlib
 
@@ -1386,6 +1409,13 @@ def test_a_holdout_stage_carrying_a_split_lock_is_refused(tmp_path, _modules):
 
 def test_the_planned_holdout_stage_is_admitted(tmp_path, _modules):
     world, labels, recorded = _plan_world(tmp_path)
+    assert _check(world, _pinned(world.env, labels, recorded)) is None
+
+
+def test_a_copy_is_refused_where_the_pinned_holdout_stage_is_admitted(tmp_path, _modules):
+    world, labels, recorded = _plan_world(tmp_path)
+    composed = _compose_from(world, labels)
+    assert _check(world, _pinned(world.env, composed, recorded)) == "plan_sealed_input_refused"
     assert _check(world, _pinned(world.env, labels, recorded)) is None
 
 

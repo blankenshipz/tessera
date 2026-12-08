@@ -212,7 +212,15 @@ def plan_holdout_refusal(
     """For a holdout stage reading a plan-sealed snapshot: ``plan_claim_problem``, then any
     claim on it by another campaign in any scope (``holdout_already_claimed``). ``None`` for
     every other stage. Raises ``PlanSealRefused`` when the plan seals cannot be read."""
-    if stage.holdout is None or not _plan_sealed_holdout(plan_seals(connection), stage):
+    if stage.holdout is None:
+        return None
+    seals = plan_seals(connection)
+    if not _plan_sealed_holdout(seals, stage):
+        item = _holdout_item(stage)
+        if item is not None and _plan_sealed_copy(connection, seals, item):
+            # A copy of a plan-sealed snapshot (its files under a new id and digest) is
+            # plan-sealed too, and never the plan's claim.
+            return (PLAN_SEALED_INPUT_REFUSED, _copy_reason(stage, item))
         return None
     problem = plan_claim_problem(connection, spec, stage)
     if problem is not None:
@@ -242,7 +250,9 @@ def sealed_input_refusal(connection: sqlite3.Connection, project_id: str, stage:
       a holdout stage naming it; the reason starts with ``plan_sealed_input_refused:``. So is
       any input holding one of its non-empty files (``_sealed_file_shas``): a snapshot whose
       stored inventory lists that file sha256 (a composed or re-registered copy), or an
-      artifact or artifact-folder file with it.
+      artifact or artifact-folder file with it. A holdout stage may name such an input only
+      when it is exactly a pinned ``(snapshot_id, digest)``; a copy named as the holdout
+      input is refused the same way.
 
     Used at submit and approval, and again by the runner before each input release, so a
     campaign approved before the partition was sealed is still refused once it is. Raises
@@ -256,16 +266,11 @@ def sealed_input_refusal(connection: sqlite3.Connection, project_id: str, stage:
     for item in stage.inputs:
         if item.kind == "public_artifact":
             continue  # public data fetched on the provider (ADR 0097) is never a sealed partition
-        if item.kind == "artifact_folder":
-            digests: tuple[str | None, ...] = tuple(sha for _out, _path, sha in item.files)
-        else:
-            digests = (item.digest if item.kind == "snapshot" else item.sha256,)
+        digests = _item_digests(item)
         named = holdout is not None and holdout.input == item.name
         by_id = item.kind == "snapshot" and item.snapshot_id in plan_ids
-        by_file = (
-            bool(sealed_files)
-            and not named
-            and _holds_sealed_file(connection, item, digests, sealed_files)
+        by_file = bool(sealed_files) and _holds_sealed_file(
+            connection, item, digests, sealed_files
         )
         if not named and (by_id or by_file or any(d in plan_digests for d in digests)):
             return (
@@ -273,6 +278,9 @@ def sealed_input_refusal(connection: sqlite3.Connection, project_id: str, stage:
                 "snapshot a locked plan pins as a sealed input; only a holdout stage naming it "
                 "may read it"
             )
+        if named and (by_id or by_file or any(d in plan_digests for d in digests)):
+            if not _is_pinned_pair(seals, item):
+                return f"{PLAN_SEALED_INPUT_REFUSED}: {_copy_reason(stage, item)}"
         if any(d in claimed for d in digests) and (holdout is None or holdout.input != item.name):
             return (
                 f"Stage {stage.key}: input {item.name!r} is a sealed partition (claimed, or "
@@ -288,6 +296,37 @@ def sealed_input_refusal(connection: sqlite3.Connection, project_id: str, stage:
                 "another campaign"
             )
     return None
+
+
+def _item_digests(item: Any) -> tuple[str | None, ...]:
+    if item.kind == "artifact_folder":
+        return tuple(sha for _out, _path, sha in item.files)
+    return (item.digest if item.kind == "snapshot" else item.sha256,)
+
+
+def _is_pinned_pair(seals: list[Any], item: Any) -> bool:
+    """Whether ``item`` is a snapshot at exactly a plan-pinned ``(snapshot_id, digest)``."""
+    return item.kind == "snapshot" and any(
+        (seal.snapshot_id, seal.digest) == (item.snapshot_id, item.digest) for seal in seals
+    )
+
+
+def _plan_sealed_copy(connection: sqlite3.Connection, seals: list[Any], item: Any) -> bool:
+    """Whether ``item`` holds a plan-sealed file without being the pinned snapshot itself."""
+    if item.kind == "public_artifact" or _is_pinned_pair(seals, item):
+        return False
+    sealed_files = _sealed_file_shas(connection, seals)
+    return bool(sealed_files) and _holds_sealed_file(
+        connection, item, _item_digests(item), sealed_files
+    )
+
+
+def _copy_reason(stage: Any, item: Any) -> str:
+    return (
+        f"Stage {stage.key}: holdout input {item.name!r} holds files of a snapshot a locked "
+        "plan pins as a sealed input but is not that pinned (snapshot_id, digest); a copy of "
+        "a plan-sealed snapshot is never a holdout input"
+    )
 
 
 def _sealed_file_shas(connection: sqlite3.Connection, seals: list[Any]) -> frozenset[str]:

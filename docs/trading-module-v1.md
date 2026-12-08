@@ -158,7 +158,9 @@ the plan has none. The rules are in core and name no module:
    pinned id at another digest, are both refused. The seal also covers the pinned snapshot's
    files: an input is refused when it is a snapshot whose stored inventory lists the sha256 of
    any non-empty file of a stored sealed snapshot (a composed or re-registered copy, under any
-   id and digest), or an artifact or artifact-folder file with that sha256. A sealed snapshot
+   id and digest), or an artifact or artifact-folder file with that sha256. This holds for a
+   holdout stage too: it may name only the exact pinned (snapshot id, digest) as its holdout
+   input, and a copy named there is refused with `plan_sealed_input_refused`. A sealed snapshot
    whose stored inventory cannot be read refuses with `plan_seal_unreadable`.
 3. **The authorised holdout stage.** The stage declares `evaluation.holdout` naming that
    snapshot; the campaign is pinned to the module whose current LOCKED plan pins it; that plan
