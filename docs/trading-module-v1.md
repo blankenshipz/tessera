@@ -193,6 +193,144 @@ Admission does not read the dates of a snapshot's rows, so a different snapshot 
 same raw data, with different bytes, is not caught. That no other snapshot holds rows from the
 sealed window is vouched for by the plan author, not checked.
 
+## Gate series
+
+A gate score's returns are a list of periods. Its canonical bytes (`periods_bytes`, sha256
+`periods_digest`) must be an output of the producing attempt; `tessera_trading.scoring.
+write_periods_output` writes them. A row has one of two forms:
+
+* **Three keys** `{period, gross_return, turnover}`: the absolute series. These bytes are the
+  same as before this change, byte for byte.
+* **Five keys** `{period, gross_return, reference_return, reference_scale, turnover}`: the book's
+  own gross return, a reference return and a per-period scale. Every row carries both
+  reference keys or none; mixed rows are refused.
+
+The locked plan chooses the gate series with `scoring.series = {"kind": "reference_adjusted"}`;
+absent means `absolute`. For a reference-adjusted plan the scorer, not the stage, computes
+
+`net_t = gross_return_t - reference_scale_t * reference_return_t - turnover_t * bps_per_turn / 10000`
+
+with `bps_per_turn` from the plan. The reference leg is never costed. Turnover is the stage's
+own number, by convention the half-sum `0.5 * sum|w_t - w_(t-1)|` the plan's text defines; the
+scorer does not compute or check it. Gate refusals:
+
+| Code | When |
+|---|---|
+| `score_series_incomplete` | a reference-adjusted plan and a period without both reference fields, a non-finite reference value, or a reference leg that is zero on every period |
+| `score_series_unplanned` | an absolute plan and periods that carry a reference field, so a reference leg is never silently ignored |
+
+A gate request cannot name the series; only a diagnostic may (see "Diagnostics"). The stored
+result of a non-absolute score adds `series` and the book, reference and scale arrays.
+
+What it does **not** prove: that the three numbers per period are what the plan says. They are
+computed privately from data the control plane never sees; the binding proves only that the
+stage's output holds them and that the subtraction is framework code.
+
+## Statistic criteria
+
+A plan may declare statistic criteria under `scoring.criteria` (at most 8). Placeholder example:
+
+```json
+"criteria": [
+  {"name": "example_statistic", "statistic": "mean", "level": 0.9,
+   "block_size": null, "kill_when": "interval_low_le", "threshold": 0.0}
+]
+```
+
+`statistic` is `mean` only; `level` lies in (0.5, 1); `block_size` null uses the harness default
+block length; `kill_when` is `interval_low_le` or `estimate_le`. The moving-block bootstrap uses
+the plan's `scoring.n_resamples` and `scoring.seed`. A request cannot set any of these; a
+malformed criterion makes the plan's scoring terms invalid (`scoring_terms_missing`).
+
+A gate request sends `evidence_series: {name: [{period, value}, ...]}`. Each series is bound
+like the returns: the sha256 of `series_bytes(name, rows)` (canonical
+`{"name": ..., "rows": [{"period", "value"}]}`; `write_series_output` writes it) must be an output
+of the same attempt that produced the returns. The name is inside the bytes, so one file cannot
+serve two criteria. Refusals, each fail closed:
+
+| Code | When |
+|---|---|
+| `score_evidence_missing` | a plan criterion has no series |
+| `score_evidence_unplanned` | a series the plan does not declare, any series under a plan with no criteria, or a series on a diagnostic score |
+| `score_evidence_unbound` | the series digest is not an output of the attempt that produced the returns |
+| `score_evidence_misaligned` | the series' periods are not exactly the returns' periods, in order |
+| `score_input_invalid` | a value is not a finite number |
+
+**Either fires.** A criterion fires when its bootstrap interval's low bound (`interval_low_le`)
+or its estimate (`estimate_le`) is at or below its threshold; a non-finite estimate or bound
+fires. The result is `killed` when the net-Sharpe kill rule fires **or** any criterion fires,
+and `detects_edge` is false when killed. The stored result gains `criteria` and `killed`, and
+the binding gains `evidence: {name: digest}`, only when the plan declares criteria.
+
+What it does **not** prove: that each value is an honest statistic over the right names. The
+framework sees one number per period and computes the mean and interval itself.
+
+## Stage declarations
+
+A plan may ask every gate stage to write a declaration file under `scoring.declarations` (at
+most 8). Placeholder example:
+
+```json
+"declarations": [
+  {"name": "example_exclusion", "kind": "row_exclusion",
+   "rule_id": "example-rule", "basis": "delisting_policy"}
+]
+```
+
+`basis` is optional and names a key of the module's pinned gate inputs. Each gate stage writes
+one file per plan declaration (`write_declaration_output`; canonical bytes
+`declaration_bytes`):
+
+```json
+{"version": "tessera-stage-declaration-v1", "kind": "row_exclusion",
+ "name": "example_exclusion", "rule_id": "example-rule", "stage_key": "fold0",
+ "candidate_rows": 1000, "excluded_rows": 10,
+ "excluded_digest": "<sha256 of the excluded row keys>",
+ "basis_digest": "<sha256 of the pinned input the rule read>"}
+```
+
+Exactly these keys; `basis_digest` may be omitted; counts are non-negative integers. The gate
+request sends the files' contents as `declarations`. For every plan declaration and **every
+gate stage** of the stored spec, not only the producing one:
+
+| Code | When |
+|---|---|
+| `score_declaration_missing` | no submitted declaration with that name and stage key |
+| `score_declaration_unbound` | its digest is not an output of that stage's final succeeded attempt (`stage_key` is inside the bytes, so one stage's file cannot stand for another) |
+| `score_declaration_rule_mismatch` | its `kind` or `rule_id` differs from the plan's |
+| `score_declaration_basis_mismatch` | the plan names a `basis` and `basis_digest` is not the module's pinned digest of that name |
+| `score_input_invalid` | a malformed file, `excluded_rows > candidate_rows`, a duplicate, a declaration the plan does not ask for, one for a stage that is not a gate stage, any declaration under a plan with none, or declarations on a diagnostic score |
+
+Zero excluded rows is accepted and visible. The stored binding gains
+`declarations: [{name, stage_key, digest, rule_id, candidate_rows, excluded_rows}]`, so an auditor
+reads the counts from the score.
+
+What it does **not** prove: that the rows were in fact left out. Like the delisting pin, it
+proves presence, binding and consistency with the plan, not behaviour.
+
+## Diagnostics
+
+A `diagnostic` score is never gate evidence. It stores `binding: null`, and the store refuses a
+diagnostic result with a binding (`score_input_invalid`). Recording one does not change any gate
+score.
+
+* **Label.** A diagnostic may carry a `label` (never `"gate"`) and choose its `series`:
+  `absolute`, `reference_adjusted` or `reference_unit_scale` (scale 1), so the raw and unit-scale
+  series are recomputed from the same bound periods. A gate score carries no label and no series
+  (`score_input_invalid`).
+* **Planned.** A plan may declare `scoring.diagnostics` (at most 32), placeholder example
+  `[{"label": "zero_cost", "bps_per_turn": 0.0}]`, with an optional `series`. A diagnostic of a
+  campaign whose label the locked plan declares takes its cost and series from that entry and
+  every other term from the plan; a different requested value is `score_terms_differ_from_plan`.
+  Any other label is ad hoc. The stored result records `diagnostic: {label, planned,
+  source_bound}`, where `source_bound` says whether the periods are an output of a final
+  succeeded attempt of any stage of the campaign's succeeded receipt. It is information, not a
+  gate.
+* **A fold's output.** A gate score takes its returns from the scored stage only; a single fold
+  stage's output may still be scored as a diagnostic (it is then `source_bound`, never bound).
+* **Counting is the owner's.** A diagnostic score adds no ledger entry and `n_trials` does not
+  count it. Every series a human looked at is recorded by the owner with `record_attempt`.
+
 ## Licensed data
 
 Trading data is **licensed** (labels `historicaldata-net-license`, `secmaster-experimental`).
