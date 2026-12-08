@@ -106,6 +106,8 @@ AS_OF_AFTER_FOLD_TRAIN_END = "as_of_after_fold_train_end"
 # A declared test-window input of a fold stage was available after the fold's test end, or the
 # fold's test end cannot be read.
 AS_OF_AFTER_FOLD_TEST_END = "as_of_after_fold_test_end"
+# A stage that declares test inputs feeds, through stage inputs, a different single-lock stage.
+TEST_INPUT_FEEDS_FOLD = "test_input_feeds_fold"
 
 MAX_LINEAGE_DEPTH = 16
 
@@ -231,12 +233,24 @@ def check_spec_availability(connection, spec: Any, required_checks: Iterable[str
     * when the module's instance config binds a locked plan (``experiment_ref``) whose dates
       name test days, ``as_of`` must not be after the first test day (H-2).
 
-    A stage bound to a purged walk-forward split lock (``gate_evidence``) refuses any input
-    available after the fold's last training session (H-2). There is no exemption: a holdout
-    input on a fold-bound stage stays bound too. The plan-pinned sealed holdout snapshot is
-    governed by ``campaign_holdout`` (only the plan's own holdout stage, which never carries a
-    split lock, may read it, once). Without ``as_of`` and
-    without such a module, nothing changes. Availability here is declared by uploads and
+    Each input is capped by its stage (change plan, 12.1); an input available after its cap is
+    refused:
+
+    1. a fold stage (one ``split_lock_id``), an input not in ``test_inputs``: the fold's
+       training end (``as_of_after_fold_train_end``);
+    2. a fold stage, an input in ``test_inputs``: the fold's test end, read from the stored
+       lock (``as_of_after_fold_test_end``);
+    3. a stage feeding a fold or lock-set stage through stage inputs, every input: the earliest
+       bound of the stages it feeds (``as_of_after_fold_train_end``, or the test-end code when
+       the bound is a lock set's);
+    4. a lock-set stage (``split_lock_ids``), every non-stage input: the latest test end of its
+       locks (``as_of_after_fold_test_end``).
+
+    A stage that declares ``test_inputs`` must not feed, through any chain of stage inputs,
+    another single-lock stage (``test_input_feeds_fold``); it may feed a lock-set stage or a
+    stage with no lock. There is no date exemption: the plan-pinned sealed holdout snapshot is
+    governed by ``campaign_holdout``. Without ``as_of`` and without such a module, nothing
+    changes. Availability here is declared by uploads and
     specs, not proven by a control-plane-held log."""
     as_of = getattr(spec, "as_of", None)
     strict = LOOKAHEAD_CHECK in set(required_checks)
@@ -260,6 +274,7 @@ def _check_inputs(connection, spec: Any, as_of: str, *, strict: bool, seen: set,
     )
 
     stages = tuple(getattr(spec, "stages", ()))
+    _check_test_input_feeds(stages)
     bounds = _fold_bounds(connection, stages)
     for stage in stages:
         fold_end = bounds.get(stage.key)
@@ -333,6 +348,36 @@ def _check_inputs(connection, spec: Any, as_of: str, *, strict: bool, seen: set,
                     f"stage {stage.key!r}{feeds} input {name!r} is available at "
                     f"{available_at}, after the fold's training end {fold_end[1]}",
                 )
+
+
+def _check_test_input_feeds(stages: tuple) -> None:
+    """12.1 rule 2: a stage declaring ``test_inputs`` must not reach, as an upstream stage,
+    a different stage that carries a single split lock. Otherwise one fold's test rows could
+    enter another fold's training through an output. Reads no lock, so it holds whatever the
+    lock is."""
+    from .campaign_models import StageOutputSource, StageSource
+
+    by_key = {stage.key: stage for stage in stages}
+    for stage in stages:
+        gate = getattr(stage, "gate_evidence", None)
+        if gate is None or getattr(gate, "split_lock_id", None) is None:
+            continue
+        stack, seen = [stage.key], set()
+        while stack:
+            key = stack.pop()
+            if key in seen or key not in by_key:
+                continue
+            seen.add(key)
+            upstream = by_key[key]
+            upstream_gate = getattr(upstream, "gate_evidence", None)
+            if key != stage.key and getattr(upstream_gate, "test_inputs", None):
+                raise AvailabilityRefused(
+                    TEST_INPUT_FEEDS_FOLD,
+                    f"stage {key!r} declares test inputs and feeds fold stage {stage.key!r}",
+                )
+            for item in getattr(upstream, "inputs", ()) or ():
+                if isinstance(item, StageOutputSource | StageSource):
+                    stack.append(item.stage)
 
 
 def _fold_bounds(connection, stages: tuple) -> dict[str, tuple[datetime, str, str, str]]:

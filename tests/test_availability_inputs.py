@@ -25,6 +25,7 @@ from tessera_control.availability import (
     INPUT_LINEAGE_UNDECLARED,
     INPUT_NOT_YET_AVAILABLE,
     PLAN_UNRESOLVABLE,
+    TEST_INPUT_FEEDS_FOLD,
     AvailabilityRefused,
     _lock_window,
     check_spec_availability,
@@ -419,6 +420,74 @@ def test_a_lock_set_with_a_lock_that_is_not_a_policy_fold_is_refused(env):
     )
     spec = _with_inputs(env, **_lock_set_gate())
     assert _refused(connection, spec, ()) == AS_OF_AFTER_FOLD_TEST_END
+
+
+def _feeds(stage):
+    return [{"kind": "stage", "name": f"from_{stage}", "stage": stage, "outputs": ["result"]}]
+
+
+def _fold_with_test_cut(env, key="s1"):
+    gate = _gate(env)
+    gate["gate_evidence"]["test_inputs"] = ["test_cut"]
+    stage = _stage(env, key, **gate)
+    stage["inputs"].append(_snap(env, "test_cut", "snap_test_cut"))
+    return stage
+
+
+def _two_fold_db(env):
+    return _db(
+        env,
+        locks=[
+            _fold_lock(test_last="2026-02-27", lock_id="lock_fold1"),
+            _fold_lock(
+                train_last="2026-02-25",
+                test_start="2026-03-02",
+                test_last="2026-03-27",
+                lock_id="lock_fold2",
+            ),
+        ],
+        snapshots={"snap_test_cut": _manifest("2026-02-27T12:00:00Z")},
+    )
+
+
+def _as_spec(*stages, as_of="2026-04-01T00:00:00Z"):
+    raw = _spec(None, *stages)
+    raw["as_of"] = as_of
+    return parse_spec(raw)
+
+
+def _second_fold(env, key, upstream):
+    gate = _gate(env)
+    gate["gate_evidence"]["split_lock_id"] = "lock_fold2"
+    return _stage(env, key, inputs=_feeds(upstream), **gate)
+
+
+def test_a_stage_with_test_inputs_cannot_feed_another_fold_stage(env):
+    """12.1 rule 2: fold 1's test rows must not reach fold 2's stage through an output."""
+    direct = _as_spec(_fold_with_test_cut(env), _second_fold(env, "s2", "s1"))
+    with pytest.raises(AvailabilityRefused) as caught:
+        check_spec_availability(_two_fold_db(env), direct)
+    assert caught.value.code == TEST_INPUT_FEEDS_FOLD
+    assert "'s1'" in str(caught.value) and "'s2'" in str(caught.value)
+    # Through one intermediate stage with no lock, and in strict mode too.
+    middle = _stage(env, "s2", inputs=_feeds("s1"))
+    indirect = _as_spec(_fold_with_test_cut(env), middle, _second_fold(env, "s3", "s2"))
+    with pytest.raises(AvailabilityRefused) as caught:
+        check_spec_availability(_two_fold_db(env), indirect, STRICT)
+    assert caught.value.code == TEST_INPUT_FEEDS_FOLD
+    assert "'s1'" in str(caught.value) and "'s3'" in str(caught.value)
+
+
+def test_a_stage_with_test_inputs_may_feed_the_lock_set_stage(env):
+    agg = _stage(env, "s2", inputs=_feeds("s1"), **_lock_set_gate())
+    spec = _as_spec(_fold_with_test_cut(env), agg)
+    check_spec_availability(_two_fold_db(env), spec)
+
+
+def test_a_stage_with_test_inputs_may_feed_a_stage_with_no_lock(env):
+    report = _stage(env, "s2", inputs=_feeds("s1"))
+    spec = _as_spec(_fold_with_test_cut(env), report)
+    check_spec_availability(_two_fold_db(env), spec)
 
 
 def test_a_stage_that_feeds_no_fold_stage_keeps_only_the_as_of_bound(env):
