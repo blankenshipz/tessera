@@ -15,7 +15,7 @@ from test_campaign_models_v2 import _spec2
 
 from tessera_control import campaign_provider_worker as worker
 from tessera_control import campaign_providers as cp
-from tessera_control.store import utc_now
+from tessera_control.store import canonical_digest, utc_now
 
 PARTITIONS = [{"name": "test", "member_count": 12}, {"name": "train", "member_count": 40}]
 
@@ -197,3 +197,102 @@ def test_delegated_bind_split_must_equal_the_approved_spec(tmp_path):
         ):
             with pytest.raises(Forbidden):
                 assert_gate_binding_matches(connection, live, bad)
+
+
+def _fold_lock(world, project_id, owner_id, test_keys) -> tuple[str, str]:
+    """A lock whose ``test`` partition holds exactly ``test_keys`` (stored members)."""
+    ident = "lock_" + uuid.uuid4().hex
+    digest = uuid.uuid4().hex + uuid.uuid4().hex
+    partitions = [{"name": "test", "member_count": len(test_keys)}]
+    world.env.execute(
+        """INSERT INTO gate_split_locks (id,project_id,name,membership_digest,partitions_json,
+        member_count,created_at,created_by_principal_id) VALUES (?,?,?,?,?,?,?,?)""",
+        ident,
+        project_id,
+        "fold",
+        digest,
+        json.dumps(partitions),
+        len(test_keys),
+        utc_now(),
+        owner_id,
+    )
+    for member in test_keys:
+        world.env.execute(
+            "INSERT INTO gate_split_lock_members (lock_id,partition,member_key,group_key) "
+            "VALUES (?,?,?,?)",
+            ident,
+            "test",
+            member,
+            member,
+        )
+    return ident, digest
+
+
+def test_a_campaign_stage_with_a_lock_set_binds_and_records_under_every_lock(tmp_path):
+    from tessera_control.gate_evidence import GateEvidenceStore
+    from tessera_control.gate_evidence_splits import lock_set_digest
+
+    world = _world(tmp_path)
+    env = world.env
+    folds = sorted(
+        [
+            _fold_lock(world, env.project["id"], env.owner["id"], ["k1", "k2", "k3"]),
+            _fold_lock(world, env.project["id"], env.owner["id"], ["k4", "k5"]),
+        ]
+    )
+    ids = [lock for lock, _ in folds]
+    stage = _stage(env, "unused")
+    stage["gate_evidence"] = {
+        "split_lock_ids": ids,
+        "seed": 7,
+        "metrics": [{"name": "rmse", "partition": "test", "unit": "kcal/mol"}],
+    }
+    campaign = world.campaign(_spec2(stage))
+    world.tick_all(campaign["id"])
+    assert world.status(campaign["id"]) == "succeeded", dump(world, campaign["id"])
+
+    attempt = world.attempts(campaign["id"])[0]
+    admitted = attempt["admitted_attempt_id"]
+    binding = world.row(
+        "SELECT lock_id, membership_digest FROM gate_attempt_split_bindings WHERE attempt_id=?",
+        admitted,
+    )
+    assert (binding["lock_id"], binding["membership_digest"]) == (ids[0], lock_set_digest(folds))
+    intent = world.row(
+        "SELECT * FROM campaign_step_intents WHERE campaign_id=? AND step='bind_split'",
+        campaign["id"],
+    )
+    assert json.loads(intent["resources_json"])["split_lock_id"] == ids[0]
+    assert json.loads(intent["response_json"])["split_lock_ids"] == ids
+
+    measured = json.loads(attempt["measurements_json"])
+    record_id = measured[0]["gate_metric_record_id"]
+    views = GateEvidenceStore(env.state).list_metric_records(env.owner, admitted)
+    [view] = [v for v in views if v["id"] == record_id]
+    assert view["split_lock_ids"] == ids
+    assert view["sample_count"] == 5
+    assert (view["metric"], view["partition"], view["value"]) == ("rmse", "test", 3.0)
+
+
+def test_a_single_lock_stage_step_payload_is_unchanged(tmp_path):
+    world = _world(tmp_path)
+    env = world.env
+    lock = _lock(world, env.project["id"], env.owner["id"])
+    campaign = world.campaign(_spec2(_stage(env, lock)))
+    world.tick_all(campaign["id"])
+    assert world.status(campaign["id"]) == "succeeded", dump(world, campaign["id"])
+    intent = world.row(
+        "SELECT * FROM campaign_step_intents WHERE campaign_id=? AND step='bind_split'",
+        campaign["id"],
+    )
+    # The intent keeps the request digest, not the body: today's exact single-lock body
+    # (no lock list key) must give the same digest the runner stored.
+    today = {
+        "expected_revision": 1,
+        "split_lock_id": lock,
+        "seed": 7,
+        "metrics": [{"name": "rmse", "partition": "test", "unit": "kcal/mol"}],
+    }
+    assert intent["request_digest"] == canonical_digest(today)
+    assert json.loads(intent["resources_json"])["split_lock_id"] == lock
+    assert "split_lock_ids" not in json.loads(intent["response_json"])

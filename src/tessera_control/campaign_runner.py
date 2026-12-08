@@ -5381,19 +5381,28 @@ class CampaignRunner:
                 "bind_split",
                 0,
                 lambda: (
-                    {"attempt_id": admitted, "split_lock_id": gate.split_lock_id},
-                    {
-                        "expected_revision": self._admitted_revision(admitted),
-                        "split_lock_id": gate.split_lock_id,
-                        "seed": gate.seed,
-                        "metrics": [m.model_dump(mode="json") for m in gate.metrics],
-                    },
+                    {"attempt_id": admitted, "split_lock_id": gate.anchor_lock_id},
+                    self._bind_split_body(admitted, gate),
                 ),
             )
         self._set_attempt(attempt["id"], admitted_attempt_id=admitted, status="admitted")
         self._provider(spec_stage).after_admit(self, ctx, self._attempt(attempt["id"]))
         self._set_stage(ctx, key, status="running")
         return True
+
+    def _bind_split_body(self, admitted: str, gate: Any) -> dict[str, Any]:
+        """The ``bind_split`` body: one lock keeps today's bytes; a lock set names every lock."""
+        locks: dict[str, Any] = (
+            {"split_lock_ids": list(gate.split_lock_ids)}
+            if gate.split_lock_ids is not None
+            else {"split_lock_id": gate.split_lock_id}
+        )
+        return {
+            "expected_revision": self._admitted_revision(admitted),
+            **locks,
+            "seed": gate.seed,
+            "metrics": [m.model_dump(mode="json") for m in gate.metrics],
+        }
 
     # -- attempt lifecycle: observation ---------------------------------------------
 
