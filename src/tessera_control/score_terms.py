@@ -418,6 +418,9 @@ def check_declarations(
     plan does not ask for or one for a stage that is not a gate stage is
     ``score_input_invalid``.
 
+    The scoring route passes ``feeding_stage_keys``: the gate stages and every stage feeding
+    one through stage inputs, so "gate stage" here covers those upstream stages too.
+
     Returns ``[{name, stage_key, digest, rule_id, candidate_rows, excluded_rows}]`` in plan
     order, then stage key order; empty when the plan declares nothing. This proves the files
     were output and are consistent with the plan, not that the rows were in fact left out."""
@@ -507,6 +510,28 @@ def gate_stage_keys(spec: Any) -> frozenset[str]:
     return frozenset(
         stage.key for stage in getattr(spec, "stages", None) or () if is_gate_stage(spec, stage)
     )
+
+
+def feeding_stage_keys(spec: Any, keys: frozenset[str] | set[str]) -> frozenset[str]:
+    """``keys`` and every stage of ``spec`` that feeds one of them through any chain of stage
+    inputs (the upstream walk ``availability._fold_bounds`` makes; review F2-M2).
+
+    Used only for the pinned-input (C4) and stage-declaration (C5) checks, so a stage that does
+    the fitting cannot escape them by carrying no ``gate_evidence``. A stage input naming a
+    stage the spec lacks adds nothing."""
+    by_key = {stage.key: stage for stage in getattr(spec, "stages", None) or ()}
+    found: set[str] = set()
+    stack = list(keys)
+    while stack:
+        key = stack.pop()
+        if key in found:
+            continue
+        found.add(key)
+        for item in getattr(by_key.get(key), "inputs", None) or ():
+            upstream = getattr(item, "stage", None)
+            if getattr(item, "kind", None) == "stage" and upstream in by_key:
+                stack.append(upstream)
+    return frozenset(found)
 
 
 def producing_attempt(
@@ -722,7 +747,9 @@ def check_pinned_inputs_all(
 
     A gate stage the receipt does not record, a final attempt that did not succeed, or a
     missing pin fails closed with ``score_pinned_input_missing`` naming the stage and pins.
-    Like ``check_pinned_inputs``, this proves delivery, not that the stage applied the file."""
+    Like ``check_pinned_inputs``, this proves delivery, not that the stage applied the file.
+    The scoring route passes ``feeding_stage_keys``, so stages feeding a gate stage are bound
+    too."""
     if not pinned:
         return
     stages: dict[Any, Mapping[str, Any]] = {}

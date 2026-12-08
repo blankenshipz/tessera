@@ -24,6 +24,7 @@ from tessera_control.score_terms import (
     check_pinned_inputs_all,
     declaration_bytes,
     declaration_digest,
+    feeding_stage_keys,
     gate_stage_keys,
     periods_bytes,
     periods_digest,
@@ -1404,6 +1405,68 @@ def test_a_declaration_not_output_by_its_stage_is_refused(tmp_path, monkeypatch)
     ]
     refused = bound.score(WINNING, key="failed", declarations=[gate, fold])
     assert (refused.status_code, refused.json()["code"]) == (409, "score_declaration_unbound")
+
+
+def _with_upstream_fit(bound, monkeypatch):
+    """The stand-in spec plus a ``fit`` stage with no gate evidence feeding ``gate`` through a
+    stage input (review F2-M2)."""
+    stand_in = bound._spec
+
+    def spec(spec_json):
+        parsed = stand_in(spec_json)
+        for stage in parsed.stages:
+            if stage.key == "gate":
+                stage.inputs = [SimpleNamespace(kind="stage", name="model", stage="fit")]
+        fit = SimpleNamespace(key="fit", gate_evidence=None, inputs=[])
+        return SimpleNamespace(stages=[*parsed.stages, fit])
+
+    monkeypatch.setattr(attempt_ledger_commands, "_campaign_spec", spec)
+
+
+def test_an_upstream_stage_feeding_a_gate_stage_owes_a_declaration(tmp_path, monkeypatch):
+    bound = _declarations_bound(tmp_path, monkeypatch)
+    _with_upstream_fit(bound, monkeypatch)
+    gate, fit = _stage_declaration("gate"), _stage_declaration("fit")
+    _bind_outputs(bound, [gate, fit])
+    refused = bound.score(WINNING, declarations=[gate])
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_declaration_missing")
+    assert "'fit'" in refused.json()["detail"]
+    recorded = bound.score(WINNING, key="ok", declarations=[gate, fit])
+    assert recorded.status_code == 201, recorded.text
+
+
+def test_an_upstream_stage_feeding_a_gate_stage_needs_the_pinned_input(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch)
+    _with_upstream_fit(bound, monkeypatch)
+    _pin(monkeypatch, lambda _config, *, resolve: {"delisting_policy": PINNED})
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    bound.receipt_inputs = [PINNED]
+    bound.other_stages = [{"stage_key": "fit", "outputs": []}]
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_pinned_input_missing")
+    assert "'fit'" in refused.json()["detail"]
+    bound.other_stages = [{"stage_key": "fit", "outputs": [], "inputs": [PINNED]}]
+    recorded = bound.score(WINNING, key="ok")
+    assert recorded.status_code == 201, recorded.text
+
+
+def test_feeding_stage_keys_closes_over_stage_inputs():
+    def stage(key, *feeds, gate=None):
+        inputs = [SimpleNamespace(kind="stage", name=f"i{n}", stage=s) for n, s in enumerate(feeds)]
+        inputs.append(SimpleNamespace(kind="snapshot", name="raw"))
+        return SimpleNamespace(key=key, gate_evidence=gate, inputs=inputs)
+
+    spec = SimpleNamespace(
+        stages=[
+            stage("gate", "fit", gate=object()),
+            stage("fit", "prep"),
+            stage("prep", "missing"),
+            stage("explore", "prep"),
+        ],
+        experiments=[],
+    )
+    assert feeding_stage_keys(spec, gate_stage_keys(spec)) == {"gate", "fit", "prep"}
+    assert feeding_stage_keys(spec, frozenset()) == frozenset()
 
 
 def test_a_declaration_with_another_rule_is_refused(tmp_path, monkeypatch):

@@ -66,6 +66,7 @@ from .score_terms import (
     check_scored_stage,
     check_scored_stage_folds,
     check_series,
+    feeding_stage_keys,
     gate_stage_keys,
     periods_digest,
     plan_pinned_inputs,
@@ -618,9 +619,11 @@ class AttemptLedgerStore(ExternalAgentStore):
                         plan, body["periods"], evidence_series, producer
                     )
                     pinned = plan_pinned_inputs(connection, module_id)
-                    check_pinned_inputs_all(verified.receipt, gate_keys, pinned)
+                    # C4 and C5 also bind every stage feeding a gate stage (review F2-M2).
+                    fed_keys = feeding_stage_keys(parsed_spec, gate_keys)
+                    check_pinned_inputs_all(verified.receipt, fed_keys, pinned)
                     declarations = check_declarations(
-                        plan, verified.receipt, gate_keys, submitted_declarations, pinned
+                        plan, verified.receipt, fed_keys, submitted_declarations, pinned
                     )
                 except ScoreTermsRefused as error:
                     raise AttemptLedgerRefused(error.code, str(error)) from None
