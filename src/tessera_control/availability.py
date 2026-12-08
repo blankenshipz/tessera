@@ -248,9 +248,11 @@ def check_spec_availability(connection, spec: Any, required_checks: Iterable[str
        lock (``as_of_after_fold_test_end``);
     3. a stage feeding a fold or lock-set stage through stage inputs, every input: the earliest
        bound of the stages it feeds (``as_of_after_fold_train_end``, or the test-end code when
-       the bound is a lock set's);
-    4. a lock-set stage (``split_lock_ids``), every non-stage input: the latest test end of its
-       locks (``as_of_after_fold_test_end``);
+       the bound is a lock set's; a single-lock stage keeps its own training end rather than
+       a lock set's bound, and so do the stages upstream of it);
+    4. a lock-set stage (``split_lock_ids``), every non-stage input: the first test day, the
+       earlier of the plan's and its locks' earliest test key (``as_of_after_fold_test_end``);
+       an aggregating stage reads fold outputs, not raw test-period rows (review F2-M1);
     5. any other stage, in a strict campaign whose module declares a split policy, every
        non-stage input: the plan's first test day (``input_after_plan_test_start``).
 
@@ -293,7 +295,7 @@ def _check_inputs(
 
     stages = tuple(getattr(spec, "stages", ()))
     _check_test_input_feeds(stages)
-    bounds = _fold_bounds(connection, stages)
+    bounds = _fold_bounds(connection, stages, unbound_cap)
     for stage in stages:
         fold_end = bounds.get(stage.key)
         gate = getattr(stage, "gate_evidence", None)
@@ -359,7 +361,8 @@ def _check_inputs(
                     raise AvailabilityRefused(
                         AS_OF_AFTER_FOLD_TEST_END,
                         f"stage {stage.key!r}{feeds} input {name!r} is available at "
-                        f"{available_at}, after the latest fold test end {fold_end[1]}",
+                        f"{available_at}, after the first test day {fold_end[1]} of its lock "
+                        "set; an aggregating stage reads fold outputs, not raw test rows",
                     )
                 raise AvailabilityRefused(
                     AS_OF_AFTER_FOLD_TRAIN_END,
@@ -409,9 +412,11 @@ def _check_test_input_feeds(stages: tuple) -> None:
                     stack.append(item.stage)
 
 
-def _fold_bounds(connection, stages: tuple) -> dict[str, tuple[datetime, str, str, str]]:
+def _fold_bounds(
+    connection, stages: tuple, first_test_day: str | None = None
+) -> dict[str, tuple[datetime, str, str, str]]:
     """Each stage's bound as ``(instant, text, origin stage key, kind)``: its own (a fold's
-    training end, or a lock set's latest test end), and the earliest of every bound stage it
+    training end, or a lock set's first test day), and the earliest of every bound stage it
     feeds, through any chain of stage inputs (review F-M2). A stage-output input is derived from
     its upstream stage's inputs, so those inputs are bound too. Nothing is exempt."""
     from .campaign_models import StageOutputSource, StageSource
@@ -419,7 +424,7 @@ def _fold_bounds(connection, stages: tuple) -> dict[str, tuple[datetime, str, st
     by_key = {stage.key: stage for stage in stages}
     bounds: dict[str, tuple[datetime, str, str, str]] = {}
     for stage in stages:
-        own = _stage_bound(connection, stage)
+        own = _stage_bound(connection, stage, first_test_day)
         if own is None:
             continue
         origin = (own[0], own[1], stage.key, own[2])
@@ -436,11 +441,20 @@ def _fold_bounds(connection, stages: tuple) -> dict[str, tuple[datetime, str, st
                     continue
                 if item.stage not in by_key:
                     continue
+                if origin[3] == "test" and _has_single_lock(by_key[item.stage]):
+                    # A fold stage keeps its own training end; the lock set's first-test-day
+                    # cap binds the stages with no lock between it and the aggregator only.
+                    continue
                 current = bounds.get(item.stage)
                 if current is None or origin[0] < current[0]:
                     bounds[item.stage] = origin
                 stack.append(item.stage)
     return bounds
+
+
+def _has_single_lock(stage: Any) -> bool:
+    evidence = getattr(stage, "gate_evidence", None)
+    return evidence is not None and getattr(evidence, "split_lock_ids", None) is None
 
 
 def _artifact_as_of(connection, item: Any, as_of: str, *, strict, seen, depth) -> str | None:
@@ -484,15 +498,19 @@ def _artifact_as_of(connection, item: Any, as_of: str, *, strict, seen, depth) -
     return source_as_of
 
 
-def _stage_bound(connection, stage: Any) -> tuple[datetime, str, str] | None:
+def _stage_bound(
+    connection, stage: Any, first_test_day: str | None = None
+) -> tuple[datetime, str, str] | None:
     """A stage's own bound from its split lock(s), as ``(instant, text, kind)``.
 
     A single-lock stage: the fold's training end (kind ``"train"``); None when the stage binds
     no lock or its lock is not a policy fold. A stage bound to a lock set (``split_lock_ids``):
-    the latest test end of its locks (kind ``"test"``); every lock in the set must be a policy
-    fold, else the stage is refused. Day keys end at the next midnight UTC after the last key;
-    timestamp keys at the last key. A bound lock that cannot be found is refused, not read as
-    no bound (review R-11)."""
+    the first test day, the earlier of the plan's (``first_test_day``, when known) and the
+    earliest test key of its locks (kind ``"test"``; review F2-M1): an honest aggregator reads
+    fold outputs through stage inputs, never raw test-period rows. Every lock in the set must be
+    a policy fold, else the stage is refused. Day keys end at the next midnight UTC after the
+    last key; timestamp keys at the last key. A bound lock that cannot be found is refused,
+    not read as no bound (review R-11)."""
     evidence = getattr(stage, "gate_evidence", None)
     if evidence is None:
         return None
@@ -501,30 +519,35 @@ def _stage_bound(connection, stage: Any) -> tuple[datetime, str, str] | None:
         if window is None:
             return None
         return (window[0][0], window[0][1], "train")
-    ends = []
+    starts = []
+    if first_test_day is not None:
+        starts.append(_instant(f"{first_test_day}T00:00:00Z"))
     for lock_id in evidence.lock_ids:
-        window = _lock_window(connection, lock_id, stage.key)
+        window = _lock_window(connection, lock_id, stage.key, with_test_start=True)
         if window is None:
             raise AvailabilityRefused(
                 AS_OF_AFTER_FOLD_TEST_END,
                 f"stage {stage.key!r}: split lock {lock_id!r} in its lock set is not a "
                 "policy fold",
             )
-        ends.append(window[1])
-    latest = max(ends, key=lambda end: end[0])
-    return (latest[0], latest[1], "test")
+        starts.append(window[2])
+    first = min(starts)
+    return (first, first.strftime("%Y-%m-%dT%H:%M:%SZ"), "test")
 
 
 _Window = tuple[tuple[datetime, str], tuple[datetime, str]]
 
 
-def _lock_window(connection, lock_id: str, stage_key: str) -> _Window | None:
+def _lock_window(
+    connection, lock_id: str, stage_key: str, *, with_test_start: bool = False
+) -> Any:
     """One split lock's fold window as ``((train_end, text), (test_end, text))``.
 
     None when the lock is not a policy fold. Day keys end at the next midnight UTC after the
     last key of the partition; timestamp keys at the last key. A lock that is not recorded is
     refused (``plan_unresolvable``); a fold with no readable training end or test end is
-    refused rather than read as unbounded."""
+    refused rather than read as unbounded. With ``with_test_start`` the fold's first test
+    instant (the first test key; a day key at its midnight UTC) is appended."""
     import json
     from datetime import timedelta
 
@@ -579,10 +602,23 @@ def _lock_window(connection, lock_id: str, stage_key: str) -> _Window | None:
         raise AvailabilityRefused(
             AS_OF_AFTER_FOLD_TEST_END, f"stage {stage_key!r}: the fold has no readable test end"
         ) from None
-    return (
+    window: _Window = (
         (train_end, train_end.strftime("%Y-%m-%dT%H:%M:%SZ")),
         (test_end, test_end.strftime("%Y-%m-%dT%H:%M:%SZ")),
     )
+    if not with_test_start:
+        return window
+    try:
+        if len(test[0]) == 10:
+            test_start = datetime.strptime(test[0], "%Y-%m-%d").replace(tzinfo=UTC)
+        else:
+            test_start = _instant(test[0])
+    except (ValueError, AssertionError):
+        raise AvailabilityRefused(
+            AS_OF_AFTER_FOLD_TEST_END,
+            f"stage {stage_key!r}: the fold has no readable test start",
+        ) from None
+    return (*window, test_start)
 
 
 def _partition_keys(value: Any) -> list[str]:

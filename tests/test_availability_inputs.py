@@ -383,14 +383,33 @@ def _lock_set_db(env, available_at):
     )
 
 
-def test_a_lock_set_stage_is_bound_by_its_latest_test_end(env):
-    """12.1 row 4: the aggregating stage's inputs are capped by the latest test end."""
+def test_a_lock_set_stage_raw_inputs_are_capped_at_the_first_test_day(env):
+    """12.1 row 4 (review F2-M1): the aggregating stage's raw inputs stop at the first test
+    day of its locks, not the latest test end; it reads fold outputs through stage inputs."""
     spec = _with_inputs(env, as_of="2026-04-01T00:00:00Z", **_lock_set_gate())
-    check_spec_availability(_lock_set_db(env, "2026-03-28T00:00:00Z"), spec)
+    check_spec_availability(_lock_set_db(env, "2026-02-02T00:00:00Z"), spec)
+    for late in ("2026-02-02T00:00:01Z", "2026-03-28T00:00:00Z"):
+        with pytest.raises(AvailabilityRefused) as caught:
+            check_spec_availability(_lock_set_db(env, late), spec)
+        assert caught.value.code == AS_OF_AFTER_FOLD_TEST_END
+        assert "2026-02-02T00:00:00Z" in str(caught.value)
+
+
+def test_a_lock_set_stage_with_only_stage_inputs_passes_after_the_first_test_day(env):
+    """Review F2-M1: fold outputs reach the aggregator; a raw test-period read does not."""
+    fold = _stage(env, "s1", **_gate(env))
+    agg = _stage(env, "s2", inputs=_feeds("s1"), **_lock_set_gate())
+    db = _lock_set_db(env, "2026-01-15T00:00:00Z")
+    db.execute(
+        "INSERT INTO snapshot_files VALUES ('snap_raw', 'dataset-manifest.json', ?)",
+        (_manifest("2026-02-10T00:00:00Z"),),
+    )
+    check_spec_availability(db, _as_spec(fold, agg), STRICT)
+    agg["inputs"].append(_snap(env, "raw", "snap_raw"))
     with pytest.raises(AvailabilityRefused) as caught:
-        check_spec_availability(_lock_set_db(env, "2026-03-29T00:00:00Z"), spec)
+        check_spec_availability(db, _as_spec(fold, agg), STRICT)
     assert caught.value.code == AS_OF_AFTER_FOLD_TEST_END
-    assert "2026-03-28T00:00:00Z" in str(caught.value)
+    assert "'raw'" in str(caught.value)
 
 
 def test_a_stage_feeding_only_the_lock_set_stage_takes_its_bound(env):
@@ -404,9 +423,9 @@ def test_a_stage_feeding_only_the_lock_set_stage_takes_its_bound(env):
     raw = _spec(env, prep, agg)
     raw["as_of"] = "2026-04-01T00:00:00Z"
     spec = parse_spec(raw)
-    check_spec_availability(_lock_set_db(env, "2026-03-28T00:00:00Z"), spec)
+    check_spec_availability(_lock_set_db(env, "2026-02-02T00:00:00Z"), spec)
     with pytest.raises(AvailabilityRefused) as caught:
-        check_spec_availability(_lock_set_db(env, "2026-03-29T00:00:00Z"), spec)
+        check_spec_availability(_lock_set_db(env, "2026-03-28T00:00:00Z"), spec)
     assert caught.value.code == AS_OF_AFTER_FOLD_TEST_END
     assert "'s1'" in str(caught.value) and "feeds gate stage 's2'" in str(caught.value)
 

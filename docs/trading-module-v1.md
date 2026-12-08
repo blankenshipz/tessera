@@ -355,7 +355,7 @@ input's source `as_of`) must not be after the cap, and never after `as_of`.
 | Fold stage (one lock) | not in `test_inputs` | the fold's training end (as today) | `as_of_after_fold_train_end` (existing) |
 | Fold stage (one lock) | in `test_inputs` | the fold's **test end**: next midnight UTC after the lock's last `test` key (day keys), or the last `test` key (timestamp keys) | `as_of_after_fold_test_end` (new) |
 | Any stage feeding a fold stage through stage inputs | every input | the earliest training end of the folds it feeds (as today, `_fold_bounds`) | `as_of_after_fold_train_end` |
-| Aggregating stage (`split_lock_ids`, 12.3) | every non-stage input | the latest test end of its locks | `as_of_after_fold_test_end` |
+| Aggregating stage (`split_lock_ids`, 12.3), and a stage with no lock that feeds it | every non-stage input | the **first test day**: the earlier of the plan's first test day (strict, when known) and the earliest `test` key of its locks. The aggregator reads fold outputs through stage inputs; it holds no raw test-period rows. A fold stage feeding it keeps its own training end | `as_of_after_fold_test_end` |
 | Any other stage, strict campaign whose module declares a split policy | every input | the plan's first test day (the instant `as_of` is bounded by today) | `input_after_plan_test_start` (new) |
 
 In this table, "as today" and "new" are relative to the change that introduced the per-stage
