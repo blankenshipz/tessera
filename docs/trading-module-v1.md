@@ -205,7 +205,16 @@ plan's namespace refuses with `plan_seal_unreadable` instead.
 and the sha256 of each of its non-empty files as its stored inventory lists them. Admission does
 not read the dates of a snapshot's rows, so a different snapshot cut from the same raw data,
 with different file bytes, is not caught. That no other snapshot holds rows from the
-sealed window is vouched for by the plan author, not checked.
+sealed window is vouched for by the plan author, not checked. The file seal also over-refuses:
+any other snapshot that holds a non-empty file byte-identical to one in a sealed snapshot (a
+common schema or README file, say) is refused in every project, permanently, under any id. A
+locked plan version cannot be removed, so this cannot be undone.
+
+**Operator recovery: a snapshot refused for a shared file.** Nothing unseals a pinned snapshot.
+To evaluate on that window, register a new snapshot under a new id whose files share no
+non-empty file with any sealed snapshot (drop or alter the common file), pin its id and digest
+in a new plan version and lock it. Snapshots for other stages must likewise not carry a file
+that a sealed snapshot holds.
 
 ## Gate series
 
@@ -273,7 +282,8 @@ serve two criteria. Refusals, each fail closed:
 **Either fires.** A criterion fires when its bootstrap interval's low bound (`interval_low_le`)
 or its estimate (`estimate_le`) is at or below its threshold; a non-finite estimate or bound
 fires. The result is `killed` when the net-Sharpe kill rule fires **or** any criterion fires,
-and `detects_edge` is false when killed. The stored result gains `criteria` and `killed`, and
+and `detects_edge` is false when killed. When only a criterion fires, `kill.fired` stays
+false while `killed` is true; `killed` carries the verdict, and consumers read `killed`. The stored result gains `criteria` and `killed`, and
 the binding gains `evidence: {name: digest}`, only when the plan declares criteria.
 
 What it does **not** prove: that each value is an honest statistic over the right names. The
