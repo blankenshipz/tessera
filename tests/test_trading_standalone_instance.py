@@ -60,7 +60,7 @@ class Block:
 sys.meta_path.insert(0, Block())
 import pytest
 
-inner = sys.argv[2] + "::test_inner_trading_only_instance"
+inner = sys.argv[2] + "::" + sys.argv[3]
 sys.exit(pytest.main(["-p", "no:cacheprovider", "-q", "-x", inner]))
 """
 
@@ -99,11 +99,11 @@ def _site(tmp_path: Path) -> Path:
     return site
 
 
-@pytest.mark.skipif(INNER, reason="the outer launcher does not run inside the fresh interpreter")
-def test_fresh_trading_only_instance_from_plan_lock_to_receipt_bound_gate_score(tmp_path):
+def _run_inner(tmp_path: Path, name: str) -> None:
+    """Run the inner test ``name`` in a fresh interpreter and require that it passed."""
     site = _site(tmp_path)
     result = subprocess.run(
-        [sys.executable, "-S", "-c", PROBE, ",".join(BLOCKED), str(Path(__file__))],
+        [sys.executable, "-S", "-c", PROBE, ",".join(BLOCKED), str(Path(__file__)), name],
         capture_output=True,
         text=True,
         cwd=ROOT,
@@ -117,6 +117,11 @@ def test_fresh_trading_only_instance_from_plan_lock_to_receipt_bound_gate_score(
     )
     assert result.returncode == 0, (result.stdout + result.stderr)[-6000:]
     assert "1 passed" in result.stdout, result.stdout[-3000:]
+
+
+@pytest.mark.skipif(INNER, reason="the outer launcher does not run inside the fresh interpreter")
+def test_fresh_trading_only_instance_from_plan_lock_to_receipt_bound_gate_score(tmp_path):
+    _run_inner(tmp_path, "test_inner_trading_only_instance")
 
 
 @pytest.mark.skipif(INNER, reason="the outer launcher does not run inside the fresh interpreter")
