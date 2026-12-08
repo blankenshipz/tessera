@@ -1988,6 +1988,22 @@ def test_a_fold_output_can_still_be_scored_as_a_diagnostic(tmp_path, monkeypatch
 # -- the scored stage covers every fold (gate-v2 H10, change plan 12.2 rule 2) -----------------
 
 
+def _lock_digests(bound, lock_ids):
+    connection = _connect(bound.env.state / "tessera.sqlite3")
+    try:
+        return [
+            {
+                "lock_id": lock_id,
+                "membership_digest": connection.execute(
+                    "SELECT membership_digest FROM gate_split_locks WHERE id=?", (lock_id,)
+                ).fetchone()[0],
+            }
+            for lock_id in lock_ids
+        ]
+    finally:
+        connection.close()
+
+
 def _two_year(tmp_path, monkeypatch):
     """A plan testing two years: ``gate`` holds the first year's fold lock and ``aggregate``
     names both locks as a set."""
@@ -2049,4 +2065,34 @@ def test_a_module_without_a_split_policy_is_not_checked(tmp_path, monkeypatch):
     bound.receipt_outputs = [periods_digest(WINNING)]
     recorded = bound.score(WINNING)
     assert recorded.status_code == 201, recorded.text
+    assert "split_locks" not in recorded.json()["binding"]
+
+
+def test_the_stage_covering_every_year_is_scored_and_its_locks_are_stored(tmp_path, monkeypatch):
+    bound = _two_year(tmp_path, monkeypatch)
+    bound.receipt_outputs = []
+    bound.other_stages = [{"stage_key": "aggregate", "outputs": [periods_digest(WINNING)]}]
+    experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)
+    expected = {
+        "plan_digest": digest,
+        "experiment_id": experiment_id,
+        "stage_key": "aggregate",
+        "split_locks": _lock_digests(bound, sorted(bound.fold_locks.values())),
+    }
+    computed = bound.score(WINNING, key="c", compute=True)
+    assert computed.status_code == 200, computed.text
+    assert computed.json()["binding"] == expected
+    recorded = bound.score(WINNING, expected_result_digest=computed.json()["result_digest"])
+    assert recorded.status_code == 201, recorded.text
+    assert recorded.json()["binding"] == expected
+    listed = bound.client.get(f"/attempt-programs/{bound.program}/scores", headers=bound.proposer)
+    assert listed.json()["scores"][0]["binding"] == expected
+
+
+def test_a_single_lock_score_response_has_no_split_locks_key(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    recorded = bound.score(WINNING)
+    assert recorded.status_code == 201, recorded.text
+    # An absent lock list is dropped from the response, not sent as ``null``.
     assert "split_locks" not in recorded.json()["binding"]

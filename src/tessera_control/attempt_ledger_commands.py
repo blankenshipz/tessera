@@ -609,9 +609,9 @@ class AttemptLedgerStore(ExternalAgentStore):
                         verified.receipt, periods_digest(body["periods"]), gate_keys
                     )
                     check_scored_stage(scored_stage, plan)
-                    # The stage must cover every declared fold; the lock list is kept for
-                    # the binding (gate-v2 H10e).
-                    split_locks = check_scored_stage_folds(  # noqa: F841
+                    # The stage must cover every declared fold; a lock-set stage returns its
+                    # locks for the binding.
+                    split_locks = check_scored_stage_folds(
                         connection, module_id, parsed_spec, scored_stage
                     )
                     evidence = check_evidence_series(
@@ -627,9 +627,12 @@ class AttemptLedgerStore(ExternalAgentStore):
                 plan_digest = plan.plan_digest
                 series = plan.series
                 binding = {"plan_digest": plan.plan_digest, "experiment_id": plan.experiment_id}
-                if plan.gate_stage is not None:
-                    # Only when the plan names its stage, so existing bindings do not move.
+                # ``binding`` is inside ``result_digest``, so keys are added only when the plan
+                # names its stage or the stage is a lock set; existing bindings do not move.
+                if plan.gate_stage is not None or split_locks is not None:
                     binding["stage_key"] = scored_stage
+                if split_locks is not None:
+                    binding["split_locks"] = split_locks
                 if plan.criteria:
                     binding["evidence"] = evidence
                     criteria = [
