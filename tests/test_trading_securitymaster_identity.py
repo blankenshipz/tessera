@@ -60,7 +60,8 @@ def _rows(*runs: tuple[str, str, str]) -> list[tuple[str, str]]:
 # symbol -> (history, name, type, exchange, status, delisted_at, cik, file, rows)
 LIBRARY = {
     # A recycled ticker, two companies and a long hole in one active file. The
-    # vendor's CIK belongs to the later company, whose first EDGAR filing is years after the early rows.
+    # vendor's CIK belongs to the later company, whose first EDGAR filing is
+    # years after the early rows.
     "TSTA": (
         "TSTA:2033-03-02",
         "Alpha Works Inc",
@@ -120,8 +121,8 @@ LIBRARY = {
         "TSTE_day_delisted_2034-07-28.csv",
         _rows(("2034-03-06", "2035-11-30", "30")),
     ),
-    # A gap file carrying the old company's CIK: it deregistered before the later rows, so the rows after
-    # the hole are another security.
+    # A gap file carrying the old company's CIK: it deregistered before the
+    # later rows, so the rows after the hole are another security.
     "TSTF": (
         "TSTF:2031-10-06",
         "Zeta Holdings Corp",
