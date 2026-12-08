@@ -124,15 +124,74 @@ What the gate path refuses:
   the built-in default even if approved (`policy_is_resolver_default`; use another
   `policy_id`), and an approval whose stored content no longer digests to its pin
   (`policy_digest_mismatch`); `accept_assumed` comes from the plan only;
-* in core, a gate score whose producing attempt did not receive the pinned file as an input
-  with that sha256 (`score_pinned_input_missing`). Stage code can also call
+* in core, a gate score unless the final attempt of every gate stage succeeded and received
+  the pinned file as an input with that sha256 (`score_pinned_input_missing`). Stage code can also call
   `require_pinned_policy(plan, content)`, which refuses bytes that differ from the pin
   (`delisting_policy_digest_mismatch`); core does not run it for the stage.
 
 What it does **not** prove: that the stage's code read or applied the policy. It proves only
 that the plan names one owner-chosen policy by digest and that exactly that file was delivered
-to the attempt that produced the scored output. Whether the returns honour it rests on the
-stage code, which the platform does not inspect.
+to every gate stage. Whether the returns honour it rests on the stage code, which the platform
+does not inspect.
+
+v1 covers a fixed return after a gap; booking and late endings are plan text. The policy file
+says which terminal return applies after how many sessions without a price. Which period the
+terminal return is booked in, and how a series that ends inside the last `missing_sessions`
+sessions of the data is treated, are not in the file: the plan states them, and the plan
+digest covers that text. The caller of `final_return(sessions_missing)` counts the missing
+sessions from the last session of the data the stage holds (the plan names that end).
+
+## Sealed holdout snapshot
+
+A plan pins the snapshot cut for its sealed window as `sealed_holdout.snapshot` (snapshot id
+and sha256 digest). Core reads the pins through the optional module hook
+`plan_sealed_inputs(extension)`; Trading returns the one `sealed_holdout` pin, or nothing when
+the plan has none. The rules are in core and name no module:
+
+1. **Sealed from the lock, forever, instance-wide.** Every snapshot pinned by any LOCKED version
+   of a plan experiment, current or superseded, is sealed in every project from the moment that
+   version is locked. Re-locking the plan without the pin does not unseal it. Proposed and
+   rejected versions seal nothing.
+2. **Who may read it.** A stage input whose content digest (snapshot digest, artifact sha256)
+   equals a sealed digest, or a snapshot input whose id equals a pinned id, is refused unless the
+   stage is the authorised holdout stage. The same bytes under another snapshot id, and the
+   pinned id at another digest, are both refused.
+3. **The authorised holdout stage.** The stage declares `evaluation.holdout` naming that
+   snapshot; the campaign is pinned to the module whose current LOCKED plan pins it; that plan
+   sets `sealed_holdout.claim_scope` (optional, placeholder example `holdout-claim-0`), and the
+   stage's `claim_scope` equals it. A plan without `claim_scope` authorises no stage, so under it
+   no stage can ever receive the snapshot.
+4. **Never a fold stage.** A holdout stage for a sealed snapshot must not carry a split lock
+   (`gate_evidence`). A holdout stage is final and its outputs feed no stage and no other
+   campaign, so it is not upstream of a fold stage either. No fold stage is exempt from its
+   fold-end bound for the pinned snapshot.
+5. **Once, in any scope.** A claim on a sealed digest by any other campaign, in any claim scope
+   and any project, refuses a second one. A claim that ended without a score (`spent`) still
+   counts. This is checked at submit, at approval and inside the transaction that opens the
+   claim; a re-approval of the claiming campaign is not refused by its own claim.
+6. **Fail closed.** A hook that raises or returns anything but a list of
+   `{name, snapshot_id, digest}` entries refuses submit, approval and input release, and the
+   data route is treated as sealed.
+
+Refusal codes. At submit and approval they are a 409 carrying the code; before an input
+release the attempt fails with `sealed_partition` and the reason starts with the code:
+
+| Code | When |
+|---|---|
+| `plan_sealed_input_refused` | a sealed snapshot, its bytes or its id reach a stage that is not the authorised holdout stage |
+| `holdout_claim_not_planned` | a holdout stage on a sealed snapshot that the current LOCKED plan of the campaign's module does not authorise (no or another `claim_scope`, another module, no module) |
+| `holdout_stage_is_fold_stage` | that holdout stage carries a split lock |
+| `holdout_already_claimed` | another campaign already holds a claim on the sealed digest, in any scope |
+| `plan_seal_unreadable` | a module's `plan_sealed_inputs` hook raised or returned a wrong shape |
+
+**Residual: uninstalling the module drops its seals.** Core reads a plan's pins through the
+owning module's hook. A plan namespace whose module is no longer installed cannot be read and
+is skipped, so its pins seal nothing until the module is installed again.
+
+**What the seal covers.** The seal is on the pinned bytes: the pinned snapshot's digest and id.
+Admission does not read the dates of a snapshot's rows, so a different snapshot cut from the
+same raw data, with different bytes, is not caught. That no other snapshot holds rows from the
+sealed window is vouched for by the plan author, not checked.
 
 ## Licensed data
 
