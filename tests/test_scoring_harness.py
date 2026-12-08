@@ -210,7 +210,19 @@ def test_trading_scoring_module_ships_no_cost_or_kill_constants():
     pytest.importorskip("tessera_trading", reason="the optional Trading distribution")
     import tessera_trading.scoring as scoring
 
-    assert set(scoring.__all__) == {"CostModel", "kill_nonpositive_net_sharpe"}
+    assert set(scoring.__all__) == {
+        "CostModel",
+        "kill_nonpositive_net_sharpe",
+        "periods_bytes",
+        "periods_digest",
+        "write_periods_output",
+        "series_bytes",
+        "series_digest",
+        "write_series_output",
+        "declaration_bytes",
+        "declaration_digest",
+        "write_declaration_output",
+    }
     assert not [name for name in dir(scoring) if "BPS" in name or "BASELINE" in name]
 
 
