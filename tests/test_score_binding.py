@@ -7,7 +7,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from synthetic_module_fixture import insert_locked_synthetic_plan, install_synthetic
+from synthetic_module_fixture import insert_locked_synthetic_plan, install_synthetic, synthetic
 from test_attempt_ledger_api import _agent
 from test_research_module_governance import _approve, _post, _world
 from test_research_split_checks import _fold, _lock
@@ -1983,3 +1983,70 @@ def test_a_fold_output_can_still_be_scored_as_a_diagnostic(tmp_path, monkeypatch
     assert stored["role"] == "diagnostic"
     assert stored["binding"] is None
     assert stored["result"]["diagnostic"]["source_bound"] is True
+
+
+# -- the scored stage covers every fold (gate-v2 H10, change plan 12.2 rule 2) -----------------
+
+
+def _two_year(tmp_path, monkeypatch):
+    """A plan testing two years: ``gate`` holds the first year's fold lock and ``aggregate``
+    names both locks as a set."""
+    bound = Bound(tmp_path, monkeypatch, test_years=(2005, 2006))
+    bound.gate_stage_keys = frozenset({"gate", "aggregate"})
+    bound.stage_locks = {
+        "gate": [bound.fold_locks[2005]],
+        "aggregate": sorted(bound.fold_locks.values()),
+    }
+    return bound
+
+
+def test_a_single_folds_stage_cannot_be_the_gate_score_of_a_multi_year_plan(tmp_path, monkeypatch):
+    bound = _two_year(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    for key, compute in (("c", True), ("r", False)):
+        refused = bound.score(WINNING, key=key, compute=compute)
+        assert (refused.status_code, refused.json()["code"]) == (409, "score_stage_partial")
+        assert "[2005]" in refused.json()["detail"]
+        assert "[2005, 2006]" in refused.json()["detail"]
+    listed = bound.client.get(f"/attempt-programs/{bound.program}/scores", headers=bound.proposer)
+    assert listed.json()["scores"] == []
+
+
+def test_a_one_year_plan_scores_its_single_fold_stage(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)
+    recorded = bound.score(WINNING)
+    assert recorded.status_code == 201, recorded.text
+    # A single-lock stage adds nothing to the binding, so existing bindings do not move.
+    assert recorded.json()["binding"] == {"plan_digest": digest, "experiment_id": experiment_id}
+
+
+@pytest.mark.parametrize("case", ["policy_raises", "lock_missing", "no_gate_evidence"])
+def test_an_unreadable_split_policy_refuses_the_score(tmp_path, monkeypatch, case):
+    bound = Bound(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    if case == "policy_raises":
+
+        def unreadable(*_args, **_kwargs):
+            raise RuntimeError("synthetic: the policy cannot be read")
+
+        monkeypatch.setattr(synthetic(), "split_policy", unreadable)
+    elif case == "lock_missing":
+        bound.stage_locks = {"gate": ["split_lock_absent"]}
+    else:
+        bound.stage_locks = {"gate": None}
+    refused = bound.score(WINNING, compute=True)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_stage_partial")
+
+
+def test_a_module_without_a_split_policy_is_not_checked(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch, test_years=(2005, 2006))
+    # The stage has no gate_evidence in a two-year plan, which would refuse, but a module
+    # without the hook declares no folds to cover.
+    bound.stage_locks = {"gate": None}
+    monkeypatch.delattr(synthetic(), "split_policy")
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    recorded = bound.score(WINNING)
+    assert recorded.status_code == 201, recorded.text
+    assert "split_locks" not in recorded.json()["binding"]
