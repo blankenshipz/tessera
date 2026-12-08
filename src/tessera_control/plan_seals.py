@@ -7,9 +7,11 @@ the pin cannot unseal it; the locked versions are the record, so there is no tab
 Each extension namespace of a locked version is read through its owning module's optional
 ``plan_sealed_inputs(extension) -> list[{"name", "snapshot_id", "digest"}]`` hook. A namespace
 no registered or installed module owns is skipped (the one residual: uninstalling a module
-drops its seals), and so is an owner without the hook. A hook that raises or returns anything
-but that shape fails closed with ``plan_seal_unreadable``; so does stored content that cannot
-be read. Domain-neutral: core never interprets a module's extension itself.
+drops its seals), and so is an owner without the hook. An installed but broken module that
+owns the namespace, or whose module id cannot be read, refuses instead of skipping.
+A hook that raises or returns anything but that shape fails closed with
+``plan_seal_unreadable``; so does stored content that cannot be read.
+Domain-neutral: core never interprets a module's extension itself.
 """
 
 from __future__ import annotations
@@ -64,6 +66,21 @@ def _sealed_items(module_id: str, experiment_id: str, value: Any) -> list[PlanSe
     return seals
 
 
+def _broken_owner_may_exist(namespace: str) -> bool:
+    """True when an installed but broken entry owns the namespace, or carries no module id
+    (so it might). A broken upgrade is not an owner decision; its seals must not drop."""
+    from .research_modules import discover_all, module_namespace
+
+    for item in discover_all():
+        if item.get("broken") is None:
+            continue
+        manifest = item.get("manifest")
+        module_id = getattr(manifest, "module_id", None)
+        if not isinstance(module_id, str) or module_namespace(module_id) == namespace:
+            return True
+    return False
+
+
 def plan_seals(connection: sqlite3.Connection) -> list[PlanSeal]:
     """Every seal pinned by every locked experiment version, in row order.
 
@@ -95,6 +112,10 @@ def plan_seals(connection: sqlite3.Connection) -> list[PlanSeal]:
             except Exception as error:
                 raise _unreadable(f"the owner of namespace {namespace!r} is unreadable") from error
             if owner is None:
+                if _broken_owner_may_exist(namespace):
+                    raise _unreadable(
+                        f"an installed module that may own namespace {namespace!r} is broken"
+                    )
                 continue
             module_id, target = owner
             hook = getattr(target, "plan_sealed_inputs", None)

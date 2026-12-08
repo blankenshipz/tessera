@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 from synthetic_module_fixture import synthetic, synthetic_plan_content
 
-from tessera_control import research_experiments
+from tessera_control import research_experiments, research_modules
 from tessera_control.evaluation_models import reset_metric_categories
 from tessera_control.plan_seals import (
     PLAN_SEAL_UNREADABLE,
@@ -174,7 +174,8 @@ def test_an_invalid_extension_is_refused_not_skipped(connection):
     assert raised.value.code == PLAN_SEAL_UNREADABLE
 
 
-def test_an_extension_with_no_installed_module_is_skipped(connection):
+def test_an_extension_with_no_installed_module_is_skipped(connection, monkeypatch):
+    monkeypatch.setattr(research_modules, "discover_all", lambda: ())
     register_module(synthetic())
     experiment_id = _experiment(connection)
     _version(
@@ -188,6 +189,44 @@ def test_an_extension_with_no_installed_module_is_skipped(connection):
         },
     )
     assert plan_sealed_digests(connection) == frozenset({PIN_A["digest"]})
+
+
+_BROKEN = {"plugin_name": "example_plugin", "broken": "ImportError: example"}
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        _BROKEN,
+        {**_BROKEN, "manifest": SimpleNamespace(module_id="tessera.nobody_installed")},
+    ],
+    ids=["without-module-id", "owning-the-namespace"],
+)
+def test_a_broken_installed_module_is_refused_not_skipped(connection, monkeypatch, broken):
+    monkeypatch.setattr(research_modules, "discover_all", lambda: (broken,))
+    _version(
+        connection,
+        _experiment(connection),
+        1,
+        "locked",
+        {"nobody_installed": {"sealed_holdout": {"snapshot": PIN_B}}},
+    )
+    with pytest.raises(PlanSealRefused) as raised:
+        plan_seals(connection)
+    assert raised.value.code == PLAN_SEAL_UNREADABLE
+
+
+def test_a_broken_module_owning_another_namespace_does_not_refuse(connection, monkeypatch):
+    broken = {**_BROKEN, "manifest": SimpleNamespace(module_id="tessera.someone_else")}
+    monkeypatch.setattr(research_modules, "discover_all", lambda: (broken,))
+    _version(
+        connection,
+        _experiment(connection),
+        1,
+        "locked",
+        {"nobody_installed": {"sealed_holdout": {"snapshot": PIN_B}}},
+    )
+    assert plan_seals(connection) == []
 
 
 def test_an_instance_without_the_experiment_tables_has_no_seals():
