@@ -511,6 +511,7 @@ def test_inner_two_year_walk_forward(tmp_path, monkeypatch):
     state directory from :func:`test_inner_trading_only_instance`, whose one-year plan and
     final ``-experimental`` label it leaves untouched."""
     from campaign_runner_harness import dump
+    from test_research_module_governance import _post
 
     from tessera_control.score_terms import periods_bytes
 
@@ -541,6 +542,42 @@ def test_inner_two_year_walk_forward(tmp_path, monkeypatch):
     assert world.stages(campaign["id"]) == dict.fromkeys(
         ("policy", "gate0", "gate1", "aggregate"), "succeeded"
     )
+
+    # Score it. The fold stages and the aggregate wrote different period values, so each
+    # periods file has its own digest and names exactly one producing stage.
+    def score(base, key):
+        body = {"periods": returns(base), "campaign_id": campaign["id"]}
+        return _post(
+            instance.client,
+            f"/attempt-programs/{instance.program}/scores",
+            body,
+            instance.proposer,
+            key,
+        )
+
+    recorded = score(0.004, "two-s")
+    assert recorded.status_code == 201, recorded.text
+    assert recorded.json()["binding"] == {
+        "experiment_id": instance.plan[0],
+        "plan_digest": instance.plan[1],
+        "stage_key": "aggregate",
+        "split_locks": [
+            {"lock_id": lock_id, "membership_digest": _membership_digest(world, lock_id)}
+            for lock_id in sorted(instance.locks.values())
+        ],
+    }
+    # One fold's returns: the plan names its scored stage (``scoring.gate_stage``), and that
+    # check runs before the fold-coverage check, so this is ``score_stage_not_planned``.
+    # ``score_stage_partial`` on a real receipt is not reachable while the plan names
+    # ``gate_stage``; it stays covered by the score-stage unit tests.
+    refused = score(0.001, "two-s-fold")
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_stage_not_planned")
+
+
+def _membership_digest(world, lock_id) -> str:
+    return world.row("SELECT membership_digest FROM gate_split_locks WHERE id=?", lock_id)[
+        "membership_digest"
+    ]
 
 
 def _two_year_instance(tmp_path, monkeypatch):
