@@ -34,7 +34,11 @@ from pydantic import (
 )
 
 from tessera_control.research_models import StrictResearchRequest
-from tessera_control.research_modules import MetricVocabularyEntry, ResearchModuleManifest
+from tessera_control.research_modules import (
+    InstanceConfigRefused,
+    MetricVocabularyEntry,
+    ResearchModuleManifest,
+)
 from tessera_trading.delisting import delisting_pin_problem, pinned_inputs
 from tessera_trading.scoring import (  # noqa: F401 - re-export
     periods_bytes,
@@ -400,14 +404,19 @@ def load_experiment(
     experiment_id, digest = config.experiment_ref.split("@", 1)
     experiment = validate_experiment(resolve(experiment_id, digest, EXPERIMENT_EXTENSION_NAMESPACE))
     if experiment["status"] == "EXAMPLE":
-        raise ValueError("a configured plan experiment must not be the EXAMPLE")
+        raise InstanceConfigRefused(
+            "plan_status_example", "a configured plan experiment must not be the EXAMPLE"
+        )
     if experiment["status"] != "LOCKED":
-        raise ValueError("a configured plan experiment must have status LOCKED")
+        raise InstanceConfigRefused(
+            "plan_status_not_locked", "a configured plan experiment must have status LOCKED"
+        )
     problem = delisting_pin_problem(experiment)
     if problem is not None:
-        raise ValueError(
-            f"{problem}: a locked plan must pin an owner-approved delisting policy by digest,"
-            " not the placeholder or the resolver default"
+        raise InstanceConfigRefused(
+            problem,
+            "a locked plan must pin an owner-approved delisting policy by digest,"
+            " not the placeholder or the resolver default",
         )
     return experiment
 

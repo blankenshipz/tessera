@@ -114,7 +114,9 @@ POST /modules/tessera.trading/enable      {"config": {"experiment_ref": "rexp_<i
 tessera modules approve <proposal_id> --expected-proposal-digest <digest> ...
 ```
 
-Enabling against an `EXAMPLE` or `DRAFT` plan is refused with `module_config_refused`.
+Enabling against an `EXAMPLE` or `DRAFT` plan is refused with `module_config_refused`; the
+detail names the module's reason, `config_refused:plan_status_example` or
+`config_refused:plan_status_not_locked`.
 
 ## 6. Run a campaign on the local worker (verified in-process)
 

@@ -24,7 +24,11 @@ from pydantic import (
 )
 
 from tessera_control.research_models import StrictResearchRequest
-from tessera_control.research_modules import MetricVocabularyEntry, ResearchModuleManifest
+from tessera_control.research_modules import (
+    InstanceConfigRefused,
+    MetricVocabularyEntry,
+    ResearchModuleManifest,
+)
 
 MODULE_ID = "tessera.synthetic"
 EXPERIMENT_EXTENSION_NAMESPACE = "synthetic"
@@ -261,9 +265,13 @@ def load_experiment(
     experiment_id, digest = config.experiment_ref.split("@", 1)
     experiment = validate_experiment(resolve(experiment_id, digest, EXPERIMENT_EXTENSION_NAMESPACE))
     if experiment["status"] == "EXAMPLE":
-        raise ValueError("a configured plan experiment must not be the EXAMPLE")
+        raise InstanceConfigRefused(
+            "plan_status_example", "a configured plan experiment must not be the EXAMPLE"
+        )
     if experiment["status"] != "LOCKED":
-        raise ValueError("a configured plan experiment must have status LOCKED")
+        raise InstanceConfigRefused(
+            "plan_status_not_locked", "a configured plan experiment must have status LOCKED"
+        )
     return experiment
 
 

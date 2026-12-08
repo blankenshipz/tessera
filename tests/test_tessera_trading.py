@@ -21,6 +21,7 @@ from trading_package import SYNTHETIC_POLICY_REF, TRADING_SRC, install_trading, 
 from tessera_control import research_modules
 from tessera_control.evaluation_models import MetricGate, reset_metric_categories
 from tessera_control.research_modules import (
+    InstanceConfigRefused,
     discover_all,
     effective_manifest,
     load_plugin,
@@ -271,6 +272,41 @@ def test_a_plan_that_is_not_locked_is_not_loaded_whatever_the_core_lock_says():
         "delisting_policy_ref": dict(SYNTHETIC_POLICY_REF),
     }
     assert module.load_experiment(config, resolve=lambda *_args: dict(locked))["status"] == "LOCKED"
+
+
+_CONFIG = {"experiment_ref": "rexp_" + "a" * 32 + "@" + "b" * 64}
+
+
+def test_an_example_plan_refuses_with_a_code():
+    """R5: the hook's refusal carries a code core relays as ``config_refused:<code>``."""
+    plan = _example_plan() | {"status": "EXAMPLE"}
+    with pytest.raises(InstanceConfigRefused, match="must not be the EXAMPLE") as refused:
+        trading().load_experiment(_CONFIG, resolve=lambda *_args: dict(plan))
+    assert refused.value.code == "plan_status_example"
+
+
+def test_a_draft_plan_refuses_with_a_code():
+    plan = _example_plan() | {"status": "DRAFT"}
+    with pytest.raises(InstanceConfigRefused, match="must have status LOCKED") as refused:
+        trading().validate_instance_config(_CONFIG, resolve=lambda *_args: dict(plan))
+    assert refused.value.code == "plan_status_not_locked"
+
+
+def test_an_example_policy_pin_refuses_with_its_code():
+    trading()
+    from tessera_trading import delisting
+
+    plan = _example_plan() | {
+        "status": "LOCKED",
+        "delisting_policy_ref": {
+            "policy_digest": delisting.EXAMPLE_POLICY_DIGEST,
+            "accept_assumed": False,
+        },
+    }
+    with pytest.raises(InstanceConfigRefused, match="delisting_policy_is_example") as refused:
+        trading().load_experiment(_CONFIG, resolve=lambda *_args: dict(plan))
+    assert refused.value.code == "delisting_policy_is_example"
+    assert refused.value.detail.startswith("a locked plan must pin")
 
 
 def test_the_periods_writer_writes_the_bytes_a_gate_score_binds_to(tmp_path):

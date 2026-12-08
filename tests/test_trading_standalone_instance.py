@@ -263,15 +263,20 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
     # 2. The EXAMPLE plan and a DRAFT plan cannot enable the module. The Trading extension
     # validates against the installed (not enabled) module, so the experiment can be created;
     # whether it is refused at create/lock or at enable, it is refused for its own status.
-    # The API reports only ``module_config_refused``; the module's own hook, run over the same
-    # database, shows the reason is the plan's status.
-    reasons = {"EXAMPLE": "must not be the EXAMPLE", "DRAFT": "must have status LOCKED"}
-    for status, reason in reasons.items():
+    # The API reports ``module_config_refused`` with the module's own coded reason
+    # (``config_refused:plan_status_*``); the module's hook, run over the same database,
+    # gives the same reason.
+    reasons = {
+        "EXAMPLE": ("must not be the EXAMPLE", "config_refused:plan_status_example"),
+        "DRAFT": ("must have status LOCKED", "config_refused:plan_status_not_locked"),
+    }
+    for status, (reason, coded) in reasons.items():
         attempt = lock_plan(status.lower(), extension(status=status))
         assert isinstance(attempt, tuple), attempt.text
         refused = configure("enable", f"en-{status.lower()}", attempt)
         assert refused.status_code == 409, refused.text
         assert refused.json()["code"] == "module_config_refused", refused.text
+        assert coded in refused.json()["detail"], refused.text
         connection = _connect(database)
         try:
             with pytest.raises(ValueError, match=reason):
