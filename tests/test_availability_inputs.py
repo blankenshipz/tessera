@@ -17,6 +17,7 @@ from test_campaign_code_receipts import _grants_to, _spec, _stage
 import tessera_control.research_experiments as research_experiments
 import tessera_control.research_module_state as research_module_state
 from tessera_control.availability import (
+    AS_OF_AFTER_FOLD_TEST_END,
     AS_OF_AFTER_FOLD_TRAIN_END,
     AS_OF_AFTER_PLAN_TEST_START,
     AVAILABLE_AT_INVALID,
@@ -25,6 +26,7 @@ from tessera_control.availability import (
     INPUT_NOT_YET_AVAILABLE,
     PLAN_UNRESOLVABLE,
     AvailabilityRefused,
+    _lock_window,
     check_spec_availability,
 )
 from tessera_control.campaign_models import parse_spec
@@ -155,7 +157,9 @@ def test_a_malformed_available_at_has_its_own_code(env):
         assert _refused(connection, _with_inputs(env), ()) == AVAILABLE_AT_INVALID
 
 
-def _fold_lock(train_last="2026-01-30", test_start="2026-02-02"):
+def _fold_lock(
+    train_last="2026-01-30", test_start="2026-02-02", test_last=None, lock_id="lock_fold1"
+):
     policy = [
         "embargo_sessions=1",
         "key=day",
@@ -166,10 +170,10 @@ def _fold_lock(train_last="2026-01-30", test_start="2026-02-02"):
     ]
     partitions = {
         "train": {"keys": ["2026-01-02", train_last]},
-        "test": {"keys": [test_start]},
+        "test": {"keys": [test_start] if test_last is None else [test_start, test_last]},
         "policy": {"keys": policy},
     }
-    return ("lock_fold1", json.dumps(partitions))
+    return (lock_id, json.dumps(partitions))
 
 
 def _gate(env):
@@ -222,6 +226,43 @@ def test_a_bound_plan_bounds_as_of_by_its_first_test_day(env, monkeypatch):
 
     monkeypatch.setattr(research_experiments, "check_experiment_binding", superseded)
     assert _refused(connection, ok) == PLAN_UNRESOLVABLE
+
+
+def test_a_fold_with_no_test_keys_fails_closed(env):
+    """A fold whose test end cannot be read is refused, not read as unbounded."""
+    lock_id, raw = _fold_lock()
+    partitions = json.loads(raw)
+    partitions["test"] = {"keys": []}
+    connection = _db(env, locks=[(lock_id, json.dumps(partitions))])
+    assert _refused(connection, _with_inputs(env, **_gate(env)), ()) == AS_OF_AFTER_FOLD_TEST_END
+    with pytest.raises(AvailabilityRefused) as caught:
+        _lock_window(connection, lock_id, "train")
+    assert caught.value.code == AS_OF_AFTER_FOLD_TEST_END
+
+
+def test_a_lock_window_reads_both_ends(env):
+    days = _fold_lock(test_last="2026-02-27", lock_id="lock_days")
+    stamps = _fold_lock(
+        train_last="2026-01-30T15:00:00Z",
+        test_start="2026-02-02T15:00:00Z",
+        test_last="2026-02-27T15:00:00Z",
+        lock_id="lock_stamps",
+    )
+    connection = _db(env, locks=[days, stamps])
+    assert _lock_window(connection, "lock_days", "train") == (
+        (_at("2026-01-31T00:00:00Z"), "2026-01-31T00:00:00Z"),
+        (_at("2026-02-28T00:00:00Z"), "2026-02-28T00:00:00Z"),
+    )
+    assert _lock_window(connection, "lock_stamps", "train") == (
+        (_at("2026-01-30T15:00:00Z"), "2026-01-30T15:00:00Z"),
+        (_at("2026-02-27T15:00:00Z"), "2026-02-27T15:00:00Z"),
+    )
+
+
+def _at(text):
+    from datetime import UTC, datetime
+
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
 
 
 def _chain_spec(env):

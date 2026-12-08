@@ -103,6 +103,9 @@ AS_OF_AFTER_PLAN_TEST_START = "as_of_after_plan_test_start"
 PLAN_UNRESOLVABLE = "plan_unresolvable"
 # H-2: an input of a walk-forward fold stage was available after the fold's training end.
 AS_OF_AFTER_FOLD_TRAIN_END = "as_of_after_fold_train_end"
+# A declared test-window input of a fold stage was available after the fold's test end, or the
+# fold's test end cannot be read.
+AS_OF_AFTER_FOLD_TEST_END = "as_of_after_fold_test_end"
 
 MAX_LINEAGE_DEPTH = 16
 
@@ -382,13 +385,21 @@ def _fold_train_end(connection, stage: Any) -> tuple[datetime, str] | None:
     evidence = getattr(stage, "gate_evidence", None)
     if evidence is None:
         return None
-    ends = [_lock_train_end(connection, stage, lock_id) for lock_id in evidence.lock_ids]
-    known = [end for end in ends if end is not None]
+    windows = [_lock_window(connection, lock_id, stage.key) for lock_id in evidence.lock_ids]
+    known = [window[0] for window in windows if window is not None]
     return min(known, key=lambda end: end[0]) if known else None
 
 
-def _lock_train_end(connection, stage: Any, lock_id: str) -> tuple[datetime, str] | None:
-    """One split lock's fold training end for ``stage``; None when it is not a policy fold."""
+_Window = tuple[tuple[datetime, str], tuple[datetime, str]]
+
+
+def _lock_window(connection, lock_id: str, stage_key: str) -> _Window | None:
+    """One split lock's fold window as ``((train_end, text), (test_end, text))``.
+
+    None when the lock is not a policy fold. Day keys end at the next midnight UTC after the
+    last key of the partition; timestamp keys at the last key. A lock that is not recorded is
+    refused (``plan_unresolvable``); a fold with no readable training end or test end is
+    refused rather than read as unbounded."""
     import json
     from datetime import timedelta
 
@@ -401,7 +412,7 @@ def _lock_train_end(connection, stage: Any, lock_id: str) -> tuple[datetime, str
     if row is None:
         raise AvailabilityRefused(
             PLAN_UNRESOLVABLE,
-            f"stage {stage.key!r}: split lock {lock_id!r} is not recorded",
+            f"stage {stage_key!r}: split lock {lock_id!r} is not recorded",
         )
     partitions = json.loads(row[0])
     if not isinstance(partitions, Mapping):
@@ -423,14 +434,30 @@ def _lock_train_end(connection, stage: Any, lock_id: str) -> tuple[datetime, str
     try:
         if len(last) == 10:
             day = datetime.strptime(last, "%Y-%m-%d").replace(tzinfo=UTC)
-            end = day + (timedelta(days=1) if train else timedelta(0))
+            train_end = day + (timedelta(days=1) if train else timedelta(0))
         else:
-            end = _instant(last)
+            train_end = _instant(last)
     except (ValueError, AssertionError):
         raise AvailabilityRefused(
-            AS_OF_AFTER_FOLD_TRAIN_END, f"stage {stage.key!r}: the fold has no readable train end"
+            AS_OF_AFTER_FOLD_TRAIN_END, f"stage {stage_key!r}: the fold has no readable train end"
         ) from None
-    return end, end.strftime("%Y-%m-%dT%H:%M:%SZ")
+    test = sorted(_partition_keys(partitions.get("test")))
+    try:
+        if not test:
+            raise ValueError("no test keys")
+        if len(test[-1]) == 10:
+            test_end = datetime.strptime(test[-1], "%Y-%m-%d").replace(tzinfo=UTC)
+            test_end += timedelta(days=1)
+        else:
+            test_end = _instant(test[-1])
+    except (ValueError, AssertionError):
+        raise AvailabilityRefused(
+            AS_OF_AFTER_FOLD_TEST_END, f"stage {stage_key!r}: the fold has no readable test end"
+        ) from None
+    return (
+        (train_end, train_end.strftime("%Y-%m-%dT%H:%M:%SZ")),
+        (test_end, test_end.strftime("%Y-%m-%dT%H:%M:%SZ")),
+    )
 
 
 def _partition_keys(value: Any) -> list[str]:
