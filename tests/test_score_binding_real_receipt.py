@@ -33,10 +33,15 @@ from tessera_control.licensed_labels import is_experimental_label
 from tessera_control.research_module_state import get_state
 from tessera_control.research_modules import register_module, reset_modules
 from tessera_control.score_terms import (
+    DECLARATION_VERSION,
     ScoreTermsRefused,
+    declaration_bytes,
+    declaration_digest,
     periods_bytes,
     periods_digest,
     producing_attempt,
+    series_bytes,
+    series_digest,
 )
 from tessera_control.snapshot_releases import SnapshotReleaseStore
 from tessera_control.snapshots import SnapshotStore
@@ -68,7 +73,7 @@ def _clean(monkeypatch):
 class Real:
     """A fresh store: plan locked and module enabled through routes, a module program."""
 
-    def __init__(self, tmp_path, *, program_module=True):
+    def __init__(self, tmp_path, *, program_module=True, scoring=None):
         self.world = _world(tmp_path)
         self.env = self.world.env
         self.client = TestClient(create_app(self.env.state), raise_server_exceptions=False)
@@ -76,7 +81,7 @@ class Real:
         self.owner = {name: value, "X-Tessera-Automation": DESKTOP_OWNER_LABEL}
         self.env.human()
         self.human = {"Authorization": "Bearer synthetic-human-token-" + "x" * 30}
-        self.plan = self.lock_plan("p1")
+        self.plan = self.lock_plan("p1", **(scoring or {}))
         self.configure("enable", "en")
         body = {"name": "alpha", **({"module_id": MODULE} if program_module else {})}
         created = _post(self.client, "/attempt-programs", body, self.owner, "prog")
@@ -132,7 +137,9 @@ class Real:
         finally:
             connection.close()
 
-    def spec(self, *, diagnostic_input=None) -> dict:
+    def spec(self, *, diagnostic_input=None, gate_files=(), diagnostic_files=None) -> dict:
+        """``gate_files`` are extra (name, path) outputs of the gate stage; ``diagnostic_files``,
+        when given, adds a non-gate ``diag`` stage with those outputs beside the default ones."""
         status = self.module_status()
         criteria = [
             {"metric": "lift_vs_baseline", "comparison": "gt", "threshold": 0, "stage_key": "gate"},
@@ -146,7 +153,7 @@ class Real:
         gate_stage = _stage(
             self.env,
             key="gate",
-            outputs=outputs,
+            outputs=outputs + [_file_output(*item) for item in gate_files],
             metrics=[{"name": n, "path": "data.json", "json_pointer": f"/{n}"} for n in NAMES],
             gate_evidence={
                 "split_lock_id": self.split_lock,
@@ -159,6 +166,9 @@ class Real:
             diagnostic = _stage(self.env, key="diag", outputs=outputs)
             diagnostic["inputs"].append(diagnostic_input)
             stages.append(diagnostic)
+        elif diagnostic_files is not None:
+            extra = [_file_output(*item) for item in diagnostic_files]
+            stages.append(_stage(self.env, key="diag", outputs=outputs + extra))
         return _spec(self.env, *stages) | {
             "module_id": MODULE,
             "module_digest": status["module_digest"],
@@ -181,11 +191,15 @@ class Real:
         self.world.tick_all(campaign["id"])
         return campaign["id"]
 
-    def score(self, campaign_id, periods=WINNING, key="s"):
-        body = {"periods": periods, "campaign_id": campaign_id}
+    def score(self, campaign_id, periods=WINNING, key="s", **extra):
+        body = {"periods": periods, "campaign_id": campaign_id, **extra}
         return _post(
             self.client, f"/attempt-programs/{self.program}/scores", body, self.proposer, key
         )
+
+
+def _file_output(name: str, path: str) -> dict:
+    return {"name": name, "path": path, "kind": "other", "max_bytes": 16384}
 
 
 def _outputs(periods=WINNING) -> dict[str, str]:
@@ -346,3 +360,100 @@ def test_b2_a_superseded_attempt_on_a_real_receipt_is_refused(tmp_path):
     with pytest.raises(ScoreTermsRefused, match="superseded attempt"):
         producing_attempt(receipt, periods_digest(WINNING), keys)
     assert producing_attempt(receipt, periods_digest(other), keys)[1]["attempt"] == 2
+
+
+# C7: the whole gate path (reference series, a statistic criterion and a stage declaration)
+# through real receipts. Placeholder values only.
+
+STATISTIC = "example_statistic"
+FULL_SCORING = {
+    "series": {"kind": "reference_adjusted"},
+    "criteria": [
+        {
+            "name": STATISTIC,
+            "statistic": "mean",
+            "level": 0.9,
+            "kill_when": "interval_low_le",
+            "threshold": 0.0,
+        }
+    ],
+    "declarations": [
+        {"name": "example_exclusion", "kind": "row_exclusion", "rule_id": "example-rule"}
+    ],
+}
+REFERENCED = [row | {"reference_return": 0.001, "reference_scale": 0.5} for row in WINNING]
+EVIDENCE = [
+    {"period": row["period"], "value": 0.05 + 0.01 * (i % 3)} for i, row in enumerate(WINNING)
+]
+DECLARATION = {
+    "version": DECLARATION_VERSION,
+    "kind": "row_exclusion",
+    "name": "example_exclusion",
+    "rule_id": "example-rule",
+    "stage_key": "gate",
+    "candidate_rows": 1000,
+    "excluded_rows": 10,
+    "excluded_digest": "a" * 64,
+}
+SERIES_FILE = ("evidence", "series.json")
+DECLARATION_FILE = ("declaration", "declaration.json")
+
+
+def _full_outputs(*, series=True, declaration=True) -> dict[str, str]:
+    files = _outputs(REFERENCED)
+    if series:
+        files["series.json"] = series_bytes(STATISTIC, EVIDENCE).decode("ascii")
+    if declaration:
+        files["declaration.json"] = declaration_bytes(DECLARATION).decode("ascii")
+    return files
+
+
+def _full_score(real: Real, cid: str, key="s", **changes):
+    body = {"evidence_series": {STATISTIC: EVIDENCE}, "declarations": [DECLARATION]} | changes
+    return real.score(cid, REFERENCED, key=key, **body)
+
+
+def test_a_real_receipt_gate_score_with_evidence_and_declarations_is_accepted(tmp_path):
+    real = Real(tmp_path, scoring=FULL_SCORING)
+    spec = real.spec(gate_files=(SERIES_FILE, DECLARATION_FILE))
+    cid = real.run(spec, [(0, _full_outputs())])
+    assert real.world.status(cid) == "succeeded", dump(real.world, cid)
+    scored = _full_score(real, cid)
+    assert scored.status_code == 201, scored.text
+    stored = scored.json()
+    result, binding = stored["result"], stored["binding"]
+    assert binding["plan_digest"] == real.plan[1]
+    assert result["series"]["kind"] == "reference_adjusted"
+    assert (result["killed"], result["criteria"][0]["name"]) == (False, STATISTIC)
+    assert binding["evidence"] == {STATISTIC: series_digest(STATISTIC, EVIDENCE)}
+    [shown] = binding["declarations"]
+    assert (shown["stage_key"], shown["digest"]) == ("gate", declaration_digest(DECLARATION))
+    assert (shown["candidate_rows"], shown["excluded_rows"]) == (1000, 10)
+    # The three-key rows are not the bound returns: the plan scores the reference series.
+    refused = real.score(cid, WINNING, key="three")
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_series_incomplete")
+
+
+def test_a_real_receipt_whose_series_came_from_a_diagnostic_stage_is_refused(tmp_path):
+    real = Real(tmp_path, scoring=FULL_SCORING)
+    spec = real.spec(gate_files=(DECLARATION_FILE,), diagnostic_files=(SERIES_FILE,))
+    # The gate stage writes the returns and its declaration; only the diagnostic stage writes
+    # the evidence series.
+    diagnostic = {**_outputs(), "series.json": series_bytes(STATISTIC, EVIDENCE).decode("ascii")}
+    cid = real.run(spec, [(0, _full_outputs(series=False)), (0, diagnostic)])
+    assert real.world.status(cid) == "succeeded", dump(real.world, cid)
+    refused = _full_score(real, cid)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_evidence_unbound")
+
+
+def test_a_real_receipt_missing_the_declaration_output_is_refused(tmp_path):
+    real = Real(tmp_path, scoring=FULL_SCORING)
+    spec = real.spec(gate_files=(SERIES_FILE,))
+    cid = real.run(spec, [(0, _full_outputs(declaration=False))])
+    assert real.world.status(cid) == "succeeded", dump(real.world, cid)
+    # The declaration was never an output of the gate stage.
+    refused = _full_score(real, cid)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_declaration_unbound")
+    # Leaving it out of the request does not make the score acceptable.
+    refused = _full_score(real, cid, key="none", declarations=None)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_declaration_missing")
