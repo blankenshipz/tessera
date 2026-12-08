@@ -65,6 +65,33 @@ providers and records stage metrics on the receipt. What was missing was a durab
    the read-only MCP tools `tessera_campaign_holdout` and `tessera_campaign_holdout_claims`.
    Nothing in MCP opens, reopens or releases a claim.
 
+8. **Plan seals (trading gate v2).** A module may expose an optional hook
+   `plan_sealed_inputs(extension) -> [{name, snapshot_id, digest}]`, pure over one plan
+   extension. Every snapshot pinned that way by **any** locked version, current or superseded,
+   of any plan experiment is sealed on the instance, in every project, from the moment the plan
+   is locked; history counts so a re-lock without the pin cannot unseal it. The locked versions
+   are the record; there is no table. For such a digest:
+   - A stage input whose content digest equals it, or a snapshot input at a pinned
+     `snapshot_id`, is refused (`plan_sealed_input_refused`) unless the stage is the authorised
+     holdout stage: it declares `evaluation.holdout` naming that snapshot, the campaign is pinned
+     to the module whose **current** locked plan pins exactly that `(snapshot_id, digest)`, and
+     that plan declares a claim scope equal to the stage's `claim_scope`. Otherwise
+     `holdout_claim_not_planned`; a plan that declares no claim scope authorises nobody.
+   - Such a holdout stage must not carry `gate_evidence` (`holdout_stage_is_fold_stage`): a
+     walk-forward stage never reads the sealed holdout.
+   - **Any scope.** A claim on that digest by another campaign, in any claim scope and any
+     project, refuses (`holdout_already_claimed`), so the project-and-scope key of rule 4 does
+     not give a second look at a plan-sealed snapshot. This is checked at submit, at approval
+     and inside the transaction that opens the claim; a `spent` claim still counts.
+   - **Fail closed.** A hook that raises or returns another shape, or stored plan content that
+     cannot be read, is `plan_seal_unreadable`: submit, approval and release refuse, and a Salad
+     route is treated as sealed. A namespace whose module is no longer installed cannot be read
+     and is skipped; uninstalling the module drops its seals, which is the one residual.
+   At submit and approval these are a 409 with `code`; at release the attempt fails with
+   `sealed_partition` and the reason starts with the code. The seal is on the pinned bytes: a
+   second snapshot cut from the same rows with other bytes is not caught, and the plan author
+   vouches that no other snapshot holds sealed-window rows.
+
 The one human approval of the spec digest is the only decision: it covers the scorer image, the
 partition digest and the claim scope. No per-scoring "go" is needed.
 

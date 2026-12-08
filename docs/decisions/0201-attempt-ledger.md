@@ -134,6 +134,53 @@ plan's own terms (`honesty_battery_failed`). The plan digest is part of the
 score's `input_digest`. A `diagnostic` score may choose its own terms and is
 never gate evidence.
 
+Trading gate v2 adds these rules to a gate score, each failing closed with a 409 and its code:
+
+* **Scored stage.** When the locked plan sets `scoring.gate_stage`, the returns must be an
+  output of that stage's final succeeded attempt; any other gate stage is
+  `score_stage_not_planned`. A plan that names no stage leaves any gate stage scoreable.
+* **Every fold.** When the campaign's module declares a split policy, the scored stage's fold
+  locks must test exactly the plan's declared test years, whether or not the plan sets
+  `gate_stage`: a single fold's stage in a multi-year plan, a stage with no `gate_evidence`, a
+  module that is not registered, a policy that cannot be read or a lock that cannot be verified
+  is `score_stage_partial`. A module without a split policy is not checked.
+* **Pinned inputs on every gate stage.** Every gate stage's final attempt must have succeeded
+  and received each input the module's plan pins, not only the producing one
+  (`score_pinned_input_missing`, naming the stage). This proves delivery, not use.
+* **Stage declarations.** The request field `declarations` carries one declaration per (plan
+  `scoring.declarations` entry, gate stage). Each must be an output of that stage's final
+  succeeded attempt (`score_declaration_unbound`; the stage key is in the bytes, so one stage's
+  file cannot stand for another's); a missing one is `score_declaration_missing`; a different
+  kind or rule id is `score_declaration_rule_mismatch`; a `basis_digest` that is not the
+  module's pinned digest of the plan's `basis` is `score_declaration_basis_mismatch`. A
+  malformed or duplicate declaration, `excluded_rows` above `candidate_rows`, one the plan does
+  not ask for, one for a stage that is not a gate stage, or any under a plan with none is
+  `score_input_invalid`. This proves the files were output and agree with the plan, not that
+  the rows were left out.
+
+The stored gate score's `binding` keeps `plan_digest` and `experiment_id` and gains keys only
+when they apply, so existing bindings and digests do not move: `evidence` (`{criterion name:
+series digest}`) when the plan has criteria, `declarations` (`[{name, stage_key, digest,
+rule_id, candidate_rows, excluded_rows}]`) when it has declarations, `stage_key` when the plan
+names its stage or the scored stage names a lock set, and `split_locks` (`[{lock_id,
+membership_digest}]` in listed order) when the scored stage names a lock set (ADR 0049), so the
+score itself names every lock it rests on.
+
+The result gains keys only when they apply: `series` (`{kind, mean_scale, min_scale,
+max_scale}`), `book_gross_returns`, `reference_returns` and `reference_scales` for a series
+that is not absolute; `criteria` and `killed` when the plan has criteria; and `diagnostic`
+(`{label, planned, source_bound}`) for a diagnostic with a label or a campaign.
+
+A diagnostic never carries a binding: the store refuses a binding on any role but `gate`, and
+a label on a gate score (`score_input_invalid`). Its request may add `label` (an identifier,
+never `gate`) and `series` (`absolute`, `reference_adjusted` or `reference_unit_scale`); a gate
+request may send neither. A label that the campaign's locked plan declares under
+`scoring.diagnostics` takes its cost and series from that entry and its other terms from the
+plan (`planned: true`; a differing value is `score_terms_differ_from_plan`, and `bps_per_turn`
+may be omitted); any other label is ad hoc (`planned: false`). `source_bound` says whether the
+returns are an output of a final succeeded attempt of any stage of the run; it is information,
+never a gate. So a fold stage's output may be scored only as a diagnostic.
+
 ### 3. Control API and propose-only MCP tools
 
 The control API is at `/attempt-programs`. It stays off `/experiments`, which
