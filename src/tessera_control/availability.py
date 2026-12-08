@@ -552,8 +552,11 @@ def _partition_keys(value: Any) -> list[str]:
     return [key for key in value or () if isinstance(key, str)]
 
 
-def _check_plan_window(connection, spec: Any, as_of: str) -> None:
-    """H-2: a locked plan bound through the module's instance config bounds ``as_of``."""
+def _check_plan_window(connection, spec: Any, as_of: str) -> str | None:
+    """H-2: a locked plan bound through the module's instance config bounds ``as_of``.
+
+    Returns the plan's first test day (``YYYY-MM-DD``), or None when no plan or test day
+    applies."""
     import json
 
     from .research_experiments import check_experiment_binding
@@ -561,12 +564,12 @@ def _check_plan_window(connection, spec: Any, as_of: str) -> None:
 
     module_id = getattr(spec, "module_id", None)
     if module_id is None:
-        return
+        return None
     state = get_state(connection, module_id)
     config = (state or {}).get("config") or {}
     ref = config.get("experiment_ref") if isinstance(config, Mapping) else None
     if not isinstance(ref, str) or "@" not in ref:
-        return
+        return None
     experiment_id, digest = ref.split("@", 1)
     try:
         version = check_experiment_binding(connection, experiment_id, digest)
@@ -577,22 +580,23 @@ def _check_plan_window(connection, spec: Any, as_of: str) -> None:
         ) from None
     days = [str(day) for day in dates.get("test_dates") or []]
     gated = any(getattr(stage, "gate_evidence", None) for stage in getattr(spec, "stages", ()))
-    declared = _declared_first_test_day(connection, module_id, gated=gated)
-    if declared is not None:
-        days.append(declared)
+    policy = _declared_policy(connection, module_id, gated=gated)
+    if policy is not None:
+        days.append(f"{min(policy['test_years']):04d}-01-01")
     if not days:
-        return
+        return None
     first_day = min(days)
     if _instant(as_of) > _instant(f"{first_day}T00:00:00Z"):
         raise AvailabilityRefused(
             AS_OF_AFTER_PLAN_TEST_START,
             f"as_of {as_of} is after the bound plan's first test day {first_day}",
         )
+    return first_day
 
 
-def _declared_first_test_day(connection, module_id: str, *, gated: bool) -> str | None:
-    """January 1 of the module's declared first test year (its ``split_policy`` hook, read
-    through the locked plan), or None for a module that declares no split policy. A plan the
+def _declared_policy(connection, module_id: str, *, gated: bool) -> dict | None:
+    """The module's declared split policy (its ``split_policy`` hook, read through the
+    locked plan), or None for a module that declares no split policy. A plan the
     hook cannot read is refused rather than skipped (review F-M2); so is a module that cannot
     be found when a stage carries ``gate_evidence`` (review R-10)."""
     from .research_modules import get_module
@@ -615,4 +619,4 @@ def _declared_first_test_day(connection, module_id: str, *, gated: bool) -> str 
         raise AvailabilityRefused(
             PLAN_UNRESOLVABLE, f"the module's declared split policy cannot be read: {error}"
         ) from None
-    return f"{min(policy['test_years']):04d}-01-01"
+    return policy
