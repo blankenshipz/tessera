@@ -47,6 +47,13 @@ NO_EDGE_NET_SHARPE = 0.0
 DEFAULT_PERIODS_PER_YEAR = 252
 
 MIXED_EVIDENCE = "mixed_evidence_class"
+SCORE_SERIES_INCOMPLETE = "score_series_incomplete"
+
+# Which series is scored. ``absolute`` scores the gross return as given (reference fields are
+# ignored); ``reference_adjusted`` scores ``gross_return - reference_scale * reference_return``;
+# ``reference_unit_scale`` scores ``gross_return - reference_return`` (scale 1).
+SeriesKind = Literal["absolute", "reference_adjusted", "reference_unit_scale"]
+SERIES_KINDS = ("absolute", "reference_adjusted", "reference_unit_scale")
 
 
 class ScoringRefused(ValueError):  # noqa: N818 - condition name
@@ -57,7 +64,10 @@ class ScoringRefused(ValueError):  # noqa: N818 - condition name
 
 @dataclass(frozen=True)
 class CostModel:
-    """Cost in basis points charged on each unit of turnover (one 'turn')."""
+    """Cost in basis points charged on each unit of turnover (one 'turn').
+
+    Turnover is the caller's own half-sum measure; the scorer does not compute it, and a
+    reference leg (``reference_return``) is never costed."""
 
     bps_per_turn: float
 
@@ -83,11 +93,16 @@ def kill_nonpositive_net_sharpe(
 
 @dataclass(frozen=True)
 class PeriodReturn:
-    """One period's gross return and the fraction of the book that turned."""
+    """One period's gross return and the fraction of the book that turned.
+
+    ``reference_return`` and ``reference_scale`` are optional: a reference-adjusted score
+    subtracts ``reference_scale * reference_return`` from the book's gross return."""
 
     period: str
     gross_return: float
     turnover: float
+    reference_return: float | None = None
+    reference_scale: float | None = None
 
 
 @dataclass(frozen=True)
@@ -126,6 +141,12 @@ class ScoreResult:
     deflated: DeflatedSharpeResult | None
     role: Literal["gate", "diagnostic"] = "gate"
     periods_per_year: int = DEFAULT_PERIODS_PER_YEAR
+    # ``gross_returns`` is the scored series' gross. For a reference series the components are
+    # kept: the book's own gross return, the reference return and the scale actually applied.
+    series: SeriesKind = "absolute"
+    book_gross_returns: tuple[float, ...] = ()
+    reference_returns: tuple[float, ...] = ()
+    reference_scales: tuple[float, ...] = ()
 
     @property
     def ci_excludes_zero(self) -> bool:
@@ -292,6 +313,52 @@ def moving_block_bootstrap_interval(
     )
 
 
+def _optional_float(value: Any) -> float | None:
+    return None if value is None else float(value)
+
+
+def _parse_period(item: PeriodReturn | Mapping[str, Any]) -> PeriodReturn:
+    if isinstance(item, PeriodReturn):
+        return item
+    return PeriodReturn(
+        period=str(item["period"]),
+        gross_return=float(item["gross_return"]),
+        turnover=float(item["turnover"]),
+        reference_return=_optional_float(item.get("reference_return")),
+        reference_scale=_optional_float(item.get("reference_scale")),
+    )
+
+
+def _reference_legs(
+    parsed: Sequence[PeriodReturn], series: SeriesKind
+) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """The reference returns and the scales applied; refused when a needed field is missing,
+    not finite, or the reference leg is identically zero."""
+    references: list[float] = []
+    scales: list[float] = []
+    for item in parsed:
+        reference = item.reference_return
+        if reference is None or not math.isfinite(reference):
+            raise ScoringRefused(
+                SCORE_SERIES_INCOMPLETE,
+                f"period {item.period!r} has no finite reference_return",
+            )
+        if series == "reference_unit_scale":
+            scale = 1.0
+        else:
+            scale = item.reference_scale
+            if scale is None or not math.isfinite(scale):
+                raise ScoringRefused(
+                    SCORE_SERIES_INCOMPLETE,
+                    f"period {item.period!r} has no finite reference_scale",
+                )
+        references.append(float(reference))
+        scales.append(float(scale))
+    if all(value == 0.0 for value in references):
+        raise ScoringRefused(SCORE_SERIES_INCOMPLETE, "the reference leg is empty (all zero)")
+    return tuple(references), tuple(scales)
+
+
 def score_period_returns(
     periods: Sequence[PeriodReturn | Mapping[str, Any]],
     *,
@@ -305,11 +372,19 @@ def score_period_returns(
     seed: int = 0,
     kill_threshold: float = NO_EDGE_NET_SHARPE,
     periods_per_year: int = DEFAULT_PERIODS_PER_YEAR,
+    series: SeriesKind = "absolute",
 ) -> ScoreResult:
     """Score a series of period gross returns under an explicit turn-cost model.
 
     ``net_sharpe``, ``gross_sharpe``, the interval and the kill rule are on the annualised scale
-    (``sqrt(periods_per_year)`` times the per-period ratio)."""
+    (``sqrt(periods_per_year)`` times the per-period ratio).
+
+    ``series`` picks the scored gross: ``absolute`` (the gross return; reference fields are
+    ignored), ``reference_adjusted`` (``gross_return - reference_scale * reference_return``) or
+    ``reference_unit_scale`` (scale 1). Cost is charged on turnover only, never on the
+    reference leg."""
+    if series not in SERIES_KINDS:
+        raise ValueError(f"series must be one of {SERIES_KINDS}")
     if evidence_class not in EVIDENCE_CLASSES:
         raise ValueError(f"evidence_class must be one of {EVIDENCE_CLASSES}")
     if not isinstance(periods_per_year, int) or isinstance(periods_per_year, bool):
@@ -321,23 +396,25 @@ def score_period_returns(
     def annualised(values: Sequence[float]) -> float:
         return _sharpe(values) * scale
 
-    parsed: list[PeriodReturn] = []
-    for item in periods:
-        if isinstance(item, PeriodReturn):
-            parsed.append(item)
-        else:
-            parsed.append(
-                PeriodReturn(
-                    period=str(item["period"]),
-                    gross_return=float(item["gross_return"]),
-                    turnover=float(item["turnover"]),
-                )
-            )
+    parsed = [_parse_period(item) for item in periods]
     if len(parsed) < 2:
         raise ValueError("scoring needs at least two periods")
-    gross = tuple(item.gross_return for item in parsed)
+    book = tuple(item.gross_return for item in parsed)
+    references: tuple[float, ...] = ()
+    scales: tuple[float, ...] = ()
+    if series == "absolute":
+        gross = book
+    else:
+        references, scales = _reference_legs(parsed, series)
+        gross = tuple(
+            value - scale * reference
+            for value, scale, reference in zip(book, scales, references, strict=True)
+        )
     turns = tuple(item.turnover for item in parsed)
-    net = tuple(cost_model.net_return(item.gross_return, item.turnover) for item in parsed)
+    net = tuple(
+        cost_model.net_return(value, item.turnover)
+        for value, item in zip(gross, parsed, strict=True)
+    )
     net_sharpe = annualised(net)
     gross_sharpe = annualised(gross)
     interval = moving_block_bootstrap_interval(
@@ -373,6 +450,10 @@ def score_period_returns(
         deflated=deflated,
         role=role,
         periods_per_year=periods_per_year,
+        series=series,
+        book_gross_returns=() if series == "absolute" else book,
+        reference_returns=references,
+        reference_scales=scales,
     )
 
 

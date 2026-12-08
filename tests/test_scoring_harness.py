@@ -262,3 +262,134 @@ def test_honesty_check_passes_for_sane_terms_and_is_cached():
     assert isinstance(honesty_problems(battery), list)
     # A threshold no signal can clear means the planted edge is not recovered under these terms.
     assert honesty_check(5.0, 500.0, 252) != ()
+
+
+# -- reference-adjusted series ----------------------------------------------------------------
+
+_THREE_KEY = [
+    {"period": "d1", "gross_return": 0.02, "turnover": 0.5},
+    {"period": "d2", "gross_return": -0.01, "turnover": 0.25},
+    {"period": "d3", "gross_return": 0.03, "turnover": 0.0},
+    {"period": "d4", "gross_return": 0.01, "turnover": 1.0},
+]
+_REFERENCE = [
+    {
+        "period": "d1",
+        "gross_return": 0.02,
+        "turnover": 0.5,
+        "reference_return": 0.01,
+        "reference_scale": 0.5,
+    },
+    {
+        "period": "d2",
+        "gross_return": -0.01,
+        "turnover": 0.25,
+        "reference_return": -0.02,
+        "reference_scale": 1.0,
+    },
+    {
+        "period": "d3",
+        "gross_return": 0.03,
+        "turnover": 0.0,
+        "reference_return": 0.02,
+        "reference_scale": 2.0,
+    },
+]
+
+
+def test_an_absolute_score_is_unchanged_by_the_new_fields():
+    plain = score_period_returns(_THREE_KEY, cost_model=TEN_BPS, n_resamples=50, seed=1)
+    tagged = score_period_returns(
+        [{**row, "reference_return": 0.5, "reference_scale": 3.0} for row in _THREE_KEY],
+        cost_model=TEN_BPS,
+        n_resamples=50,
+        seed=1,
+    )
+    for result in (plain, tagged):
+        assert result.series == "absolute"
+        assert result.book_gross_returns == ()
+        assert result.reference_returns == ()
+        assert result.reference_scales == ()
+        assert result.gross_returns == (0.02, -0.01, 0.03, 0.01)
+    assert tagged == plain
+
+
+def test_a_reference_adjusted_series_subtracts_scale_times_reference_then_cost():
+    result = score_period_returns(
+        _REFERENCE, cost_model=TEN_BPS, n_resamples=50, series="reference_adjusted"
+    )
+    expected_gross = (0.02 - 0.5 * 0.01, -0.01 - 1.0 * -0.02, 0.03 - 2.0 * 0.02)
+    assert result.series == "reference_adjusted"
+    assert result.gross_returns == pytest.approx(expected_gross)
+    assert result.net_returns == pytest.approx(
+        (expected_gross[0] - 0.5 * 0.001, expected_gross[1] - 0.25 * 0.001, expected_gross[2])
+    )
+    assert result.book_gross_returns == (0.02, -0.01, 0.03)
+    assert result.reference_returns == (0.01, -0.02, 0.02)
+    assert result.reference_scales == (0.5, 1.0, 2.0)
+
+
+def test_unit_scale_ignores_the_supplied_scale():
+    result = score_period_returns(
+        _REFERENCE, cost_model=TEN_BPS, n_resamples=50, series="reference_unit_scale"
+    )
+    assert result.gross_returns == pytest.approx((0.02 - 0.01, -0.01 + 0.02, 0.03 - 0.02))
+    assert result.reference_scales == (1.0, 1.0, 1.0)
+    # The scale is not needed, so a row without it is still scored.
+    unscaled = [{k: v for k, v in row.items() if k != "reference_scale"} for row in _REFERENCE]
+    again = score_period_returns(
+        unscaled, cost_model=TEN_BPS, n_resamples=50, series="reference_unit_scale"
+    )
+    assert again.gross_returns == result.gross_returns
+
+
+@pytest.mark.parametrize(
+    ("series", "drop", "value"),
+    [
+        ("reference_adjusted", "reference_return", None),
+        ("reference_adjusted", "reference_scale", None),
+        ("reference_unit_scale", "reference_return", None),
+        ("reference_adjusted", "reference_return", float("nan")),
+        ("reference_adjusted", "reference_scale", float("inf")),
+    ],
+)
+def test_a_missing_reference_field_is_refused(series, drop, value):
+    rows = [dict(row) for row in _REFERENCE]
+    if value is None:
+        del rows[1][drop]
+    else:
+        rows[1][drop] = value
+    with pytest.raises(ScoringRefused) as caught:
+        score_period_returns(rows, cost_model=TEN_BPS, n_resamples=50, series=series)
+    assert caught.value.code == "score_series_incomplete"
+    # Three-key rows cannot be scored as a reference series either.
+    with pytest.raises(ScoringRefused) as caught:
+        score_period_returns(_THREE_KEY, cost_model=TEN_BPS, n_resamples=50, series=series)
+    assert caught.value.code == "score_series_incomplete"
+
+
+@pytest.mark.parametrize("series", ["reference_adjusted", "reference_unit_scale"])
+def test_an_all_zero_reference_is_refused(series):
+    rows = [{**row, "reference_return": 0.0} for row in _REFERENCE]
+    with pytest.raises(ScoringRefused) as caught:
+        score_period_returns(rows, cost_model=TEN_BPS, n_resamples=50, series=series)
+    assert caught.value.code == "score_series_incomplete"
+    assert "reference leg is empty" in str(caught.value)
+
+
+def test_the_reference_leg_is_not_costed():
+    # Same book and turnover; only the reference differs. The net difference is exactly the
+    # scaled reference difference: no cost is charged on the reference leg.
+    low = [{**row, "reference_return": 0.01, "reference_scale": 1.0} for row in _THREE_KEY]
+    high = [{**row, "reference_return": 0.05, "reference_scale": 1.0} for row in _THREE_KEY]
+    a = score_period_returns(low, cost_model=TEN_BPS, n_resamples=50, series="reference_adjusted")
+    b = score_period_returns(high, cost_model=TEN_BPS, n_resamples=50, series="reference_adjusted")
+    plain = score_period_returns(_THREE_KEY, cost_model=TEN_BPS, n_resamples=50)
+    for x, y, p in zip(a.net_returns, b.net_returns, plain.net_returns, strict=True):
+        assert x - y == pytest.approx(0.04)
+        assert x == pytest.approx(p - 0.01)
+
+
+def test_an_unknown_series_kind_is_refused():
+    with pytest.raises(ValueError):
+        score_period_returns(_THREE_KEY, cost_model=TEN_BPS, series="relative")

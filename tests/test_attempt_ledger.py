@@ -34,6 +34,7 @@ from tessera_control.attempt_ledger import (
     program_budget,
     record_attempt,
     record_run_attempt,
+    score_result_as_dict,
     spend_test,
     sync_experiment_locks,
 )
@@ -766,3 +767,48 @@ def test_record_run_attempt_counts_matching_programs_and_requires_a_caller():
         assert n_trials(connection, enrolled.id) == 4
     finally:
         connection.close()
+
+
+def test_an_absolute_result_dict_has_no_series_keys():
+    from tessera_control.scoring_harness import CostModel, score_period_returns
+
+    rows = [
+        {
+            "period": "d1",
+            "gross_return": 0.02,
+            "turnover": 0.5,
+            "reference_return": 0.01,
+            "reference_scale": 0.5,
+        },
+        {
+            "period": "d2",
+            "gross_return": -0.01,
+            "turnover": 0.25,
+            "reference_return": -0.02,
+            "reference_scale": 1.5,
+        },
+        {
+            "period": "d3",
+            "gross_return": 0.03,
+            "turnover": 0.0,
+            "reference_return": 0.02,
+            "reference_scale": 1.0,
+        },
+    ]
+    cost = CostModel(bps_per_turn=10.0)
+    absolute = score_result_as_dict(score_period_returns(rows, cost_model=cost, n_resamples=20))
+    new_keys = {"series", "book_gross_returns", "reference_returns", "reference_scales"}
+    assert not new_keys & set(absolute)
+    adjusted = score_result_as_dict(
+        score_period_returns(rows, cost_model=cost, n_resamples=20, series="reference_adjusted")
+    )
+    assert set(adjusted) - set(absolute) == new_keys
+    assert adjusted["series"] == {
+        "kind": "reference_adjusted",
+        "mean_scale": 1.0,
+        "min_scale": 0.5,
+        "max_scale": 1.5,
+    }
+    assert adjusted["book_gross_returns"] == [0.02, -0.01, 0.03]
+    assert adjusted["reference_returns"] == [0.01, -0.02, 0.02]
+    assert adjusted["reference_scales"] == [0.5, 1.5, 1.0]

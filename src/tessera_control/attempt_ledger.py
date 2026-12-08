@@ -1528,6 +1528,20 @@ def score_result_as_dict(result: Any) -> dict[str, Any]:
         "ci_excludes_zero": result.ci_excludes_zero,
         "detects_edge": result.detects_edge,
     }
+    # A reference series records its kind and components; an absolute result keeps exactly
+    # the keys above, so existing stored scores and their digests do not move.
+    series = getattr(result, "series", "absolute")
+    if series != "absolute":
+        scales = list(result.reference_scales)
+        body["series"] = {
+            "kind": series,
+            "mean_scale": sum(scales) / len(scales),
+            "min_scale": min(scales),
+            "max_scale": max(scales),
+        }
+        body["book_gross_returns"] = list(result.book_gross_returns)
+        body["reference_returns"] = list(result.reference_returns)
+        body["reference_scales"] = scales
     return body
 
 
