@@ -104,13 +104,18 @@ _DIGESTED = (
 )
 
 
-def _campaign_gate_stage_keys(spec_json: str) -> frozenset[str]:
-    """The campaign's gate stage keys; an unparseable spec has none, so nothing is gate-scored."""
+def _campaign_spec(spec_json: str) -> Any | None:
+    """The campaign's stored spec, parsed once per score; ``None`` when it cannot be parsed."""
     try:
-        spec = parse_spec_json(spec_json)
+        return parse_spec_json(spec_json)
     except (TypeError, ValueError):
-        return frozenset()
-    return gate_stage_keys(spec)
+        return None
+
+
+def _campaign_gate_stage_keys(spec: Any | None) -> frozenset[str]:
+    """The parsed spec's gate stage keys; an unparseable spec has none, so nothing is
+    gate-scored."""
+    return frozenset() if spec is None else gate_stage_keys(spec)
 
 
 def _family_counted_campaign(
@@ -597,7 +602,8 @@ class AttemptLedgerStore(ExternalAgentStore):
                     terms = resolve_terms(terms, plan)
                     check_series(body["periods"], plan)
                     check_receipt_plan(connection, module_id, verified.receipt, plan)
-                    gate_keys = _campaign_gate_stage_keys(row["spec_json"])
+                    parsed_spec = _campaign_spec(row["spec_json"])
+                    gate_keys = _campaign_gate_stage_keys(parsed_spec)
                     scored_stage, producer = producing_attempt(
                         verified.receipt, periods_digest(body["periods"]), gate_keys
                     )

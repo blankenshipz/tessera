@@ -10,6 +10,7 @@ import pytest
 from synthetic_module_fixture import insert_locked_synthetic_plan, install_synthetic
 from test_attempt_ledger_api import _agent
 from test_research_module_governance import _approve, _post, _world
+from test_research_split_checks import _fold, _lock
 
 from tessera_control import attempt_ledger, attempt_ledger_commands
 from tessera_control.campaign_receipt_read import VerifiedReceipt
@@ -43,6 +44,9 @@ def _clean_modules(monkeypatch):
     reset_metric_categories()
 
 
+# The synthetic plan's walk-forward range; ``Bound`` sets the test years.
+WALK_FORWARD = {"start": "2000-01-01", "end": "2009-12-31"}
+
 LOSING = [
     {"period": f"d{i:02d}", "gross_return": -0.002 + 0.001 * (i % 2), "turnover": 0.5}
     for i in range(60)
@@ -55,13 +59,31 @@ WINNING = [
 
 class Bound:
     def __init__(
-        self, tmp_path, monkeypatch, *, scoring=None, with_module=True, program_module=True
+        self,
+        tmp_path,
+        monkeypatch,
+        *,
+        scoring=None,
+        with_module=True,
+        program_module=True,
+        test_years=(2005,),
     ):
         self.env, self.client, self.owner, self.human = _world(tmp_path)
         database = self.env.state / "tessera.sqlite3"
+        # The synthetic module declares a split policy, so a scored stage will need a real,
+        # stored fold lock for every test year the plan declares (gate-v2 H10). By default the
+        # plan tests one year and every gate stage names that year's lock.
+        plan = {"walk_forward": {**WALK_FORWARD, "test_years": list(test_years)}}
         if scoring is not None:
-            ref = insert_locked_synthetic_plan(database, scoring=scoring)
-            self.env.synthetic_config = {"experiment_ref": ref}
+            plan["scoring"] = scoring
+        ref = insert_locked_synthetic_plan(database, **plan)
+        self.env.synthetic_config = {"experiment_ref": ref}
+        # ``{year: lock id}``: one stored purged walk-forward fold lock per declared year.
+        self.fold_locks = {year: _lock(self.env, _fold(year=year)) for year in test_years}
+        # ``{stage key: [lock id, ...]}``: a stage named here with two or more locks declares
+        # them as a lock set (``split_lock_ids``); a gate stage not named here names every fold
+        # lock (one lock: ``split_lock_id``); a stage mapped to ``None`` has no gate_evidence.
+        self.stage_locks: dict[str, list[str] | None] = {}
         enable = _post(
             self.client,
             "/modules/tessera.synthetic/enable",
@@ -106,8 +128,9 @@ class Bound:
         monkeypatch.setattr(
             attempt_ledger_commands,
             "_campaign_gate_stage_keys",
-            lambda _spec_json: self.gate_stage_keys,
+            lambda _spec: self.gate_stage_keys,
         )
+        monkeypatch.setattr(attempt_ledger_commands, "_campaign_spec", self._spec)
         if with_module:
             self.count_run()
 
@@ -139,6 +162,20 @@ class Bound:
             connection.commit()
         finally:
             connection.close()
+
+    def _spec(self, _spec_json):
+        """A stand-in parsed spec: each gate stage with the fold locks ``stage_locks`` names."""
+        stages = []
+        for key in sorted(self.gate_stage_keys):
+            locks = self.stage_locks.get(key, sorted(self.fold_locks.values()))
+            gate = None
+            if locks is not None:
+                gate = SimpleNamespace(
+                    lock_ids=tuple(locks),
+                    split_lock_ids=list(locks) if len(locks) > 1 else None,
+                )
+            stages.append(SimpleNamespace(key=key, gate_evidence=gate))
+        return SimpleNamespace(stages=stages)
 
     def _current_config_digest(self):
         connection = _connect(self.env.state / "tessera.sqlite3")
@@ -575,8 +612,10 @@ def test_the_gate_stage_rule_reads_the_stored_campaign_spec(tmp_path, monkeypatc
     """GB-B2: without the stub, the gate stages come from ``is_gate_stage`` on the campaign's
     stored spec. The synthetic spec has no gate stage, so its output is not gate evidence."""
     real = attempt_ledger_commands._campaign_gate_stage_keys
+    real_spec = attempt_ledger_commands._campaign_spec
     bound = Bound(tmp_path, monkeypatch)
     monkeypatch.setattr(attempt_ledger_commands, "_campaign_gate_stage_keys", real)
+    monkeypatch.setattr(attempt_ledger_commands, "_campaign_spec", real_spec)
     bound.receipt_outputs = [periods_digest(WINNING)]
     bound.receipt_stage_key = "train"
     refused = bound.score(WINNING)
