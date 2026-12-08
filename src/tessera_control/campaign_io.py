@@ -576,6 +576,12 @@ def resolve_image_refs(
             raise _image_ref_refusal(
                 key, f"stage {ref['stage']!r} of {campaign_id} is not an image-build stage"
             )
+        if source.get("evaluation"):
+            # A build stage never carries an evaluation (spec validation); a stored one that
+            # does fails closed, as a held-out stage's output never feeds another campaign.
+            raise _image_ref_refusal(
+                key, f"stage {ref['stage']!r} of {campaign_id} is an evaluation or holdout stage"
+            )
         verified = load_verified_receipt(connection, campaign_id)
         if verified is None:
             raise _image_ref_refusal(key, "the source campaign has no terminal receipt")
