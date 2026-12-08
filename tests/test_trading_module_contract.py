@@ -359,3 +359,79 @@ def test_the_synthetic_stand_in_has_the_same_shape_as_trading():
     assert [n.split(".", 1)[1] for n in stand_in.SYNTHETIC_METRIC_CATEGORIES] <= [
         n.split(".", 1)[1] for n in real.TRADING_METRIC_CATEGORIES
     ]
+
+
+# -- gate v2: the sealed holdout's claim scope and the plan-seal hook ------------------------
+
+_PIN = {"snapshot_id": "snap_example", "digest": "a" * 64}
+
+
+def _with_holdout(**changes):
+    plan = _trading_experiment()
+    return {**plan, "sealed_holdout": {**plan["sealed_holdout"], **changes}}
+
+
+def test_a_plan_without_claim_scope_dumps_the_same_holdout_keys():
+    module = trading()
+    for plan in (module.example_experiment(), _trading_experiment(), _with_holdout(snapshot=_PIN)):
+        dumped = module.TradingExperiment.model_validate(plan).model_dump(mode="json")
+        assert "claim_scope" not in dumped["sealed_holdout"]
+        # ``snapshot`` keeps dumping as before, ``null`` included.
+        assert "snapshot" in dumped["sealed_holdout"]
+        assert dumped["sealed_holdout"] == {"snapshot": None, **plan["sealed_holdout"]}
+    scoped = _with_holdout(snapshot=_PIN, claim_scope="example/holdout")
+    dumped = module.TradingExperiment.model_validate(scoped).model_dump(mode="json")
+    assert dumped["sealed_holdout"]["claim_scope"] == "example/holdout"
+    policy = module.split_policy(
+        {"experiment_ref": "rexp_" + "0" * 32 + "@" + "0" * 64}, resolve=lambda *_: dumped
+    )
+    assert policy["holdout"]["claim_scope"] == "example/holdout"
+    assert policy["holdout"]["snapshot"] == _PIN
+
+    from synthetic_module_fixture import synthetic
+
+    stand_in = synthetic()
+    example = stand_in.example_experiment()
+    dumped = stand_in.SyntheticExperiment.model_validate(example).model_dump(mode="json")
+    assert dumped["sealed_holdout"] == example["sealed_holdout"]
+
+
+def test_claim_scope_needs_a_pinned_snapshot():
+    from synthetic_module_fixture import synthetic, synthetic_plan_content
+
+    module = trading()
+    with pytest.raises(ValueError, match="claim_scope requires"):
+        module.TradingExperiment.model_validate(_with_holdout(claim_scope="example/holdout"))
+    for bad in ("", "Example", "-x", "a" * 129, "has space"):
+        with pytest.raises(ValueError):
+            module.TradingExperiment.model_validate(_with_holdout(snapshot=_PIN, claim_scope=bad))
+
+    stand_in = synthetic()
+    holdout = {**stand_in.example_experiment()["sealed_holdout"], "claim_scope": "example/holdout"}
+    with pytest.raises(ValueError, match="claim_scope requires"):
+        stand_in.SyntheticExperiment.model_validate(synthetic_plan_content(sealed_holdout=holdout))
+
+
+def test_plan_sealed_inputs_names_the_pinned_snapshot_and_nothing_else():
+    from synthetic_module_fixture import synthetic, synthetic_plan_content
+
+    module = trading()
+    pinned = [{"name": "sealed_holdout", **_PIN}]
+    assert module.plan_sealed_inputs(_trading_experiment()) == []
+    assert module.plan_sealed_inputs(_with_holdout(snapshot=_PIN)) == pinned
+    assert (
+        module.plan_sealed_inputs(_with_holdout(snapshot=_PIN, claim_scope="example/holdout"))
+        == pinned
+    )
+    # Pure over the extension: not LOCKED is still read (core chooses which versions count).
+    draft = {**_with_holdout(snapshot=_PIN), "status": "DRAFT"}
+    assert module.plan_sealed_inputs(draft) == pinned
+    # A malformed extension raises so core can fail closed; it is never read as "no seal".
+    for bad in ({}, {**_trading_experiment(), "unknown": 1}, _with_holdout(snapshot={"x": 1})):
+        with pytest.raises(ValueError):
+            module.plan_sealed_inputs(bad)
+
+    stand_in = synthetic()
+    assert stand_in.plan_sealed_inputs(synthetic_plan_content()) == []
+    holdout = {**stand_in.example_experiment()["sealed_holdout"], "snapshot": _PIN}
+    assert stand_in.plan_sealed_inputs(synthetic_plan_content(sealed_holdout=holdout)) == pinned

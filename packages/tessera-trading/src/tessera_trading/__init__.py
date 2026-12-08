@@ -65,6 +65,8 @@ Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 ExperimentRef = Annotated[str, StringConstraints(pattern=r"^rexp_[0-9a-f]{32}@[0-9a-f]{64}$")]
 # A plan-chosen name for a criterion, declaration or diagnostic.
 Identifier = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
+# The core campaign ``ClaimScope`` pattern (``tessera_control.campaign_models``).
+ClaimScope = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._:/-]{0,127}$")]
 EXPERIMENT_EXTENSION_NAMESPACE = "trading"
 
 
@@ -122,12 +124,31 @@ class SealedHoldout(_Card):
     every walk-forward lock to carry a holdout partition inside this window.
 
     ``snapshot`` pins the snapshot cut for that window. Only a gate stage's holdout input that
-    is exactly this snapshot is exempt from the fold-end bound; without a pin nothing is."""
+    is exactly this snapshot is exempt from the fold-end bound; without a pin nothing is.
+
+    ``claim_scope`` (optional, needs ``snapshot``) names the one holdout claim this plan
+    authorises on the pinned snapshot. Absent, the plan authorises no claim. It is left out of
+    the dump when unset, so a plan without it keeps its digest; ``snapshot`` dumps as before,
+    ``null`` included."""
 
     description: Text
     start: Day
     end: Day
     snapshot: HoldoutSnapshot | None = None
+    claim_scope: ClaimScope | None = None
+
+    @model_validator(mode="after")
+    def _claim_needs_snapshot(self) -> SealedHoldout:
+        if self.claim_scope is not None and self.snapshot is None:
+            raise ValueError("sealed_holdout.claim_scope requires sealed_holdout.snapshot")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_claim(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if data.get("claim_scope") is None:
+            data.pop("claim_scope", None)
+        return data
 
 
 class _OmitNone(_Card):
@@ -433,5 +454,22 @@ def split_policy(
             "start": experiment["sealed_holdout"]["start"],
             "end": experiment["sealed_holdout"]["end"],
             "snapshot": experiment["sealed_holdout"].get("snapshot"),
+            "claim_scope": experiment["sealed_holdout"].get("claim_scope"),
         },
     }
+
+
+def plan_sealed_inputs(extension: dict) -> list[dict]:
+    """Core plan-seal hook: the snapshots one plan extension pins as sealed inputs.
+
+    Pure over the extension (this module's namespace of a plan experiment): no config, no
+    resolver, and the plan need not be LOCKED; core decides which plan versions count. Returns
+    ``[{"name": "sealed_holdout", "snapshot_id", "digest"}]`` when ``sealed_holdout.snapshot``
+    is set, else ``[]``. An extension that is not a valid plan raises, so core fails closed."""
+    experiment = TradingExperiment.model_validate(extension)
+    snapshot = experiment.sealed_holdout.snapshot
+    if snapshot is None:
+        return []
+    return [
+        {"name": "sealed_holdout", "snapshot_id": snapshot.snapshot_id, "digest": snapshot.digest}
+    ]

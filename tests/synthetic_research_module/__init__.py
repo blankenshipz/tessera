@@ -46,6 +46,8 @@ Text = Annotated[str, StringConstraints(min_length=1, max_length=4000)]
 Day = Annotated[str, StringConstraints(pattern=r"^\d{4}-\d{2}-\d{2}$")]
 ExperimentRef = Annotated[str, StringConstraints(pattern=r"^rexp_[0-9a-f]{32}@[0-9a-f]{64}$")]
 Identifier = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
+Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+ClaimScope = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._:/-]{0,127}$")]
 
 
 class _Card(BaseModel):
@@ -58,17 +60,33 @@ class WalkForward(_Card):
     test_years: Annotated[list[int], Field(min_length=1, max_length=200)]
 
 
-class Holdout(_Card):
-    start: Day
-    end: Day
-
-
 class _OmitNone(_Card):
     """Optional keys are left out of the dump when unset, as in Trading."""
 
     @model_serializer(mode="wrap")
     def _omit_none(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         return {key: value for key, value in handler(self).items() if value is not None}
+
+
+class HoldoutSnapshot(_Card):
+    snapshot_id: Annotated[str, StringConstraints(min_length=1, max_length=200)]
+    digest: Sha256
+
+
+class Holdout(_OmitNone):
+    """The sealed window; ``snapshot`` and ``claim_scope`` mirror Trading's (both omitted
+    when unset here, since this module never dumped a ``snapshot`` key)."""
+
+    start: Day
+    end: Day
+    snapshot: HoldoutSnapshot | None = None
+    claim_scope: ClaimScope | None = None
+
+    @model_validator(mode="after")
+    def _claim_needs_snapshot(self) -> Holdout:
+        if self.claim_scope is not None and self.snapshot is None:
+            raise ValueError("sealed_holdout.claim_scope requires sealed_holdout.snapshot")
+        return self
 
 
 class ScoringSeries(_Card):
@@ -272,3 +290,14 @@ def split_policy(
         "test_years": walk["test_years"],
         "holdout": dict(experiment["sealed_holdout"]),
     }
+
+
+def plan_sealed_inputs(extension: dict) -> list[dict]:
+    """Core plan-seal hook, as in Trading: the pinned sealed-holdout snapshot, if any."""
+    experiment = SyntheticExperiment.model_validate(extension)
+    snapshot = experiment.sealed_holdout.snapshot
+    if snapshot is None:
+        return []
+    return [
+        {"name": "sealed_holdout", "snapshot_id": snapshot.snapshot_id, "digest": snapshot.digest}
+    ]

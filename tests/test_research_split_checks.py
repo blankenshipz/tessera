@@ -431,3 +431,55 @@ def test_a_synthetic_campaign_meeting_every_required_check_is_admitted(tmp_path,
         REQUIRED_CHECK_FAILED,
         "purged_walk_forward",
     )
+
+
+# -- gate v2: the plan's sealed-holdout claim scope -------------------------------------------
+
+_PIN = {"snapshot_id": "snap_example", "digest": "a" * 64}
+
+
+def _declared(env):
+    from tessera_control.research_split_checks import declared_split_policy
+
+    connection = _connect(env.state / "tessera.sqlite3")
+    try:
+        return declared_split_policy(connection, "tessera.synthetic")
+    finally:
+        connection.close()
+
+
+def test_the_declared_policy_carries_the_claim_scope(tmp_path):
+    (tmp_path / "plain").mkdir()
+    env = _world(tmp_path / "plain").env
+    _enable_synthetic(env)
+    declared = _declared(env)
+    assert declared["holdout_claim_scope"] is None
+    assert declared["holdout_snapshot"] is None
+
+    reset_modules()
+    reset_metric_categories()
+    (tmp_path / "scoped").mkdir()
+    env = _world(tmp_path / "scoped").env
+    holdout = {**PLAN["sealed_holdout"], "snapshot": _PIN, "claim_scope": "example/holdout"}
+    _enable_synthetic(env, sealed_holdout=holdout)
+    declared = _declared(env)
+    assert declared["holdout_claim_scope"] == "example/holdout"
+    assert declared["holdout_snapshot"] == ("snap_example", "a" * 64)
+
+
+@pytest.mark.parametrize("bad", ["", "Example", "-x", "a" * 129, 7, ["example"], {"x": 1}])
+def test_a_malformed_claim_scope_fails_closed(tmp_path, monkeypatch, bad):
+    env = _world(tmp_path).env
+    _enable_synthetic(env)
+    module = synthetic()
+    real = module.split_policy
+
+    def forged(config, *, resolve):
+        policy = real(config, resolve=resolve)
+        return {**policy, "holdout": {**policy["holdout"], "claim_scope": bad}}
+
+    monkeypatch.setattr(module, "split_policy", forged)
+    with pytest.raises(RequiredCheckRefused) as refused:
+        _declared(env)
+    assert "split_policy_unavailable" in str(refused.value)
+    assert "claim scope" in str(refused.value)

@@ -24,6 +24,7 @@ Everything else fails closed with ``required_check_failed: purged_walk_forward: 
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from typing import Any
 
@@ -57,6 +58,20 @@ def _holdout_snapshot_pin(value: Any) -> tuple[str, str] | None:
     ):
         raise _fail("split_policy_unavailable", "the sealed holdout snapshot pin is malformed")
     return snapshot_id, digest
+
+
+_CLAIM_SCOPE = re.compile(r"[a-z0-9][a-z0-9._:/-]{0,127}")
+
+
+def _holdout_claim_scope(value: Any) -> str | None:
+    """The plan's optional sealed-holdout claim scope: the one claim it authorises on the
+    pinned snapshot. Absent is None; anything but a string matching the core ``ClaimScope``
+    pattern fails closed."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or _CLAIM_SCOPE.fullmatch(value) is None:
+        raise _fail("split_policy_unavailable", "the sealed holdout claim scope is malformed")
+    return value
 
 
 def declared_split_policy(connection: sqlite3.Connection, module_id: str | None) -> dict[str, Any]:
@@ -105,6 +120,7 @@ def declared_split_policy(connection: sqlite3.Connection, module_id: str | None)
         raise _fail("split_policy_unavailable", "the declared policy ranges are inconsistent")
     return {
         "holdout_snapshot": _holdout_snapshot_pin(policy["holdout"].get("snapshot")),
+        "holdout_claim_scope": _holdout_claim_scope(policy["holdout"].get("claim_scope")),
         "embargo_sessions": embargo,
         "label_horizon_sessions": horizon,
         "holdout_window": window,
