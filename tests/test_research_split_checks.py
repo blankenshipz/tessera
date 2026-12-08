@@ -86,23 +86,34 @@ def _lock(env, partitions) -> str:
             {"name": name, "member_count": len(keys), "group_count": 0, "digest": digests[name]}
         )
         members.extend((lock_id, name, key) for key in keys)
-    env.execute(
-        """INSERT INTO gate_split_locks (id,project_id,name,membership_digest,partitions_json,
-        member_count,created_at,created_by_principal_id) VALUES (?,?,?,?,?,?,?,?)""",
-        lock_id,
-        env.project["id"],
-        "fold",
-        canonical_digest({"version": 1, "partitions": digests}),
-        json.dumps(summary),
-        len(members),
-        utc_now(),
-        env.owner["id"],
-    )
-    for row in members:
-        env.execute(
-            "INSERT INTO gate_split_lock_members (lock_id,partition,member_key) VALUES (?,?,?)",
-            *row,
+    connection = _connect(env.state / "tessera.sqlite3")
+    try:
+        connection.execute("BEGIN")
+        connection.execute(
+            """INSERT INTO gate_split_locks (id,project_id,name,membership_digest,partitions_json,
+            member_count,created_at,created_by_principal_id) VALUES (?,?,?,?,?,?,?,?)""",
+            (
+                lock_id,
+                env.project["id"],
+                "fold",
+                canonical_digest({"version": 1, "partitions": digests}),
+                json.dumps(summary),
+                len(members),
+                utc_now(),
+                env.owner["id"],
+            ),
         )
+        connection.executemany(
+            "INSERT INTO gate_split_lock_members (lock_id,partition,member_key) VALUES (?,?,?)",
+            members,
+        )
+        connection.execute("COMMIT")
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+    finally:
+        connection.close()
     return lock_id
 
 
