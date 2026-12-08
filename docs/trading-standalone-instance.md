@@ -52,7 +52,9 @@ The test does not run `pip` or these commands. It reproduces what the install wr
   turns them on or off; there is nothing to configure ([Platform storage](platform-storage.md)).
   A stage that sends a licensed-labelled input to a provider that is not registered here as the
   operator's own capacity is refused with `licensed_input_refused` (verified, see step 6).
-- **No Salad provider.** A provider is registered only from the operator's provider file. The
+- **No Salad provider.** In a served instance the built-in remote provider is registered and,
+  with no `salad_profiles` in the operator's provider file, refuses every stage sent to it; the
+  test checks the example file and the in-process registry only, not a served instance. The
   example [`examples/trading-standalone.operator.example.json`](examples/trading-standalone.operator.example.json)
   has one operator-owned worker provider (`local_docker`) and no `salad_profiles`, Salad
   setting or plugin section; the test loads it with the providers file loader and model

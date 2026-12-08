@@ -849,6 +849,12 @@ def _declare_cut(database, snapshot_id, label) -> None:
 
 
 def _assert_no_salad(env, client, owner) -> None:
+    """Show that the in-process app's provider registry holds no Salad provider.
+
+    It does not show what a served instance registers: ``serve`` loads every built-in
+    provider module, so the remote provider is registered there and, with no profiles in the
+    operator file, refuses every stage sent to it.
+    """
     from tessera_control import campaign_providers
 
     assert not [p for p in campaign_providers.provider_ids() if "salad" in p.lower()]
