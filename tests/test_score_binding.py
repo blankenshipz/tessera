@@ -1875,3 +1875,72 @@ def test_a_planned_diagnostic_is_still_role_diagnostic_and_unbound(tmp_path, mon
     finally:
         connection.close()
     assert raised.value.code == "score_input_invalid"
+
+
+# -- the planned scored stage (gate-v2 H4, change plan 12.2 rule 1) ------------------------------
+
+
+def _staged(tmp_path, monkeypatch, *, gate_stage="aggregate"):
+    """Two gate stages: ``gate`` (the stub's producing stage) and ``aggregate``. The plan names
+    ``gate_stage`` when it is not ``None``."""
+    scoring = _example_scoring()
+    if gate_stage is not None:
+        scoring["gate_stage"] = gate_stage
+    bound = Bound(tmp_path, monkeypatch, scoring=scoring)
+    bound.gate_stage_keys = frozenset({"gate", "aggregate"})
+    return bound
+
+
+def test_a_planned_gate_stage_is_the_only_scoreable_stage(tmp_path, monkeypatch):
+    bound = _staged(tmp_path, monkeypatch)
+    # The returns are an output of ``gate``, a gate stage the plan does not score.
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    for key, compute in (("c", True), ("r", False)):
+        refused = bound.score(WINNING, key=key, compute=compute)
+        assert (refused.status_code, refused.json()["code"]) == (409, "score_stage_not_planned")
+        assert "'gate'" in refused.json()["detail"]
+        assert "'aggregate'" in refused.json()["detail"]
+    listed = bound.client.get(f"/attempt-programs/{bound.program}/scores", headers=bound.proposer)
+    assert listed.json()["scores"] == []
+
+
+def test_the_planned_stages_output_is_scored_and_named_in_the_binding(tmp_path, monkeypatch):
+    bound = _staged(tmp_path, monkeypatch)
+    bound.receipt_outputs = []
+    bound.other_stages = [{"stage_key": "aggregate", "outputs": [periods_digest(WINNING)]}]
+    experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)
+    expected = {"plan_digest": digest, "experiment_id": experiment_id, "stage_key": "aggregate"}
+    computed = bound.score(WINNING, key="c", compute=True)
+    assert computed.status_code == 200, computed.text
+    assert computed.json()["binding"] == expected
+    recorded = bound.score(WINNING, expected_result_digest=computed.json()["result_digest"])
+    assert recorded.status_code == 201, recorded.text
+    assert recorded.json()["binding"] == expected
+    listed = bound.client.get(f"/attempt-programs/{bound.program}/scores", headers=bound.proposer)
+    assert listed.json()["scores"][0]["binding"] == expected
+
+
+def test_without_a_planned_stage_any_gate_stage_scores_as_before(tmp_path, monkeypatch):
+    bound = _staged(tmp_path, monkeypatch, gate_stage=None)
+    experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)
+    expected = {"plan_digest": digest, "experiment_id": experiment_id}
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    first = bound.score(WINNING, key="g")
+    assert first.status_code == 201, first.text
+    assert first.json()["binding"] == expected
+    bound.receipt_outputs = []
+    bound.other_stages = [{"stage_key": "aggregate", "outputs": [periods_digest(WINNING)]}]
+    second = bound.score(WINNING, key="a")
+    assert second.status_code == 201, second.text
+    assert second.json()["binding"] == expected
+
+
+def test_a_fold_output_can_still_be_scored_as_a_diagnostic(tmp_path, monkeypatch):
+    bound = _staged(tmp_path, monkeypatch)
+    bound.receipt_outputs = [periods_digest(LOSING)]
+    recorded = bound.score(LOSING, key="d", role="diagnostic", bps_per_turn=0.0, n_resamples=40)
+    assert recorded.status_code == 201, recorded.text
+    stored = recorded.json()
+    assert stored["role"] == "diagnostic"
+    assert stored["binding"] is None
+    assert stored["result"]["diagnostic"]["source_bound"] is True

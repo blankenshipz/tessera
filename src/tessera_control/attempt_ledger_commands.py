@@ -63,6 +63,7 @@ from .score_terms import (
     check_evidence_series,
     check_pinned_inputs_all,
     check_receipt_plan,
+    check_scored_stage,
     check_series,
     gate_stage_keys,
     periods_digest,
@@ -597,9 +598,10 @@ class AttemptLedgerStore(ExternalAgentStore):
                     check_series(body["periods"], plan)
                     check_receipt_plan(connection, module_id, verified.receipt, plan)
                     gate_keys = _campaign_gate_stage_keys(row["spec_json"])
-                    _stage, producer = producing_attempt(
+                    scored_stage, producer = producing_attempt(
                         verified.receipt, periods_digest(body["periods"]), gate_keys
                     )
+                    check_scored_stage(scored_stage, plan)
                     evidence = check_evidence_series(
                         plan, body["periods"], evidence_series, producer
                     )
@@ -613,6 +615,9 @@ class AttemptLedgerStore(ExternalAgentStore):
                 plan_digest = plan.plan_digest
                 series = plan.series
                 binding = {"plan_digest": plan.plan_digest, "experiment_id": plan.experiment_id}
+                if plan.gate_stage is not None:
+                    # Only when the plan names its stage, so existing bindings do not move.
+                    binding["stage_key"] = scored_stage
                 if plan.criteria:
                     binding["evidence"] = evidence
                     criteria = [

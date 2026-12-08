@@ -47,6 +47,7 @@ SCORE_DECLARATION_UNBOUND = "score_declaration_unbound"
 SCORE_DECLARATION_RULE_MISMATCH = "score_declaration_rule_mismatch"
 SCORE_DECLARATION_BASIS_MISMATCH = "score_declaration_basis_mismatch"
 SCORE_INPUT_INVALID = "score_input_invalid"
+SCORE_STAGE_NOT_PLANNED = "score_stage_not_planned"
 
 
 class ScoreTermsRefused(ValueError):  # noqa: N818 - condition name
@@ -544,6 +545,20 @@ def producing_attempt(
         if reasons
         else "the returns are not an output of the campaign's verified receipt",
     )
+
+
+def check_scored_stage(stage_key: Any, plan: PlanScoringTerms) -> None:
+    """When the locked plan names its scored stage (``scoring.gate_stage``), the returns must
+    come from that stage; any other gate stage is ``score_stage_not_planned`` (R2). A plan
+    that names no stage leaves any gate stage scoreable, as before."""
+    if plan.gate_stage is None:
+        return
+    if stage_key != plan.gate_stage:
+        raise ScoreTermsRefused(
+            SCORE_STAGE_NOT_PLANNED,
+            f"the returns are an output of stage {stage_key!r}, but the locked plan scores "
+            f"stage {plan.gate_stage!r}",
+        )
 
 
 def bound_anywhere(receipt: Mapping[str, Any], digest: str) -> bool:
