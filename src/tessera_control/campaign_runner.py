@@ -4733,6 +4733,7 @@ class CampaignRunner:
         the (partition, scope) claim the attempt fails permanently and nothing is released."""
         assert ctx.approval is not None
         stamp = _iso(self.now())
+        refused: str | None = None
         with self.store.runner_connection() as connection:
             self._hold_lease(connection)
             existed = connection.execute(
@@ -4756,9 +4757,13 @@ class CampaignRunner:
                     if c["stage_key"] == spec_stage.key
                 )
             else:
-                held, claim = holdout.open_claim(
-                    connection, ctx.campaign, ctx.approval, spec_stage, stamp
-                )
+                try:
+                    held, claim = holdout.open_claim(
+                        connection, ctx.campaign, ctx.approval, spec_stage, stamp
+                    )
+                except PlanSealRefused as error:
+                    refused = str(error)
+                    held = False
             if held and existed is None:
                 self.store.record_runner_event(
                     connection,
@@ -4774,6 +4779,9 @@ class CampaignRunner:
                 )
         if held:
             return True
+        if refused is not None:
+            self._attempt_failed(ctx, spec_stage.key, attempt, holdout.SEALED_PARTITION, refused)
+            return False
         self._attempt_failed(
             ctx,
             spec_stage.key,

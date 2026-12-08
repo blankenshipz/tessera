@@ -1514,6 +1514,48 @@ def test_open_claim_refuses_a_second_scope_inside_the_transaction(tmp_path, _mod
     ) == []
 
 
+def test_open_claim_refuses_a_copy_of_a_sealed_snapshot_inside_the_transaction(
+    tmp_path, _synthetic_module
+):
+    """gate-v2 n2: a plan lock committed between the runner's release re-check and the claim
+    cannot let a copy that existed before the seal open a claim: ``open_claim`` itself
+    refuses the copy in the same transaction as the insert."""
+    from tessera_control import campaign_holdout
+    from tessera_control.campaign_models import normalize, parse_spec
+    from tessera_control.plan_seals import PlanSealRefused
+    from tessera_control.store import _connect
+
+    world = _world(tmp_path)
+    env = world.env
+    labels = _labels(world)
+    composed = _compose_from(world, labels)
+    # The earlier re-check is bypassed: the stage is normalised before the lock.
+    stage = normalize(parse_spec(_spec(env, composed, name="copy-claim"))).stage("final")
+    stage = dataclasses.replace(
+        stage, inputs=tuple(item for item in stage.inputs if item.kind != "stage")
+    )
+    _lock_plan_pinning(world, *labels)
+    campaign = {
+        "id": "campaign_copy",
+        "org_id": "org_local",
+        "project_id": env.project["id"],
+        "spec_digest": "e" * 64,
+    }
+    connection = _connect(env.state / "tessera.sqlite3")
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        with pytest.raises(PlanSealRefused) as refused:
+            campaign_holdout.open_claim(
+                connection, campaign, {"id": "approval_x"}, stage, "2026-01-02T00:00:00Z"
+            )
+        connection.rollback()
+    finally:
+        connection.close()
+    assert refused.value.code == "plan_sealed_input_refused"
+    claims = "SELECT 1 FROM campaign_holdout_claims WHERE campaign_id='campaign_copy'"
+    assert env.query(claims) == []
+
+
 def test_a_re_approval_of_the_claiming_campaign_is_not_refused_by_its_own_claim(
     tmp_path, _modules
 ):

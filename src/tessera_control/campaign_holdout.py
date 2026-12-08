@@ -626,7 +626,9 @@ def open_claim(
 
     Returns ``(True, claim)`` when the stage holds the claim, ``(False, other)`` when another
     stage or campaign already holds it. Every stage the claiming stage depends on must have
-    succeeded (the runner only gets here then; this re-checks it in the same transaction)."""
+    succeeded (the runner only gets here then; this re-checks it in the same transaction).
+    Raises ``PlanSealRefused`` for a copy of a plan-sealed snapshot (``_plan_sealed_copy``)
+    or when its inventories cannot be read."""
     holdout = stage.holdout
     assert holdout is not None
     own = connection.execute(
@@ -656,6 +658,13 @@ def open_claim(
         found = existing_claim_any_scope(connection, holdout.partition_digest, campaign["id"])
         if found is not None:
             return False, found
+    else:
+        # A copy of a plan-sealed snapshot is never a holdout input. Re-checked here, in the
+        # insert's transaction, so a plan locked after the runner's release re-check still
+        # refuses it; an unreadable inventory raises plan_seal_unreadable (fail closed).
+        item = _holdout_item(stage)
+        if item is not None and _plan_sealed_copy(connection, seals, item):
+            raise PlanSealRefused(PLAN_SEALED_INPUT_REFUSED, _copy_reason(stage, item))
     claim_id = "holdout_claim_" + uuid.uuid4().hex
     try:
         _insert_claim(connection, claim_id, campaign, approval, stage, now)
