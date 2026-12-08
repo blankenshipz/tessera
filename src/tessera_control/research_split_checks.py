@@ -193,9 +193,10 @@ def plan_reconciliation_problem(
 
 def verify_purged_walk_forward(connection: sqlite3.Connection, spec: Any) -> None:
     locks = [
-        stage.gate_evidence.split_lock_id
+        lock_id
         for stage in getattr(spec, "stages", ()) or ()
         if getattr(stage, "gate_evidence", None) is not None
+        for lock_id in stage.gate_evidence.lock_ids
     ]
     if not locks:
         raise _fail("split_evidence_missing", "no stage carries gate_evidence with a split lock")

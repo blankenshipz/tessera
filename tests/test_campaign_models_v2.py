@@ -167,3 +167,62 @@ def test_a_v1_spec_is_not_accepted_as_version_2_and_back():
     v1 = _spec(_stage("a"))
     _invalid({**v1, "version": 2}, "")
     _invalid({**_spec2(), "version": 3}, "")
+
+
+# Gate-v2 H5: a stage may bind one fold lock or a lock set. Pinned before the change.
+SINGLE_LOCK_GATE_DIGEST = "5f37045dc558a08301bb694f1c873b00ab57954b6a02e2d66a5fd51bf8865918"
+
+
+def _gated(**gate_evidence) -> dict:
+    return _stage2(
+        "a",
+        metrics=[{"name": "score", "path": "out.json", "json_pointer": "/score"}],
+        retry={"max_attempts": 1},
+        gate_evidence={
+            **gate_evidence,
+            "seed": 7,
+            "metrics": [{"name": "score", "partition": "test", "unit": "ratio"}],
+        },
+    )
+
+
+def test_a_single_lock_gate_evidence_dumps_the_same_bytes():
+    spec = parse_spec(_spec2(_gated(split_lock_id="lock_a")))
+    dumped = spec.model_dump(mode="json")["stages"][0]["gate_evidence"]
+    assert list(dumped) == ["split_lock_id", "seed", "metrics"]
+    assert spec_digest(spec) == SINGLE_LOCK_GATE_DIGEST
+    gate = spec.stages[0].gate_evidence
+    assert gate.lock_ids == ("lock_a",) and gate.anchor_lock_id == "lock_a"
+
+
+def test_a_lock_set_round_trips_without_split_lock_id():
+    spec = parse_spec(_spec2(_gated(split_lock_ids=["lock_a", "lock_b"])))
+    dumped = spec.model_dump(mode="json")["stages"][0]["gate_evidence"]
+    assert list(dumped) == ["split_lock_ids", "seed", "metrics"]
+    assert dumped["split_lock_ids"] == ["lock_a", "lock_b"]
+    again = parse_spec(spec.model_dump(mode="json"))
+    assert spec_digest(again) == spec_digest(spec) != SINGLE_LOCK_GATE_DIGEST
+    gate = again.stages[0].gate_evidence
+    assert gate.lock_ids == ("lock_a", "lock_b") and gate.anchor_lock_id == "lock_a"
+    normalized = normalize(spec).stages[0].gate_evidence
+    assert normalized.lock_ids == ("lock_a", "lock_b")
+
+
+@pytest.mark.parametrize(
+    "lock_form",
+    [{}, {"split_lock_id": "lock_a", "split_lock_ids": ["lock_a", "lock_b"]}],
+    ids=["neither", "both"],
+)
+def test_both_or_neither_lock_form_is_refused(lock_form):
+    with pytest.raises(ValidationError, match="exactly one of split_lock_id or split_lock_ids"):
+        parse_spec(_spec2(_gated(**lock_form)))
+
+
+@pytest.mark.parametrize(
+    "ids",
+    [["lock_a"], ["lock_b", "lock_a"], ["lock_a", "lock_a"], [f"lock_{i:03d}" for i in range(65)]],
+    ids=["one", "unsorted", "repeated", "too_many"],
+)
+def test_a_one_lock_or_unsorted_or_repeated_set_is_refused(ids):
+    with pytest.raises(ValidationError):
+        parse_spec(_spec2(_gated(split_lock_ids=ids)))

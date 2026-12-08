@@ -6,9 +6,9 @@ is not a result), every arm must have consumed the identical evaluation input(s)
 requested metric must be one finite recorded number per arm. The evaluation inputs are the
 ones the caller names plus the ones the approved spec itself declares for each arm (its
 ``evaluation.holdout.input``), and every arm must declare the same
-``gate_evidence.split_lock_id``, so a caller cannot make two arms look comparable by naming only
-an input that matches. Anything else is refused rather than dropped. It never decides,
-recommends or assesses scientific validity.
+``gate_evidence.split_lock_id`` (or the same ``split_lock_ids`` set), so a caller cannot
+make two arms look comparable by naming only an input that matches. Anything else is refused
+rather than dropped. It never decides, recommends or assesses scientific validity.
 """
 
 from __future__ import annotations
@@ -101,6 +101,11 @@ def _declared(stage_spec: Mapping[str, Any] | None) -> tuple[str | None, str | N
         return None, None
     evidence = stage_spec.get("gate_evidence")
     lock = evidence.get("split_lock_id") if isinstance(evidence, Mapping) else None
+    lock_set = evidence.get("split_lock_ids") if isinstance(evidence, Mapping) else None
+    if lock is None and isinstance(lock_set, list) and all(isinstance(i, str) for i in lock_set):
+        # A lock set's identity is the whole set (stored sorted), so two arms are comparable
+        # only on the same set, never on one shared fold.
+        lock = "+".join(lock_set) if lock_set else None
     evaluation = stage_spec.get("evaluation")
     holdout = evaluation.get("holdout") if isinstance(evaluation, Mapping) else None
     name = holdout.get("input") if isinstance(holdout, Mapping) else None

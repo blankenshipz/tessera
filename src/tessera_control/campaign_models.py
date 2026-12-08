@@ -733,11 +733,45 @@ class GateEvidenceSpec(_Strict):
 
     The human approves these with the spec digest, so a seed, partition or unit can never be
     relabelled after results are seen. The split lock must already exist in the project.
+
+    Exactly one of ``split_lock_id`` (one fold) or ``split_lock_ids`` (a stage that measures
+    every fold: 2 to 64 ids, unique and ascending, so each set has one canonical form) is
+    set. The absent one is omitted from the dump, so a single-lock spec keeps its digest.
+    Readers use ``lock_ids``; ``anchor_lock_id`` is the first listed lock.
     """
 
-    split_lock_id: Identifier
+    split_lock_id: Identifier | None = None
+    split_lock_ids: Annotated[list[Identifier], Field(min_length=2, max_length=64)] | None = None
     seed: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
     metrics: Annotated[list[GateMetricDeclaration], Field(min_length=1, max_length=16)]
+
+    @model_validator(mode="after")
+    def _one_lock_form(self):
+        if (self.split_lock_id is None) == (self.split_lock_ids is None):
+            raise ValueError("gate_evidence needs exactly one of split_lock_id or split_lock_ids")
+        ids = self.split_lock_ids
+        if ids is not None and ids != sorted(set(ids)):
+            raise ValueError("gate_evidence split_lock_ids must be unique and ascending")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_lock_form(self, handler):
+        value = handler(self)
+        if self.split_lock_id is None:
+            value.pop("split_lock_id", None)
+        if self.split_lock_ids is None:
+            value.pop("split_lock_ids", None)
+        return value
+
+    @property
+    def lock_ids(self) -> tuple[str, ...]:
+        if self.split_lock_ids is not None:
+            return tuple(self.split_lock_ids)
+        return (self.split_lock_id,)  # type: ignore[return-value]
+
+    @property
+    def anchor_lock_id(self) -> str:
+        return self.lock_ids[0]
 
 
 # ADR 0068: the purpose a sealed partition is opened for; one claim per (digest, scope).

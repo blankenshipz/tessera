@@ -375,23 +375,33 @@ def _fold_train_end(connection, stage: Any) -> tuple[datetime, str] | None:
 
     Day keys end at the next midnight UTC after the last training day; timestamp keys at the
     last training key. None when the stage binds no lock or the lock is not a policy fold. A
-    bound lock that cannot be found is refused, not read as no bound (review R-11)."""
-    import json
-    from datetime import timedelta
+    bound lock that cannot be found is refused, not read as no bound (review R-11).
 
+    A stage bound to a lock set (``split_lock_ids``) takes the earliest training end of its
+    locks: a conservative interim bound until the per-stage bounds replace it."""
     evidence = getattr(stage, "gate_evidence", None)
     if evidence is None:
         return None
+    ends = [_lock_train_end(connection, stage, lock_id) for lock_id in evidence.lock_ids]
+    known = [end for end in ends if end is not None]
+    return min(known, key=lambda end: end[0]) if known else None
+
+
+def _lock_train_end(connection, stage: Any, lock_id: str) -> tuple[datetime, str] | None:
+    """One split lock's fold training end for ``stage``; None when it is not a policy fold."""
+    import json
+    from datetime import timedelta
+
     try:
         row = connection.execute(
-            "SELECT partitions_json FROM gate_split_locks WHERE id=?", (evidence.split_lock_id,)
+            "SELECT partitions_json FROM gate_split_locks WHERE id=?", (lock_id,)
         ).fetchone()
     except sqlite3.OperationalError:  # no gate-evidence tables: the lock cannot exist
         row = None
     if row is None:
         raise AvailabilityRefused(
             PLAN_UNRESOLVABLE,
-            f"stage {stage.key!r}: split lock {evidence.split_lock_id!r} is not recorded",
+            f"stage {stage.key!r}: split lock {lock_id!r} is not recorded",
         )
     partitions = json.loads(row[0])
     if not isinstance(partitions, Mapping):
@@ -400,7 +410,7 @@ def _fold_train_end(connection, stage: Any) -> tuple[datetime, str] | None:
         grouped: dict[str, list[str]] = {}
         for partition, member_key in connection.execute(
             "SELECT partition, member_key FROM gate_split_lock_members WHERE lock_id=?",
-            (evidence.split_lock_id,),
+            (lock_id,),
         ):
             grouped.setdefault(partition, []).append(member_key)
         partitions = grouped

@@ -538,7 +538,7 @@ def _resource_owned(
         )
     if name == "split_lock_id":
         return any(
-            stage.gate_evidence is not None and stage.gate_evidence.split_lock_id == value
+            stage.gate_evidence is not None and value in stage.gate_evidence.lock_ids
             for stage in _normal_spec(campaign).stages
         )
     if name == "command":

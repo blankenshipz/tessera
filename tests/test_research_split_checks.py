@@ -177,7 +177,8 @@ def _ns(lock_ids, module_id="tessera.synthetic"):
         module_id=module_id,
         experiments=[],
         stages=[
-            NS(key=f"s{i}", gate_evidence=NS(split_lock_id=lock)) for i, lock in enumerate(lock_ids)
+            NS(key=f"s{i}", gate_evidence=NS(split_lock_id=lock, lock_ids=(lock,)))
+            for i, lock in enumerate(lock_ids)
         ],
     )
 

@@ -462,3 +462,16 @@ def test_route_refuses_a_receipt_whose_stored_digest_was_tampered(web):
     response = client.get(f"/campaigns/{cid}/comparison?{QUERY}", headers=headers)
     assert response.status_code == 409, response.text
     assert "receipt_digest_mismatch" in response.text
+
+
+def test_two_arms_on_the_same_lock_set_have_the_same_declared_identity():
+    # A lock-set stage's identity is its whole set: the same set compares, a different set or
+    # one fold of the set does not.
+    lock_set = {"gate_evidence": {"split_lock_ids": ["lock-a", "lock-b"]}}
+    same = _declared(base=lock_set, int1=lock_set, int2=lock_set)
+    assert _run(declared=same)["baseline"]["stage_key"] == "base"
+    other = {"gate_evidence": {"split_lock_ids": ["lock-a", "lock-c"]}}
+    one_fold = {"gate_evidence": {"split_lock_id": "lock-a"}}
+    for arm in (other, one_fold):
+        declared = _declared(base=lock_set, int1=arm, int2=lock_set)
+        assert _code(declared=declared) == "split_lock_differs"
