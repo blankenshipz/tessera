@@ -13,7 +13,15 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    StringConstraints,
+    model_serializer,
+    model_validator,
+)
 
 from tessera_control.research_models import StrictResearchRequest
 from tessera_control.research_modules import MetricVocabularyEntry, ResearchModuleManifest
@@ -37,6 +45,7 @@ REQUIRED_CHECKS = (
 Text = Annotated[str, StringConstraints(min_length=1, max_length=4000)]
 Day = Annotated[str, StringConstraints(pattern=r"^\d{4}-\d{2}-\d{2}$")]
 ExperimentRef = Annotated[str, StringConstraints(pattern=r"^rexp_[0-9a-f]{32}@[0-9a-f]{64}$")]
+Identifier = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
 
 
 class _Card(BaseModel):
@@ -54,16 +63,73 @@ class Holdout(_Card):
     end: Day
 
 
-class Scoring(_Card):
+class _OmitNone(_Card):
+    """Optional keys are left out of the dump when unset, as in Trading."""
+
+    @model_serializer(mode="wrap")
+    def _omit_none(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return {key: value for key, value in handler(self).items() if value is not None}
+
+
+class ScoringSeries(_Card):
+    kind: Literal["reference_adjusted"]
+
+
+class ScoringCriterion(_OmitNone):
+    name: Identifier
+    statistic: Literal["mean"]
+    level: Annotated[float, Field(gt=0.5, lt=1, allow_inf_nan=False)]
+    block_size: Annotated[int, Field(ge=1)] | None = None
+    kill_when: Literal["interval_low_le", "estimate_le"]
+    threshold: Annotated[float, Field(allow_inf_nan=False)]
+
+
+class ScoringDeclaration(_OmitNone):
+    name: Identifier
+    kind: Literal["row_exclusion"]
+    rule_id: Annotated[str, StringConstraints(min_length=1, max_length=200)]
+    basis: Identifier | None = None
+
+
+class ScoringDiagnostic(_OmitNone):
+    label: Identifier
+    bps_per_turn: Annotated[float, Field(ge=0, le=100_000, allow_inf_nan=False)]
+    series: Literal["absolute", "reference_adjusted", "reference_unit_scale"] | None = None
+
+
+def _unique(values: list[str], what: str) -> None:
+    if len(set(values)) != len(values):
+        raise ValueError(f"scoring.{what} repeats a name")
+
+
+class Scoring(_OmitNone):
     """Pre-registered scoring terms: a gate score reads these from the locked plan."""
 
-    bps_per_turn: Annotated[float, Field(ge=0, le=100_000)]
-    kill_threshold: Annotated[float, Field(ge=-1000, le=1000)]
+    bps_per_turn: Annotated[float, Field(ge=0, le=100_000, allow_inf_nan=False)]
+    kill_threshold: Annotated[float, Field(ge=-1000, le=1000, allow_inf_nan=False)]
     evidence_class: Literal["replay", "revised"]
     periods_per_year: Annotated[int, Field(ge=1, le=100_000)]
     # The bootstrap is pre-registered too, so a caller cannot search seeds (R-4).
     n_resamples: Annotated[int, Field(ge=20, le=5000)]
     seed: Annotated[int, Field(ge=0, le=2**32 - 1)]
+    series: ScoringSeries | None = None
+    criteria: Annotated[list[ScoringCriterion], Field(min_length=1, max_length=8)] | None = None
+    declarations: Annotated[list[ScoringDeclaration], Field(min_length=1, max_length=8)] | None = (
+        None
+    )
+    diagnostics: Annotated[list[ScoringDiagnostic], Field(min_length=1, max_length=32)] | None = (
+        None
+    )
+
+    @model_validator(mode="after")
+    def _distinct_names(self) -> Scoring:
+        _unique([c.name for c in self.criteria or ()], "criteria")
+        _unique([d.name for d in self.declarations or ()], "declarations")
+        labels = [d.label for d in self.diagnostics or ()]
+        _unique(labels, "diagnostics")
+        if "gate" in labels:
+            raise ValueError("a scoring diagnostic may not be labelled gate")
+        return self
 
 
 class SyntheticExperiment(_Card):

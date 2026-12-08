@@ -138,6 +138,164 @@ def test_the_delisting_ref_description_no_longer_names_the_security_master():
     assert "need not involve the security master" in description
 
 
+# -- gate v2: optional scoring fields (series, criteria, declarations, diagnostics) ---------------
+
+_SCORING_KEYS = {
+    "bps_per_turn",
+    "kill_threshold",
+    "evidence_class",
+    "periods_per_year",
+    "n_resamples",
+    "seed",
+}
+_CRITERION = {
+    "name": "example_statistic",
+    "statistic": "mean",
+    "level": 0.9,
+    "kill_when": "interval_low_le",
+    "threshold": 0.0,
+}
+
+
+def _with_scoring(**changes):
+    plan = _trading_experiment()
+    return {**plan, "scoring": {**plan["scoring"], **changes}}
+
+
+def test_a_plan_without_the_new_scoring_fields_dumps_the_same_keys():
+    module = trading()
+    for plan in (module.example_experiment(), _trading_experiment()):
+        dumped = module.TradingExperiment.model_validate(plan).model_dump(mode="json")
+        assert set(dumped["scoring"]) == _SCORING_KEYS
+        assert dumped["scoring"] == plan["scoring"]
+    from synthetic_module_fixture import synthetic
+
+    stand_in = synthetic()
+    example = stand_in.example_experiment()
+    dumped = stand_in.SyntheticExperiment.model_validate(example).model_dump(mode="json")
+    assert dumped["scoring"] == example["scoring"]
+
+
+def test_new_scoring_fields_validate_and_round_trip():
+    module = trading()
+    extra = {
+        "series": {"kind": "reference_adjusted"},
+        "criteria": [
+            _CRITERION,
+            {**_CRITERION, "name": "other", "block_size": 5, "kill_when": "estimate_le"},
+        ],
+        "declarations": [
+            {"name": "example_exclusion", "kind": "row_exclusion", "rule_id": "example-rule"},
+            {
+                "name": "based",
+                "kind": "row_exclusion",
+                "rule_id": "example-rule",
+                "basis": "delisting_policy",
+            },
+        ],
+        "diagnostics": [
+            {"label": "zero_cost", "bps_per_turn": 0.0},
+            {"label": "high_cost", "bps_per_turn": 99.0, "series": "absolute"},
+        ],
+    }
+    plan = _with_scoring(**extra)
+    dumped = module.TradingExperiment.model_validate(plan).model_dump(mode="json")
+    assert dumped["scoring"] == plan["scoring"]  # absent optional keys stay absent
+    assert "block_size" not in dumped["scoring"]["criteria"][0]
+    assert "basis" not in dumped["scoring"]["declarations"][0]
+    assert "series" not in dumped["scoring"]["diagnostics"][0]
+    again = module.TradingExperiment.model_validate(dumped).model_dump(mode="json")
+    assert again == dumped
+    register_module(module)
+    validate_experiment_content(
+        content(extensions={"trading": plan}, metric_categories=["calibration"])
+    )
+    from synthetic_module_fixture import synthetic
+
+    stand_in = synthetic()
+    example = stand_in.example_experiment()
+    synthetic_plan = {**example, "scoring": {**example["scoring"], **extra}}
+    assert (
+        stand_in.SyntheticExperiment.model_validate(synthetic_plan).model_dump(mode="json")
+        == synthetic_plan
+    )
+
+
+@pytest.mark.parametrize(
+    "scoring",
+    [
+        {"series": {"kind": "absolute"}},
+        {"criteria": []},
+        {"criteria": [{**_CRITERION, "name": f"c{i}"} for i in range(9)]},
+        {"criteria": [{**_CRITERION, "level": 0.5}]},
+        {"criteria": [{**_CRITERION, "level": 1.0}]},
+        {"criteria": [{**_CRITERION, "threshold": float("nan")}]},
+        {"criteria": [{**_CRITERION, "threshold": float("inf")}]},
+        {"criteria": [{**_CRITERION, "statistic": "median"}]},
+        {"criteria": [{**_CRITERION, "kill_when": "estimate_ge"}]},
+        {"criteria": [{**_CRITERION, "block_size": 0}]},
+        {"criteria": [{**_CRITERION, "name": "Bad-Name"}]},
+        {"declarations": [{"name": "x", "kind": "other", "rule_id": "example-rule"}]},
+        {"diagnostics": [{"label": "x", "bps_per_turn": -1.0}]},
+        {"diagnostics": [{"label": "x", "bps_per_turn": 1.0, "series": "other"}]},
+        {"diagnostics": [{"label": f"d{i}", "bps_per_turn": 1.0} for i in range(33)]},
+    ],
+)
+def test_malformed_new_scoring_fields_are_refused(scoring):
+    with pytest.raises(ValueError):
+        trading().TradingExperiment.model_validate(_with_scoring(**scoring))
+
+
+def test_duplicate_criterion_names_are_refused():
+    module = trading()
+    with pytest.raises(ValueError, match="repeats a name"):
+        module.TradingExperiment.model_validate(_with_scoring(criteria=[_CRITERION, _CRITERION]))
+    declaration = {"name": "example_exclusion", "kind": "row_exclusion", "rule_id": "r"}
+    with pytest.raises(ValueError, match="repeats a name"):
+        module.TradingExperiment.model_validate(
+            _with_scoring(declarations=[declaration, declaration])
+        )
+    diagnostic = {"label": "zero_cost", "bps_per_turn": 0.0}
+    with pytest.raises(ValueError, match="repeats a name"):
+        module.TradingExperiment.model_validate(
+            _with_scoring(diagnostics=[diagnostic, {**diagnostic, "bps_per_turn": 1.0}])
+        )
+
+
+def test_a_diagnostic_labelled_gate_is_refused():
+    module = trading()
+    with pytest.raises(ValueError, match="labelled gate"):
+        module.TradingExperiment.model_validate(
+            _with_scoring(diagnostics=[{"label": "gate", "bps_per_turn": 0.0}])
+        )
+    from synthetic_module_fixture import synthetic
+
+    stand_in = synthetic()
+    example = stand_in.example_experiment()
+    with pytest.raises(ValueError, match="labelled gate"):
+        stand_in.SyntheticExperiment.model_validate(
+            {
+                **example,
+                "scoring": {
+                    **example["scoring"],
+                    "diagnostics": [{"label": "gate", "bps_per_turn": 0.0}],
+                },
+            }
+        )
+
+
+def test_unknown_keys_in_a_criterion_are_refused():
+    module = trading()
+    for scoring in (
+        {"criteria": [{**_CRITERION, "seed": 1}]},
+        {"declarations": [{"name": "x", "kind": "row_exclusion", "rule_id": "r", "extra": 1}]},
+        {"diagnostics": [{"label": "x", "bps_per_turn": 0.0, "n_resamples": 100}]},
+        {"series": {"kind": "reference_adjusted", "scale": 1.0}},
+    ):
+        with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+            module.TradingExperiment.model_validate(_with_scoring(**scoring))
+
+
 def test_trading_reads_its_experiment_from_a_locked_experiment_ref(tmp_path):
     module = trading()
     register_module(module)

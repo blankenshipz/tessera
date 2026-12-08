@@ -26,8 +26,10 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     StrictBool,
     StringConstraints,
+    model_serializer,
     model_validator,
 )
 
@@ -61,6 +63,8 @@ Day = Annotated[str, StringConstraints(pattern=r"^\d{4}-\d{2}-\d{2}$")]
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 # ADR 0194: ``rexp_<32 hex>@<content sha256>`` names a locked experiment version.
 ExperimentRef = Annotated[str, StringConstraints(pattern=r"^rexp_[0-9a-f]{32}@[0-9a-f]{64}$")]
+# A plan-chosen name for a criterion, declaration or diagnostic.
+Identifier = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
 EXPERIMENT_EXTENSION_NAMESPACE = "trading"
 
 
@@ -126,18 +130,90 @@ class SealedHoldout(_Card):
     snapshot: HoldoutSnapshot | None = None
 
 
-class Scoring(_Card):
+class _OmitNone(_Card):
+    """A card part whose optional keys are left out of the dump when unset, so a plan that
+    does not set them keeps the bytes (and the digest) it had before they existed."""
+
+    @model_serializer(mode="wrap")
+    def _omit_none(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return {key: value for key, value in handler(self).items() if value is not None}
+
+
+class ScoringSeries(_Card):
+    """Which per-period series the gate scores. ``reference_adjusted`` means the scorer
+    subtracts ``reference_scale * reference_return`` from each period's gross return before
+    cost; absent means the absolute series."""
+
+    kind: Literal["reference_adjusted"]
+
+
+class ScoringCriterion(_OmitNone):
+    """A pre-registered statistic of a named per-period evidence series. The scorer
+    bootstraps it with the plan's ``n_resamples`` and ``seed``; it kills the gate when
+    ``kill_when`` holds against ``threshold``. ``block_size`` absent means the default."""
+
+    name: Identifier
+    statistic: Literal["mean"]
+    level: Annotated[float, Field(gt=0.5, lt=1, allow_inf_nan=False)]
+    block_size: Annotated[int, Field(ge=1)] | None = None
+    kill_when: Literal["interval_low_le", "estimate_le"]
+    threshold: Annotated[float, Field(allow_inf_nan=False)]
+
+
+class ScoringDeclaration(_OmitNone):
+    """A declaration file every gate stage must write and bind as an output. ``basis``
+    optionally names the pinned input the rule read."""
+
+    name: Identifier
+    kind: Literal["row_exclusion"]
+    rule_id: Annotated[str, StringConstraints(min_length=1, max_length=200)]
+    basis: Identifier | None = None
+
+
+class ScoringDiagnostic(_OmitNone):
+    """A diagnostic the plan declares in advance: its terms come from here, not the caller."""
+
+    label: Identifier
+    bps_per_turn: Annotated[float, Field(ge=0, le=100_000, allow_inf_nan=False)]
+    series: Literal["absolute", "reference_adjusted", "reference_unit_scale"] | None = None
+
+
+def _unique(values: list[str], what: str) -> None:
+    if len(set(values)) != len(values):
+        raise ValueError(f"scoring.{what} repeats a name")
+
+
+class Scoring(_OmitNone):
     """The pre-registered scoring terms. A gate score reads these from the locked plan and
     refuses a different value (core ``score_terms``); a caller never chooses them."""
 
-    bps_per_turn: Annotated[float, Field(ge=0, le=100_000)]
-    kill_threshold: Annotated[float, Field(ge=-1000, le=1000)]
+    bps_per_turn: Annotated[float, Field(ge=0, le=100_000, allow_inf_nan=False)]
+    kill_threshold: Annotated[float, Field(ge=-1000, le=1000, allow_inf_nan=False)]
     # ``live`` is only for a clock-sealed forward run, which v1 does not have.
     evidence_class: Literal["replay", "revised"]
     periods_per_year: Annotated[int, Field(ge=1, le=100_000)]
     # The bootstrap is pre-registered too, so a caller cannot search seeds (R-4).
     n_resamples: Annotated[int, Field(ge=20, le=5000)]
     seed: Annotated[int, Field(ge=0, le=2**32 - 1)]
+    # Optional, and omitted from the dump when unset (the plan digest does not move).
+    series: ScoringSeries | None = None
+    criteria: Annotated[list[ScoringCriterion], Field(min_length=1, max_length=8)] | None = None
+    declarations: Annotated[list[ScoringDeclaration], Field(min_length=1, max_length=8)] | None = (
+        None
+    )
+    diagnostics: Annotated[list[ScoringDiagnostic], Field(min_length=1, max_length=32)] | None = (
+        None
+    )
+
+    @model_validator(mode="after")
+    def _distinct_names(self) -> Scoring:
+        _unique([c.name for c in self.criteria or ()], "criteria")
+        _unique([d.name for d in self.declarations or ()], "declarations")
+        labels = [d.label for d in self.diagnostics or ()]
+        _unique(labels, "diagnostics")
+        if "gate" in labels:
+            raise ValueError("a scoring diagnostic may not be labelled gate")
+        return self
 
 
 class DelistingPolicyRef(_Card):

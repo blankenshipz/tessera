@@ -263,6 +263,68 @@
           "minimum": 0,
           "title": "Seed",
           "type": "integer"
+        },
+        "series": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScoringSeries"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "criteria": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ScoringCriterion"
+              },
+              "maxItems": 8,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Criteria"
+        },
+        "declarations": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ScoringDeclaration"
+              },
+              "maxItems": 8,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Declarations"
+        },
+        "diagnostics": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ScoringDiagnostic"
+              },
+              "maxItems": 32,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Diagnostics"
         }
       },
       "required": [
@@ -274,6 +336,160 @@
         "seed"
       ],
       "title": "Scoring",
+      "type": "object"
+    },
+    "ScoringCriterion": {
+      "additionalProperties": false,
+      "description": "A pre-registered statistic of a named per-period evidence series. The scorer\nbootstraps it with the plan's ``n_resamples`` and ``seed``; it kills the gate when\n``kill_when`` holds against ``threshold``. ``block_size`` absent means the default.",
+      "properties": {
+        "name": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "statistic": {
+          "const": "mean",
+          "title": "Statistic",
+          "type": "string"
+        },
+        "level": {
+          "exclusiveMaximum": 1,
+          "exclusiveMinimum": 0.5,
+          "title": "Level",
+          "type": "number"
+        },
+        "block_size": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Block Size"
+        },
+        "kill_when": {
+          "enum": [
+            "interval_low_le",
+            "estimate_le"
+          ],
+          "title": "Kill When",
+          "type": "string"
+        },
+        "threshold": {
+          "title": "Threshold",
+          "type": "number"
+        }
+      },
+      "required": [
+        "name",
+        "statistic",
+        "level",
+        "kill_when",
+        "threshold"
+      ],
+      "title": "ScoringCriterion",
+      "type": "object"
+    },
+    "ScoringDeclaration": {
+      "additionalProperties": false,
+      "description": "A declaration file every gate stage must write and bind as an output. ``basis``\noptionally names the pinned input the rule read.",
+      "properties": {
+        "name": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "kind": {
+          "const": "row_exclusion",
+          "title": "Kind",
+          "type": "string"
+        },
+        "rule_id": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Rule Id",
+          "type": "string"
+        },
+        "basis": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9_]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Basis"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "rule_id"
+      ],
+      "title": "ScoringDeclaration",
+      "type": "object"
+    },
+    "ScoringDiagnostic": {
+      "additionalProperties": false,
+      "description": "A diagnostic the plan declares in advance: its terms come from here, not the caller.",
+      "properties": {
+        "label": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Label",
+          "type": "string"
+        },
+        "bps_per_turn": {
+          "maximum": 100000,
+          "minimum": 0,
+          "title": "Bps Per Turn",
+          "type": "number"
+        },
+        "series": {
+          "anyOf": [
+            {
+              "enum": [
+                "absolute",
+                "reference_adjusted",
+                "reference_unit_scale"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Series"
+        }
+      },
+      "required": [
+        "label",
+        "bps_per_turn"
+      ],
+      "title": "ScoringDiagnostic",
+      "type": "object"
+    },
+    "ScoringSeries": {
+      "additionalProperties": false,
+      "description": "Which per-period series the gate scores. ``reference_adjusted`` means the scorer\nsubtracts ``reference_scale * reference_return`` from each period's gross return before\ncost; absent means the absolute series.",
+      "properties": {
+        "kind": {
+          "const": "reference_adjusted",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "ScoringSeries",
       "type": "object"
     },
     "SealedHoldout": {
