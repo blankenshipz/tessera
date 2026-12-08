@@ -1,4 +1,4 @@
-"""Plan seals: the snapshots locked plan experiments pin as sealed inputs (trading gate v2).
+"""Plan seals: the snapshots locked plan experiments pin as sealed inputs.
 
 Every snapshot pinned as a sealed input by **any** locked version of an experiment, current
 or superseded, is sealed on the instance. History counts so that re-locking a plan without

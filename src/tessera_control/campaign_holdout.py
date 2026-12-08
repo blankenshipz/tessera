@@ -130,7 +130,7 @@ def existing_claim_any_scope(
     connection: sqlite3.Connection, partition_digest: str, exclude_campaign_id: str | None
 ) -> dict[str, Any] | None:
     """Any claim on ``partition_digest``, in any scope and any project, by a campaign other than
-    ``exclude_campaign_id`` (trading gate v2: a plan-sealed snapshot opens once, ever)."""
+    ``exclude_campaign_id`` (a plan-sealed snapshot opens once, ever)."""
     row = connection.execute(
         """SELECT * FROM campaign_holdout_claims WHERE partition_digest=? AND campaign_id IS NOT ?
         ORDER BY opened_at, id LIMIT 1""",
@@ -163,7 +163,7 @@ def plan_claim_problem(
     connection: sqlite3.Connection, spec: Any, stage: Any
 ) -> tuple[str, str] | None:
     """Why ``stage`` is not the holdout stage its module's current locked plan authorises to
-    open the plan-sealed snapshot it names, or ``None`` (trading gate v2).
+    open the plan-sealed snapshot it names, or ``None``.
 
     The stage must not be a walk-forward (gate evidence) stage; the campaign must be pinned to
     the module whose current plan pins exactly this ``(snapshot_id, digest)``; and that plan
@@ -237,7 +237,7 @@ def sealed_input_refusal(connection: sqlite3.Connection, project_id: str, stage:
     * An ``artifact`` input may not come from another campaign's holdout stage: a scorer's
       outputs (per-example predictions, for example) must not feed back into selection.
 
-    * A plan-sealed input (trading gate v2: a snapshot any locked plan version pins as a sealed
+    * A plan-sealed input (a snapshot any locked plan version pins as a sealed
       input, in any project) is refused, by content digest or by snapshot id, to every stage but
       a holdout stage naming it; the reason starts with ``plan_sealed_input_refused:``. So is
       any input holding one of its non-empty files (``_sealed_file_shas``): a snapshot whose
@@ -553,7 +553,7 @@ def open_claim(
         return False, found
     seals = _seals_or_none(connection)
     if seals is None or _plan_sealed_holdout(seals, stage):
-        # Trading gate v2: a plan-sealed partition opens once in any scope and any project
+        # A plan-sealed partition opens once in any scope and any project
         # (unreadable seals count as sealed). Same transaction as the insert below (the
         # runner holds BEGIN IMMEDIATE).
         found = existing_claim_any_scope(connection, holdout.partition_digest, campaign["id"])

@@ -161,7 +161,8 @@ kill switch, promotion ladder) is out of scope here.
    lock caps its inputs at the fold's training end
    (`as_of_after_fold_train_end`), except the inputs it names in
    `gate_evidence.test_inputs`, which are capped at that fold's test end, read
-   from the stored, digest-verified lock (`as_of_after_fold_test_end`). A
+   from the stored lock rows, unverified here; the `purged_walk_forward` check
+   verifies the lock (`as_of_after_fold_test_end`). A
    stage feeding a fold stage through stage inputs is capped at the earliest
    training end of the folds it feeds. A stage bound to a lock set
    (`split_lock_ids`) caps its non-stage inputs at the latest test end of its

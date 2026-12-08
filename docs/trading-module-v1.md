@@ -177,6 +177,11 @@ the plan has none. The rules are in core and name no module:
    `{name, snapshot_id, digest}` entries refuses submit, approval and input release, and the
    data route is treated as sealed.
 
+**Limit today.** Under a strict Trading campaign the authorised holdout stage cannot yet be
+admitted: with a split policy, `as_of` stops at the sealed window's first day and a stage with no
+lock holds no input available after the first test day, so a holdout input honestly available
+after the sealed window is refused. Admitting it is deferred, not designed.
+
 Refusal codes. At submit and approval they are a 409 carrying the code; before an input
 release the attempt fails with `sealed_partition` and the reason starts with the code:
 
@@ -384,10 +389,10 @@ Structural rules:
 | Claim | Status |
 |---|---|
 | An input not declared as a test input, on a fold stage or anything upstream of it, has a declared availability no later than the fold's training end | **Enforced** at submit, approval and every other admission path that calls `check_spec_availability` |
-| A test input's declared availability is no later than the end of *that fold's* locked `test` partition; the end is read from the stored, digest-verified lock, not from the spec | **Enforced** |
+| A test input's declared availability is no later than the end of *that fold's* locked `test` partition; the end is read from the stored lock rows, not from the spec (this read does not verify the lock's digest; the `purged_walk_forward` check does) | **Enforced** |
 | The test-input class cannot be used on a stage without a single fold lock, on a stage output, or on a prior campaign's output | **Enforced** (parse) |
 | A fold's test input cannot reach another fold's stage through outputs | **Enforced** (`test_input_feeds_fold`) |
-| No input declared available inside or after the sealed window is admitted | **Enforced** (`as_of` ceiling) |
+| In a strict campaign whose module declares a split policy, no input declared available after the first instant of the sealed window is admitted (an input available at that first instant is) | **Enforced** (`as_of` ceiling) |
 | The pinned sealed snapshot's bytes reach no fold stage | **Enforced** by section 1, by digest |
 | `available_at` is true | **Declared** by whoever built the snapshot (`dataset-manifest.json`), except dated-rows snapshots (ADR 0199), where it is derived from the rows |
 | The snapshot's rows lie inside the window its date implies (a "training cut" holds no test rows; a "test cut" holds nothing later than the test end; neither holds sealed-window rows) | **Declared.** Admission does not read rows. Row-date `coverage` (Q1, section 1.2) is the companion that would turn this into a check; still open |
@@ -417,8 +422,10 @@ Two rules, both at gate-score time, both fail closed.
    locks must test exactly the plan's declared test years: a single fold's stage in a multi-year
    plan is `score_stage_partial`. A split policy that cannot be read, or a lock that cannot be
    verified, is the same refusal. This holds even for a plan that sets no `gate_stage`; admission
-   allows at most one stage to carry the full lock set, so for a walk-forward plan there is
-   exactly one scoreable stage either way.
+   allows at most one stage to carry the full lock set, so for a walk-forward plan with two or
+   more test years there is exactly one scoreable stage either way. A plan with one test year
+   has no lock set; it is scored from a single-lock stage, and two such stages may share that
+   lock, so without `scoring.gate_stage` either may be scored.
 
 The stored binding gains `stage_key` when the plan names the scored stage, and
 `split_locks: [{lock_id, membership_digest}]` (in listed order) when the scored stage declares a

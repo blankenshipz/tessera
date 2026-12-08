@@ -507,7 +507,7 @@
     },
     "SealedHoldout": {
       "additionalProperties": false,
-      "description": "The sealed window, cut out at ingest and claimed at most once. The core check requires\nevery walk-forward lock to carry a holdout partition inside this window.\n\n``snapshot`` pins the snapshot cut for that window. Only a gate stage's holdout input that\nis exactly this snapshot is exempt from the fold-end bound; without a pin nothing is.\n\n``claim_scope`` (optional, needs ``snapshot``) names the one holdout claim this plan\nauthorises on the pinned snapshot. Absent, the plan authorises no claim. It is left out of\nthe dump when unset, so a plan without it keeps its digest; ``snapshot`` dumps as before,\n``null`` included.",
+      "description": "The sealed window, cut out at ingest and claimed at most once. The core check requires\nevery walk-forward lock to carry a holdout partition inside this window.\n\n``snapshot`` pins the snapshot cut for that window and seals it: only the holdout stage\nthis plan authorises may receive it. The pin exempts no input from the fold-end bound.\n\n``claim_scope`` (optional, needs ``snapshot``) names the one holdout claim this plan\nauthorises on the pinned snapshot. Absent, the plan authorises no claim. It is left out of\nthe dump when unset, so a plan without it keeps its digest; ``snapshot`` dumps as before,\n``null`` included.",
       "properties": {
         "description": {
           "maxLength": 4000,

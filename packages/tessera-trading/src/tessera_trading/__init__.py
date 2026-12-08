@@ -133,8 +133,8 @@ class SealedHoldout(_Card):
     """The sealed window, cut out at ingest and claimed at most once. The core check requires
     every walk-forward lock to carry a holdout partition inside this window.
 
-    ``snapshot`` pins the snapshot cut for that window. Only a gate stage's holdout input that
-    is exactly this snapshot is exempt from the fold-end bound; without a pin nothing is.
+    ``snapshot`` pins the snapshot cut for that window and seals it: only the holdout stage
+    this plan authorises may receive it. The pin exempts no input from the fold-end bound.
 
     ``claim_scope`` (optional, needs ``snapshot``) names the one holdout claim this plan
     authorises on the pinned snapshot. Absent, the plan authorises no claim. It is left out of

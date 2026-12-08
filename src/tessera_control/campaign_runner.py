@@ -4698,7 +4698,7 @@ class CampaignRunner:
 
         A campaign approved before another campaign opened its claim (or before a holdout
         stage's outputs existed) is refused here, before anything is released. Unreadable plan
-        seals (trading gate v2) fail the attempt too: nothing is released on a guess. So does a
+        seals fail the attempt too: nothing is released on a guess. So does a
         holdout stage on a plan-sealed snapshot that is not (or no longer) the plan's claim."""
         with self.store.runner_connection() as connection:
             try:
