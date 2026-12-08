@@ -217,9 +217,10 @@ common schema or README file, say) is refused in every project, permanently, und
 locked plan version cannot be removed, so this cannot be undone.
 
 **Operator recovery: a snapshot refused for a shared file.** Nothing unseals a pinned snapshot,
-and re-pinning does not help: a holdout on a copy of a sealed snapshot, or on any snapshot that
-shares a non-empty file with an already-claimed partition, is refused `holdout_already_claimed`
-(rule 5). Locking a new plan version is not refused for that reason; the holdout on it is.
+and re-pinning does not reopen claimed bytes: a holdout stage on a pinned snapshot that
+shares a non-empty file with an already-claimed partition is refused `holdout_already_claimed`
+(rule 5). Re-pinning a copy whose bytes were never claimed is not refused. Locking a new plan
+version is not refused for that reason; the holdout stage on it is.
 For a stage that is not the holdout stage, the fix is to the refused snapshot itself: register
 it again under a new id without the shared non-data file (drop it, or alter its bytes), so it
 shares no non-empty file with any sealed snapshot. A new window to evaluate on needs a new
