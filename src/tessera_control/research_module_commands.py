@@ -55,7 +55,7 @@ from .research_modules import (
     activation_problem,
     discover_all,
     installed_module,
-    instance_config_problem,
+    instance_config_refusal,
     reconcile_module,
 )
 from .store import (
@@ -97,6 +97,12 @@ class ModuleDelegationRefused(DelegationRefused):
         self.delegation = dict(delegation)
         self.proposal = dict(proposal)
         self.evaluation = evaluation or {}
+
+
+def _config_refused_message(problem: str, detail: str | None) -> str:
+    """``module_config_refused: <problem>``, plus the module's one-line reason if any."""
+    message = f"module_config_refused: {problem}"
+    return message if detail is None else f"{message}: {detail}"
 
 
 def _row(row: Any) -> dict[str, Any]:
@@ -694,10 +700,10 @@ class ResearchModuleStore(ExternalAgentStore):
                 )
             module_version = inst["manifest"].module_version
             module_digest = inst["digest"]
-            problem = instance_config_problem(inst["target"], filled, connection)
-            if problem is not None:
+            refusal = instance_config_refusal(inst["target"], filled, connection)
+            if refusal is not None:
                 # H-4: e.g. Trading needs experiment_ref to name the current locked plan.
-                raise Conflict(f"module_config_refused: {problem}")
+                raise Conflict(_config_refused_message(*refusal))
             if (
                 action == "configure"
                 and module_digest == current["module_digest"]
@@ -877,11 +883,11 @@ class ResearchModuleStore(ExternalAgentStore):
                     "module_config_digest_changed: Proposed config no longer matches the "
                     "installed schema."
                 )
-            problem = instance_config_problem(
+            refusal = instance_config_refusal(
                 inst["target"], json.loads(proposal["config_json"]), connection
             )
-            if problem is not None:
-                raise Conflict(f"module_config_refused: {problem}")
+            if refusal is not None:
+                raise Conflict(_config_refused_message(*refusal))
         enabled = (
             1 if action == "enable" else (0 if action == "disable" else int(current["enabled"]))
         )

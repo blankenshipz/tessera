@@ -41,7 +41,8 @@ MODULE_CONFLICT_CODES: dict[str, str] = {
     "module_nothing_to_change": "configure to the same version and config",
     "module_config_refused": "the module's instance-config hook refused the config "
     "(for Trading: config_refused:experiment_missing|experiment_not_locked|"
-    "experiment_superseded|experiment_kind_mismatch)",
+    "experiment_superseded|experiment_kind_mismatch; a module may add its own "
+    "config_refused:<code> followed by a one-line reason)",
     "module_not_installed": "the module is no longer installed at approve time",
     "module_digest_changed": "the installed module changed since the proposal",
     "module_config_invalid": "the proposed config no longer validates",

@@ -345,3 +345,99 @@ def test_more_secret_names_and_free_form_fields_are_refused():
 
     filled, _ = validate_module_config(Fine, {})
     assert filled == {"lookback_sessions": 10, "sort_order": "asc"}
+
+
+# -- R5: a module's coded refusal reason is relayed; any other hook error stays bare --------
+
+
+class _Hook:
+    """A stub module target whose instance-config hook raises ``error``."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    def validate_instance_config(self, config, *, resolve):
+        raise self.error
+
+
+def _refusal(error: BaseException):
+    import sqlite3
+
+    from tessera_control.research_modules import instance_config_refusal
+
+    connection = sqlite3.connect(":memory:")
+    try:
+        return instance_config_refusal(_Hook(error), {}, connection)
+    finally:
+        connection.close()
+
+
+def test_a_coded_hook_refusal_is_relayed_with_its_detail():
+    from tessera_control.research_modules import InstanceConfigRefused
+
+    error = InstanceConfigRefused("example_reason", "an example detail")
+    assert isinstance(error, ValueError)
+    assert str(error) == "example_reason: an example detail"
+    assert _refusal(error) == ("config_refused:example_reason", "an example detail")
+
+
+def test_an_uncoded_hook_error_stays_bare():
+    marker = "MARKER-should-not-leak"
+    refusal = _refusal(ValueError(f"config holds {marker}"))
+    assert refusal == ("config_refused", None)
+    assert marker not in repr(refusal)
+
+
+def test_a_malformed_refusal_code_degrades_to_bare():
+    from tessera_control.research_modules import InstanceConfigRefused
+
+    for code in ("Bad_code", "1starts_with_digit", "has-dash", "x" * 65, "", "a b"):
+        assert _refusal(InstanceConfigRefused(code, "an example detail")) == (
+            "config_refused",
+            None,
+        ), code
+
+
+def test_a_long_or_multiline_detail_is_cut():
+    from tessera_control.research_modules import InstanceConfigRefused
+
+    problem, detail = _refusal(InstanceConfigRefused("example_reason", "first line\nsecond line"))
+    assert (problem, detail) == ("config_refused:example_reason", "first line")
+    _, detail = _refusal(InstanceConfigRefused("example_reason", "y" * 500))
+    assert detail == "y" * 200
+    _, detail = _refusal(InstanceConfigRefused("example_reason", ""))
+    assert detail == ""
+
+
+def test_the_activation_problem_carries_the_code_and_no_detail(tmp_path: Path, synthetic):
+    import sqlite3
+
+    from tessera_control.research_modules import (
+        InstanceConfigRefused,
+        activation_problem,
+        installed_module,
+        instance_config_problem,
+    )
+
+    item = installed_module("tessera.synthetic")
+    good, digest = validate_module_config(
+        synthetic.config_model(), {"experiment_ref": "rexp_" + "0" * 32 + "@" + "0" * 64}
+    )
+    row = {
+        "module_id": "tessera.synthetic",
+        "module_digest": item["digest"],
+        "config": good,
+        "config_digest": digest,
+    }
+    stub = _Hook(InstanceConfigRefused("example_reason", "an example detail"))
+    connection = sqlite3.connect(":memory:")
+    try:
+        assert (
+            activation_problem({**item, "target": stub}, row, connection)
+            == "config_refused:example_reason"
+        )
+        assert instance_config_problem(stub, good, connection) == "config_refused:example_reason"
+        bare = _Hook(ValueError("anything"))
+        assert activation_problem({**item, "target": bare}, row, connection) == "config_refused"
+    finally:
+        connection.close()

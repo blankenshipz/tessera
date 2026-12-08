@@ -548,14 +548,40 @@ def installed_module(module_id: str) -> dict[str, Any] | None:
 # -- instance activation ------------------------------------------------------------------
 
 
-def instance_config_problem(
+_REFUSAL_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_REFUSAL_DETAIL_MAX = 200
+
+
+class InstanceConfigRefused(ValueError):
+    """A module's instance-config hook refusing with a code and a reason it wrote itself.
+
+    Core relays ``config_refused:<code>`` and a one-line detail. Any other exception from the
+    hook stays the bare ``config_refused``: its text could echo config values, which may hold
+    secret references, so only text a module author wrote as a refusal reason is relayed.
+    """
+
+    def __init__(self, code: str, detail: str) -> None:
+        self.code = code
+        self.detail = detail
+        super().__init__(f"{code}: {detail}")
+
+
+def _refusal_detail(detail: Any) -> str:
+    text = str(detail) if detail is not None else ""
+    lines = text.splitlines()
+    return (lines[0] if lines else "")[:_REFUSAL_DETAIL_MAX]
+
+
+def instance_config_refusal(
     target: Any, config: dict[str, Any], connection: sqlite3.Connection
-) -> str | None:
+) -> tuple[str, str | None] | None:
     """Run the module's ``validate_instance_config(config, resolve=...)`` hook, if it has one.
 
     The hook checks what a schema cannot: for Trading, that ``experiment_ref`` names the current
     locked plan. ``resolve`` reads a locked experiment's extension over this connection and
-    refuses a missing, unlocked or superseded one. Returns a short code, or None when it passes.
+    refuses a missing, unlocked or superseded one. Returns ``(problem, detail)`` or None when it
+    passes. ``detail`` is set only for an ``InstanceConfigRefused`` with a well-formed code: its
+    first line, at most 200 characters. Every other failure is a bare code with no detail.
     """
     hook = getattr(target, "validate_instance_config", None)
     if not callable(hook):
@@ -568,12 +594,25 @@ def instance_config_problem(
     try:
         hook(config, resolve=resolve)
     except ExperimentBindingRefused as error:
-        return f"config_refused:{error.code}"
+        return f"config_refused:{error.code}", None
+    except InstanceConfigRefused as error:
+        code = getattr(error, "code", None)
+        if not isinstance(code, str) or _REFUSAL_CODE.fullmatch(code) is None:
+            return "config_refused", None
+        return f"config_refused:{code}", _refusal_detail(getattr(error, "detail", None))
     except sqlite3.OperationalError:
         raise  # transient storage trouble is not a verdict on the config
     except Exception:  # noqa: BLE001 - any hook refusal keeps the module inactive
-        return "config_refused"
+        return "config_refused", None
     return None
+
+
+def instance_config_problem(
+    target: Any, config: dict[str, Any], connection: sqlite3.Connection
+) -> str | None:
+    """The short code of ``instance_config_refusal``, or None when the hook passes."""
+    refusal = instance_config_refusal(target, config, connection)
+    return None if refusal is None else refusal[0]
 
 
 def activation_problem(
