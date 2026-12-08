@@ -657,6 +657,8 @@ class AttemptLedgerStore(ExternalAgentStore):
                         plan = plan_scoring_terms(connection, module_id)
                         declared = {item.label: item for item in plan.diagnostics}.get(label)
                         if declared is not None:
+                            # Only a run under the current plan takes its terms (review m-a).
+                            check_receipt_plan(connection, module_id, verified.receipt, plan)
                             terms, series = planned_diagnostic_terms(
                                 terms, requested_series, plan, declared
                             )

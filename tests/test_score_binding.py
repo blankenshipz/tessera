@@ -1962,6 +1962,23 @@ def test_an_undeclared_label_is_ad_hoc_and_marked_unplanned(tmp_path, monkeypatc
     assert loose.status_code == 422, loose.text
 
 
+def test_a_planned_diagnostic_needs_the_receipt_to_bind_the_current_plan(tmp_path, monkeypatch):
+    """Review m-a: after the module is re-locked to another plan, a campaign that ran under the
+    old one cannot take the new plan's diagnostic terms or be stored as planned."""
+    bound = _planned(tmp_path, monkeypatch)
+    current = bound.receipt_config_digest
+    bound.receipt_config_digest = "e" * 64
+    refused = bound.score(LOSING, key="m", role="diagnostic", label="high_cost")
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_plan_mismatch")
+    listed = bound.client.get(f"/attempt-programs/{bound.program}/scores", headers=bound.proposer)
+    assert listed.json()["scores"] == []
+    # A receipt that binds the current plan still takes the planned terms.
+    bound.receipt_config_digest = current
+    planned = bound.score(LOSING, key="p", role="diagnostic", label="high_cost")
+    assert planned.status_code == 201, planned.text
+    assert planned.json()["result"]["diagnostic"]["planned"] is True
+
+
 def test_a_labelled_diagnostic_fails_closed_when_the_plan_cannot_be_read(tmp_path, monkeypatch):
     bound = _planned(tmp_path, monkeypatch)
 
