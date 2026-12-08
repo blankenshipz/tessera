@@ -182,6 +182,7 @@ from .experiment_budgets import budget_status
 from .external_operations import current_operation_reconciliation
 from .grant_release import campaign_actor, release_expired_terminal_grants
 from .image_provenance import IMAGE_PROVENANCE_EVENT, image_provenance
+from .plan_seals import PlanSealRefused
 from .provider_fetch_record import OUTPUT_NAME as PROVIDER_FETCH_OUTPUT
 from .remote_execution_models import TargetPolicy
 from .research_modules import ModulePinRefused, check_spec_module
@@ -4696,11 +4697,15 @@ class CampaignRunner:
         """ADR 0068: re-check sealed partitions when the release is about to be created.
 
         A campaign approved before another campaign opened its claim (or before a holdout
-        stage's outputs existed) is refused here, before anything is released."""
+        stage's outputs existed) is refused here, before anything is released. Unreadable plan
+        seals (trading gate v2) fail the attempt too: nothing is released on a guess."""
         with self.store.runner_connection() as connection:
-            reason = holdout.sealed_input_refusal(
-                connection, ctx.campaign["project_id"], spec_stage
-            )
+            try:
+                reason = holdout.sealed_input_refusal(
+                    connection, ctx.campaign["project_id"], spec_stage
+                )
+            except PlanSealRefused as error:
+                reason = str(error)
         if reason is None:
             return False
         self._attempt_failed(ctx, spec_stage.key, attempt, holdout.SEALED_PARTITION, reason)

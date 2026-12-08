@@ -27,10 +27,21 @@ from typing import Any
 
 from .campaign_models import NormalSpec, normalize
 from .campaign_read_scope import own_clause
+from .plan_seals import PlanSealRefused, plan_sealed_digests, plan_seals
 
 CLAIM_STATUSES = ("opened", "scored", "spent")
 HOLDOUT_ALREADY_CLAIMED = "holdout_already_claimed"
 SEALED_PARTITION = "sealed_partition"
+PLAN_SEALED_INPUT_REFUSED = "plan_sealed_input_refused"
+_REASON_CODES = (PLAN_SEALED_INPUT_REFUSED,)
+
+
+class SealedInputRefused(ValueError):
+    """A submit or approval refusal of this module, with a machine-readable ``code``."""
+
+    def __init__(self, message: str, code: str = SEALED_PARTITION) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def create_holdout_schema(connection: sqlite3.Connection) -> None:
@@ -111,9 +122,17 @@ def sealed_input_refusal(connection: sqlite3.Connection, project_id: str, stage:
     * An ``artifact`` input may not come from another campaign's holdout stage: a scorer's
       outputs (per-example predictions, for example) must not feed back into selection.
 
+    * A plan-sealed input (trading gate v2: a snapshot any locked plan version pins as a sealed
+      input, in any project) is refused, by content digest or by snapshot id, to every stage but
+      a holdout stage naming it; the reason starts with ``plan_sealed_input_refused:``.
+
     Used at submit and approval, and again by the runner before each input release, so a
-    campaign approved before the partition was sealed is still refused once it is."""
-    claimed = sealed_digests(connection, project_id)
+    campaign approved before the partition was sealed is still refused once it is. Raises
+    ``PlanSealRefused`` when the plan seals cannot be read (fail closed)."""
+    seals = plan_seals(connection)
+    plan_digests = frozenset(seal.digest for seal in seals)
+    plan_ids = frozenset(seal.snapshot_id for seal in seals)
+    claimed = _project_sealed(connection, project_id) | plan_digests
     holdout = stage.holdout
     for item in stage.inputs:
         if item.kind == "public_artifact":
@@ -122,6 +141,14 @@ def sealed_input_refusal(connection: sqlite3.Connection, project_id: str, stage:
             digests: tuple[str | None, ...] = tuple(sha for _out, _path, sha in item.files)
         else:
             digests = (item.digest if item.kind == "snapshot" else item.sha256,)
+        named = holdout is not None and holdout.input == item.name
+        by_id = item.kind == "snapshot" and item.snapshot_id in plan_ids
+        if not named and (by_id or any(d in plan_digests for d in digests)):
+            return (
+                f"{PLAN_SEALED_INPUT_REFUSED}: Stage {stage.key}: input {item.name!r} is a "
+                "snapshot a locked plan pins as a sealed input; only a holdout stage naming it "
+                "may read it"
+            )
         if any(d in claimed for d in digests) and (holdout is None or holdout.input != item.name):
             return (
                 f"Stage {stage.key}: input {item.name!r} is a sealed partition (claimed, or "
@@ -144,7 +171,14 @@ def sealed_digests(connection: sqlite3.Connection, project_id: str) -> set[str]:
     approved campaign declares (ADR 0068). A partition is sealed from the first human approval
     of a spec that names it as a holdout, before any claim exists, so a selection stage in
     another campaign cannot read it in that window. Specs never approved seal nothing, so an
-    unapproved submission cannot block anyone's data."""
+    unapproved submission cannot block anyone's data.
+
+    Also every digest a locked plan seals (``plan_seals``, instance-wide). Raises
+    ``PlanSealRefused`` when those cannot be read."""
+    return _project_sealed(connection, project_id) | plan_sealed_digests(connection)
+
+
+def _project_sealed(connection: sqlite3.Connection, project_id: str) -> set[str]:
     sealed = {
         row["partition_digest"]
         for row in connection.execute(
@@ -199,7 +233,17 @@ def route_data_class_sealed(
 
     The guardian is told so at reserve and then never reads or stores the run's container log
     (its tail is recorded as the closed ``data_class_sealed`` token instead). Fail closed: a
-    campaign spec that no longer parses, or no longer names the stage, counts as sealed."""
+    campaign spec that no longer parses, or no longer names the stage, counts as sealed, and so
+    does any route while the plan seals cannot be read."""
+    try:
+        return _route_sealed(connection, project_id, route_id, data_digest)
+    except PlanSealRefused:
+        return True
+
+
+def _route_sealed(
+    connection: sqlite3.Connection, project_id: str, route_id: str, data_digest: str | None
+) -> bool:
     from .campaign_models import input_digests, parse_spec_json
 
     sealed = sealed_digests(connection, project_id)
@@ -262,7 +306,8 @@ def check_unclaimed(
 ) -> None:
     """Submit and approval: refuse a spec whose holdout is already claimed in the project,
     and any stage ``sealed_input_refusal`` refuses. ``campaign_id`` is the campaign being
-    re-approved: its own claim never counts against it. Raises ValueError."""
+    re-approved: its own claim never counts against it. Raises ``SealedInputRefused`` (a
+    ValueError with a ``code``), or ``PlanSealRefused`` when the plan seals are unreadable."""
     normal: NormalSpec = normalize(spec)
     for stage in normal.stages:
         holdout = stage.holdout
@@ -271,14 +316,16 @@ def check_unclaimed(
                 connection, project_id, holdout.partition_digest, holdout.claim_scope
             )
             if found is not None and found["campaign_id"] != campaign_id:
-                raise ValueError(
+                raise SealedInputRefused(
                     f"Stage {stage.key}: sealed partition {holdout.partition_digest[:12]} was "
                     f"already claimed for scope {holdout.claim_scope!r} by campaign "
-                    f"{found['campaign_id']} ({found['status']}); a holdout opens once"
+                    f"{found['campaign_id']} ({found['status']}); a holdout opens once",
+                    HOLDOUT_ALREADY_CLAIMED,
                 )
         reason = sealed_input_refusal(connection, project_id, stage)
         if reason is not None:
-            raise ValueError(reason)
+            code = next((c for c in _REASON_CODES if reason.startswith(c + ":")), None)
+            raise SealedInputRefused(reason, code or SEALED_PARTITION)
 
 
 def open_claim(

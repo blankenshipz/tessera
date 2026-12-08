@@ -629,7 +629,11 @@ class CampaignStore(
             # as well as at the claim itself.
             check_unclaimed(connection, project_id, spec, campaign_id)
         except ValueError as error:
-            raise Conflict(str(error)) from None
+            conflict = Conflict(str(error))
+            code = getattr(error, "code", None)
+            if isinstance(code, str):
+                conflict.code = code  # type: ignore[attr-defined]
+            raise conflict from None
 
     @staticmethod
     def _check_code_input(connection: sqlite3.Connection, stage: Any) -> None:

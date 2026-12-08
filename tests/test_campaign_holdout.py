@@ -927,3 +927,205 @@ def test_declared_holdout_cache_is_bounded_and_thread_safe(monkeypatch) -> None:
         list(pool.map(lambda i: module._declared_holdouts(f"c{i}", "not json"), range(200)))
     assert len(module._DECLARED) <= 8
     assert module._declared_holdouts("c199", "not json") == frozenset()
+
+
+# -- plan seals (trading gate v2, step E2) ------------------------------------------------
+
+
+@pytest.fixture
+def _synthetic_module():
+    from synthetic_module_fixture import synthetic
+
+    from tessera_control.research_modules import register_module, reset_modules
+
+    reset_modules()
+    module = synthetic()
+    register_module(module)
+    yield module
+    reset_modules()
+
+
+def _lock_plan_pinning(world: World, snapshot_id: str, digest: str) -> None:
+    """Lock a synthetic plan whose sealed holdout pins ``(snapshot_id, digest)``."""
+    from synthetic_module_fixture import insert_locked_synthetic_plan, synthetic
+
+    holdout = dict(synthetic().example_experiment()["sealed_holdout"])
+    holdout["snapshot"] = {"snapshot_id": snapshot_id, "digest": digest}
+    insert_locked_synthetic_plan(world.env.state / "tessera.sqlite3", sealed_holdout=holdout)
+
+
+def _reader(env, labels: tuple[str, str], name: str = "peek") -> dict:
+    """A campaign (pinned to no module) whose one ordinary stage reads ``labels``."""
+    spec = _spec(env, labels, name=name)
+    spec["stages"] = [_stage("train", [spec["stages"][1]["inputs"][1]], "x")]
+    return spec
+
+
+def _refused_code(env, spec: dict, key: str, code: str) -> Conflict:
+    with pytest.raises(Conflict) as raised:
+        _submit(env, spec, key)
+    assert getattr(raised.value, "code", None) == code
+    assert str(raised.value).startswith(code + ":")
+    return raised.value
+
+
+def test_a_plan_pinned_snapshot_is_sealed_before_any_campaign_declares_it(
+    tmp_path, _synthetic_module
+):
+    world = _world(tmp_path)
+    env = world.env
+    labels = _labels(world)
+    status, _ = _submit(env, _reader(env, labels), "before")
+    assert status == 201
+    _lock_plan_pinning(world, *labels)
+    assert env.query("SELECT 1 FROM campaign_holdout_claims") == []
+    _refused_code(env, _reader(env, labels), "after", "plan_sealed_input_refused")
+    # A holdout stage naming it is not refused by the plan seal (E3 narrows who may).
+    status, _ = _submit(env, _spec(env, labels, name="holdout"), "holdout")
+    assert status == 201
+
+
+def test_the_same_bytes_under_another_snapshot_id_are_refused(tmp_path, _synthetic_module):
+    world = _world(tmp_path)
+    env = world.env
+    labels = _labels(world)
+    _lock_plan_pinning(world, "snap_example_other", labels[1])
+    _refused_code(env, _reader(env, labels), "same-bytes", "plan_sealed_input_refused")
+
+
+def test_the_pinned_id_at_another_digest_is_refused(tmp_path, _synthetic_module):
+    world = _world(tmp_path)
+    env = world.env
+    labels = _labels(world)
+    _lock_plan_pinning(world, labels[0], "a" * 64)
+    _refused_code(env, _reader(env, labels), "same-id", "plan_sealed_input_refused")
+
+
+def test_an_artifact_with_the_sealed_digest_is_refused(tmp_path, _synthetic_module):
+    world = _world(tmp_path)
+    env = world.env
+    source = world.campaign(_reader(env, _labels(world), name="source"))
+    world.tick_all(source["id"])
+    assert world.status(source["id"]) == "succeeded", dump(world, source["id"])
+    sha = _output_sha(world, source["id"], "train")
+    consumer = {
+        "version": 2,
+        "name": "consumer",
+        "budget_cap_cents": 10,
+        "deadline_seconds": 3600,
+        "stages": [
+            _stage(
+                "next",
+                [
+                    {
+                        "kind": "artifact",
+                        "name": "copy",
+                        "campaign_id": source["id"],
+                        "stage": "train",
+                        "output": "result",
+                        "sha256": sha,
+                    }
+                ],
+                "x",
+            )
+        ],
+    }
+    status, _ = _submit(env, consumer, "before")
+    assert status == 201
+    _lock_plan_pinning(world, "snap_example_other", sha)
+    consumer["name"] = "consumer-after"
+    _refused_code(env, consumer, "after", "plan_sealed_input_refused")
+
+
+def test_a_campaign_pinned_to_no_module_is_refused_too(tmp_path, _synthetic_module):
+    """The seal is instance-wide: it does not depend on the campaign's module pin."""
+    world = _world(tmp_path)
+    env = world.env
+    labels = _labels(world)
+    spec = _reader(env, labels)
+    assert "module_id" not in spec
+    _lock_plan_pinning(world, *labels)
+    _refused_code(env, spec, "no-module", "plan_sealed_input_refused")
+
+
+def test_a_plan_sealed_input_is_refused_again_at_release(tmp_path, _synthetic_module):
+    world = _world(tmp_path)
+    env = world.env
+    labels = _labels(world)
+    reader = world.campaign(_reader(env, labels))  # approved while no plan seals it
+    _pause(world, reader["id"], 1)
+    _lock_plan_pinning(world, *labels)
+    _pause(world, reader["id"], 0)
+    world.tick_all(reader["id"])
+
+    assert world.status(reader["id"]) == "failed", dump(world, reader["id"])
+    (attempt,) = world.attempts(reader["id"])
+    assert attempt["failure_class"] == "sealed_partition"
+    assert attempt["release_id"] is None and attempt["grant_id"] is None
+    assert "plan_sealed_input_refused" in attempt["failure_detail"]
+
+
+def test_an_unreadable_seal_refuses_submit_and_release(tmp_path, _synthetic_module, monkeypatch):
+    from tessera_control.campaign_holdout import route_data_class_sealed
+
+    world = _world(tmp_path)
+    env = world.env
+    labels = _labels(world)
+    reader = world.campaign(_reader(env, labels))
+    _pause(world, reader["id"], 1)
+    _lock_plan_pinning(world, "snap_example_other", "a" * 64)
+
+    def broken(extension):
+        raise RuntimeError("broken hook")
+
+    monkeypatch.setattr(_synthetic_module, "plan_sealed_inputs", broken)
+    other_id, other_digest = _labels(world, b"id,value\n1,20\n")
+    _refused_code(
+        env, _reader(env, (other_id, other_digest), name="other"), "other", "plan_seal_unreadable"
+    )
+    _pause(world, reader["id"], 0)
+    world.tick_all(reader["id"])
+    assert world.status(reader["id"]) == "failed", dump(world, reader["id"])
+    (attempt,) = world.attempts(reader["id"])
+    assert attempt["failure_class"] == "sealed_partition"
+    assert attempt["release_id"] is None
+    assert "plan_seal_unreadable" in attempt["failure_detail"]
+
+    from tessera_control.store import _connect
+
+    connection = _connect(env.state / "tessera.sqlite3")
+    try:
+        assert route_data_class_sealed(connection, env.project["id"], "route_none", None) is True
+    finally:
+        connection.close()
+
+
+def test_a_receipt_output_of_a_holdout_stage_cannot_feed_another_campaign(tmp_path):
+    """A ``receipt_output`` resolves to a pinned ``artifact`` before the check runs, so the
+    holdout-output refusal covers it."""
+    world = _world(tmp_path)
+    env = world.env
+    holder = world.campaign(_spec(env, _labels(world), name="holder"))
+    world.tick_all(holder["id"])
+    assert world.status(holder["id"]) == "succeeded", dump(world, holder["id"])
+
+    def consumer(stage_key: str) -> dict:
+        source = {
+            "kind": "receipt_output",
+            "name": "score",
+            "campaign_id": holder["id"],
+            "stage": stage_key,
+            "output": "result",
+        }
+        return {
+            "version": 2,
+            "name": f"consumer-{stage_key}",
+            "budget_cap_cents": 10,
+            "deadline_seconds": 3600,
+            "stages": [_stage("next", [source], "x")],
+        }
+
+    with pytest.raises(Conflict, match="output of holdout stage final"):
+        _submit(env, consumer("final"), "from-final")
+    status, _ = _submit(env, consumer("select"), "from-select")
+    assert status == 201
