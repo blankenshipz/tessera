@@ -18,9 +18,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+
+from .scoring_harness import SERIES_KINDS, StatisticCriterion
 
 SCORING_KEY = "scoring"
 # No ``live``: a gate score needs a clock-sealed run, which does not exist yet (GB-m4).
@@ -41,6 +44,60 @@ class ScoreTermsRefused(ValueError):  # noqa: N818 - condition name
         super().__init__(f"{code}: {detail}")
 
 
+# The kinds of declaration file a plan may demand from every gate stage.
+DECLARATION_KINDS = ("row_exclusion",)
+# Caps on the optional plan lists; a module's plan format may be stricter, never looser.
+MAX_CRITERIA = 8
+MAX_DECLARATIONS = 8
+MAX_DIAGNOSTICS = 32
+_IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+@dataclass(frozen=True)
+class PlanDeclaration:
+    """A declaration file the plan demands from every gate stage (``scoring.declarations``)."""
+
+    name: str
+    kind: str
+    rule_id: str
+    basis: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"name": self.name, "kind": self.kind, "rule_id": self.rule_id}
+        if self.basis is not None:
+            out["basis"] = self.basis
+        return out
+
+
+@dataclass(frozen=True)
+class PlanDiagnostic:
+    """A diagnostic the plan declares in advance (``scoring.diagnostics``). ``series`` is
+    ``None`` when the plan leaves it unset."""
+
+    label: str
+    bps_per_turn: float
+    series: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"label": self.label, "bps_per_turn": self.bps_per_turn}
+        if self.series is not None:
+            out["series"] = self.series
+        return out
+
+
+def _criterion_dict(criterion: StatisticCriterion) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "name": criterion.name,
+        "statistic": criterion.statistic,
+        "level": float(criterion.level),
+        "kill_when": criterion.kill_when,
+        "threshold": float(criterion.threshold),
+    }
+    if criterion.block_size is not None:
+        out["block_size"] = criterion.block_size
+    return out
+
+
 @dataclass(frozen=True)
 class PlanScoringTerms:
     bps_per_turn: float
@@ -51,9 +108,14 @@ class PlanScoringTerms:
     seed: int
     experiment_id: str
     plan_digest: str
+    # Optional plan terms; the defaults are what a plan that does not set them means.
+    series: str = "absolute"
+    criteria: tuple[StatisticCriterion, ...] = ()
+    declarations: tuple[PlanDeclaration, ...] = ()
+    diagnostics: tuple[PlanDiagnostic, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "bps_per_turn": self.bps_per_turn,
             "kill_threshold": self.kill_threshold,
             "evidence_class": self.evidence_class,
@@ -63,6 +125,16 @@ class PlanScoringTerms:
             "experiment_id": self.experiment_id,
             "plan_digest": self.plan_digest,
         }
+        # Only non-default terms appear, so a plan without them reads exactly as before.
+        if self.series != "absolute":
+            out["series"] = self.series
+        if self.criteria:
+            out["criteria"] = [_criterion_dict(item) for item in self.criteria]
+        if self.declarations:
+            out["declarations"] = [item.as_dict() for item in self.declarations]
+        if self.diagnostics:
+            out["diagnostics"] = [item.as_dict() for item in self.diagnostics]
+        return out
 
 
 _REFERENCE_KEYS = ("reference_return", "reference_scale")
@@ -393,6 +465,145 @@ def _number(value: Any, name: str, *, minimum: float | None = None) -> float:
     return float(value)
 
 
+def _invalid(key: str) -> ScoreTermsRefused:
+    return ScoreTermsRefused(SCORING_TERMS_MISSING, f"the plan's scoring.{key} is invalid")
+
+
+def _entries(
+    terms: Mapping[str, Any], key: str, cap: int, allowed: frozenset[str], required: frozenset[str]
+) -> list[Mapping[str, Any]] | None:
+    """The plan's optional list ``key``: absent gives ``None``; otherwise a list of 1 to ``cap``
+    objects with only ``allowed`` keys and every ``required`` key, else refused."""
+    if key not in terms:
+        return None
+    value = terms[key]
+    if not isinstance(value, list) or not 1 <= len(value) <= cap:
+        raise _invalid(key)
+    for item in value:
+        if not isinstance(item, Mapping) or not required <= set(item) <= allowed:
+            raise _invalid(key)
+    return value
+
+
+def _identifier(value: Any, key: str) -> str:
+    if not isinstance(value, str) or not _IDENTIFIER.fullmatch(value):
+        raise _invalid(key)
+    return value
+
+
+def _finite(value: Any, key: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        raise _invalid(key)
+    return float(value)
+
+
+def _distinct(names: list[str], key: str) -> None:
+    if len(set(names)) != len(names):
+        raise _invalid(key)
+
+
+def _plan_series(terms: Mapping[str, Any]) -> str:
+    if "series" not in terms:
+        return "absolute"
+    value = terms["series"]
+    if (
+        not isinstance(value, Mapping)
+        or set(value) != {"kind"}
+        or value["kind"] not in SERIES_KINDS
+    ):
+        raise _invalid("series")
+    return value["kind"]
+
+
+def _plan_criteria(terms: Mapping[str, Any]) -> tuple[StatisticCriterion, ...]:
+    key = "criteria"
+    entries = _entries(
+        terms,
+        key,
+        MAX_CRITERIA,
+        frozenset({"name", "statistic", "level", "block_size", "kill_when", "threshold"}),
+        frozenset({"name", "statistic", "level", "kill_when", "threshold"}),
+    )
+    if entries is None:
+        return ()
+    criteria = []
+    for item in entries:
+        # ``StatisticCriterion`` refuses an unknown statistic or kill rule, a level outside
+        # (0.5, 1), a block size below 1 and a non-finite threshold; each fails closed here.
+        try:
+            criteria.append(
+                StatisticCriterion(
+                    name=_identifier(item["name"], key),
+                    statistic=item["statistic"],
+                    level=_finite(item["level"], key),
+                    block_size=item.get("block_size"),
+                    kill_when=item["kill_when"],
+                    threshold=_finite(item["threshold"], key),
+                )
+            )
+        except ValueError:
+            raise _invalid(key) from None
+    _distinct([item.name for item in criteria], key)
+    return tuple(criteria)
+
+
+def _plan_declarations(terms: Mapping[str, Any]) -> tuple[PlanDeclaration, ...]:
+    key = "declarations"
+    entries = _entries(
+        terms,
+        key,
+        MAX_DECLARATIONS,
+        frozenset({"name", "kind", "rule_id", "basis"}),
+        frozenset({"name", "kind", "rule_id"}),
+    )
+    if entries is None:
+        return ()
+    declarations = []
+    for item in entries:
+        rule_id = item["rule_id"]
+        basis = item.get("basis")
+        if (
+            item["kind"] not in DECLARATION_KINDS
+            or not isinstance(rule_id, str)
+            or not 1 <= len(rule_id) <= 200
+        ):
+            raise _invalid(key)
+        declarations.append(
+            PlanDeclaration(
+                name=_identifier(item["name"], key),
+                kind=item["kind"],
+                rule_id=rule_id,
+                basis=None if basis is None else _identifier(basis, key),
+            )
+        )
+    _distinct([item.name for item in declarations], key)
+    return tuple(declarations)
+
+
+def _plan_diagnostics(terms: Mapping[str, Any]) -> tuple[PlanDiagnostic, ...]:
+    key = "diagnostics"
+    entries = _entries(
+        terms,
+        key,
+        MAX_DIAGNOSTICS,
+        frozenset({"label", "bps_per_turn", "series"}),
+        frozenset({"label", "bps_per_turn"}),
+    )
+    if entries is None:
+        return ()
+    diagnostics = []
+    for item in entries:
+        label = _identifier(item["label"], key)
+        bps = _finite(item["bps_per_turn"], key)
+        series = item.get("series")
+        # ``gate`` would make a diagnostic read like the gate score (section 5).
+        if label == "gate" or bps < 0 or (series is not None and series not in SERIES_KINDS):
+            raise _invalid(key)
+        diagnostics.append(PlanDiagnostic(label=label, bps_per_turn=bps, series=series))
+    _distinct([item.label for item in diagnostics], key)
+    return tuple(diagnostics)
+
+
 def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
     """The locked plan's scoring terms for a campaign pinned to ``module_id``; refuses when the
     campaign names no module, the module's config binds no locked plan, the plan was superseded
@@ -448,6 +659,10 @@ def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
         seed=_integer(terms.get("seed"), "seed", 0, None),
         experiment_id=experiment_id,
         plan_digest=digest,
+        series=_plan_series(terms),
+        criteria=_plan_criteria(terms),
+        declarations=_plan_declarations(terms),
+        diagnostics=_plan_diagnostics(terms),
     )
 
 

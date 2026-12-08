@@ -756,3 +756,191 @@ def test_declaration_bytes_refuse_unknown_keys(declaration):
     are refused: nothing is silently dropped from the bound bytes."""
     with pytest.raises(ValueError):
         declaration_bytes(declaration)
+
+
+# C1: the optional plan terms (series, criteria, declarations, diagnostics).
+
+EXTRA_TERMS = {
+    "series": {"kind": "reference_adjusted"},
+    "criteria": [
+        {
+            "name": "example_statistic",
+            "statistic": "mean",
+            "level": 0.9,
+            "kill_when": "interval_low_le",
+            "threshold": 0.0,
+        },
+        {
+            "name": "other_statistic",
+            "statistic": "mean",
+            "level": 0.8,
+            "block_size": 4,
+            "kill_when": "estimate_le",
+            "threshold": -1.0,
+        },
+    ],
+    "declarations": [
+        {"name": "example_exclusion", "kind": "row_exclusion", "rule_id": "example-rule"},
+        {
+            "name": "other_exclusion",
+            "kind": "row_exclusion",
+            "rule_id": "other-rule",
+            "basis": "example_pin",
+        },
+    ],
+    "diagnostics": [
+        {"label": "zero_cost", "bps_per_turn": 0.0},
+        {"label": "high_cost", "bps_per_turn": 99.0, "series": "absolute"},
+    ],
+}
+
+
+def _example_scoring() -> dict:
+    from synthetic_module_fixture import synthetic
+
+    return dict(synthetic().example_experiment()["scoring"])
+
+
+def _read_terms(bound):
+    from tessera_control.score_terms import plan_scoring_terms
+
+    connection = _connect(bound.env.state / "tessera.sqlite3")
+    try:
+        return plan_scoring_terms(connection, "tessera.synthetic")
+    finally:
+        connection.close()
+
+
+def _terms_of(monkeypatch, scoring):
+    """Read ``scoring`` through ``plan_scoring_terms`` with the plan lookup stubbed, so a plan
+    the module's own model would refuse at enable still reaches the core parser."""
+    from tessera_control import research_experiments, research_module_state
+    from tessera_control.score_terms import plan_scoring_terms
+
+    plan = {"extensions": {"synthetic": {"scoring": scoring}}}
+    monkeypatch.setattr(
+        research_module_state,
+        "get_state",
+        lambda _c, _m: {"config": {"experiment_ref": "rexp_x@" + "a" * 64}},
+    )
+    monkeypatch.setattr(
+        research_experiments,
+        "check_experiment_binding",
+        lambda _c, _e, _d: {"content_json": json.dumps(plan)},
+    )
+    return plan_scoring_terms(None, "tessera.synthetic")
+
+
+def test_a_plan_without_the_new_terms_reads_as_before(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch, scoring=_example_scoring())
+    terms = _read_terms(bound)
+    assert (terms.series, terms.criteria, terms.declarations, terms.diagnostics) == (
+        "absolute",
+        (),
+        (),
+        (),
+    )
+    assert set(terms.as_dict()) == {
+        "bps_per_turn",
+        "kill_threshold",
+        "evidence_class",
+        "periods_per_year",
+        "n_resamples",
+        "seed",
+        "experiment_id",
+        "plan_digest",
+    }
+
+
+def test_the_plans_criteria_declarations_and_diagnostics_are_read(tmp_path, monkeypatch):
+    from tessera_control.scoring_harness import StatisticCriterion
+
+    bound = Bound(tmp_path, monkeypatch, scoring=_example_scoring() | EXTRA_TERMS)
+    terms = _read_terms(bound)
+    assert terms.series == "reference_adjusted"
+    assert terms.criteria == (
+        StatisticCriterion("example_statistic", "mean", 0.9, None, "interval_low_le", 0.0),
+        StatisticCriterion("other_statistic", "mean", 0.8, 4, "estimate_le", -1.0),
+    )
+    assert [(d.name, d.kind, d.rule_id, d.basis) for d in terms.declarations] == [
+        ("example_exclusion", "row_exclusion", "example-rule", None),
+        ("other_exclusion", "row_exclusion", "other-rule", "example_pin"),
+    ]
+    assert [(d.label, d.bps_per_turn, d.series) for d in terms.diagnostics] == [
+        ("zero_cost", 0.0, None),
+        ("high_cost", 99.0, "absolute"),
+    ]
+    shown = terms.as_dict()
+    assert shown["series"] == "reference_adjusted"
+    assert shown["criteria"] == [
+        {
+            "name": "example_statistic",
+            "statistic": "mean",
+            "level": 0.9,
+            "kill_when": "interval_low_le",
+            "threshold": 0.0,
+        },
+        {
+            "name": "other_statistic",
+            "statistic": "mean",
+            "level": 0.8,
+            "block_size": 4,
+            "kill_when": "estimate_le",
+            "threshold": -1.0,
+        },
+    ]
+    assert shown["declarations"] == EXTRA_TERMS["declarations"]
+    assert shown["diagnostics"] == EXTRA_TERMS["diagnostics"]
+
+
+def _criterion(**changes) -> dict:
+    return dict(EXTRA_TERMS["criteria"][0]) | changes
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("criteria", [_criterion(level=0.5)]),
+        ("criteria", [_criterion(level=1.0)]),
+        ("criteria", [_criterion(level=True)]),
+        ("criteria", [_criterion(statistic="median")]),
+        ("criteria", [_criterion(kill_when="interval_high_ge")]),
+        ("criteria", [_criterion(threshold=float("nan"))]),
+        ("criteria", [_criterion(block_size=0)]),
+        ("criteria", [_criterion(name="Not an identifier")]),
+        ("criteria", [_criterion(seed=1)]),
+        ("criteria", [_criterion(), _criterion()]),
+        ("criteria", _criterion()),
+        ("criteria", []),
+        ("criteria", [_criterion(name=f"c{i}") for i in range(9)]),
+        ("declarations", [{"name": "x", "kind": "other", "rule_id": "r"}]),
+        ("declarations", [{"name": "x", "kind": "row_exclusion", "rule_id": ""}]),
+        ("declarations", [{"name": "x", "kind": "row_exclusion", "rule_id": "r", "basis": 1}]),
+        ("declarations", [{"name": "x", "kind": "row_exclusion", "rule_id": "r"}] * 2),
+        ("declarations", [{"name": "x", "kind": "row_exclusion"}]),
+        ("diagnostics", [{"label": "gate", "bps_per_turn": 0.0}]),
+        ("diagnostics", [{"label": "x", "bps_per_turn": -1.0}]),
+        ("diagnostics", [{"label": "x", "bps_per_turn": 0.0, "series": "other"}]),
+        ("diagnostics", [{"label": "x", "bps_per_turn": 0.0}] * 2),
+        ("diagnostics", [{"label": f"d{i}", "bps_per_turn": 0.0} for i in range(33)]),
+        ("diagnostics", {"label": "x", "bps_per_turn": 0.0}),
+    ],
+)
+def test_a_malformed_criterion_fails_closed(monkeypatch, key, value):
+    """Bad level, unknown statistic, duplicate name, not a list, over the cap, unknown key: the
+    gate refuses rather than reading part of the plan (also for declarations and diagnostics)."""
+    with pytest.raises(ScoreTermsRefused) as refused:
+        _terms_of(monkeypatch, _example_scoring() | {key: value})
+    assert refused.value.code == "scoring_terms_missing"
+    assert f"scoring.{key} is invalid" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "series",
+    [{"kind": "other"}, {"kind": "reference_adjusted", "scale": 1.0}, "reference_adjusted", None],
+)
+def test_an_unknown_series_kind_fails_closed(monkeypatch, series):
+    with pytest.raises(ScoreTermsRefused) as refused:
+        _terms_of(monkeypatch, _example_scoring() | {"series": series})
+    assert refused.value.code == "scoring_terms_missing"
+    assert "scoring.series is invalid" in str(refused.value)
