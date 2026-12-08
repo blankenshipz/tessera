@@ -36,7 +36,12 @@ from pydantic import (
 from tessera_control.research_models import StrictResearchRequest
 from tessera_control.research_modules import MetricVocabularyEntry, ResearchModuleManifest
 from tessera_trading.delisting import delisting_pin_problem, pinned_inputs
-from tessera_trading.scoring import periods_bytes, write_periods_output  # noqa: F401 - re-export
+from tessera_trading.scoring import (  # noqa: F401 - re-export
+    periods_bytes,
+    write_declaration_output,
+    write_periods_output,
+    write_series_output,
+)
 
 MODULE_ID = "tessera.trading"
 TRADING_METRIC_CATEGORIES: dict[str, tuple[str, str]] = {

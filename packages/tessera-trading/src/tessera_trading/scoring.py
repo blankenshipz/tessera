@@ -12,7 +12,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import IO, Any
 
-from tessera_control.score_terms import periods_bytes, periods_digest
+from tessera_control.score_terms import (
+    declaration_bytes,
+    declaration_digest,
+    periods_bytes,
+    periods_digest,
+    series_bytes,
+    series_digest,
+)
 from tessera_control.scoring_harness import CostModel, kill_nonpositive_net_sharpe
 
 
@@ -21,18 +28,47 @@ def write_periods_output(rows: list[Mapping[str, Any]], path_or_fp: str | Path |
     (``periods_bytes``: floats normalised, so an integer ``turnover`` of ``0`` is ``0.0``) and
     return their sha256, which equals ``periods_digest`` of the rows the score API parses.
     ``path_or_fp`` is a path or a binary file object."""
-    data = periods_bytes(rows)
+    _write(periods_bytes(rows), path_or_fp)
+    return periods_digest(rows)
+
+
+def write_series_output(
+    name: str, rows: list[Mapping[str, Any]], path_or_fp: str | Path | IO[bytes]
+) -> str:
+    """Write a stage's named per-period evidence series as exactly the bytes a gate score binds
+    to (``series_bytes``) and return their sha256, which equals ``series_digest``."""
+    _write(series_bytes(name, rows), path_or_fp)
+    return series_digest(name, rows)
+
+
+def write_declaration_output(
+    declaration: Mapping[str, Any], path_or_fp: str | Path | IO[bytes]
+) -> str:
+    """Write a stage's declaration (for example a row exclusion) as exactly the bytes a gate
+    score binds to (``declaration_bytes``) and return their sha256, which equals
+    ``declaration_digest``. A malformed declaration raises ``ValueError`` before anything is
+    written."""
+    _write(declaration_bytes(declaration), path_or_fp)
+    return declaration_digest(declaration)
+
+
+def _write(data: bytes, path_or_fp: str | Path | IO[bytes]) -> None:
     if isinstance(path_or_fp, str | Path):
         Path(path_or_fp).write_bytes(data)
     else:
         path_or_fp.write(data)
-    return periods_digest(rows)
 
 
 __all__ = [
     "CostModel",
+    "declaration_bytes",
+    "declaration_digest",
     "kill_nonpositive_net_sharpe",
     "periods_bytes",
     "periods_digest",
+    "series_bytes",
+    "series_digest",
+    "write_declaration_output",
     "write_periods_output",
+    "write_series_output",
 ]

@@ -17,11 +17,17 @@ from tessera_control.evaluation_models import reset_metric_categories
 from tessera_control.research_module_state import get_state
 from tessera_control.research_modules import reset_modules
 from tessera_control.score_terms import (
+    DECLARATION_VERSION,
     ScoreTermsRefused,
     check_pinned_inputs,
+    declaration_bytes,
+    declaration_digest,
     gate_stage_keys,
+    periods_bytes,
     periods_digest,
     producing_attempt,
+    series_bytes,
+    series_digest,
 )
 from tessera_control.store import _connect
 
@@ -643,3 +649,110 @@ def test_check_pinned_inputs_reads_only_inputs():
         check_pinned_inputs(attempt, {"policy": PINNED})
     check_pinned_inputs({"io": [{"direction": "input", "sha256": PINNED}]}, {"policy": PINNED})
     check_pinned_inputs({"io": []}, {})
+
+
+THREE_KEY_ROWS = [
+    {"period": "d01", "gross_return": 0.01, "turnover": 0},
+    {"period": "d02", "gross_return": -0.02, "turnover": 1},
+]
+
+
+def test_three_key_periods_bytes_are_unchanged():
+    """Golden: the three-key canonical bytes (and so every existing returns digest) do not move
+    when the reference fields are introduced. A ``None`` reference key counts as absent."""
+    expected = (
+        b'[{"gross_return":0.01,"period":"d01","turnover":0.0},'
+        b'{"gross_return":-0.02,"period":"d02","turnover":1.0}]'
+    )
+    assert periods_bytes(THREE_KEY_ROWS) == expected
+    absent = {"reference_return": None, "reference_scale": None}
+    with_none = [row | absent for row in THREE_KEY_ROWS]
+    assert periods_bytes(with_none) == expected
+    assert periods_digest(with_none) == periods_digest(THREE_KEY_ROWS)
+
+
+def test_five_key_periods_bytes_include_the_reference_fields():
+    rows = [row | {"reference_return": 0.005, "reference_scale": 1} for row in THREE_KEY_ROWS]
+    data = periods_bytes(rows)
+    assert data == (
+        b'[{"gross_return":0.01,"period":"d01","reference_return":0.005,'
+        b'"reference_scale":1.0,"turnover":0.0},'
+        b'{"gross_return":-0.02,"period":"d02","reference_return":0.005,'
+        b'"reference_scale":1.0,"turnover":1.0}]'
+    )
+    assert periods_digest(rows) != periods_digest(THREE_KEY_ROWS)
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        {},
+        {"reference_return": 0.005},
+        {"reference_scale": 1.0},
+        {"reference_return": 0.005, "reference_scale": None},
+    ],
+)
+def test_mixed_rows_are_refused(second):
+    rows = [
+        THREE_KEY_ROWS[0] | {"reference_return": 0.005, "reference_scale": 1.0},
+        THREE_KEY_ROWS[1] | second,
+    ]
+    with pytest.raises(ValueError, match="both reference_return and reference_scale"):
+        periods_bytes(rows)
+    with pytest.raises(ValueError):
+        periods_digest(rows)
+
+
+def test_series_bytes_bind_the_name():
+    rows = [{"period": "d01", "value": 0}, {"period": "d02", "value": 0.5}]
+    assert series_bytes("example_statistic", rows) == (
+        b'{"name":"example_statistic","rows":'
+        b'[{"period":"d01","value":0.0},{"period":"d02","value":0.5}]}'
+    )
+    assert series_digest("example_statistic", rows) != series_digest("other_statistic", rows)
+    with pytest.raises(ValueError):
+        series_bytes("", rows)
+
+
+def _declaration(**changes):
+    base = {
+        "version": DECLARATION_VERSION,
+        "kind": "row_exclusion",
+        "name": "example_exclusion",
+        "rule_id": "example-rule",
+        "stage_key": "fold0",
+        "candidate_rows": 1000,
+        "excluded_rows": 10,
+        "excluded_digest": "a" * 64,
+        "basis_digest": "b" * 64,
+    }
+    return {key: value for key, value in (base | changes).items() if value is not None}
+
+
+def test_declaration_bytes_are_canonical_and_bind_the_stage():
+    data = declaration_bytes(_declaration())
+    assert json.loads(data) == _declaration()
+    assert b'"candidate_rows":1000' in data and b" " not in data
+    assert b"basis_digest" not in declaration_bytes(_declaration(basis_digest=None))
+    assert declaration_digest(_declaration()) != declaration_digest(_declaration(stage_key="fold1"))
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        _declaration() | {"extra": 1},
+        _declaration() | {"excluded_rows_note": "x"},
+        _declaration(stage_key=None),
+        _declaration(version="tessera-stage-declaration-v0"),
+        _declaration(candidate_rows=1000.0),
+        _declaration(excluded_rows=True),
+        _declaration(excluded_rows=-1),
+        _declaration(excluded_digest="A" * 64),
+        _declaration(basis_digest="b" * 63),
+    ],
+)
+def test_declaration_bytes_refuse_unknown_keys(declaration):
+    """Unknown keys, missing keys, another version, non-integer counts and malformed digests
+    are refused: nothing is silently dropped from the bound bytes."""
+    with pytest.raises(ValueError):
+        declaration_bytes(declaration)

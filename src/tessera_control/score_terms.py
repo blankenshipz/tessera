@@ -65,26 +65,131 @@ class PlanScoringTerms:
         }
 
 
+_REFERENCE_KEYS = ("reference_return", "reference_scale")
+
+
+def _canonical(value: Any) -> bytes:
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return encoded.encode("utf-8")
+
+
 def periods_bytes(periods: list[Mapping[str, Any]]) -> bytes:
     """The canonical bytes of a returns list: each row's ``period``, ``gross_return`` and
     ``turnover`` only, the two numbers as floats (so ``0`` is written ``0.0``, as the score API
     parses it), as JSON with sorted keys, compact separators and ASCII escapes. A campaign stage
-    that produces the returns writes its output file as exactly these bytes (GB-m1)."""
-    rows = [
-        {
+    that produces the returns writes its output file as exactly these bytes (GB-m1).
+
+    When every row also carries ``reference_return`` and ``reference_scale`` (a
+    reference-adjusted series), both are written as floats too (five keys). When no row carries
+    either, the bytes are exactly the three-key form. A key whose value is ``None`` counts as
+    absent. Rows that mix the two forms, or carry one reference key without the other, are
+    refused with ``ValueError``."""
+    present = [tuple(item.get(key) is not None for key in _REFERENCE_KEYS) for item in periods]
+    with_reference = any(any(flags) for flags in present)
+    if with_reference and not all(all(flags) for flags in present):
+        raise ValueError(
+            "every period must carry both reference_return and reference_scale, or neither"
+        )
+    rows = []
+    for item in periods:
+        row = {
             "period": str(item["period"]),
             "gross_return": float(item["gross_return"]),
             "turnover": float(item["turnover"]),
         }
-        for item in periods
-    ]
-    encoded = json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return encoded.encode("utf-8")
+        if with_reference:
+            row["reference_return"] = float(item["reference_return"])
+            row["reference_scale"] = float(item["reference_scale"])
+        rows.append(row)
+    return _canonical(rows)
 
 
 def periods_digest(periods: list[Mapping[str, Any]]) -> str:
     """sha256 of ``periods_bytes``: the digest a gate score's returns output must carry."""
     return hashlib.sha256(periods_bytes(periods)).hexdigest()
+
+
+def series_bytes(name: str, rows: list[Mapping[str, Any]]) -> bytes:
+    """The canonical bytes of a named per-period evidence series:
+    ``{"name": ..., "rows": [{"period": str, "value": float}, ...]}`` with sorted keys, compact
+    separators and ASCII escapes. The name is inside the bytes, so one file cannot serve two
+    criteria. Only ``period`` and ``value`` of each row are written."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("a series needs a non-empty name")
+    body = {
+        "name": name,
+        "rows": [{"period": str(item["period"]), "value": float(item["value"])} for item in rows],
+    }
+    return _canonical(body)
+
+
+def series_digest(name: str, rows: list[Mapping[str, Any]]) -> str:
+    """sha256 of ``series_bytes``: the digest an evidence series output must carry."""
+    return hashlib.sha256(series_bytes(name, rows)).hexdigest()
+
+
+DECLARATION_VERSION = "tessera-stage-declaration-v1"
+_DECLARATION_STRINGS = ("version", "kind", "name", "rule_id", "stage_key")
+_DECLARATION_COUNTS = ("candidate_rows", "excluded_rows")
+_DECLARATION_DIGESTS = ("excluded_digest",)
+_DECLARATION_OPTIONAL_DIGESTS = ("basis_digest",)
+_DECLARATION_KEYS = frozenset(
+    _DECLARATION_STRINGS
+    + _DECLARATION_COUNTS
+    + _DECLARATION_DIGESTS
+    + _DECLARATION_OPTIONAL_DIGESTS
+)
+_HEX = frozenset("0123456789abcdef")
+
+
+def _is_digest(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and set(value) <= _HEX
+
+
+def declaration_bytes(declaration: Mapping[str, Any]) -> bytes:
+    """The canonical bytes of a stage declaration (a gate stage's output file): exactly the keys
+    ``version``, ``kind``, ``name``, ``rule_id``, ``stage_key``, ``candidate_rows``,
+    ``excluded_rows``, ``excluded_digest`` and the optional ``basis_digest`` (omitted when
+    absent or ``None``), as JSON with sorted keys, compact separators and ASCII escapes. Counts
+    stay integers. ``stage_key`` is inside the bytes, so one stage's file cannot stand for
+    another. An unknown or missing key, another version, a non-string text field, a count that
+    is not a non-negative integer, or a malformed digest is refused with ``ValueError``."""
+    if not isinstance(declaration, Mapping):
+        raise ValueError("a declaration must be an object")
+    unknown = sorted(str(key) for key in declaration if key not in _DECLARATION_KEYS)
+    if unknown:
+        raise ValueError(f"a declaration has unknown keys: {unknown}")
+    body: dict[str, Any] = {}
+    for key in _DECLARATION_STRINGS:
+        value = declaration.get(key)
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"declaration {key} must be a non-empty string")
+        body[key] = value
+    if body["version"] != DECLARATION_VERSION:
+        raise ValueError(f"declaration version must be {DECLARATION_VERSION}")
+    for key in _DECLARATION_COUNTS:
+        value = declaration.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"declaration {key} must be a non-negative integer")
+        body[key] = value
+    for key in _DECLARATION_DIGESTS:
+        value = declaration.get(key)
+        if not _is_digest(value):
+            raise ValueError(f"declaration {key} must be a 64-hex sha256")
+        body[key] = value
+    for key in _DECLARATION_OPTIONAL_DIGESTS:
+        value = declaration.get(key)
+        if value is None:
+            continue
+        if not _is_digest(value):
+            raise ValueError(f"declaration {key} must be a 64-hex sha256")
+        body[key] = value
+    return _canonical(body)
+
+
+def declaration_digest(declaration: Mapping[str, Any]) -> str:
+    """sha256 of ``declaration_bytes``: the digest a stage's declaration output must carry."""
+    return hashlib.sha256(declaration_bytes(declaration)).hexdigest()
 
 
 def _output_digests(attempt: Mapping[str, Any]) -> set[str]:

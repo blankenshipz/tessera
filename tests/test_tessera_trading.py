@@ -295,3 +295,41 @@ def test_the_periods_writer_writes_the_bytes_a_gate_score_binds_to(tmp_path):
     buffer = io.BytesIO()
     module.write_periods_output(rows, buffer)
     assert buffer.getvalue() == module.periods_bytes(rows) == path.read_bytes()
+
+
+def test_the_series_and_declaration_writers_write_the_bytes_a_gate_score_binds_to(tmp_path):
+    import io
+
+    from tessera_control.score_terms import (
+        DECLARATION_VERSION,
+        declaration_digest,
+        series_digest,
+    )
+
+    module = trading()
+    rows = [{"period": "d01", "value": 0}, {"period": "d02", "value": 0.5}]
+    path = tmp_path / "series.json"
+    returned = module.write_series_output("example_statistic", rows, path)
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == returned
+    assert returned == series_digest("example_statistic", rows)
+    buffer = io.BytesIO()
+    module.write_series_output("example_statistic", rows, buffer)
+    assert buffer.getvalue() == path.read_bytes()
+
+    declaration = {
+        "version": DECLARATION_VERSION,
+        "kind": "row_exclusion",
+        "name": "example_exclusion",
+        "rule_id": "example-rule",
+        "stage_key": "fold0",
+        "candidate_rows": 1000,
+        "excluded_rows": 0,
+        "excluded_digest": "a" * 64,
+    }
+    path = tmp_path / "declaration.json"
+    returned = module.write_declaration_output(declaration, path)
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == returned
+    assert returned == declaration_digest(declaration)
+    with pytest.raises(ValueError):
+        module.write_declaration_output(declaration | {"extra": 1}, tmp_path / "bad.json")
+    assert not (tmp_path / "bad.json").exists()
