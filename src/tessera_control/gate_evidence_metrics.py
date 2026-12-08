@@ -42,6 +42,11 @@ def series_accounting(
     optional stopping) and excluded (failed and cancelled attempts, with outcome and
     reason, which stay visible in the group). A never-dispatched seed is withdrawn
     only by resolving it `cancelled` with a recorded reason.
+
+    A lock-set binding sits in its anchor lock's series but measured a different
+    population. Mixing it with single-lock records would be wrong, and dropping it
+    would hide an attempt, so a series that holds one is refused
+    (``split_lock_set_unsupported``).
     """
     records = {
         r["attempt_id"]: dict(r)
@@ -72,6 +77,13 @@ def series_accounting(
             )
         if not in_series:
             continue
+        if attempt["metrics_json"] is not None and any(
+            m.get("locks") for m in json.loads(attempt["metrics_json"])
+        ):
+            raise Conflict(
+                f"split_lock_set_unsupported: attempt {attempt['id']} is bound to a lock "
+                "set; a series over a lock set is not supported."
+            )
         if attempt["state"] not in _TERMINAL:
             blocking.append(attempt["id"])
         elif attempt["outcome"] == "succeeded":
@@ -126,8 +138,28 @@ def load_replicate_group(
     return None if row is None else _group_view(row, _members(connection, group_id))
 
 
-def _record_view(row: Any) -> dict[str, Any]:
-    return {**dict(row), "scientific_validity": "not_assessed"}
+def _record_lock_ids(
+    connection: sqlite3.Connection, attempt_id: str, metric: str, partition: str
+) -> list[str] | None:
+    """The lock set a record was measured on, read from its binding; ``None`` if single."""
+    row = connection.execute(
+        "SELECT metrics_json FROM gate_attempt_split_bindings WHERE attempt_id=?",
+        (attempt_id,),
+    ).fetchone()
+    if row is None or row["metrics_json"] is None:
+        return None
+    for declared in json.loads(row["metrics_json"]):
+        if declared["name"] == metric and declared["partition"] == partition:
+            locks = declared.get("locks")
+            return [item["lock_id"] for item in locks] if locks else None
+    return None
+
+
+def _record_view(row: Any, lock_ids: list[str] | None = None) -> dict[str, Any]:
+    view = {**dict(row), "scientific_validity": "not_assessed"}
+    if lock_ids is not None:
+        view["split_lock_ids"] = lock_ids
+    return view
 
 
 class GateMetricMixin:
@@ -184,6 +216,14 @@ class GateMetricMixin:
             partition = declared[metric]["partition"]
             if partition not in partitions:
                 raise Conflict("The declared partition is not part of the bound split lock.")
+            set_locks = declared[metric].get("locks")
+            if set_locks:
+                # The binding stored one entry per lock, verified disjoint at bind time.
+                sample_count = sum(int(item["member_count"]) for item in set_locks)
+                lock_ids = [item["lock_id"] for item in set_locks]
+            else:
+                sample_count = int(partitions[partition]["member_count"])
+                lock_ids = None
             try:
                 value_obj = json.loads(measurement["value_json"])
             except ValueError:
@@ -232,7 +272,7 @@ class GateMetricMixin:
                 "lock_id": binding["lock_id"],
                 "partition": partition,
                 "membership_digest": binding["membership_digest"],
-                "sample_count": int(partitions[partition]["member_count"]),
+                "sample_count": sample_count,
                 "seed": binding["seed"],
                 "checkpoint_sha": body["checkpoint_sha"],
                 "value": float(number),
@@ -247,6 +287,15 @@ class GateMetricMixin:
                 )
             except sqlite3.IntegrityError as error:
                 raise Conflict("The metric record conflicts with an existing record.") from error
+            event = {
+                "metric_record_id": record["id"],
+                "attempt_id": attempt_id,
+                "measurement_id": body["measurement_id"],
+                "metric": metric,
+                "seed": binding["seed"],
+            }
+            if lock_ids is not None:
+                event["lock_ids"] = lock_ids
             Store._event(
                 connection,
                 actor,
@@ -254,15 +303,9 @@ class GateMetricMixin:
                 None,
                 "gate.metric_recorded",
                 1,
-                {
-                    "metric_record_id": record["id"],
-                    "attempt_id": attempt_id,
-                    "measurement_id": body["measurement_id"],
-                    "metric": metric,
-                    "seed": binding["seed"],
-                },
+                event,
             )
-            return 201, _record_view(record)
+            return 201, _record_view(record, lock_ids)
 
         return self._mutate(  # type: ignore[attr-defined]
             principal,
@@ -282,7 +325,9 @@ class GateMetricMixin:
             actor = self._live_principal(connection, principal)  # type: ignore[attr-defined]
             self._gate_attempt(connection, actor, attempt_id)
             return [
-                _record_view(r)
+                _record_view(
+                    r, _record_lock_ids(connection, attempt_id, r["metric"], r["partition"])
+                )
                 for r in connection.execute(
                     "SELECT * FROM gate_metric_records WHERE attempt_id=? ORDER BY created_at,id",
                     (attempt_id,),
