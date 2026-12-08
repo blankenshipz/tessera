@@ -369,7 +369,7 @@ def _holdout_names_training_input(env):
 def test_a_holdout_claim_on_a_training_input_does_not_escape_the_fold_end_bound(env):
     """Review R-6: the input exempt from the fold-end bound was whatever the stage's own
     ``evaluation.holdout.input`` named. Naming the fold's training input there must not lift
-    the bound off it: with no plan pin, nothing is exempt."""
+    the bound off it: nothing is exempt."""
     late = _db(env, locks=[_fold_lock()], manifest=b'{"available_at": "2026-02-01T00:00:00Z"}')
     assert _refused(late, _holdout_names_training_input(env), ()) == AS_OF_AFTER_FOLD_TRAIN_END
 
@@ -384,31 +384,20 @@ def _pin_holdout(monkeypatch, pin):
     )
 
 
-def test_only_the_plan_pinned_holdout_snapshot_is_exempt_from_the_fold_end_bound(env, monkeypatch):
-    """Review R-6: the exemption is chosen by the locked plan, not the spec author. The holdout
-    input is exempt only when its snapshot id and digest equal the plan's pinned snapshot."""
+def test_a_fold_stage_naming_the_plan_pinned_holdout_stays_bound(env, monkeypatch):
+    """Gate-v2 E4: there is no fold-end exemption. Even when the stage's holdout input is
+    exactly the snapshot the locked plan pins, a fold-bound stage stays bound by its training
+    end; the sealed snapshot is governed by ``campaign_holdout`` instead."""
     late = _db(env, locks=[_fold_lock()], manifest=b'{"available_at": "2026-02-01T00:00:00Z"}')
     pinned = {"module_id": "tessera.trading", "module_digest": "e" * 64}
     spec = _holdout_names_training_input(env).model_copy(update=pinned)
     _pin_holdout(monkeypatch, (env.snapshot_id, env.snapshot_digest))
-    check_spec_availability(late, spec, ())
-    # A pin naming another snapshot, or the same id at another digest, exempts nothing.
-    for other in (("snap_other", env.snapshot_digest), (env.snapshot_id, "f" * 64), None):
-        _pin_holdout(monkeypatch, other)
-        assert _refused(late, spec, ()) == AS_OF_AFTER_FOLD_TRAIN_END
-    # A plan that cannot be read exempts nothing either.
-    import tessera_control.research_split_checks as split_checks
-
-    def unreadable(connection, module_id):
-        raise split_checks._fail("split_policy_unavailable", "no plan")
-
-    monkeypatch.setattr(split_checks, "declared_split_policy", unreadable)
     assert _refused(late, spec, ()) == AS_OF_AFTER_FOLD_TRAIN_END
 
 
 def test_a_holdout_cannot_name_a_stage_output(env):
-    """Review R-6: only a snapshot input can match the plan's pin. A stage output named as the
-    holdout (which would have exempted the upstream stage) is refused by the spec model."""
+    """Review R-6: a holdout must name a snapshot or artifact input; a stage output named as
+    the holdout is refused by the spec model."""
     prep = _stage(env, "s1")
     gate = _stage(
         env,
