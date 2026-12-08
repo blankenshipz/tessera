@@ -108,6 +108,10 @@ AS_OF_AFTER_FOLD_TRAIN_END = "as_of_after_fold_train_end"
 AS_OF_AFTER_FOLD_TEST_END = "as_of_after_fold_test_end"
 # A stage that declares test inputs feeds, through stage inputs, a different single-lock stage.
 TEST_INPUT_FEEDS_FOLD = "test_input_feeds_fold"
+# A strict campaign whose module declares a split policy reasons past the sealed window's start.
+AS_OF_AFTER_SEALED_WINDOW_START = "as_of_after_sealed_window_start"
+# In such a campaign, a stage with no fold bound holds an input available after the first test day.
+INPUT_AFTER_PLAN_TEST_START = "input_after_plan_test_start"
 
 MAX_LINEAGE_DEPTH = 16
 
@@ -230,8 +234,10 @@ def check_spec_availability(connection, spec: Any, required_checks: Iterable[str
       one, and its own inputs must pass the strict check, recursively through lineage (H-1);
     * ``public_artifact``, an unresolved ``receipt_output`` and any unknown kind are refused,
       since nothing declares when their bytes were knowable (H-1);
-    * when the module's instance config binds a locked plan (``experiment_ref``) whose dates
-      name test days, ``as_of`` must not be after the first test day (H-2).
+    * when the module's instance config binds a locked plan (``experiment_ref``) and the module
+      declares a split policy, ``as_of`` must not be after the first day of the policy's sealed
+      window (``as_of_after_sealed_window_start``); with no declared split policy, ``as_of``
+      must not be after the plan's first test day (``as_of_after_plan_test_start``) (H-2).
 
     Each input is capped by its stage (change plan, 12.1); an input available after its cap is
     refused:
@@ -244,7 +250,9 @@ def check_spec_availability(connection, spec: Any, required_checks: Iterable[str
        bound of the stages it feeds (``as_of_after_fold_train_end``, or the test-end code when
        the bound is a lock set's);
     4. a lock-set stage (``split_lock_ids``), every non-stage input: the latest test end of its
-       locks (``as_of_after_fold_test_end``).
+       locks (``as_of_after_fold_test_end``);
+    5. any other stage, in a strict campaign whose module declares a split policy, every
+       non-stage input: the plan's first test day (``input_after_plan_test_start``).
 
     A stage that declares ``test_inputs`` must not feed, through any chain of stage inputs,
     another single-lock stage (``test_input_feeds_fold``); it may feed a lock-set stage or a
@@ -258,12 +266,22 @@ def check_spec_availability(connection, spec: Any, required_checks: Iterable[str
         if strict:
             raise AvailabilityRefused(AS_OF_REQUIRED, "the pinned module requires as_of")
         return
-    if strict:
-        _check_plan_window(connection, spec, as_of)
-    _check_inputs(connection, spec, as_of, strict=strict, seen=set(), depth=0)
+    unbound_cap = _check_plan_window(connection, spec, as_of) if strict else None
+    _check_inputs(
+        connection, spec, as_of, strict=strict, seen=set(), depth=0, unbound_cap=unbound_cap
+    )
 
 
-def _check_inputs(connection, spec: Any, as_of: str, *, strict: bool, seen: set, depth: int):
+def _check_inputs(
+    connection,
+    spec: Any,
+    as_of: str,
+    *,
+    strict: bool,
+    seen: set,
+    depth: int,
+    unbound_cap: str | None = None,
+):
     from .campaign_models import (
         ArtifactSource,
         PublicArtifactSource,
@@ -347,6 +365,17 @@ def _check_inputs(connection, spec: Any, as_of: str, *, strict: bool, seen: set,
                     AS_OF_AFTER_FOLD_TRAIN_END,
                     f"stage {stage.key!r}{feeds} input {name!r} is available at "
                     f"{available_at}, after the fold's training end {fold_end[1]}",
+                )
+            if (
+                fold_end is None
+                and unbound_cap is not None
+                and _instant(available_at) > _instant(f"{unbound_cap}T00:00:00Z")
+            ):
+                # 12.1, row 5: a stage with no fold bound may not hold test-year rows.
+                raise AvailabilityRefused(
+                    INPUT_AFTER_PLAN_TEST_START,
+                    f"stage {stage.key!r} has no fold lock; input {name!r} is available at "
+                    f"{available_at}, after the plan's first test day {unbound_cap}",
                 )
 
 
@@ -441,7 +470,17 @@ def _artifact_as_of(connection, item: Any, as_of: str, *, strict, seen, depth) -
                 INPUT_LINEAGE_UNDECLARED, f"input {item.name!r}: lineage is too deep to check"
             )
         seen.add(item.campaign_id)
-        _check_inputs(connection, source, source_as_of, strict=True, seen=seen, depth=depth + 1)
+        # A prior campaign's output is dated as a whole by its source as_of, which the
+        # consuming stage's own cap checks; the source's stages are not capped again here.
+        _check_inputs(
+            connection,
+            source,
+            source_as_of,
+            strict=True,
+            seen=seen,
+            depth=depth + 1,
+            unbound_cap=None,
+        )
     return source_as_of
 
 
@@ -555,8 +594,10 @@ def _partition_keys(value: Any) -> list[str]:
 def _check_plan_window(connection, spec: Any, as_of: str) -> str | None:
     """H-2: a locked plan bound through the module's instance config bounds ``as_of``.
 
-    Returns the plan's first test day (``YYYY-MM-DD``), or None when no plan or test day
-    applies."""
+    With a declared split policy, ``as_of`` may reach the first day of its sealed window, and
+    the plan's first test day (``YYYY-MM-DD``) is returned as the cap for stages with no fold
+    bound. Without one, ``as_of`` may not pass the first test day and None is returned (no
+    cap)."""
     import json
 
     from .research_experiments import check_experiment_binding
@@ -583,6 +624,14 @@ def _check_plan_window(connection, spec: Any, as_of: str) -> str | None:
     policy = _declared_policy(connection, module_id, gated=gated)
     if policy is not None:
         days.append(f"{min(policy['test_years']):04d}-01-01")
+        first_day = min(days)
+        sealed = _sealed_window_start(policy)
+        if _instant(as_of) > _instant(f"{sealed}T00:00:00Z"):
+            raise AvailabilityRefused(
+                AS_OF_AFTER_SEALED_WINDOW_START,
+                f"as_of {as_of} is after the sealed window's first day {sealed}",
+            )
+        return first_day
     if not days:
         return None
     first_day = min(days)
@@ -591,7 +640,19 @@ def _check_plan_window(connection, spec: Any, as_of: str) -> str | None:
             AS_OF_AFTER_PLAN_TEST_START,
             f"as_of {as_of} is after the bound plan's first test day {first_day}",
         )
-    return first_day
+    return None
+
+
+def _sealed_window_start(policy: Mapping) -> str:
+    """The first day of the declared sealed window; a policy without one fails closed."""
+    try:
+        first = policy["holdout_window"][0]
+        datetime.strptime(first, "%Y-%m-%d")
+    except Exception:  # noqa: BLE001 - an unreadable window leaves no ceiling; refuse
+        raise AvailabilityRefused(
+            PLAN_UNRESOLVABLE, "the module's declared split policy names no sealed window"
+        ) from None
+    return first
 
 
 def _declared_policy(connection, module_id: str, *, gated: bool) -> dict | None:

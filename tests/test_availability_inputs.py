@@ -20,7 +20,9 @@ from tessera_control.availability import (
     AS_OF_AFTER_FOLD_TEST_END,
     AS_OF_AFTER_FOLD_TRAIN_END,
     AS_OF_AFTER_PLAN_TEST_START,
+    AS_OF_AFTER_SEALED_WINDOW_START,
     AVAILABLE_AT_INVALID,
+    INPUT_AFTER_PLAN_TEST_START,
     INPUT_KIND_REFUSED,
     INPUT_LINEAGE_UNDECLARED,
     INPUT_NOT_YET_AVAILABLE,
@@ -533,15 +535,80 @@ def _bind_plan(monkeypatch, policy, test_dates=()):
     monkeypatch.setattr(split_checks, "declared_split_policy", policy)
 
 
-def test_as_of_is_bounded_by_the_plans_first_declared_test_year(env, monkeypatch):
-    """Review F-M2: the Trading plan names test years, not test dates; they bound as_of too."""
-    _bind_plan(monkeypatch, lambda connection, module_id: {"test_years": [2027, 2026, 2028]})
-    pinned = {"module_id": "tessera.trading", "module_digest": "e" * 64}
+PINNED = {"module_id": "tessera.trading", "module_digest": "e" * 64}
+SEALED = ("2029-01-01", "2029-12-31")
+
+
+def _policy(**extra):
+    policy = {"test_years": [2027, 2026, 2028], "holdout_window": SEALED}
+    policy.update(extra)
+    return lambda connection, module_id: policy
+
+
+def _strict(env, *inputs, as_of):
+    return _with_inputs(env, *inputs, as_of=as_of).model_copy(update=PINNED)
+
+
+def test_as_of_is_bounded_by_the_sealed_window_when_test_years_are_declared(env, monkeypatch):
+    """Review F-M2, then change plan 12.1 rule 3: the Trading plan names test years and a
+    sealed window; with that split policy declared, as_of is bounded by the sealed window."""
+    _bind_plan(monkeypatch, _policy())
     connection = _db(env)
-    late = _with_inputs(env, as_of="2026-03-01T00:00:00Z").model_copy(update=pinned)
+    late = _strict(env, as_of="2029-01-01T00:00:01Z")
+    assert _refused(connection, late) == AS_OF_AFTER_SEALED_WINDOW_START
+    # Past the first declared test year is no longer refused by as_of alone.
+    check_spec_availability(connection, _strict(env, as_of="2026-03-01T00:00:00Z"), STRICT)
+
+
+def test_as_of_may_reach_the_sealed_windows_first_day_when_a_split_policy_is_declared(
+    env, monkeypatch
+):
+    _bind_plan(monkeypatch, _policy())
+    spec = _strict(env, as_of="2029-01-01T00:00:00Z")
+    check_spec_availability(_db(env), spec, STRICT)
+
+
+def test_as_of_inside_the_sealed_window_is_refused(env, monkeypatch):
+    _bind_plan(monkeypatch, _policy())
+    spec = _strict(env, as_of="2029-06-01T00:00:00Z")
+    assert _refused(_db(env), spec) == AS_OF_AFTER_SEALED_WINDOW_START
+
+
+def test_a_stage_with_no_lock_cannot_hold_an_input_after_the_first_test_day(env, monkeypatch):
+    """12.1, row 5: a stage with no fold bound is capped by the plan's first test day."""
+    _bind_plan(monkeypatch, _policy())
+    spec = _strict(env, as_of="2029-01-01T00:00:00Z")
+    late = _db(env, manifest=b'{"available_at": "2026-01-01T00:00:01Z"}')
+    assert _refused(late, spec) == INPUT_AFTER_PLAN_TEST_START
+    at_cap = _db(env, manifest=b'{"available_at": "2026-01-01T00:00:00Z"}')
+    check_spec_availability(at_cap, spec, STRICT)
+    # Row 5 is strict-only.
+    check_spec_availability(late, spec)
+
+
+def test_a_strict_module_without_a_split_policy_keeps_the_first_test_day_bound(env, monkeypatch):
+    import types
+
+    import tessera_control.research_modules as research_modules
+
+    _bind_plan(monkeypatch, _policy(), test_dates=["2026-02-02"])
+    no_hook = types.SimpleNamespace(target=types.SimpleNamespace())
+    monkeypatch.setattr(research_modules, "get_module", lambda module_id: no_hook)
+    connection = _db(env, manifest=b'{"available_at": "2026-02-01T00:00:00Z"}')
+    late = _strict(env, as_of="2026-02-02T00:00:01Z")
     assert _refused(connection, late) == AS_OF_AFTER_PLAN_TEST_START
-    ok = _with_inputs(env, as_of="2026-01-01T00:00:00Z").model_copy(update=pinned)
-    check_spec_availability(connection, ok, STRICT)
+    # No cap on stages with no lock: the input's own date passes up to as_of.
+    check_spec_availability(connection, _strict(env, as_of="2026-02-02T00:00:00Z"), STRICT)
+
+
+@pytest.mark.parametrize("window", [None, (), ("not-a-day", "2029-12-31"), (20290101, 1)])
+def test_a_policy_without_a_sealed_window_fails_closed(env, monkeypatch, window):
+    policy = {"test_years": [2026]}
+    if window is not None:
+        policy["holdout_window"] = window
+    _bind_plan(monkeypatch, lambda connection, module_id: policy)
+    spec = _strict(env, as_of="2026-01-01T00:00:00Z")
+    assert _refused(_db(env), spec) == PLAN_UNRESOLVABLE
 
 
 def test_a_plan_whose_split_policy_cannot_be_read_is_refused_not_skipped(env, monkeypatch):
