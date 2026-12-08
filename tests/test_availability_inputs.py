@@ -43,7 +43,7 @@ def env(tmp_path):
     return world.env
 
 
-def _db(env, campaigns=(), locks=(), manifest=DECLARED):
+def _db(env, campaigns=(), locks=(), manifest=DECLARED, snapshots=None):
     connection = sqlite3.connect(":memory:")
     connection.execute("CREATE TABLE snapshot_files (snapshot_id, relative_path, content)")
     connection.execute("CREATE TABLE campaigns (id, spec_json)")
@@ -51,6 +51,10 @@ def _db(env, campaigns=(), locks=(), manifest=DECLARED):
     connection.execute(
         "INSERT INTO snapshot_files VALUES (?, 'dataset-manifest.json', ?)",
         (env.snapshot_id, manifest),
+    )
+    connection.executemany(
+        "INSERT INTO snapshot_files VALUES (?, 'dataset-manifest.json', ?)",
+        list((snapshots or {}).items()),
     )
     connection.executemany("INSERT INTO campaigns VALUES (?, ?)", campaigns)
     connection.executemany("INSERT INTO gate_split_locks VALUES (?, ?)", locks)
@@ -257,6 +261,69 @@ def test_a_lock_window_reads_both_ends(env):
         (_at("2026-01-30T15:00:00Z"), "2026-01-30T15:00:00Z"),
         (_at("2026-02-27T15:00:00Z"), "2026-02-27T15:00:00Z"),
     )
+
+
+def _snap(env, name, snapshot_id):
+    return {
+        "kind": "snapshot",
+        "name": name,
+        "snapshot_id": snapshot_id,
+        "digest": env.snapshot_digest,
+        "data_class": "public",
+    }
+
+
+def _manifest(available_at):
+    return json.dumps({"available_at": available_at}).encode()
+
+
+def _test_input_spec(env, *, declared=True):
+    gate = _gate(env)
+    if declared:
+        gate["gate_evidence"]["test_inputs"] = ["test_cut"]
+    return _with_inputs(env, _snap(env, "test_cut", "snap_test_cut"), **gate)
+
+
+def _test_input_db(env, available_at):
+    return _db(
+        env,
+        locks=[_fold_lock(test_last="2026-02-27")],
+        snapshots={"snap_test_cut": _manifest(available_at)},
+    )
+
+
+def test_a_declared_test_input_is_admitted_up_to_the_folds_test_end(env):
+    """The test end is the next midnight UTC after the lock's last ``test`` day."""
+    spec = _test_input_spec(env)
+    check_spec_availability(_test_input_db(env, "2026-02-27T12:00:00Z"), spec)
+    check_spec_availability(_test_input_db(env, "2026-02-28T00:00:00Z"), spec)
+
+
+def test_a_test_input_available_after_the_test_end_is_refused(env):
+    spec = _test_input_spec(env)
+    connection = _test_input_db(env, "2026-02-28T12:00:00Z")
+    with pytest.raises(AvailabilityRefused) as caught:
+        check_spec_availability(connection, spec)
+    assert caught.value.code == AS_OF_AFTER_FOLD_TEST_END
+    assert "test_cut" in str(caught.value) and "2026-02-28T00:00:00Z" in str(caught.value)
+
+
+def test_a_test_input_on_a_lock_that_is_not_a_policy_fold_is_refused(env):
+    lock_id, raw = _fold_lock(test_last="2026-02-27")
+    partitions = json.loads(raw)
+    partitions["policy"] = {"keys": ["kind=fixed"]}
+    connection = _db(
+        env,
+        locks=[(lock_id, json.dumps(partitions))],
+        snapshots={"snap_test_cut": _manifest("2026-01-15T00:00:00Z")},
+    )
+    assert _refused(connection, _test_input_spec(env), ()) == AS_OF_AFTER_FOLD_TEST_END
+
+
+def test_the_same_input_undeclared_is_still_refused_at_the_training_end(env):
+    spec = _test_input_spec(env, declared=False)
+    connection = _test_input_db(env, "2026-02-27T12:00:00Z")
+    assert _refused(connection, spec, ()) == AS_OF_AFTER_FOLD_TRAIN_END
 
 
 def _at(text):

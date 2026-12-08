@@ -263,6 +263,8 @@ def _check_inputs(connection, spec: Any, as_of: str, *, strict: bool, seen: set,
     bounds = _fold_bounds(connection, stages)
     for stage in stages:
         fold_end = bounds.get(stage.key)
+        gate = getattr(stage, "gate_evidence", None)
+        test_inputs = set(getattr(gate, "test_inputs", None) or ())
         for item in getattr(stage, "inputs", ()) or ():
             name = getattr(item, "name", "?")
             if isinstance(item, StageOutputSource | StageSource):
@@ -298,6 +300,24 @@ def _check_inputs(connection, spec: Any, as_of: str, *, strict: bool, seen: set,
                     INPUT_NOT_YET_AVAILABLE,
                     f"input {name!r} is available at {available_at}, after as_of {as_of}",
                 )
+            if name in test_inputs:
+                # A declared test input is capped by its own fold's test end, read from the
+                # stored lock, not by the training end (12.1, row 2).
+                window = _lock_window(connection, gate.split_lock_id, stage.key)
+                if window is None:
+                    raise AvailabilityRefused(
+                        AS_OF_AFTER_FOLD_TEST_END,
+                        f"stage {stage.key!r} declares test input {name!r}, but the stage's "
+                        "lock is not a policy fold",
+                    )
+                test_end = window[1]
+                if _instant(available_at) > test_end[0]:
+                    raise AvailabilityRefused(
+                        AS_OF_AFTER_FOLD_TEST_END,
+                        f"stage {stage.key!r} test input {name!r} is available at "
+                        f"{available_at}, after the fold's test end {test_end[1]}",
+                    )
+                continue
             if fold_end is not None and _instant(available_at) > fold_end[0]:
                 feeds = (
                     f" (it feeds gate stage {fold_end[2]!r})" if fold_end[2] != stage.key else ""
