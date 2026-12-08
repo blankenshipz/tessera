@@ -4698,12 +4698,18 @@ class CampaignRunner:
 
         A campaign approved before another campaign opened its claim (or before a holdout
         stage's outputs existed) is refused here, before anything is released. Unreadable plan
-        seals (trading gate v2) fail the attempt too: nothing is released on a guess."""
+        seals (trading gate v2) fail the attempt too: nothing is released on a guess. So does a
+        holdout stage on a plan-sealed snapshot that is not (or no longer) the plan's claim."""
         with self.store.runner_connection() as connection:
             try:
                 reason = holdout.sealed_input_refusal(
                     connection, ctx.campaign["project_id"], spec_stage
                 )
+                planned = holdout.plan_holdout_refusal(
+                    connection, ctx.spec, spec_stage, ctx.campaign["id"]
+                )
+                if reason is None and planned is not None:
+                    reason = f"{planned[0]}: {planned[1]}"
             except PlanSealRefused as error:
                 reason = str(error)
         if reason is None:

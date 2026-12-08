@@ -6,6 +6,7 @@ small private snapshot staged in a temporary project. No experiment-specific cod
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sqlite3
 
@@ -980,9 +981,8 @@ def test_a_plan_pinned_snapshot_is_sealed_before_any_campaign_declares_it(
     _lock_plan_pinning(world, *labels)
     assert env.query("SELECT 1 FROM campaign_holdout_claims") == []
     _refused_code(env, _reader(env, labels), "after", "plan_sealed_input_refused")
-    # A holdout stage naming it is not refused by the plan seal (E3 narrows who may).
-    status, _ = _submit(env, _spec(env, labels, name="holdout"), "holdout")
-    assert status == 201
+    # A holdout stage naming it passes the input seal but is not the plan's claim (E3).
+    _refused_code(env, _spec(env, labels, name="holdout"), "holdout", "holdout_claim_not_planned")
 
 
 def test_the_same_bytes_under_another_snapshot_id_are_refused(tmp_path, _synthetic_module):
@@ -1129,3 +1129,240 @@ def test_a_receipt_output_of_a_holdout_stage_cannot_feed_another_campaign(tmp_pa
         _submit(env, consumer("final"), "from-final")
     status, _ = _submit(env, consumer("select"), "from-select")
     assert status == 201
+
+
+# -- plan claims (trading gate v2, step E3) -----------------------------------------------
+
+PLANNED_SCOPE = "example/holdout"
+
+
+@pytest.fixture
+def _modules():
+    from tessera_control.research_modules import reset_modules
+
+    reset_modules()
+    yield
+    reset_modules()
+
+
+def _plan_world(tmp_path, claim_scope: str | None = PLANNED_SCOPE, *, pin=None):
+    """A world whose enabled synthetic module's current locked plan pins a private labels
+    snapshot (or ``pin``) as its sealed holdout, with ``claim_scope``."""
+    from test_research_split_checks import PLAN, _enable_synthetic
+
+    world = _world(tmp_path)
+    labels = _labels(world)
+    snapshot_id, digest = pin or labels
+    holdout = {**PLAN["sealed_holdout"], "snapshot": {"snapshot_id": snapshot_id, "digest": digest}}
+    if claim_scope is not None:
+        holdout["claim_scope"] = claim_scope
+    recorded, _, _ = _enable_synthetic(world.env, sealed_holdout=holdout)
+    return world, labels, recorded
+
+
+def _pinned(env, labels, recorded, *, scope=PLANNED_SCOPE, name="eval", module=None) -> dict:
+    spec = _spec(env, labels, scope=scope, name=name)
+    spec["module_id"] = module or "tessera.synthetic"
+    spec["module_digest"] = recorded.digest
+    return spec
+
+
+def _check(world: World, spec: dict, campaign_id: str | None = None) -> str | None:
+    """``check_unclaimed``'s refusal code for ``spec``, or ``None`` when it is admitted."""
+    from tessera_control.campaign_holdout import SealedInputRefused, check_unclaimed
+    from tessera_control.campaign_models import parse_spec
+    from tessera_control.store import _connect
+
+    connection = _connect(world.env.state / "tessera.sqlite3")
+    try:
+        check_unclaimed(connection, world.env.project["id"], parse_spec(spec), campaign_id)
+    except SealedInputRefused as error:
+        assert str(error).startswith(error.code + ":")
+        return error.code
+    finally:
+        connection.close()
+    return None
+
+
+def _insert_claim_row(world: World, campaign_id: str, digest: str, scope: str, status: str):
+    """A closed claim row as the runner leaves it, for a stand-in earlier campaign (written
+    straight to the table: only the lookup is under test)."""
+    from tessera_control.store import _connect
+
+    connection = _connect(world.env.state / "tessera.sqlite3")
+    try:
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute(
+            """INSERT INTO campaign_holdout_claims (id, org_id, project_id, partition_digest,
+            claim_scope, campaign_id, stage_key, input_name, approval_id, spec_digest, status,
+            opened_at, closed_at, close_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "holdout_claim_" + campaign_id,
+                "org_local",
+                world.env.project["id"],
+                digest,
+                scope,
+                campaign_id,
+                "final",
+                "labels",
+                "approval_" + campaign_id,
+                "d" * 64,
+                status,
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:00:01Z",
+                "stage_succeeded" if status == "scored" else "stage_failed",
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_a_plan_without_a_claim_scope_authorises_no_holdout_stage(tmp_path, _modules):
+    world, labels, recorded = _plan_world(tmp_path, claim_scope=None)
+    for scope in (SCOPE, PLANNED_SCOPE):
+        spec = _pinned(world.env, labels, recorded, scope=scope)
+        assert _check(world, spec) == "holdout_claim_not_planned"
+
+
+def test_a_holdout_stage_with_another_claim_scope_is_refused(tmp_path, _modules):
+    world, labels, recorded = _plan_world(tmp_path)
+    spec = _pinned(world.env, labels, recorded, scope="example/other")
+    assert _check(world, spec) == "holdout_claim_not_planned"
+
+
+def test_a_holdout_stage_in_a_campaign_of_another_module_is_refused(tmp_path, _modules):
+    world, labels, recorded = _plan_world(tmp_path)
+    # Pinned to no module, and pinned to a module that is not registered.
+    assert _check(world, _spec(world.env, labels, scope=PLANNED_SCOPE)) == (
+        "holdout_claim_not_planned"
+    )
+    other = _pinned(world.env, labels, recorded, module="example.other")
+    assert _check(world, other) == "holdout_claim_not_planned"
+    # Through the API too, with the code on the conflict.
+    unpinned = _spec(world.env, labels, scope=PLANNED_SCOPE)
+    _refused_code(world.env, unpinned, "unpinned", "holdout_claim_not_planned")
+
+
+def test_a_holdout_stage_on_another_snapshot_at_the_pinned_id_is_refused(tmp_path, _modules):
+    """The plan pins the id at other bytes: the stage names the id, not the plan's pin."""
+    world = _world(tmp_path)
+    labels = _labels(world)
+    from test_research_split_checks import PLAN, _enable_synthetic
+
+    holdout = {
+        **PLAN["sealed_holdout"],
+        "snapshot": {"snapshot_id": labels[0], "digest": "a" * 64},
+        "claim_scope": PLANNED_SCOPE,
+    }
+    recorded, _, _ = _enable_synthetic(world.env, sealed_holdout=holdout)
+    assert _check(world, _pinned(world.env, labels, recorded)) == "holdout_claim_not_planned"
+
+
+def test_a_holdout_stage_carrying_a_split_lock_is_refused(tmp_path, _modules):
+    world, labels, recorded = _plan_world(tmp_path)
+    spec = _pinned(world.env, labels, recorded)
+    spec["stages"][1]["gate_evidence"] = {
+        "split_lock_id": "split_lock_example",
+        "seed": 1,
+        "metrics": [{"name": "test_score", "partition": "test", "unit": "session"}],
+    }
+    assert _check(world, spec) == "holdout_stage_is_fold_stage"
+
+
+def test_the_planned_holdout_stage_is_admitted(tmp_path, _modules):
+    world, labels, recorded = _plan_world(tmp_path)
+    assert _check(world, _pinned(world.env, labels, recorded)) is None
+
+
+def _relock(world: World, holdout: dict) -> None:
+    """Lock a new synthetic plan version and bind the enabled module to it (a relock)."""
+    from synthetic_module_fixture import synthetic, synthetic_plan_content
+    from test_research_split_checks import PLAN, _locked
+
+    from tessera_control.research_module_state import validate_module_config
+    from tessera_control.research_modules import stamp_registered_config
+
+    kill = [{"metric": "synthetic.net_sharpe", "comparison": "le", "threshold": 0}]
+    content = synthetic_plan_content(**{**PLAN, "sealed_holdout": holdout})
+    plan, digest = _locked(
+        world.env, "plan", {"kill_conditions": kill, "extensions": {"synthetic": content}}
+    )
+    config = {"experiment_ref": f"{plan}@{digest}"}
+    _, config_digest = validate_module_config(synthetic().config_model(), config)
+    stamp_registered_config("tessera.synthetic", config_digest)
+    world.env.execute(
+        """UPDATE research_module_state SET config_json=?, config_digest=?, revision=revision+1
+        WHERE module_id='tessera.synthetic'""",
+        json.dumps(config),
+        config_digest,
+    )
+
+
+@pytest.mark.parametrize("status", ["scored", "spent"])
+def test_a_second_campaign_is_refused_even_with_a_new_scope(tmp_path, _modules, status):
+    from test_research_split_checks import PLAN
+
+    world, labels, recorded = _plan_world(tmp_path)
+    _insert_claim_row(world, "campaign_first", labels[1], PLANNED_SCOPE, status)
+    assert _check(world, _pinned(world.env, labels, recorded)) == "holdout_already_claimed"
+    # Relock the plan with another claim scope: the new scope is planned, but opens nothing.
+    pin = {"snapshot_id": labels[0], "digest": labels[1]}
+    _relock(world, {**PLAN["sealed_holdout"], "snapshot": pin, "claim_scope": "example/second"})
+    second = _pinned(world.env, labels, recorded, scope="example/second", name="again")
+    assert _check(world, second) == "holdout_already_claimed"
+    # Not "not planned": the relocked plan does authorise that scope.
+    from tessera_control.campaign_holdout import plan_claim_problem
+    from tessera_control.campaign_models import normalize, parse_spec
+    from tessera_control.store import _connect
+
+    normal = normalize(parse_spec(second))
+    connection = _connect(world.env.state / "tessera.sqlite3")
+    try:
+        assert plan_claim_problem(connection, normal, normal.stage("final")) is None
+    finally:
+        connection.close()
+
+
+def test_open_claim_refuses_a_second_scope_inside_the_transaction(tmp_path, _modules):
+    from tessera_control import campaign_holdout
+    from tessera_control.campaign_models import normalize, parse_spec
+    from tessera_control.store import _connect
+
+    world, labels, recorded = _plan_world(tmp_path)
+    _insert_claim_row(world, "campaign_first", labels[1], "example/elsewhere", "scored")
+    stage = normalize(parse_spec(_pinned(world.env, labels, recorded))).stage("final")
+    # No upstream stage to wait for: only the claim lookup is under test.
+    stage = dataclasses.replace(
+        stage, inputs=tuple(item for item in stage.inputs if item.kind != "stage")
+    )
+    campaign = {
+        "id": "campaign_second",
+        "org_id": "org_local",
+        "project_id": world.env.project["id"],
+        "spec_digest": "e" * 64,
+    }
+    connection = _connect(world.env.state / "tessera.sqlite3")
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        held, found = campaign_holdout.open_claim(
+            connection, campaign, {"id": "approval_x"}, stage, "2026-01-02T00:00:00Z"
+        )
+        connection.rollback()
+    finally:
+        connection.close()
+    assert held is False
+    assert (found["campaign_id"], found["claim_scope"]) == ("campaign_first", "example/elsewhere")
+    assert world.env.query(
+        "SELECT 1 FROM campaign_holdout_claims WHERE campaign_id='campaign_second'"
+    ) == []
+
+
+def test_a_re_approval_of_the_claiming_campaign_is_not_refused_by_its_own_claim(
+    tmp_path, _modules
+):
+    world, labels, recorded = _plan_world(tmp_path)
+    _insert_claim_row(world, "campaign_first", labels[1], PLANNED_SCOPE, "scored")
+    spec = _pinned(world.env, labels, recorded)
+    assert _check(world, spec, "campaign_first") is None
+    assert _check(world, spec, "campaign_other") == "holdout_already_claimed"
