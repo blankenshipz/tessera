@@ -485,6 +485,54 @@ def check_pinned_inputs(attempt: Mapping[str, Any], pinned: Mapping[str, str]) -
         )
 
 
+def check_pinned_inputs_all(
+    receipt: Mapping[str, Any],
+    gate_stage_keys: frozenset[str] | set[str],
+    pinned: Mapping[str, str],
+) -> None:
+    """Refuse a gate score unless every gate stage's final attempt succeeded and received
+    every pinned digest as an input (spec 24.5).
+
+    A gate stage the receipt does not record, a final attempt that did not succeed, or a
+    missing pin fails closed with ``score_pinned_input_missing`` naming the stage and pins.
+    Like ``check_pinned_inputs``, this proves delivery, not that the stage applied the file."""
+    if not pinned:
+        return
+    stages: dict[Any, Mapping[str, Any]] = {}
+    for stage in receipt.get("stages") or ():
+        if isinstance(stage, Mapping):
+            stages[stage.get("stage_key")] = stage
+    for key in sorted(gate_stage_keys):
+        stage = stages.get(key)
+        attempts = [
+            item
+            for item in ((stage or {}).get("attempts") or ())
+            if isinstance(item, Mapping)
+        ]
+        if not attempts:
+            raise ScoreTermsRefused(
+                SCORE_PINNED_INPUT_MISSING,
+                f"gate stage {key!r} has no attempt in the receipt, so it did not receive the "
+                "plan's pinned input(s): " + ", ".join(sorted(pinned)),
+            )
+        final = attempts[-1]
+        if final.get("status") != "succeeded":
+            raise ScoreTermsRefused(
+                SCORE_PINNED_INPUT_MISSING,
+                f"gate stage {key!r}'s final attempt has status {final.get('status')!r}, so "
+                "its receipt of the plan's pinned input(s) does not count: "
+                + ", ".join(sorted(pinned)),
+            )
+        received = _input_digests(final)
+        missing = sorted(name for name, digest in pinned.items() if digest not in received)
+        if missing:
+            raise ScoreTermsRefused(
+                SCORE_PINNED_INPUT_MISSING,
+                f"gate stage {key!r}'s final attempt did not receive the plan's pinned "
+                "input(s): " + ", ".join(missing),
+            )
+
+
 def check_receipt_plan(connection, module_id: str, receipt: Mapping[str, Any], plan) -> None:
     """Refuse a gate score unless the receipt ran under the plan it is scored against (R-1).
 

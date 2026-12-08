@@ -20,6 +20,7 @@ from tessera_control.score_terms import (
     DECLARATION_VERSION,
     ScoreTermsRefused,
     check_pinned_inputs,
+    check_pinned_inputs_all,
     declaration_bytes,
     declaration_digest,
     gate_stage_keys,
@@ -93,7 +94,8 @@ class Bound:
         self.receipt_attempts: list[str] = ["succeeded"]
         self.producing_index = -1
         self.receipt_stage_key = "gate"
-        # Further receipt stages, each ``{"stage_key", "outputs"}`` with one succeeded attempt.
+        # Further receipt stages, each ``{"stage_key", "outputs"}`` and optional ``"inputs"``
+        # and ``"status"`` (default ``"succeeded"``), with one attempt.
         self.other_stages: list[dict] = []
         self.gate_stage_keys = frozenset({"gate"})
         if with_module:
@@ -162,8 +164,9 @@ class Bound:
                 "attempts": [
                     {
                         "attempt": 1,
-                        "status": "succeeded",
-                        "io": [{"direction": "output", "sha256": d} for d in item["outputs"]],
+                        "status": item.get("status", "succeeded"),
+                        "io": [{"direction": "output", "sha256": d} for d in item["outputs"]]
+                        + [{"direction": "input", "sha256": d} for d in item.get("inputs", ())],
                     }
                 ],
             }
@@ -656,6 +659,59 @@ def test_a_module_without_the_pin_hook_pins_nothing(tmp_path, monkeypatch):
     bound.receipt_outputs = [periods_digest(WINNING)]
     recorded = bound.score(WINNING)
     assert recorded.status_code == 201, recorded.text
+
+
+def test_every_gate_stage_must_have_received_the_pinned_input(tmp_path, monkeypatch):
+    """Spec 24.5: the pinned input must reach every gate stage's final attempt, not only the
+    attempt that produced the returns."""
+    bound = Bound(tmp_path, monkeypatch)
+    _pin(monkeypatch, lambda _config, *, resolve: {"delisting_policy": PINNED})
+    bound.gate_stage_keys = frozenset({"gate", "fold1"})
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    bound.receipt_inputs = [PINNED]
+    bound.other_stages = [{"stage_key": "fold1", "outputs": []}]
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_pinned_input_missing")
+    assert "'fold1'" in refused.json()["detail"]
+    assert "delisting_policy" in refused.json()["detail"]
+    bound.other_stages = [{"stage_key": "fold1", "outputs": [], "inputs": [PINNED]}]
+    recorded = bound.score(WINNING, key="ok")
+    assert recorded.status_code == 201, recorded.text
+
+
+def test_a_gate_stage_with_no_succeeded_final_attempt_fails_the_pin_check(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch)
+    _pin(monkeypatch, lambda _config, *, resolve: {"delisting_policy": PINNED})
+    bound.gate_stage_keys = frozenset({"gate", "fold1"})
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    bound.receipt_inputs = [PINNED]
+    bound.other_stages = [
+        {"stage_key": "fold1", "outputs": [], "inputs": [PINNED], "status": "failed"}
+    ]
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_pinned_input_missing")
+    assert "'fold1'" in refused.json()["detail"]
+    # A gate stage the receipt does not record at all fails closed too.
+    bound.other_stages = []
+    refused = bound.score(WINNING, key="absent")
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_pinned_input_missing")
+    assert "'fold1'" in refused.json()["detail"]
+
+
+def test_check_pinned_inputs_all_reads_each_gate_stages_final_attempt():
+    def stage(key, *attempts):
+        return {"stage_key": key, "attempts": list(attempts)}
+
+    given = {"status": "succeeded", "io": [{"direction": "input", "sha256": PINNED}]}
+    without = {"status": "succeeded", "io": [{"direction": "output", "sha256": PINNED}]}
+    receipt = {"stages": [stage("a", given), stage("b", given, without), stage("c", without)]}
+    pinned = {"policy": PINNED}
+    check_pinned_inputs_all(receipt, {"a"}, pinned)
+    check_pinned_inputs_all(receipt, {"a", "b", "c"}, {})
+    with pytest.raises(ScoreTermsRefused, match="'b'"):
+        check_pinned_inputs_all(receipt, {"a", "b"}, pinned)
+    with pytest.raises(ScoreTermsRefused, match="'c'"):
+        check_pinned_inputs_all(receipt, {"a", "c"}, pinned)
 
 
 def test_check_pinned_inputs_reads_only_inputs():
