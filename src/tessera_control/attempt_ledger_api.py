@@ -171,7 +171,10 @@ class ComputeScore(BaseModel):
 
     A ``diagnostic`` may carry a ``label`` (never ``"gate"``) and choose its ``series``
     (``absolute`` by default). It never carries a binding; its stored result records
-    ``diagnostic: {label, planned, source_bound}`` when it has a label or a campaign."""
+    ``diagnostic: {label, planned, source_bound}`` when it has a label or a campaign. A label the
+    campaign's locked plan declares under ``scoring.diagnostics`` is a planned diagnostic: its
+    cost and series are the plan diagnostic's and its other terms the plan's (omit them, or repeat
+    them exactly), and ``bps_per_turn`` may then be omitted. Any other label is ad hoc."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -210,8 +213,14 @@ class ComputeScore(BaseModel):
             raise ValueError("a diagnostic label may not be 'gate'")
         if self.role == "gate" and self.series is not None:
             raise ValueError("a gate score scores the locked plan's series; omit series")
-        if self.role == "diagnostic" and self.bps_per_turn is None:
-            raise ValueError("a diagnostic score needs bps_per_turn")
+        if (
+            self.role == "diagnostic"
+            and self.bps_per_turn is None
+            and (self.label is None or self.campaign_id is None)
+        ):
+            # A labelled diagnostic of a campaign may take its cost from the locked plan; the
+            # command refuses it when the plan declares no such label.
+            raise ValueError("a diagnostic score needs bps_per_turn, or a label and campaign_id")
         carried = {
             (row.reference_return is not None, row.reference_scale is not None)
             for row in self.periods

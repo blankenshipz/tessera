@@ -68,6 +68,7 @@ from .score_terms import (
     periods_digest,
     plan_pinned_inputs,
     plan_scoring_terms,
+    planned_diagnostic_terms,
     producing_attempt,
     resolve_terms,
 )
@@ -499,7 +500,8 @@ class AttemptLedgerStore(ExternalAgentStore):
         annualisation from the plan's scoring terms (a different requested value is refused), and
         its returns must be an output of that campaign. The bootstrap's ``n_resamples`` and ``seed``
         are plan terms too, so a caller cannot search seeds. A ``diagnostic`` score may choose its
-        own terms and is never gate evidence."""
+        own terms and is never gate evidence, except that a label the campaign's locked plan
+        declares takes the planned diagnostic's terms (a different requested value is refused)."""
         program = self._program(connection, program_id)
         role = body.get("role") or "gate"
         campaign_id = body.get("campaign_id")
@@ -623,10 +625,23 @@ class AttemptLedgerStore(ExternalAgentStore):
                 if plan.declarations:
                     binding["declarations"] = declarations
             else:
+                planned = False
+                if label is not None and module_id:
+                    # A label the locked plan declares takes its terms from the plan (D2).
+                    try:
+                        plan = plan_scoring_terms(connection, module_id)
+                        declared = {item.label: item for item in plan.diagnostics}.get(label)
+                        if declared is not None:
+                            terms, series = planned_diagnostic_terms(
+                                terms, requested_series, plan, declared
+                            )
+                            planned = True
+                    except ScoreTermsRefused as error:
+                        raise AttemptLedgerRefused(error.code, str(error)) from None
                 # Information, not a gate: are these returns any final output of the run?
                 diagnostic = {
                     "label": label,
-                    "planned": False,
+                    "planned": planned,
                     "source_bound": bound_anywhere(
                         verified.receipt, periods_digest(body["periods"])
                     ),
@@ -635,7 +650,13 @@ class AttemptLedgerStore(ExternalAgentStore):
             if diagnostic is None and label is not None:
                 diagnostic = {"label": label, "planned": False, "source_bound": False}
             if terms["bps_per_turn"] is None:
-                raise StoreError("score_input_invalid: a diagnostic score names its bps_per_turn")
+                # Only a label the campaign's plan declares supplies the cost.
+                refused = StoreError(
+                    "score_input_invalid: a diagnostic score names its bps_per_turn unless its "
+                    "label is one the campaign's locked plan declares"
+                )
+                refused.code = SCORE_INPUT_INVALID
+                raise refused
             terms["evidence_class"] = terms["evidence_class"] or "replay"
             terms["kill_threshold"] = (
                 0.0 if terms["kill_threshold"] is None else terms["kill_threshold"]

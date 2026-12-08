@@ -1704,3 +1704,143 @@ def test_bound_anywhere_reads_only_final_succeeded_outputs():
     }
     assert bound_anywhere(inputs, digest) is False
     assert bound_anywhere({"status": "succeeded", "stages": "junk"}, digest) is False
+
+
+PLANNED_DIAGNOSTICS = {
+    "diagnostics": [
+        {"label": "zero_cost", "bps_per_turn": 0.0},
+        {"label": "high_cost", "bps_per_turn": 99.0, "series": "absolute"},
+    ]
+}
+
+
+def _planned(tmp_path, monkeypatch, periods=LOSING):
+    bound = Bound(tmp_path, monkeypatch, scoring=_example_scoring() | PLANNED_DIAGNOSTICS)
+    bound.receipt_outputs = [periods_digest(periods)]
+    return bound
+
+
+def _without_diagnostic(result):
+    return {key: value for key, value in result.items() if key != "diagnostic"}
+
+
+def test_a_planned_diagnostic_takes_its_cost_from_the_plan(tmp_path, monkeypatch):
+    bound = _planned(tmp_path, monkeypatch)
+    planned = bound.score(LOSING, key="p", role="diagnostic", label="high_cost")
+    assert planned.status_code == 201, planned.text
+    stored = planned.json()
+    assert stored["result"]["diagnostic"] == {
+        "label": "high_cost",
+        "planned": True,
+        "source_bound": True,
+    }
+    # The same score asked for by hand with the plan's terms: identical apart from the label.
+    by_hand = bound.score(
+        LOSING,
+        key="h",
+        role="diagnostic",
+        bps_per_turn=99.0,
+        n_resamples=200,
+        seed=0,
+        periods_per_year=252,
+        kill_threshold=0.0,
+        evidence_class="replay",
+    )
+    assert by_hand.status_code == 201, by_hand.text
+    assert by_hand.json()["result"]["diagnostic"]["planned"] is False
+    assert _without_diagnostic(stored["result"]) == _without_diagnostic(by_hand.json()["result"])
+    assert stored["input_digest"] == by_hand.json()["input_digest"]
+    # Repeating the plan's terms exactly is accepted.
+    repeated = bound.score(
+        LOSING, key="r", role="diagnostic", label="high_cost", bps_per_turn=99.0, seed=0
+    )
+    assert repeated.status_code == 201, repeated.text
+    assert repeated.json()["result_digest"] == stored["result_digest"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"bps_per_turn": 5.0},
+        {"seed": 1},
+        {"n_resamples": 40},
+        {"periods_per_year": 12},
+        {"kill_threshold": 1.0},
+        {"evidence_class": "revised"},
+        {"series": "reference_adjusted"},
+    ],
+)
+def test_a_planned_diagnostic_cannot_change_its_cost_or_seed(tmp_path, monkeypatch, change):
+    bound = _planned(tmp_path, monkeypatch)
+    refused = bound.score(LOSING, role="diagnostic", label="high_cost", **change)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["code"] == "score_terms_differ_from_plan"
+    listed = bound.client.get(f"/attempt-programs/{bound.program}/scores", headers=bound.proposer)
+    assert listed.json()["scores"] == []
+
+
+def test_an_undeclared_label_is_ad_hoc_and_marked_unplanned(tmp_path, monkeypatch):
+    bound = _planned(tmp_path, monkeypatch)
+    ad_hoc = bound.score(
+        LOSING, key="a", role="diagnostic", label="other_cost", bps_per_turn=7.0, seed=3
+    )
+    assert ad_hoc.status_code == 201, ad_hoc.text
+    assert ad_hoc.json()["result"]["diagnostic"] == {
+        "label": "other_cost",
+        "planned": False,
+        "source_bound": True,
+    }
+    # Without a planned label there is no cost to take: refused, not defaulted.
+    no_cost = bound.score(LOSING, key="n", role="diagnostic", label="other_cost")
+    assert no_cost.status_code == 400, no_cost.text
+    assert no_cost.json()["code"] == "score_input_invalid"
+    # The model still needs a cost from a diagnostic without both a label and a campaign.
+    body = {"periods": LOSING, "role": "diagnostic", "label": "zero_cost"}
+    loose = _post(
+        bound.client, f"/attempt-programs/{bound.program}/scores", body, bound.proposer, "l"
+    )
+    assert loose.status_code == 422, loose.text
+
+
+def test_a_labelled_diagnostic_fails_closed_when_the_plan_cannot_be_read(tmp_path, monkeypatch):
+    bound = _planned(tmp_path, monkeypatch)
+
+    def unreadable(_connection, _module_id):
+        raise ScoreTermsRefused("scoring_terms_missing", "the plan cannot be read")
+
+    monkeypatch.setattr(attempt_ledger_commands, "plan_scoring_terms", unreadable)
+    refused = bound.score(LOSING, role="diagnostic", label="zero_cost", bps_per_turn=0.0)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["code"] == "scoring_terms_missing"
+
+
+def test_a_planned_diagnostic_is_still_role_diagnostic_and_unbound(tmp_path, monkeypatch):
+    bound = _planned(tmp_path, monkeypatch, periods=WINNING)
+    gate = bound.score(WINNING, key="g")
+    assert gate.status_code == 201, gate.text
+    planned = bound.score(WINNING, key="d", role="diagnostic", label="zero_cost")
+    assert planned.status_code == 201, planned.text
+    stored = planned.json()
+    assert stored["role"] == "diagnostic"
+    assert stored["binding"] is None
+    assert stored["result"]["diagnostic"]["planned"] is True
+    again = bound.client.get(
+        f"/attempt-programs/{bound.program}/scores/{gate.json()['id']}", headers=bound.proposer
+    )
+    assert again.json()["result_digest"] == gate.json()["result_digest"]
+    # Directly, too: a planned diagnostic result cannot be stored with a binding.
+    connection = _connect(bound.env.state / "tessera.sqlite3")
+    try:
+        with pytest.raises(attempt_ledger.StoreError) as raised:
+            attempt_ledger.record_score(
+                connection,
+                bound.program,
+                _diagnostic_result(WINNING),
+                actor={"role": "human"},
+                input_digest="a" * 64,
+                binding={"plan_digest": "a" * 64, "experiment_id": "example"},
+                diagnostic={"label": "zero_cost", "planned": True, "source_bound": True},
+            )
+    finally:
+        connection.close()
+    assert raised.value.code == "score_input_invalid"

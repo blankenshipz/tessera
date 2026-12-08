@@ -970,3 +970,33 @@ def resolve_terms(requested: Mapping[str, Any], plan: PlanScoringTerms) -> dict[
                 "uses the pre-registered terms",
             )
     return chosen
+
+
+def planned_diagnostic_terms(
+    requested: Mapping[str, Any],
+    requested_series: str | None,
+    plan: PlanScoringTerms,
+    diagnostic: PlanDiagnostic,
+) -> tuple[dict[str, Any], str]:
+    """A plan-declared diagnostic's terms and series: ``bps_per_turn`` and ``series`` from the
+    diagnostic (``absolute`` when it sets none), every other term from the plan. A requested
+    value that differs is refused (``score_terms_differ_from_plan``), so a caller cannot
+    search a planned diagnostic's cost or seed."""
+    chosen = {
+        "bps_per_turn": diagnostic.bps_per_turn,
+        "kill_threshold": plan.kill_threshold,
+        "evidence_class": plan.evidence_class,
+        "periods_per_year": plan.periods_per_year,
+        "n_resamples": plan.n_resamples,
+        "seed": plan.seed,
+    }
+    series = diagnostic.series or "absolute"
+    for key, value in (*chosen.items(), ("series", series)):
+        asked = requested_series if key == "series" else requested.get(key)
+        if asked is not None and asked != value:
+            raise ScoreTermsRefused(
+                SCORE_TERMS_DIFFER,
+                f"{key} {asked!r} differs from the locked plan's {value!r} for diagnostic "
+                f"{diagnostic.label!r}; a planned diagnostic uses the pre-registered terms",
+            )
+    return chosen, series
