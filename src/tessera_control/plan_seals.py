@@ -7,8 +7,9 @@ the pin cannot unseal it; the locked versions are the record, so there is no tab
 Each extension namespace of a locked version is read through its owning module's optional
 ``plan_sealed_inputs(extension) -> list[{"name", "snapshot_id", "digest"}]`` hook. A namespace
 no registered or installed module owns is skipped (the one residual: uninstalling a module
-drops its seals), and so is an owner without the hook. An installed but broken module that
-owns the namespace, or whose module id cannot be read, refuses instead of skipping.
+drops its seals). An owner without the hook refuses, since a locked version of its namespace
+exists. An installed but broken module that owns the namespace, or whose module id cannot be
+read, refuses instead of skipping.
 A hook that raises or returns anything but that shape fails closed with
 ``plan_seal_unreadable``; so does stored content that cannot be read.
 Domain-neutral: core never interprets a module's extension itself.
@@ -120,7 +121,12 @@ def plan_seals(connection: sqlite3.Connection) -> list[PlanSeal]:
             module_id, target = owner
             hook = getattr(target, "plan_sealed_inputs", None)
             if not callable(hook):
-                continue
+                # A locked version of this namespace exists, so its pins must be readable: a
+                # module version without the hook (a downgrade) refuses instead of unsealing.
+                raise _unreadable(
+                    f"module {module_id} owns a locked plan namespace but has no "
+                    "plan_sealed_inputs hook"
+                )
             try:
                 value = hook(extension)
             except Exception as error:

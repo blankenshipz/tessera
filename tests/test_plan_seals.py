@@ -124,14 +124,36 @@ def test_a_proposed_or_rejected_version_seals_nothing(connection, status):
     assert plan_sealed_digests(connection) == frozenset()
 
 
-def test_a_module_without_the_hook_seals_nothing(connection, monkeypatch):
+def _owner_without_the_hook(monkeypatch):
     target = SimpleNamespace(experiment_extension_model=synthetic().experiment_extension_model)
     monkeypatch.setattr(
         research_experiments,
         "_extension_model_for_namespace",
         lambda namespace: ("tessera.synthetic", target),
     )
-    _version(connection, _experiment(connection), 1, "locked", {"synthetic": _extension(PIN_A)})
+
+
+@pytest.mark.parametrize("pin", [PIN_A, None])
+def test_a_module_without_the_hook_is_refused_when_its_namespace_has_a_locked_plan(
+    connection, monkeypatch, pin
+):
+    # A downgrade to a version without the hook must not drop the seals silently; the
+    # version's pins cannot be read, so even a plan that may pin nothing refuses.
+    _owner_without_the_hook(monkeypatch)
+    _version(connection, _experiment(connection), 1, "locked", {"synthetic": _extension(pin)})
+    with pytest.raises(PlanSealRefused) as refused:
+        plan_seals(connection)
+    assert refused.value.code == PLAN_SEAL_UNREADABLE
+    assert "tessera.synthetic" in refused.value.detail
+    assert "snap_example" not in refused.value.detail
+
+
+@pytest.mark.parametrize("status", ["proposed", "rejected"])
+def test_a_module_without_the_hook_and_no_locked_plan_seals_nothing(
+    connection, monkeypatch, status
+):
+    _owner_without_the_hook(monkeypatch)
+    _version(connection, _experiment(connection), 1, status, {"synthetic": _extension(PIN_A)})
     assert plan_seals(connection) == []
 
 

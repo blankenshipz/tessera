@@ -193,11 +193,13 @@ release the attempt fails with `sealed_partition` and the reason starts with the
 | `holdout_claim_not_planned` | a holdout stage on a sealed snapshot that the current LOCKED plan of the campaign's module does not authorise (no or another `claim_scope`, another module, no module) |
 | `holdout_stage_is_fold_stage` | that holdout stage carries a split lock |
 | `holdout_already_claimed` | another campaign already holds a claim on the sealed digest, in any scope |
-| `plan_seal_unreadable` | a module's `plan_sealed_inputs` hook raised or returned a wrong shape, or a sealed snapshot's stored inventory cannot be read |
+| `plan_seal_unreadable` | a module's `plan_sealed_inputs` hook raised or returned a wrong shape, the installed module that owns a locked plan's namespace has no such hook, or a sealed snapshot's stored inventory cannot be read |
 
 **Residual: uninstalling the module drops its seals.** Core reads a plan's pins through the
 owning module's hook. A plan namespace whose module is no longer installed cannot be read and
-is skipped, so its pins seal nothing until the module is installed again.
+is skipped, so its pins seal nothing until the module is installed again. Only uninstalling
+drops seals: an installed module version without the hook (a downgrade) that owns a locked
+plan's namespace refuses with `plan_seal_unreadable` instead.
 
 **What the seal covers.** The seal is on the pinned bytes: the pinned snapshot's digest and id,
 and the sha256 of each of its non-empty files as its stored inventory lists them. Admission does
