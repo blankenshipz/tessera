@@ -93,6 +93,8 @@ class Bound:
         self.receipt_attempts: list[str] = ["succeeded"]
         self.producing_index = -1
         self.receipt_stage_key = "gate"
+        # Further receipt stages, each ``{"stage_key", "outputs"}`` with one succeeded attempt.
+        self.other_stages: list[dict] = []
         self.gate_stage_keys = frozenset({"gate"})
         if with_module:
             self._pin_module()
@@ -154,7 +156,20 @@ class Bound:
         ]
         attempts[self.producing_index]["io"] = io
         stage = {"stage_key": self.receipt_stage_key, "attempts": attempts}
-        receipt = {"status": self.receipt_status, "stages": [stage]}
+        others = [
+            {
+                "stage_key": item["stage_key"],
+                "attempts": [
+                    {
+                        "attempt": 1,
+                        "status": "succeeded",
+                        "io": [{"direction": "output", "sha256": d} for d in item["outputs"]],
+                    }
+                ],
+            }
+            for item in self.other_stages
+        ]
+        receipt = {"status": self.receipt_status, "stages": [stage, *others]}
         if self.receipt_config_digest is not None:
             receipt["config_digest"] = self.receipt_config_digest
         if self.receipt_experiments is not None:
@@ -1011,3 +1026,185 @@ def test_a_request_cannot_name_the_series(tmp_path, monkeypatch, change):
     )
     assert refused.status_code == 422 or refused.json()["code"] == "invalid_request"
     assert refused.status_code not in (200, 201)
+
+
+# C3: statistic evidence bound to the producing attempt, and the either-fires verdict.
+
+CRITERION = {
+    "name": "example_statistic",
+    "statistic": "mean",
+    "level": 0.9,
+    "kill_when": "interval_low_le",
+    "threshold": 0.0,
+}
+POSITIVE = [
+    {"period": row["period"], "value": 0.05 + 0.01 * (i % 3)} for i, row in enumerate(WINNING)
+]
+NEGATIVE = [
+    {"period": row["period"], "value": -0.05 - 0.01 * (i % 3)} for i, row in enumerate(WINNING)
+]
+
+
+def _subdir(tmp_path, name):
+    path = tmp_path / name
+    path.mkdir()
+    return path
+
+
+def _criteria_plan() -> dict:
+    return _example_scoring() | {"criteria": [dict(CRITERION)]}
+
+
+def _evidence_bound(tmp_path, monkeypatch, rows=POSITIVE):
+    bound = Bound(tmp_path, monkeypatch, scoring=_criteria_plan())
+    bound.receipt_outputs = [
+        periods_digest(WINNING),
+        series_digest("example_statistic", rows),
+    ]
+    return bound
+
+
+def test_a_gate_score_needs_every_planned_series(tmp_path, monkeypatch):
+    bound = _evidence_bound(tmp_path, monkeypatch)
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_evidence_missing")
+
+
+def test_an_unplanned_series_is_refused(tmp_path, monkeypatch):
+    # A series the plan does not declare, beside the planned one.
+    bound = _evidence_bound(tmp_path, monkeypatch)
+    extra = {"example_statistic": POSITIVE, "other_statistic": POSITIVE}
+    refused = bound.score(WINNING, evidence_series=extra)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_evidence_unplanned")
+    # Any series under a plan that declares no criteria.
+    plain = Bound(_subdir(tmp_path, "plain"), monkeypatch)
+    plain.receipt_outputs = [
+        periods_digest(WINNING),
+        series_digest("example_statistic", POSITIVE),
+    ]
+    refused = plain.score(WINNING, evidence_series={"example_statistic": POSITIVE})
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_evidence_unplanned")
+    # A diagnostic has no plan criteria to apply the series to.
+    refused = plain.score(
+        WINNING,
+        key="d",
+        role="diagnostic",
+        bps_per_turn=5.0,
+        evidence_series={"example_statistic": POSITIVE},
+    )
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_evidence_unplanned")
+
+
+def test_a_series_not_output_by_the_producing_attempt_is_refused(tmp_path, monkeypatch):
+    bound = Bound(tmp_path, monkeypatch, scoring=_criteria_plan())
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    body = {"example_statistic": POSITIVE}
+    refused = bound.score(WINNING, evidence_series=body)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_evidence_unbound")
+    # The series is an output of another (gate) stage, not of the attempt that made the returns.
+    bound.other_stages = [
+        {"stage_key": "other", "outputs": [series_digest("example_statistic", POSITIVE)]}
+    ]
+    bound.gate_stage_keys = frozenset({"gate", "other"})
+    refused = bound.score(WINNING, key="s2", evidence_series=body)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_evidence_unbound")
+    # The same rows under another name are other bytes: one file cannot serve two criteria.
+    bound.other_stages = []
+    bound.receipt_outputs = [periods_digest(WINNING), series_digest("other_name", POSITIVE)]
+    refused = bound.score(WINNING, key="s3", evidence_series=body)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_evidence_unbound")
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        POSITIVE[:-1],
+        [POSITIVE[1], POSITIVE[0], *POSITIVE[2:]],
+        [{"period": "x", "value": 0.05}, *POSITIVE[1:]],
+    ],
+    ids=["dropped", "reordered", "renamed"],
+)
+def test_a_series_with_other_periods_is_refused(tmp_path, monkeypatch, rows):
+    # Bound to the producer, so only the alignment is wrong.
+    bound = _evidence_bound(tmp_path, monkeypatch, rows=rows)
+    refused = bound.score(WINNING, evidence_series={"example_statistic": rows})
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_evidence_misaligned")
+
+
+def test_a_winning_series_with_a_failing_statistic_is_killed(tmp_path, monkeypatch):
+    bound = _evidence_bound(tmp_path, monkeypatch, rows=NEGATIVE)
+    recorded = bound.score(WINNING, evidence_series={"example_statistic": NEGATIVE})
+    assert recorded.status_code == 201, recorded.text
+    result = recorded.json()["result"]
+    assert result["kill"]["fired"] is False
+    assert result["killed"] is True
+    assert result["detects_edge"] is False
+    [criterion] = result["criteria"]
+    assert (criterion["name"], criterion["fired"]) == ("example_statistic", True)
+
+
+def test_a_winning_series_with_a_passing_statistic_is_not_killed(tmp_path, monkeypatch):
+    bound = _evidence_bound(tmp_path, monkeypatch)
+    recorded = bound.score(WINNING, evidence_series={"example_statistic": POSITIVE})
+    assert recorded.status_code == 201, recorded.text
+    result = recorded.json()["result"]
+    assert (result["killed"], result["criteria"][0]["fired"]) == (False, False)
+
+
+def test_the_stored_score_names_the_evidence_digest(tmp_path, monkeypatch):
+    bound = _evidence_bound(tmp_path, monkeypatch)
+    body = {"example_statistic": POSITIVE}
+    computed = bound.score(WINNING, compute=True, evidence_series=body)
+    assert computed.status_code == 200, computed.text
+    recorded = bound.score(
+        WINNING,
+        evidence_series=body,
+        expected_result_digest=computed.json()["result_digest"],
+    )
+    assert recorded.status_code == 201, recorded.text
+    stored = recorded.json()
+    assert stored["binding"]["evidence"] == {
+        "example_statistic": series_digest("example_statistic", POSITIVE)
+    }
+    # The series and the plan's criteria are part of the input digest.
+    plain = Bound(_subdir(tmp_path, "plain"), monkeypatch)
+    plain.receipt_outputs = [periods_digest(WINNING)]
+    absolute = plain.score(WINNING, compute=True).json()
+    assert "evidence" not in (absolute["binding"] or {})
+    assert "criteria" not in absolute["result"] and "killed" not in absolute["result"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"level": 0.5},
+        {"block_size": 2},
+        {"threshold": -1.0},
+        {"criteria": [CRITERION]},
+        {"evidence_series": {"example_statistic": [*POSITIVE[:2]]}},
+        {"evidence_series": {"Bad": POSITIVE}},
+        {"evidence_series": {"example_statistic": [POSITIVE[0] | {"seed": 1}, *POSITIVE[1:]]}},
+    ],
+)
+def test_a_request_cannot_choose_the_criterion_level_or_seed(tmp_path, monkeypatch, change):
+    """A criterion's terms are not request keys (422); the bootstrap seed is the plan's."""
+    bound = _evidence_bound(tmp_path, monkeypatch)
+    body = {
+        "periods": WINNING,
+        "campaign_id": bound.campaign,
+        "evidence_series": {"example_statistic": POSITIVE},
+    } | change
+    refused = _post(
+        bound.client, f"/attempt-programs/{bound.program}/scores", body, bound.proposer, "c3"
+    )
+    assert refused.status_code == 422 or refused.json()["code"] == "invalid_request"
+    assert refused.status_code not in (200, 201)
+
+
+def test_a_seed_other_than_the_plans_is_refused_with_evidence(tmp_path, monkeypatch):
+    bound = _evidence_bound(tmp_path, monkeypatch)
+    plan_seed = _criteria_plan()["seed"]
+    refused = bound.score(
+        WINNING, seed=plan_seed + 1, evidence_series={"example_statistic": POSITIVE}
+    )
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_terms_differ_from_plan")

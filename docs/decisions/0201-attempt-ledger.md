@@ -120,7 +120,16 @@ writes them with `tessera_trading.write_periods_output`); its series is the plan
 `reference_scale` (else `score_series_incomplete`), the scorer scores
 `gross_return - reference_scale * reference_return` and costs only the book's turnover, and
 the bound output is the five-key form of those bytes; under an absolute plan a period carrying
-either field is refused (`score_series_unplanned`); and the planted-signal and null battery must pass under the
+either field is refused (`score_series_unplanned`); each of the plan's `scoring.criteria`
+needs its per-period series in `evidence_series` (else `score_evidence_missing`; a series the
+plan does not declare, or any series under a plan with no criteria or on a diagnostic, is
+`score_evidence_unplanned`), with exactly the returns' periods in order
+(`score_evidence_misaligned`), and its `series_digest` (the name is in the bytes) must be an
+output of the same attempt as the returns (`score_evidence_unbound`); the scorer bootstraps
+each series with the plan's level, block length, resamples and seed, the result is `killed`
+when the net-Sharpe rule or any criterion fires, and the binding names each series digest
+under `evidence` (the framework sees one number per period; it does not prove how each value
+was computed); and the planted-signal and null battery must pass under the
 plan's own terms (`honesty_battery_failed`). The plan digest is part of the
 score's `input_digest`. A `diagnostic` score may choose its own terms and is
 never gate evidence.

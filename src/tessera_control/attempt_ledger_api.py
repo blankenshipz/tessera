@@ -18,7 +18,14 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    model_serializer,
+    model_validator,
+)
 
 from .attempt_ledger import AttemptLedgerRefused
 from .attempt_ledger_commands import AttemptLedgerStore
@@ -110,6 +117,18 @@ class PeriodReturnBody(BaseModel):
     reference_scale: Annotated[float, Field(allow_inf_nan=False, ge=-100, le=100)] | None = None
 
 
+SeriesName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
+
+
+class SeriesValueBody(BaseModel):
+    """One period's value of a named evidence series (a plan criterion's statistic)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    period: Annotated[str, StringConstraints(min_length=1, max_length=64)]
+    value: Annotated[float, Field(allow_inf_nan=False)]
+
+
 class ComputeScore(BaseModel):
     """Inputs of a score (compute; the record takes the same plus a digest).
 
@@ -118,7 +137,12 @@ class ComputeScore(BaseModel):
     plan: omit them, or repeat them exactly. A ``diagnostic`` score may choose them
     (``bps_per_turn`` is then required; the bootstrap defaults to 1000 resamples, seed 0) and is
     never gate evidence. Which series a gate score scores is the plan's ``scoring.series``, not
-    the request's: every period carries both reference fields, or none does."""
+    the request's: every period carries both reference fields, or none does.
+
+    ``evidence_series`` maps each of the locked plan's ``scoring.criteria`` names to its
+    per-period values (the periods of the returns, in order). The criterion's level, block
+    length, threshold and the bootstrap's resamples and seed are the plan's; the request carries
+    only the values, which must be an output of the attempt that produced the returns."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -131,6 +155,16 @@ class ComputeScore(BaseModel):
     seed: Annotated[int, Field(strict=True, ge=0)] | None = None
     kill_threshold: float | None = None
     periods_per_year: Annotated[int, Field(strict=True, ge=1, le=100000)] | None = None
+    evidence_series: (
+        Annotated[
+            dict[
+                SeriesName,
+                Annotated[list[SeriesValueBody], Field(min_length=3, max_length=10000)],
+            ],
+            Field(min_length=1, max_length=8),
+        ]
+        | None
+    ) = None
 
     @model_validator(mode="after")
     def _gate_names_its_campaign(self) -> ComputeScore:
@@ -253,6 +287,16 @@ class ScoreBindingOut(_Out):
 
     plan_digest: str
     experiment_id: str
+    # ``{criterion name: series digest}``; present only when the plan declares criteria.
+    evidence: dict[str, str] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent(self, handler):
+        # The response shows the stored binding: a key it does not hold stays absent.
+        dumped = handler(self)
+        if dumped.get("evidence") is None:
+            dumped.pop("evidence", None)
+        return dumped
 
 
 class ScoreOut(_Out):

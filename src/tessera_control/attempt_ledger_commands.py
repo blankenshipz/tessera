@@ -54,7 +54,10 @@ from .research_module_commands import _audit, _owner_rooted
 from .score_terms import (
     CAMPAIGN_NOT_IN_PROGRAM,
     CAMPAIGN_REQUIRED,
+    SCORE_EVIDENCE_UNPLANNED,
     ScoreTermsRefused,
+    _criterion_dict,
+    check_evidence_series,
     check_pinned_inputs,
     check_receipt_plan,
     check_series,
@@ -502,6 +505,14 @@ class AttemptLedgerStore(ExternalAgentStore):
         binding = None
         # A gate score scores the plan's series; a diagnostic stays absolute.
         series = "absolute"
+        # ``(criterion, values)`` for each plan criterion; empty when the plan declares none.
+        criteria: list[tuple[Any, list[float]]] = []
+        evidence_series = body.get("evidence_series")
+        if role != "gate" and evidence_series is not None:
+            # A diagnostic has no plan criteria to apply: refuse rather than ignore the series.
+            raise AttemptLedgerRefused(
+                SCORE_EVIDENCE_UNPLANNED, "only a gate score applies plan criteria to a series"
+            )
         terms = {
             "bps_per_turn": body.get("bps_per_turn"),
             "kill_threshold": body.get("kill_threshold"),
@@ -563,12 +574,24 @@ class AttemptLedgerStore(ExternalAgentStore):
                         periods_digest(body["periods"]),
                         _campaign_gate_stage_keys(row["spec_json"]),
                     )
+                    evidence = check_evidence_series(
+                        plan, body["periods"], evidence_series, producer
+                    )
                     check_pinned_inputs(producer, plan_pinned_inputs(connection, module_id))
                 except ScoreTermsRefused as error:
                     raise AttemptLedgerRefused(error.code, str(error)) from None
                 plan_digest = plan.plan_digest
                 series = plan.series
                 binding = {"plan_digest": plan.plan_digest, "experiment_id": plan.experiment_id}
+                if plan.criteria:
+                    binding["evidence"] = evidence
+                    criteria = [
+                        (
+                            criterion,
+                            [float(row["value"]) for row in evidence_series[criterion.name]],
+                        )
+                        for criterion in plan.criteria
+                    ]
         if role != "gate":
             if terms["bps_per_turn"] is None:
                 raise StoreError("score_input_invalid: a diagnostic score names its bps_per_turn")
@@ -604,6 +627,7 @@ class AttemptLedgerStore(ExternalAgentStore):
                 kill_threshold=terms["kill_threshold"],
                 periods_per_year=terms["periods_per_year"],
                 series=series,
+                criteria=criteria,
             )
         except (ScoringRefused, ValueError) as error:
             code = getattr(error, "code", None)
@@ -624,6 +648,17 @@ class AttemptLedgerStore(ExternalAgentStore):
                 **({} if plan_digest is None else {"plan_digest": plan_digest}),
                 # Absent for an absolute series, so existing input digests do not move.
                 **({} if series == "absolute" else {"series": series}),
+                # Present only when the plan declares criteria, for the same reason.
+                **(
+                    {}
+                    if not criteria
+                    else {
+                        "evidence_series": {
+                            item.name: evidence_series[item.name] for item, _ in criteria
+                        },
+                        "criteria": [_criterion_dict(item) for item, _ in criteria],
+                    }
+                ),
             }
         )
         computed = {  # the fields of ``_DIGESTED``, in a stored score's shape

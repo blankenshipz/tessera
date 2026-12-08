@@ -38,6 +38,10 @@ SCORE_PLAN_MISMATCH = "score_plan_mismatch"
 SCORE_PINNED_INPUT_MISSING = "score_pinned_input_missing"
 SCORE_SERIES_INCOMPLETE = "score_series_incomplete"
 SCORE_SERIES_UNPLANNED = "score_series_unplanned"
+SCORE_EVIDENCE_MISSING = "score_evidence_missing"
+SCORE_EVIDENCE_UNPLANNED = "score_evidence_unplanned"
+SCORE_EVIDENCE_UNBOUND = "score_evidence_unbound"
+SCORE_EVIDENCE_MISALIGNED = "score_evidence_misaligned"
 
 
 class ScoreTermsRefused(ValueError):  # noqa: N818 - condition name
@@ -297,6 +301,70 @@ def _output_digests(attempt: Mapping[str, Any]) -> set[str]:
             digest = item.get("sha256")
             if isinstance(digest, str):
                 found.add(digest)
+    return found
+
+
+def check_evidence_series(
+    plan: PlanScoringTerms,
+    periods: list[Mapping[str, Any]],
+    evidence: Mapping[str, Any] | None,
+    producer: Mapping[str, Any],
+) -> dict[str, str]:
+    """Bind each plan criterion's evidence series to the attempt that produced the returns.
+
+    Returns ``{criterion name: series digest}``, in the plan's criterion order. Every plan
+    criterion needs a series (``score_evidence_missing``); a series the plan does not declare,
+    including any series under a plan with no criteria, is refused
+    (``score_evidence_unplanned``); each series' periods must be exactly the returns' periods,
+    in order (``score_evidence_misaligned``); and its ``series_digest`` must be an output of
+    ``producer``, the attempt whose output is the returns (``score_evidence_unbound``). The name
+    is inside the digested bytes, so one file cannot serve two criteria. A value that is not a
+    finite number is ``score_input_invalid``."""
+    submitted = dict(evidence or {})
+    planned = [criterion.name for criterion in plan.criteria]
+    unplanned = sorted(str(name) for name in submitted if name not in planned)
+    if unplanned:
+        raise ScoreTermsRefused(
+            SCORE_EVIDENCE_UNPLANNED,
+            f"the locked plan declares no criterion for the series {unplanned}",
+        )
+    missing = [name for name in planned if name not in submitted]
+    if missing:
+        raise ScoreTermsRefused(
+            SCORE_EVIDENCE_MISSING,
+            f"the locked plan's criteria {missing} have no evidence series",
+        )
+    expected = [str(row["period"]) for row in periods]
+    outputs = _output_digests(producer)
+    found: dict[str, str] = {}
+    for name in planned:
+        rows = submitted[name]
+        if not isinstance(rows, list) or not all(isinstance(row, Mapping) for row in rows):
+            raise ScoreTermsRefused("score_input_invalid", f"evidence series {name!r} is malformed")
+        for row in rows:
+            value = row.get("value")
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int | float)
+                or not math.isfinite(value)
+            ):
+                raise ScoreTermsRefused(
+                    "score_input_invalid",
+                    f"evidence series {name!r} has a value that is not a finite number",
+                )
+        if [str(row.get("period")) for row in rows] != expected:
+            raise ScoreTermsRefused(
+                SCORE_EVIDENCE_MISALIGNED,
+                f"evidence series {name!r} does not have exactly the returns' periods, in order",
+            )
+        digest = series_digest(name, rows)
+        if digest not in outputs:
+            raise ScoreTermsRefused(
+                SCORE_EVIDENCE_UNBOUND,
+                f"evidence series {name!r} is not an output of the attempt that produced the "
+                "returns",
+            )
+        found[name] = digest
     return found
 
 
