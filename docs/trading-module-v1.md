@@ -174,7 +174,13 @@ the plan has none. The rules are in core and name no module:
 5. **Once, in any scope.** A claim on a sealed digest by any other campaign, in any claim scope
    and any project, refuses a second one. A claim that ended without a score (`spent`) still
    counts. This is checked at submit, at approval and inside the transaction that opens the
-   claim; a re-approval of the claiming campaign is not refused by its own claim.
+   claim; a re-approval of the claiming campaign is not refused by its own claim. The bytes,
+   not the digest, open once: the authorised holdout stage is also refused
+   `holdout_already_claimed` at submit, at approval and before input release when another
+   campaign holds a claim, in any scope and any project, on a different partition that shares a
+   non-empty file with the pinned snapshot (a claimed artifact with that sha256, or a stored
+   snapshot whose inventory lists it). So re-locking a plan to pin a byte-identical copy of an
+   already-claimed sealed snapshot (composed or re-registered under a new id) opens nothing.
 6. **Fail closed.** A hook that raises or returns anything but a list of
    `{name, snapshot_id, digest}` entries refuses submit, approval and input release, and the
    data route is treated as sealed.
@@ -192,7 +198,7 @@ release the attempt fails with `sealed_partition` and the reason starts with the
 | `plan_sealed_input_refused` | a sealed snapshot, its bytes or its id reach a stage that is not the authorised holdout stage |
 | `holdout_claim_not_planned` | a holdout stage on a sealed snapshot that the current LOCKED plan of the campaign's module does not authorise (no or another `claim_scope`, another module, no module) |
 | `holdout_stage_is_fold_stage` | that holdout stage carries a split lock |
-| `holdout_already_claimed` | another campaign already holds a claim on the sealed digest, in any scope |
+| `holdout_already_claimed` | another campaign already holds a claim on the sealed digest, or on another partition sharing a non-empty file with it, in any scope |
 | `plan_seal_unreadable` | a module's `plan_sealed_inputs` hook raised or returned a wrong shape, the installed module that owns a locked plan's namespace has no such hook, or a sealed snapshot's stored inventory cannot be read |
 
 **Residual: uninstalling the module drops its seals.** Core reads a plan's pins through the
@@ -210,11 +216,14 @@ any other snapshot that holds a non-empty file byte-identical to one in a sealed
 common schema or README file, say) is refused in every project, permanently, under any id. A
 locked plan version cannot be removed, so this cannot be undone.
 
-**Operator recovery: a snapshot refused for a shared file.** Nothing unseals a pinned snapshot.
-To evaluate on that window, register a new snapshot under a new id whose files share no
-non-empty file with any sealed snapshot (drop or alter the common file), pin its id and digest
-in a new plan version and lock it. Snapshots for other stages must likewise not carry a file
-that a sealed snapshot holds.
+**Operator recovery: a snapshot refused for a shared file.** Nothing unseals a pinned snapshot,
+and re-pinning does not help: pinning a copy of a sealed snapshot, or any snapshot that shares a
+non-empty file with an already-claimed partition, is refused `holdout_already_claimed` (rule 5).
+For a stage that is not the holdout stage, the fix is to the refused snapshot itself: register
+it again under a new id without the shared non-data file (drop it, or alter its bytes), so it
+shares no non-empty file with any sealed snapshot. A new window to evaluate on needs a new
+snapshot that shares no non-empty file with any sealed or claimed snapshot; pin its id and
+digest in a new plan version and lock it.
 
 ## Gate series
 

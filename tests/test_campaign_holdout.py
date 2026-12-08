@@ -1510,3 +1510,48 @@ def test_a_re_approval_of_the_claiming_campaign_is_not_refused_by_its_own_claim(
     spec = _pinned(world.env, labels, recorded)
     assert _check(world, spec, "campaign_first") is None
     assert _check(world, spec, "campaign_other") == "holdout_already_claimed"
+
+
+def _repin(world: World, copy: tuple[str, str]) -> None:
+    from test_research_split_checks import PLAN
+
+    pin = {"snapshot_id": copy[0], "digest": copy[1]}
+    _relock(world, {**PLAN["sealed_holdout"], "snapshot": pin, "claim_scope": PLANNED_SCOPE})
+
+
+@pytest.mark.parametrize("kind", ["composed", "adopted"])
+def test_re_pinning_a_byte_copy_of_a_claimed_sealed_snapshot_opens_nothing(
+    tmp_path, _modules, kind
+):
+    """The sealed bytes open once overall, not once per pinned digest: a relock pinning a
+    copy of an already-claimed sealed snapshot is refused."""
+    world, labels, recorded = _plan_world(tmp_path)
+    if kind == "composed":
+        copy = _compose_from(world, labels)
+    else:
+        copy = _adopt(world, "rewrapped", {"labels.csv": b"id,label\n1,0\n", "notes.txt": b"x"})
+    _insert_claim_row(world, "campaign_first", labels[1], PLANNED_SCOPE, "scored")
+    _repin(world, copy)
+    # ``check_unclaimed`` is the submit and approval check (an API submit of this strict
+    # campaign stops earlier at ``as_of_required``, the documented limit today).
+    spec = _pinned(world.env, copy, recorded, name="again")
+    assert _check(world, spec) == "holdout_already_claimed"
+    assert _check(world, spec, "campaign_first") is None  # the claiming campaign itself
+
+
+def test_a_claim_on_a_copy_blocks_the_snapshot_pinned_afterwards(tmp_path, _modules):
+    """The reverse: a claim recorded on a copy's digest, then the plan pins the original."""
+    world, labels, recorded = _plan_world(tmp_path)
+    composed = _compose_from(world, labels)
+    _insert_claim_row(world, "campaign_first", composed[1], "example/earlier", "spent")
+    assert _check(world, _pinned(world.env, labels, recorded)) == "holdout_already_claimed"
+
+
+def test_the_first_claim_of_a_re_pinned_snapshot_is_still_admitted(tmp_path, _modules):
+    """Claims on snapshots sharing no non-empty file never block the pinned pair."""
+    world, labels, recorded = _plan_world(tmp_path)
+    unrelated = _adopt(world, "unrelated", {"labels.csv": b"id,label\n2,1\n", "empty.txt": b""})
+    _insert_claim_row(world, "campaign_first", unrelated[1], PLANNED_SCOPE, "scored")
+    copy = _compose_from(world, labels)
+    _repin(world, copy)
+    assert _check(world, _pinned(world.env, copy, recorded)) is None

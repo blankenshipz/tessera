@@ -210,8 +210,10 @@ def plan_holdout_refusal(
     connection: sqlite3.Connection, spec: Any, stage: Any, campaign_id: str | None
 ) -> tuple[str, str] | None:
     """For a holdout stage reading a plan-sealed snapshot: ``plan_claim_problem``, then any
-    claim on it by another campaign in any scope (``holdout_already_claimed``). ``None`` for
-    every other stage. Raises ``PlanSealRefused`` when the plan seals cannot be read."""
+    claim on it by another campaign in any scope (``holdout_already_claimed``), and any such
+    claim on another partition sharing one of its non-empty files (``_claimed_copy``: a
+    relock pinning a byte copy of a claimed snapshot opens nothing). ``None`` for every other
+    stage. Raises ``PlanSealRefused`` when the plan seals cannot be read."""
     if stage.holdout is None:
         return None
     seals = plan_seals(connection)
@@ -234,6 +236,62 @@ def plan_holdout_refusal(
             f"{found['campaign_id']} ({found['status']}); a plan-sealed holdout opens once in "
             "any scope",
         )
+    item = _holdout_item(stage)
+    found = _claimed_copy(connection, item, campaign_id) if item is not None else None
+    if found is not None:
+        return (
+            HOLDOUT_ALREADY_CLAIMED,
+            f"Stage {stage.key}: holdout input {item.name!r} shares non-empty files with "
+            f"partition {found['partition_digest'][:12]}, already claimed (scope "
+            f"{found['claim_scope']!r}) by campaign {found['campaign_id']} ({found['status']}) "
+            "under another digest; the bytes of a plan-sealed holdout open once, whichever "
+            "snapshot pins them",
+        )
+    return None
+
+
+def _claimed_copy(
+    connection: sqlite3.Connection, item: Any, campaign_id: str | None
+) -> dict[str, Any] | None:
+    """A claim by another campaign (any scope, any project) on a partition other than the
+    snapshot ``item`` itself that shares one of its non-empty files: a claimed artifact with
+    one of its file sha256s, or a stored snapshot (a copy, or an earlier pin) whose inventory
+    lists one. ``None`` when there is none. Read from stored inventory rows; an unreadable
+    inventory raises ``PlanSealRefused(plan_seal_unreadable)`` (fail closed)."""
+    if item.kind != "snapshot":
+        return None
+    unreadable = PlanSealRefused(PLAN_SEAL_UNREADABLE, "a snapshot inventory is unreadable")
+    try:
+        row = connection.execute(
+            "SELECT manifest_json FROM source_snapshots WHERE id=?", (item.snapshot_id,)
+        ).fetchone()
+        if row is None:
+            return None  # not stored: admission refuses an unknown snapshot elsewhere
+        entries = _inventory_entries(row[0])
+        if entries is None:
+            raise unreadable
+        files = {sha for sha, size in entries if size > 0}
+        if not files:
+            return None
+        claims = connection.execute(
+            """SELECT * FROM campaign_holdout_claims WHERE partition_digest<>?
+            AND campaign_id IS NOT ? ORDER BY opened_at, id""",
+            (item.digest, campaign_id),
+        ).fetchall()
+        for claim in claims:
+            if claim["partition_digest"] in files:
+                return _claim(claim)
+            for other in connection.execute(
+                "SELECT manifest_json FROM source_snapshots WHERE digest=?",
+                (claim["partition_digest"],),
+            ):
+                other_entries = _inventory_entries(other[0])
+                if other_entries is None:
+                    raise unreadable
+                if any(size > 0 and sha in files for sha, size in other_entries):
+                    return _claim(claim)
+    except sqlite3.Error as error:
+        raise unreadable from error
     return None
 
 
