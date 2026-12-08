@@ -1037,6 +1037,120 @@ def test_an_artifact_with_the_sealed_digest_is_refused(tmp_path, _synthetic_modu
     _refused_code(env, consumer, "after", "plan_sealed_input_refused")
 
 
+def _compose_from(world: World, labels: tuple[str, str]) -> tuple[str, str]:
+    """A composed snapshot whose one source is ``labels`` (same files, new id and digest)."""
+    import hashlib
+
+    from tessera_control.snapshot_composition import SnapshotCompositionStore, composed_inventory
+
+    content = b"id,label\n1,0\n"
+    entries = [
+        ("src/labels.csv", hashlib.sha256(content).hexdigest(), len(content), "imported_unverified")
+    ]
+    body = {
+        "sources": [
+            {
+                "name": "src",
+                "kind": "snapshot",
+                "snapshot_id": labels[0],
+                "expected_digest": labels[1],
+            }
+        ],
+        "expected_snapshot_digest": inventory_digest(composed_inventory(entries)),
+    }
+    env = world.env
+    status, composed = SnapshotCompositionStore(env.state).compose(
+        env.owner, env.project["id"], "compose-sealed", canonical_digest(body), body
+    )
+    assert status == 201
+    return composed["id"], composed["digest"]
+
+
+def _adopt(world: World, name: str, files: dict[str, bytes]) -> tuple[str, str]:
+    root = world.tmp / name
+    root.mkdir()
+    for path, content in files.items():
+        (root / path).write_bytes(content)
+    capture = capture_workspace(root.absolute())
+    digest = inventory_digest(capture.inventory)
+    _, snapshot = SnapshotStore(world.env.state).adopt_snapshot(
+        world.env.owner, world.env.project["id"], name, digest, capture
+    )
+    return snapshot["id"], snapshot["digest"]
+
+
+def test_a_composed_snapshot_of_the_sealed_one_is_refused(tmp_path, _synthetic_module):
+    world = _world(tmp_path)
+    env = world.env
+    labels = _labels(world)
+    composed = _compose_from(world, labels)
+    assert composed[1] != labels[1]
+    _lock_plan_pinning(world, *labels)
+    _refused_code(env, _reader(env, composed), "composed", "plan_sealed_input_refused")
+
+
+def test_another_snapshot_holding_a_sealed_file_is_refused(tmp_path, _synthetic_module):
+    world = _world(tmp_path)
+    env = world.env
+    labels = _labels(world)
+    rewrapped = _adopt(
+        world, "rewrapped", {"labels.csv": b"id,label\n1,0\n", "notes.txt": b"other"}
+    )
+    unrelated = _adopt(world, "unrelated", {"labels.csv": b"id,label\n2,1\n", "empty.txt": b""})
+    empty_only = _adopt(world, "empty-only", {"blank.txt": b""})
+    _lock_plan_pinning(world, *labels)
+    _refused_code(env, _reader(env, rewrapped), "rewrapped", "plan_sealed_input_refused")
+    for key, snapshot in (("unrelated", unrelated), ("empty-only", empty_only)):
+        status, _ = _submit(env, _reader(env, snapshot, name=key), key)
+        assert status == 201
+
+
+def test_an_artifact_holding_a_sealed_file_is_refused(tmp_path, _synthetic_module):
+    import hashlib
+
+    world = _world(tmp_path)
+    labels = _labels(world)
+    _lock_plan_pinning(world, *labels)
+    file_sha = hashlib.sha256(b"id,label\n1,0\n").hexdigest()
+    artifact = {
+        "kind": "artifact",
+        "name": "copy",
+        "campaign_id": "campaign_example",
+        "stage": "train",
+        "output": "result",
+        "sha256": file_sha,
+    }
+    spec = {
+        "version": 2,
+        "name": "consumer",
+        "budget_cap_cents": 10,
+        "deadline_seconds": 3600,
+        "stages": [_stage("next", [artifact], "x")],
+    }
+    assert _check(world, spec) == "plan_sealed_input_refused"
+    artifact["sha256"] = "c" * 64
+    assert _check(world, spec) is None
+
+
+def test_an_unreadable_sealed_inventory_fails_closed(tmp_path, _synthetic_module):
+    from tessera_control.store import _connect
+
+    world = _world(tmp_path)
+    labels = _labels(world)
+    unrelated = _adopt(world, "unrelated", {"other.csv": b"id,label\n2,1\n"})
+    _lock_plan_pinning(world, *labels)
+    connection = _connect(world.env.state / "tessera.sqlite3")
+    try:
+        connection.execute("DROP TRIGGER IF EXISTS source_snapshots_immutable")
+        connection.execute(
+            "UPDATE source_snapshots SET manifest_json='not json' WHERE id=?", (labels[0],)
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    _refused_code(world.env, _reader(world.env, unrelated), "unreadable", "plan_seal_unreadable")
+
+
 def test_a_campaign_pinned_to_no_module_is_refused_too(tmp_path, _synthetic_module):
     """The seal is instance-wide: it does not depend on the campaign's module pin."""
     world = _world(tmp_path)

@@ -27,7 +27,12 @@ from typing import Any
 
 from .campaign_models import NormalSpec, normalize
 from .campaign_read_scope import own_clause
-from .plan_seals import PlanSealRefused, plan_sealed_digests, plan_seals
+from .plan_seals import (
+    PLAN_SEAL_UNREADABLE,
+    PlanSealRefused,
+    plan_sealed_digests,
+    plan_seals,
+)
 
 CLAIM_STATUSES = ("opened", "scored", "spent")
 HOLDOUT_ALREADY_CLAIMED = "holdout_already_claimed"
@@ -234,7 +239,10 @@ def sealed_input_refusal(connection: sqlite3.Connection, project_id: str, stage:
 
     * A plan-sealed input (trading gate v2: a snapshot any locked plan version pins as a sealed
       input, in any project) is refused, by content digest or by snapshot id, to every stage but
-      a holdout stage naming it; the reason starts with ``plan_sealed_input_refused:``.
+      a holdout stage naming it; the reason starts with ``plan_sealed_input_refused:``. So is
+      any input holding one of its non-empty files (``_sealed_file_shas``): a snapshot whose
+      stored inventory lists that file sha256 (a composed or re-registered copy), or an
+      artifact or artifact-folder file with it.
 
     Used at submit and approval, and again by the runner before each input release, so a
     campaign approved before the partition was sealed is still refused once it is. Raises
@@ -242,6 +250,7 @@ def sealed_input_refusal(connection: sqlite3.Connection, project_id: str, stage:
     seals = plan_seals(connection)
     plan_digests = frozenset(seal.digest for seal in seals)
     plan_ids = frozenset(seal.snapshot_id for seal in seals)
+    sealed_files = _sealed_file_shas(connection, seals)
     claimed = _project_sealed(connection, project_id) | plan_digests
     holdout = stage.holdout
     for item in stage.inputs:
@@ -253,7 +262,12 @@ def sealed_input_refusal(connection: sqlite3.Connection, project_id: str, stage:
             digests = (item.digest if item.kind == "snapshot" else item.sha256,)
         named = holdout is not None and holdout.input == item.name
         by_id = item.kind == "snapshot" and item.snapshot_id in plan_ids
-        if not named and (by_id or any(d in plan_digests for d in digests)):
+        by_file = (
+            bool(sealed_files)
+            and not named
+            and _holds_sealed_file(connection, item, digests, sealed_files)
+        )
+        if not named and (by_id or by_file or any(d in plan_digests for d in digests)):
             return (
                 f"{PLAN_SEALED_INPUT_REFUSED}: Stage {stage.key}: input {item.name!r} is a "
                 "snapshot a locked plan pins as a sealed input; only a holdout stage naming it "
@@ -274,6 +288,66 @@ def sealed_input_refusal(connection: sqlite3.Connection, project_id: str, stage:
                 "another campaign"
             )
     return None
+
+
+def _sealed_file_shas(connection: sqlite3.Connection, seals: list[Any]) -> frozenset[str]:
+    """The sha256 of every non-empty file in every stored snapshot a plan seals (by pinned id
+    or pinned digest, in any project), read from the stored inventory rows, not file bytes.
+    A pin naming no stored snapshot adds nothing; a stored inventory that cannot be read
+    raises ``PlanSealRefused(plan_seal_unreadable)`` (fail closed)."""
+    shas: set[str] = set()
+    for seal in seals:
+        try:
+            rows = connection.execute(
+                "SELECT id, manifest_json FROM source_snapshots WHERE id=? OR digest=?",
+                (seal.snapshot_id, seal.digest),
+            ).fetchall()
+        except sqlite3.Error as error:
+            raise PlanSealRefused(
+                PLAN_SEAL_UNREADABLE, "the sealed snapshot inventories are unreadable"
+            ) from error
+        for row in rows:
+            entries = _inventory_entries(row[1])
+            if entries is None:
+                raise PlanSealRefused(
+                    PLAN_SEAL_UNREADABLE, f"sealed snapshot {row[0]}'s inventory is unreadable"
+                )
+            shas.update(sha for sha, size in entries if size > 0)
+    return frozenset(shas)
+
+
+def _inventory_entries(manifest_json: Any) -> list[tuple[str, int]] | None:
+    """``(sha256, size)`` of each inventory entry, or ``None`` when it cannot be read."""
+    try:
+        entries = json.loads(manifest_json)["entries"]
+        out = [(entry["sha256"], entry["size"]) for entry in entries]
+    except (TypeError, ValueError, KeyError):
+        return None
+    if not all(isinstance(sha, str) and isinstance(size, int) for sha, size in out):
+        return None
+    return out
+
+
+def _holds_sealed_file(
+    connection: sqlite3.Connection,
+    item: Any,
+    digests: tuple[str | None, ...],
+    sealed_files: frozenset[str],
+) -> bool:
+    """Whether the input holds a plan-sealed file: an artifact (or folder file) whose sha256
+    is one, or a snapshot whose stored inventory lists one. A snapshot input whose stored
+    inventory cannot be read counts as holding one (fail closed)."""
+    if item.kind in ("artifact", "artifact_folder"):
+        return any(d in sealed_files for d in digests)
+    if item.kind != "snapshot":
+        return False
+    row = connection.execute(
+        "SELECT manifest_json FROM source_snapshots WHERE id=?", (item.snapshot_id,)
+    ).fetchone()
+    if row is None:
+        return False  # not stored: admission refuses an unknown snapshot elsewhere
+    entries = _inventory_entries(row[0])
+    return entries is None or any(sha in sealed_files for sha, _size in entries)
 
 
 def sealed_digests(connection: sqlite3.Connection, project_id: str) -> set[str]:

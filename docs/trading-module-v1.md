@@ -155,7 +155,11 @@ the plan has none. The rules are in core and name no module:
 2. **Who may read it.** A stage input whose content digest (snapshot digest, artifact sha256)
    equals a sealed digest, or a snapshot input whose id equals a pinned id, is refused unless the
    stage is the authorised holdout stage. The same bytes under another snapshot id, and the
-   pinned id at another digest, are both refused.
+   pinned id at another digest, are both refused. The seal also covers the pinned snapshot's
+   files: an input is refused when it is a snapshot whose stored inventory lists the sha256 of
+   any non-empty file of a stored sealed snapshot (a composed or re-registered copy, under any
+   id and digest), or an artifact or artifact-folder file with that sha256. A sealed snapshot
+   whose stored inventory cannot be read refuses with `plan_seal_unreadable`.
 3. **The authorised holdout stage.** The stage declares `evaluation.holdout` naming that
    snapshot; the campaign is pinned to the module whose current LOCKED plan pins it; that plan
    sets `sealed_holdout.claim_scope` (optional, placeholder example `holdout-claim-0`), and the
@@ -182,15 +186,16 @@ release the attempt fails with `sealed_partition` and the reason starts with the
 | `holdout_claim_not_planned` | a holdout stage on a sealed snapshot that the current LOCKED plan of the campaign's module does not authorise (no or another `claim_scope`, another module, no module) |
 | `holdout_stage_is_fold_stage` | that holdout stage carries a split lock |
 | `holdout_already_claimed` | another campaign already holds a claim on the sealed digest, in any scope |
-| `plan_seal_unreadable` | a module's `plan_sealed_inputs` hook raised or returned a wrong shape |
+| `plan_seal_unreadable` | a module's `plan_sealed_inputs` hook raised or returned a wrong shape, or a sealed snapshot's stored inventory cannot be read |
 
 **Residual: uninstalling the module drops its seals.** Core reads a plan's pins through the
 owning module's hook. A plan namespace whose module is no longer installed cannot be read and
 is skipped, so its pins seal nothing until the module is installed again.
 
-**What the seal covers.** The seal is on the pinned bytes: the pinned snapshot's digest and id.
-Admission does not read the dates of a snapshot's rows, so a different snapshot cut from the
-same raw data, with different bytes, is not caught. That no other snapshot holds rows from the
+**What the seal covers.** The seal is on the pinned bytes: the pinned snapshot's digest and id,
+and the sha256 of each of its non-empty files as its stored inventory lists them. Admission does
+not read the dates of a snapshot's rows, so a different snapshot cut from the same raw data,
+with different file bytes, is not caught. That no other snapshot holds rows from the
 sealed window is vouched for by the plan author, not checked.
 
 ## Gate series
