@@ -2049,6 +2049,15 @@ def validate_structure(spec: NormalSpec) -> None:
                 raise ValueError(
                     f"Stage {stage.key} gate_evidence metrics must be unique stage metrics"
                 )
+            # A test-window input is bound by its fold's test end (gate-v2 12.1), which only a
+            # pinned snapshot of this stage can carry; anything else fails closed.
+            snapshots = {item.name for item in stage.inputs if item.kind == "snapshot"}
+            for name in stage.gate_evidence.test_inputs or ():
+                if name not in snapshots:
+                    raise ValueError(
+                        f"Stage {stage.key} gate_evidence test_inputs must name snapshot "
+                        "inputs of the stage"
+                    )
         for rule in stage.stop_when:
             if rule.metric not in metric_names:
                 raise ValueError(f"Stage {stage.key} stop rule names unknown metric")

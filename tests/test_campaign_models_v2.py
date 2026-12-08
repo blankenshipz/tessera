@@ -238,6 +238,35 @@ def test_repeated_test_inputs_are_refused():
 
 
 @pytest.mark.parametrize(
+    "extra_input, name",
+    [
+        (None, "absent"),
+        (_from("prior", "up"), "prior"),
+        (
+            {
+                "kind": "artifact",
+                "name": "pinned",
+                "campaign_id": "campaign_1",
+                "stage": "a",
+                "output": "result",
+                "sha256": "c" * 64,
+            },
+            "pinned",
+        ),
+    ],
+    ids=["unknown_name", "stage_output", "artifact"],
+)
+def test_a_test_input_must_be_a_snapshot_input_of_the_stage(extra_input, name):
+    gated = _gated(split_lock_id="lock_a", test_inputs=[name])
+    stages = [gated]
+    if extra_input is not None:
+        gated["inputs"].append(copy.deepcopy(extra_input))
+    if extra_input is not None and extra_input["kind"] == "stage":
+        stages.insert(0, _stage2("up"))
+    _invalid(_spec2(*stages), "test_inputs must name snapshot inputs of the stage")
+
+
+@pytest.mark.parametrize(
     "lock_form",
     [{}, {"split_lock_id": "lock_a", "split_lock_ids": ["lock_a", "lock_b"]}],
     ids=["neither", "both"],
