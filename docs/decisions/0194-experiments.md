@@ -143,7 +143,9 @@ The Trading module config gains `experiment_ref`, of the form
   can be proposed as a plan's `trading` extension.
 * Trading's `validate_instance_config` runs on enable/configure propose, on
   approve and on every activation, so a ref that is missing, unlocked or
-  superseded is refused (`module_config_refused: config_refused:<code>`). A
+  superseded is refused (`module_config_refused: config_refused:<code>`; the
+  code and a one-line reason come from the hook's `InstanceConfigRefused`,
+  ADR 0192, and any other hook failure is the bare `config_refused`). A
   lock that supersedes the referenced version re-checks every enabled module
   after commit and deactivates Trading; `GET /modules` then shows
   `activation_problem: config_refused:experiment_superseded`, and configure

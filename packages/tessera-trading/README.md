@@ -20,6 +20,16 @@ Contents:
 * the plan experiment **format**, `experiment.schema.json`;
 * `example_experiment.json`, an **EXAMPLE** experiment with illustrative
   placeholder values. It is not a real or recommended pre-registration.
+* `tessera_trading.scoring` writers that produce exactly the bytes a gate score
+  binds to and return their sha256: `write_periods_output` (returns),
+  `write_series_output` (a named per-period evidence series) and
+  `write_declaration_output` (a stage declaration such as a row exclusion);
+* the core plan-seal hook `plan_sealed_inputs(extension)`, which reports the
+  plan's `sealed_holdout.snapshot` pin so core seals that snapshot.
+
+A plan may name its one scored stage with `scoring.gate_stage`; a gate score
+from any other stage's output is then refused (`score_stage_not_planned`).
+See `docs/trading-module-v1.md`, "Scored stage".
 
 ## The instance's experiment
 

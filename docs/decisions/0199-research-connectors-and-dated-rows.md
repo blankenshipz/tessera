@@ -96,10 +96,15 @@ stage input of a V1 or V2 spec, not only snapshots:
   same campaign inherits the campaign's checks.
 - The bound plan: in strict mode, when a Trading module's `experiment_ref` resolves to a plan
   with `dates.test_dates`, `as_of` must be at or before the first test day's midnight UTC
-  (`as_of_after_plan_test_start`; an unresolvable plan is `plan_unresolvable`).
+  (`as_of_after_plan_test_start`; an unresolvable plan is `plan_unresolvable`). A module
+  that declares a split policy is instead bounded by the first day of the plan's sealed
+  window (`as_of_after_sealed_window_start`), and its stages with no lock by the first test
+  day (`input_after_plan_test_start`); see ADR 0192, item 6b.
 - Walk-forward folds: a stage whose gate evidence names a `purged_walk_forward` split lock
   may use only inputs available by that fold's train end (the day after its last train day,
-  midnight UTC), in every mode (`as_of_after_fold_train_end`). The holdout input is exempt.
+  midnight UTC), in every mode (`as_of_after_fold_train_end`); its declared `test_inputs`
+  are capped at the fold's test end instead (`as_of_after_fold_test_end`). There is no date
+  exemption for the holdout input: the plan-pinned sealed snapshot is governed by its seal.
 
 No campaign holdout, split-lock, receipt, provider, pre-approval or Salad code changed for
 this: the check reads their stored rows.

@@ -154,6 +154,31 @@ kill switch, promotion ladder) is out of scope here.
    split-lock verifiers land. That is deliberate: a check is never skipped.
    `GET /modules` shows each check as `verifiable` or `unverifiable`.
 
+6b. **Per-stage availability bounds and the `as_of` ceiling (gate path v2).**
+   Each input of a stage has a cap; its `available_at` (snapshot declaration
+   or dated rows; an `artifact` input's source `as_of`) must not be after the
+   cap, and never after `as_of`. A stage with a single `purged_walk_forward`
+   lock caps its inputs at the fold's training end
+   (`as_of_after_fold_train_end`), except the inputs it names in
+   `gate_evidence.test_inputs`, which are capped at that fold's test end, read
+   from the stored, digest-verified lock (`as_of_after_fold_test_end`). A
+   stage feeding a fold stage through stage inputs is capped at the earliest
+   training end of the folds it feeds. A stage bound to a lock set
+   (`split_lock_ids`) caps its non-stage inputs at the latest test end of its
+   locks. A stage that declares `test_inputs` may not feed, through any chain
+   of stage inputs, another single-lock stage (`test_input_feeds_fold`). In a
+   strict campaign whose module declares a split policy, `as_of` must not be
+   after the first day of the plan's sealed window
+   (`as_of_after_sealed_window_start`), and a stage with no lock may hold no
+   input available after the plan's first test day
+   (`input_after_plan_test_start`); a strict module with no split policy keeps
+   the first-test-day ceiling on `as_of` (`as_of_after_plan_test_start`). A
+   policy without a readable sealed window is `plan_unresolvable`. There is
+   no date exemption for the sealed holdout snapshot: it is governed by the
+   plan seal, by digest. All of these are 409 refusals; `test_inputs` shape
+   errors are refused at parse. The full bounds table and what is only
+   declared are in `docs/trading-module-v1.md`, "Walk-forward input bounds".
+
 7. **Purged walk-forward split kind.** The Research base offers a purged
    walk-forward with an embargo, respecting `MAX_SPLIT_MEMBERS`. Keys are
    sessions: ISO days or ISO UTC timestamps (episodes), one kind per calendar,
@@ -182,6 +207,13 @@ kill switch, promotion ladder) is out of scope here.
    once (the lock response lists the modules it re-checked). A module may
    expose `validate_instance_config(config, resolve=...)` for checks a schema
    cannot make; the registry runs it on propose, approve and activation.
+   A hook may raise `InstanceConfigRefused(code, detail)` (a `ValueError` in
+   `research_modules`): core then reports `config_refused:<code>` (also the
+   `activation_problem`) and appends the detail, cut to its first line and
+   200 characters, to the 409 `module_config_refused` message. A code that
+   does not match `^[a-z][a-z0-9_]{0,63}$`, and any other exception, give the
+   bare `config_refused`, because arbitrary exception text could echo config
+   values, which may hold secret references.
    Registration reads the split kind from `split_policy_kind()`, never from a
    default plan. Locking the
    experiment is the instance owner's decision. It does not fetch, purchase, or vendor-connect. It is not enabled
