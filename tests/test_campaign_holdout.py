@@ -1786,3 +1786,47 @@ def test_open_claim_fails_closed_on_unreadable_seals(tmp_path, _synthetic_module
     assert isinstance(result, PlanSealRefused)
     assert result.code == "plan_seal_unreadable"
     assert _no_claim(world, "campaign_u")
+
+
+@pytest.mark.parametrize(
+    ("kind", "code"),
+    [("pinned", "holdout_claim_not_planned"), ("copy", "plan_sealed_input_refused")],
+)
+def test_a_plan_lock_between_the_recheck_and_the_claim_fails_the_attempt_sealed(
+    tmp_path, _synthetic_module, monkeypatch, kind, code
+):
+    """gate-v2e n3: a plan lock landing after the release re-check but before the claim is
+    refused by ``open_claim``; the runner maps it to ``sealed_partition``, nothing opens."""
+    from tessera_control.campaign_runner import CampaignRunner
+
+    world = _world(tmp_path)
+    env = world.env
+    labels = _labels(world)
+    target = labels if kind == "pinned" else _compose_from(world, labels)
+    campaign = world.campaign(_spec(env, target, name=f"race-{kind}"))  # no plan exists yet
+    real = CampaignRunner._sealed_input_refused
+    rechecks: list[bool] = []  # the release re-check's verdicts on the holdout stage
+
+    def then_lock(self, ctx, spec_stage, attempt):
+        refused = real(self, ctx, spec_stage, attempt)  # passes: nothing is sealed yet
+        if spec_stage.holdout is not None:
+            if not refused and not rechecks:
+                _lock_plan_pinning(world, *labels)  # commits before _open_holdout runs
+            rechecks.append(refused)
+        return refused
+
+    monkeypatch.setattr(CampaignRunner, "_sealed_input_refused", then_lock)
+    world.tick_all(campaign["id"])
+
+    # The re-check ran once and passed: the refusal came from open_claim, not a later re-check.
+    assert rechecks == [False], dump(world, campaign["id"])
+    assert world.status(campaign["id"]) == "failed", dump(world, campaign["id"])
+    attempts = world.attempts(campaign["id"])
+    assert any(a["stage_key"] == "select" and a["status"] == "succeeded" for a in attempts)
+    (final,) = _final_attempts(world, campaign["id"])
+    assert final["status"] == "failed_permanent"
+    assert final["failure_class"] == "sealed_partition"
+    assert final["failure_detail"].startswith(code + ":")
+    assert final["release_id"] is None and final["grant_id"] is None
+    assert _claims(world) == []
+    assert world.events_of("campaign.holdout_claimed") == []
