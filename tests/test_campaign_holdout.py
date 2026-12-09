@@ -1675,8 +1675,9 @@ def test_a_claim_in_another_project_is_not_named_in_the_refusal(tmp_path, _modul
 
 def _open_direct(world: World, spec: dict, campaign_id: str, *, pass_spec: bool = True):
     """``open_claim`` called directly in ``BEGIN IMMEDIATE`` for ``spec``'s final stage
-    (upstream stage inputs stripped), rolled back. Returns ``(held, claim)`` or the
-    ``PlanSealRefused`` raised; the claim row (if any) is read before the rollback."""
+    (upstream stage inputs stripped), rolled back. Returns ``(result, claims)``: ``result``
+    is ``(held, claim)`` or the ``PlanSealRefused`` raised, and ``claims`` is the number of
+    claim rows for ``campaign_id`` counted on the open transaction before the rollback."""
     from tessera_control import campaign_holdout
     from tessera_control.campaign_models import normalize, parse_spec
     from tessera_control.plan_seals import PlanSealRefused
@@ -1699,22 +1700,25 @@ def _open_direct(world: World, spec: dict, campaign_id: str, *, pass_spec: bool 
         connection.execute("PRAGMA foreign_keys=OFF")  # stand-in campaign and approval ids
         connection.execute("BEGIN IMMEDIATE")
         try:
-            return campaign_holdout.open_claim(
-                connection, campaign, {"id": "approval_x"}, stage, "2026-01-02T00:00:00Z", **extra
-            )
-        except PlanSealRefused as error:
-            return error
+            try:
+                result = campaign_holdout.open_claim(
+                    connection,
+                    campaign,
+                    {"id": "approval_x"},
+                    stage,
+                    "2026-01-02T00:00:00Z",
+                    **extra,
+                )
+            except PlanSealRefused as error:
+                result = error
+            (claims,) = connection.execute(
+                "SELECT COUNT(*) FROM campaign_holdout_claims WHERE campaign_id=?", (campaign_id,)
+            ).fetchone()
+            return result, claims
         finally:
             connection.rollback()
     finally:
         connection.close()
-
-
-def _no_claim(world: World, campaign_id: str) -> bool:
-    rows = world.env.query(
-        "SELECT 1 FROM campaign_holdout_claims WHERE campaign_id=?", campaign_id
-    )
-    return rows == []
 
 
 def test_open_claim_refuses_an_unplanned_holdout_on_a_snapshot_pinned_after_the_recheck(
@@ -1728,22 +1732,22 @@ def test_open_claim_refuses_an_unplanned_holdout_on_a_snapshot_pinned_after_the_
     labels = _labels(world)
     spec = _spec(world.env, labels, name="race")
     _lock_plan_pinning(world, *labels)
-    result = _open_direct(world, spec, "campaign_race")
+    result, claims = _open_direct(world, spec, "campaign_race")
     assert isinstance(result, PlanSealRefused)
     assert result.code == "holdout_claim_not_planned"
-    assert _no_claim(world, "campaign_race")
+    assert claims == 0
 
 
 def test_open_claim_without_a_spec_refuses_a_plan_sealed_holdout(tmp_path, _modules):
     from tessera_control.plan_seals import PlanSealRefused
 
     world, labels, recorded = _plan_world(tmp_path)
-    result = _open_direct(
+    result, claims = _open_direct(
         world, _pinned(world.env, labels, recorded), "campaign_second", pass_spec=False
     )
     assert isinstance(result, PlanSealRefused)
     assert result.code == "holdout_claim_not_planned"
-    assert _no_claim(world, "campaign_second")
+    assert claims == 0
 
 
 def test_open_claim_refuses_bytes_claimed_under_another_digest(tmp_path, _modules):
@@ -1753,22 +1757,23 @@ def test_open_claim_refuses_bytes_claimed_under_another_digest(tmp_path, _module
     copy = _compose_from(world, labels)
     _insert_claim_row(world, "campaign_first", labels[1], PLANNED_SCOPE, "scored")
     _repin(world, copy)
-    result = _open_direct(world, _pinned(world.env, copy, recorded), "campaign_second")
+    result, claims = _open_direct(world, _pinned(world.env, copy, recorded), "campaign_second")
     assert isinstance(result, PlanSealRefused)
     assert result.code == "holdout_already_claimed"
-    assert _no_claim(world, "campaign_second")
+    assert claims == 0
 
 
 def test_open_claim_opens_the_planned_claim(tmp_path, _modules):
     """The authorised planned holdout stage still opens its claim (the only positive test of
     the pinned branch: a strict planned campaign cannot be submitted through the API today)."""
     world, labels, recorded = _plan_world(tmp_path)
-    result = _open_direct(world, _pinned(world.env, labels, recorded), "campaign_second")
+    result, claims = _open_direct(world, _pinned(world.env, labels, recorded), "campaign_second")
     assert not isinstance(result, Exception)
     held, claim = result
     assert held is True
     assert claim["claim_scope"] == PLANNED_SCOPE
     assert claim["partition_digest"] == labels[1]
+    assert claims == 1
 
 
 def test_open_claim_fails_closed_on_unreadable_seals(tmp_path, _synthetic_module, monkeypatch):
@@ -1782,10 +1787,10 @@ def test_open_claim_fails_closed_on_unreadable_seals(tmp_path, _synthetic_module
         raise RuntimeError("broken hook")
 
     monkeypatch.setattr(_synthetic_module, "plan_sealed_inputs", broken)
-    result = _open_direct(world, _spec(world.env, labels, name="unreadable"), "campaign_u")
+    result, claims = _open_direct(world, _spec(world.env, labels, name="unreadable"), "campaign_u")
     assert isinstance(result, PlanSealRefused)
     assert result.code == "plan_seal_unreadable"
-    assert _no_claim(world, "campaign_u")
+    assert claims == 0
 
 
 def test_open_claim_does_not_return_an_unplanned_own_claim_on_a_snapshot_pinned_later(
@@ -1801,9 +1806,10 @@ def test_open_claim_does_not_return_an_unplanned_own_claim_on_a_snapshot_pinned_
     spec = _spec(world.env, labels, name="race-own")
     _insert_claim_row(world, "campaign_race", labels[1], "example/ordinary", "scored")
     _lock_plan_pinning(world, *labels)
-    result = _open_direct(world, spec, "campaign_race")
+    result, claims = _open_direct(world, spec, "campaign_race")
     assert isinstance(result, PlanSealRefused)
     assert result.code == "holdout_claim_not_planned"
+    assert claims == 1  # the earlier claim stays; nothing new opens
 
 
 def test_open_claim_returns_the_planned_stage_its_own_claim(tmp_path, _modules):
@@ -1811,11 +1817,12 @@ def test_open_claim_returns_the_planned_stage_its_own_claim(tmp_path, _modules):
     gets its own claim back."""
     world, labels, recorded = _plan_world(tmp_path)
     _insert_claim_row(world, "campaign_first", labels[1], PLANNED_SCOPE, "scored")
-    result = _open_direct(world, _pinned(world.env, labels, recorded), "campaign_first")
+    result, claims = _open_direct(world, _pinned(world.env, labels, recorded), "campaign_first")
     assert not isinstance(result, Exception)
     held, claim = result
     assert held is True
     assert claim["claim_id"] == "holdout_claim_campaign_first"
+    assert claims == 1
 
 
 @pytest.mark.parametrize(

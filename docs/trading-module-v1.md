@@ -183,8 +183,8 @@ the plan has none. The rules are in core and name no module:
    already-claimed sealed snapshot (composed or re-registered under a new id) opens nothing.
    The other claim need not be on a sealed snapshot: an ordinary holdout claim, in any project,
    on a partition that shares only a common file (a README, say) with the pinned snapshot
-   blocks the pinned holdout the same way. When that claim is in another project, the reason
-   names no campaign.
+   blocks the pinned holdout the same way. When that claim is in another project, the shared-file
+   reason names no campaign.
 6. **Fail closed.** A hook that raises or returns anything but a list of
    `{name, snapshot_id, digest}` entries refuses submit, approval and input release, and the
    data route is treated as sealed.
