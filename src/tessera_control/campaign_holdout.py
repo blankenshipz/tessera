@@ -664,7 +664,8 @@ def open_claim(
     or when its inventories cannot be read; and, for a plan-sealed holdout, when the plan
     seals cannot be read, when the stage is not the claim the plan of ``spec``'s module
     authorises (``plan_claim_problem``; no ``spec`` authorises nothing), or when its bytes
-    were already claimed under another digest (``_claimed_copy``)."""
+    were already claimed under another digest (``_claimed_copy``). The stage's own claim is
+    returned only after the same plan checks (not the claimed-copy one) pass again."""
     holdout = stage.holdout
     assert holdout is not None
     own = connection.execute(
@@ -672,6 +673,9 @@ def open_claim(
         (campaign["id"], stage.key),
     ).fetchone()
     if own is not None:
+        # A later tick returns the stage its own claim only if it is still authorised: a plan
+        # lock pinning the snapshot may have committed since the claim opened (fail closed).
+        _refuse_unplanned_own_claim(connection, spec, stage)
         return True, _claim(own)
     upstream = sorted({item.stage for item in stage.inputs if item.kind == "stage"})
     for key in upstream:
@@ -733,6 +737,23 @@ def open_claim(
         "SELECT * FROM campaign_holdout_claims WHERE id=?", (claim_id,)
     ).fetchone()
     return True, _claim(row)
+
+
+def _refuse_unplanned_own_claim(connection: sqlite3.Connection, spec: Any, stage: Any) -> None:
+    """Raise ``PlanSealRefused`` when a stage holding its own claim is no longer authorised:
+    its holdout is plan-sealed and not the plan's claim, the seals cannot be read, or its
+    input is a copy of a plan-sealed snapshot."""
+    seals = _seals_or_none(connection)
+    if seals is None:
+        raise PlanSealRefused(PLAN_SEAL_UNREADABLE, "the plan seals cannot be read")
+    if _plan_sealed_holdout(seals, stage):
+        problem = plan_claim_problem(connection, spec, stage)
+        if problem is not None:
+            raise PlanSealRefused(*problem)
+        return
+    item = _holdout_item(stage)
+    if item is not None and _plan_sealed_copy(connection, seals, item):
+        raise PlanSealRefused(PLAN_SEALED_INPUT_REFUSED, _copy_reason(stage, item))
 
 
 def _seals_or_none(connection: sqlite3.Connection) -> list[Any] | None:

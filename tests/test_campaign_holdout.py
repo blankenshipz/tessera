@@ -1788,6 +1788,36 @@ def test_open_claim_fails_closed_on_unreadable_seals(tmp_path, _synthetic_module
     assert _no_claim(world, "campaign_u")
 
 
+def test_open_claim_does_not_return_an_unplanned_own_claim_on_a_snapshot_pinned_later(
+    tmp_path, _synthetic_module
+):
+    """gate-v2e f1: an ordinary holdout stage that opened its claim before a plan lock
+    pinning its snapshot does not get that claim back on a later tick: the own-claim path
+    repeats the plan checks, so the release never reaches an unauthorised campaign."""
+    from tessera_control.plan_seals import PlanSealRefused
+
+    world = _world(tmp_path)
+    labels = _labels(world)
+    spec = _spec(world.env, labels, name="race-own")
+    _insert_claim_row(world, "campaign_race", labels[1], "example/ordinary", "scored")
+    _lock_plan_pinning(world, *labels)
+    result = _open_direct(world, spec, "campaign_race")
+    assert isinstance(result, PlanSealRefused)
+    assert result.code == "holdout_claim_not_planned"
+
+
+def test_open_claim_returns_the_planned_stage_its_own_claim(tmp_path, _modules):
+    """gate-v2e f1: a retry or re-approval of the authorised planned holdout stage still
+    gets its own claim back."""
+    world, labels, recorded = _plan_world(tmp_path)
+    _insert_claim_row(world, "campaign_first", labels[1], PLANNED_SCOPE, "scored")
+    result = _open_direct(world, _pinned(world.env, labels, recorded), "campaign_first")
+    assert not isinstance(result, Exception)
+    held, claim = result
+    assert held is True
+    assert claim["claim_id"] == "holdout_claim_campaign_first"
+
+
 @pytest.mark.parametrize(
     ("kind", "code"),
     [("pinned", "holdout_claim_not_planned"), ("copy", "plan_sealed_input_refused")],
