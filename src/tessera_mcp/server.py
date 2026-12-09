@@ -15,6 +15,8 @@ from pydantic import TypeAdapter
 
 from tessera_control.campaign_models import TERMINAL_CAMPAIGN, AnyCampaignSpec
 from tessera_control.models import ExecutionSpec
+from tessera_control.tool_registry_mcp_table import MCP_TOOLS
+from tessera_control.tool_registry_platform import mcp_scopes
 from tessera_mcp.agent_loop_tools import register_agent_loop_tools
 from tessera_mcp.client import ControlClient, ControlError
 from tessera_mcp.config import Config
@@ -31,68 +33,10 @@ from tessera_mcp.review_tools import (
 from tessera_mcp.spec_template import TemplateError, render_spec
 from tessera_mcp.stage_retry import RetryRefused, build_retry_spec
 
-# Scope each read tool needs; a tool is registered only when its scope is enrolled.
-CAMPAIGN_TOOL_SCOPES = {
-    "tessera_submit_campaign": "campaign:submit",
-    "tessera_get_campaign": "campaign:read",
-    "tessera_list_campaigns": "campaign:read",
-    "tessera_get_campaign_receipt": "campaign:read",
-    "tessera_campaign_report": "campaign:read",
-    "tessera_cancel_campaign": "campaign:cancel",
-    "tessera_list_snapshots": "snapshot:read",
-    "tessera_get_snapshot": "snapshot:read",
-    "tessera_get_snapshot_license_labels": "snapshot:read",
-    "tessera_campaign_outputs": "artifact:read",
-    "tessera_campaign_logs": "campaign:logs",
-    "tessera_campaign_stage_watch": "campaign:logs",
-    "tessera_campaign_stage_status": "campaign:logs",
-    "tessera_campaign_budget": "budget:read",
-    "tessera_campaign_retries": "campaign:read",
-    "tessera_campaign_standing_status": "campaign:read",
-    # Platform stuck-campaign detections: listing is read-only; acknowledging marks one seen.
-    "tessera_list_stuck_campaigns": "campaign:read",
-    "tessera_acknowledge_stuck": "campaign:cancel",
-    "tessera_heavy_local_audit": "campaign:read",
-    "tessera_campaign_gate_decisions": "campaign:read",
-    # ADR 0068: read-only one-time holdout claims and their scored metrics.
-    "tessera_campaign_holdout": "campaign:read",
-    "tessera_campaign_holdout_claims": "campaign:read",
-    # ADR 0055: steering. Validation is a dry-run submit; the others only reduce authority.
-    "tessera_validate_campaign_spec": "campaign:submit",
-    # ADR 0124: render a spec from a template plus values; submit is still an ordinary submit.
-    "tessera_render_campaign_spec": "campaign:submit",
-    "tessera_submit_rendered_campaign": "campaign:submit",
-    "tessera_campaign_wave_receipts": "campaign:read",
-    "tessera_prepare_stage_retry": "campaign:read",
-    # ADR 0069: a server-side re-run is an ordinary submission (a person approves its digest).
-    "tessera_rerun_campaign": "campaign:submit",
-    "tessera_campaign_grants": "campaign:logs",
-    "tessera_reduce_campaign_budget": "campaign:cancel",
-    "tessera_revoke_campaign_release": "campaign:cancel",
-    # ADR 0061: pause/resume, a lower-only concurrency limit and single-stage cancel.
-    "tessera_pause_campaign": "campaign:cancel",
-    "tessera_resume_campaign": "campaign:cancel",
-    "tessera_limit_campaign_concurrency": "campaign:cancel",
-    "tessera_cancel_campaign_stage": "campaign:cancel",
-    # ADR 0060: filters a stage's approved provider candidates; never adds one.
-    "tessera_steer_campaign_placement": "campaign:cancel",
-    # Project limits and spend: the ceiling a budget or concurrency reduction works within.
-    "tessera_project_spend": "budget:read",
-    # ADR 0143: approved submissions. A person records the approval; the agent only consumes or
-    # cancels it. There is no tool that creates, approves or widens one.
-    "tessera_list_pending_submissions": "campaign:read",
-    "tessera_read_submission": "campaign:read",
-    "tessera_cancel_submission": "campaign:cancel",
-    "tessera_submit_cleared_campaign": "campaign:submit_cleared",
-    # ADR 0122: owner-signed approval delegations. A person creates and revokes them; there is
-    # no tool that creates, edits, signs or revokes one. The agent reads them and may act only
-    # inside a delegation's written rule.
-    "tessera_list_approval_delegations": "campaign:read",
-    "tessera_get_approval_delegation": "campaign:read",
-    "tessera_delegation_escalations": "campaign:read",
-    "tessera_delegated_approve_campaign": "campaign:decide_delegated",
-    "tessera_delegated_gate_decision": "campaign:decide_delegated",
-}
+# Scope each read tool needs; a tool is registered only when its scope is enrolled. The tables
+# derive from the tool registry (tessera_control.tool_registry_mcp_table), the one declaration of
+# each MCP tool's group and scope; tests/test_mcp_registry_view.py pins today's values.
+CAMPAIGN_TOOL_SCOPES = mcp_scopes("campaign")
 # Further scopes a tool needs besides its own: it is registered only when all are enrolled, so a
 # tool never appears in the list only to fail at runtime.
 ALSO_REQUIRES = {
@@ -261,11 +205,7 @@ def register_reasoning_grant_tool(server: FastMCP, client: ControlClient) -> Non
     server.tool(annotations=write)(tessera_issue_reasoning_grant)
 
 
-RETENTION_TOOL_SCOPES = {
-    "tessera_storage_retention_status": "retention:read",
-    "tessera_storage_retention_plan": "retention:read",
-    "tessera_storage_retention_apply": "retention:apply",
-}
+RETENTION_TOOL_SCOPES = mcp_scopes("storage_retention")
 
 
 def register_storage_retention_tool(
@@ -623,6 +563,19 @@ def register_campaign_tools(
         """
         return await client.campaign_view(campaign_id, "stage-status")
 
+    async def tessera_campaign_watch_facts(campaign_id: str) -> dict[str, Any]:
+        """Read the recorded per-attempt facts a watchdog acts on (campaign:logs, read-only).
+
+        Per stage's latest attempt: state, failure class, exit code, whether an outcome is
+        recorded, whether the live check still runs, lease fenced (true/false/null), first
+        lease issue time and predicted clear time, hung, guardian stop confirmed, exposure
+        open and the output sha256 digest; plus distinct lost-lease event ids for the
+        campaign. Give-up and lease-expired events have no control record and read
+        "unknown". Ids, codes, times and digests only: never output text. An agent reads only
+        campaigns it submitted (not_own_campaign).
+        """
+        return await client.campaign_view(campaign_id, "watch-facts")
+
     async def tessera_campaign_retries(campaign_id: str) -> dict[str, Any]:
         """Read a campaign's infrastructure-retry state (campaign:read).
 
@@ -642,7 +595,7 @@ def register_campaign_tools(
         campaigns hold and have settled (budget:read, read-only). An agent sees the limits, its
         own campaigns' held and settled totals and whether the shared ceiling still has
         headroom, not other agents' spend. Use it before reducing a campaign's budget or
-        concurrency; no tool raises a limit.
+        changing its concurrency; no tool raises a project or operator limit.
         """
         return await client.project_spend()
 
@@ -902,14 +855,28 @@ def register_campaign_tools(
         reason: str,
         idempotency_key: str,
     ) -> dict[str, Any]:
-        """Cap how many of your campaign's stages may run at once. Lower-only.
+        """Cap how many of your campaign's stages may run at once; raise or lower it.
 
-        An existing limit can only be lowered; the project's own concurrency (the operator's
-        limit) still applies on top and cannot be raised by any tool.
+        Lowering always works. Raising works on a limit you (an agent) set, never on one a
+        person set (403), and never above the binding layer (422 names it: the project's
+        concurrency, the operator's project ceiling, or for an all-Salad campaign the operator's
+        Salad route width). No tool raises those layers. Read them first with
+        tessera_campaign_concurrency_limits.
         """
         return await client.limit_campaign_concurrency(
             campaign_id, expected_revision, max_concurrent_stages, reason, idempotency_key
         )
+
+    async def tessera_campaign_concurrency_limits(campaign_id: str) -> dict[str, Any]:
+        """Read every concurrency layer of your campaign (campaign:read, read-only).
+
+        Each layer's value and what it counts in flight: the campaign's own limit (and whether
+        a person or an agent set it), the project's limit, the operator's project ceiling, and
+        for a campaign with Salad stages the control route width, the executors' route limit
+        and the guardians' open-frame limit. Also the binding layer, the effective limit and
+        the highest value tessera_limit_campaign_concurrency may raise the campaign limit to.
+        """
+        return await client.campaign_view(campaign_id, "concurrency-limits")
 
     async def tessera_cancel_campaign_stage(
         campaign_id: str,
@@ -925,6 +892,25 @@ def register_campaign_tools(
         """
         return await client.cancel_campaign_stage(
             campaign_id, stage_key, expected_revision, reason, idempotency_key
+        )
+
+    async def tessera_end_hung_live_check(
+        campaign_id: str,
+        stage_key: str,
+        attempt: int,
+        reason: str,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        """End the hung live check of your campaign's running attempt (ADR 0281).
+
+        Allowed only when control's own records show the attempt running with no outcome, its
+        lease fenced, and at least 30 minutes past its predicted clear time (first lease + 2 h);
+        otherwise refused with a hang_* code and nothing happens. The attempt then becomes
+        unknown and the platform's reconcile settles it; no stop is confirmed and no money is
+        released by this call. Asking again answers the first request.
+        """
+        return await client.end_hung_live_check(
+            campaign_id, stage_key, attempt, reason, idempotency_key
         )
 
     async def tessera_steer_campaign_placement(
@@ -1010,8 +996,11 @@ def register_campaign_tools(
         The platform computes from recorded data whether the delegation's written rule is
         met; it approves only then. Otherwise it refuses with a 409 ``outside_delegation``
         carrying reason codes, and the owner is asked. This never raises a cap or changes a
-        spec. Read the campaign first with tessera_get_campaign for its revision and spec
-        digest; never guess them. Persist the idempotency_key so a retry reuses it.
+        spec. With a launch plan in the delegation, only a listed spec digest whose launch
+        count is not used up is covered, and the approval sets the plan's starting
+        concurrency limit. You can never approve a campaign you submitted. Read the
+        campaign first with tessera_get_campaign for its revision and spec digest; never
+        guess them. Persist the idempotency_key so a retry reuses it.
         """
         return await client.delegated_approve_campaign(
             campaign_id, delegation_id, expected_revision, expected_spec_digest, idempotency_key
@@ -1051,6 +1040,7 @@ def register_campaign_tools(
         "tessera_limit_campaign_concurrency",
         "tessera_cancel_campaign_stage",
         "tessera_steer_campaign_placement",
+        "tessera_end_hung_live_check",
         "tessera_acknowledge_stuck",
         "tessera_cancel_submission",
         "tessera_submit_cleared_campaign",
@@ -1073,6 +1063,7 @@ def register_campaign_tools(
         tessera_campaign_logs,
         tessera_campaign_stage_watch,
         tessera_campaign_stage_status,
+        tessera_campaign_watch_facts,
         tessera_campaign_budget,
         tessera_campaign_retries,
         tessera_campaign_standing_status,
@@ -1092,7 +1083,9 @@ def register_campaign_tools(
         tessera_pause_campaign,
         tessera_resume_campaign,
         tessera_limit_campaign_concurrency,
+        tessera_campaign_concurrency_limits,
         tessera_cancel_campaign_stage,
+        tessera_end_hung_live_check,
         tessera_steer_campaign_placement,
         tessera_project_spend,
         tessera_list_pending_submissions,
@@ -1226,11 +1219,13 @@ def create_server(
     review_decision_tool: bool = False,
     agent_loop_marker: Path | None = None,
     agent_loop_ledger: Path | None = None,
+    agent_run_store: Path | None = None,
     person_enrollment_tool: bool = False,
     storage_retention_tool: bool = False,
     model_spend_resolve_tool: bool = False,
     retention_actions: frozenset[str] | None = None,
     reasoning_grant_tool: bool = False,
+    agent_talk_tools: bool = False,
 ) -> FastMCP:
     server = FastMCP(
         "Tessera research bench",
@@ -1340,9 +1335,11 @@ def create_server(
         register_review_decision_tools(server, client)
     if agent_loop_marker is not None:
         # Opt-in (ADR 0089): PERMITTED_TOOLS is unchanged. Pause and status only; no resume.
-        register_agent_loop_tools(server, agent_loop_marker, agent_loop_ledger, client)
-    elif agent_loop_ledger is not None:
-        raise ValueError("agent_loop_ledger requires agent_loop_marker.")
+        register_agent_loop_tools(
+            server, agent_loop_marker, agent_loop_ledger, client, agent_run_store
+        )
+    elif agent_loop_ledger is not None or agent_run_store is not None:
+        raise ValueError("agent_loop_ledger and agent_run_store require agent_loop_marker.")
     if person_enrollment_tool:
         # Owner-only; run with the owner's own credential file.
         register_person_enrollment_tools(server, client)
@@ -1352,6 +1349,11 @@ def create_server(
     if reasoning_grant_tool:
         # Operator-enabled; the control API accepts it only from a person's session credential.
         register_reasoning_grant_tool(server, client)
+    if agent_talk_tools:
+        # Owner-only (ADR 0256); run with a person's own credential file.
+        from .agent_talk_tools import register_agent_talk_tools
+
+        register_agent_talk_tools(server, client)
     if storage_retention_tool or retention_actions:
         # Status by --storage-retention-tool or retention:read; plan/apply by enrolled scope.
         register_storage_retention_tool(server, client, retention_actions)
@@ -1361,7 +1363,16 @@ def create_server(
     if model_spend_tools:
         # Registered only when the credential's live scopes include model_spend:read.
         register_model_spend_tools(server, client)
+    _registry_view(server)
     return server
+
+
+def _registry_view(server: FastMCP) -> None:
+    """Fail closed: every registered tool must be declared in the tool registry's MCP table."""
+    undeclared = sorted(tool.name for tool in server._tool_manager.list_tools())
+    undeclared = [name for name in undeclared if name not in MCP_TOOLS]
+    if undeclared:
+        raise ValueError("MCP tool without a registry declaration: " + ", ".join(undeclared))
 
 
 # budget:read alone never turns campaign tools on: results-only credentials hold it and the
@@ -1483,6 +1494,14 @@ def main(argv=None):
         help="loop ledger file the status tool reads read-only; requires --agent-loop-marker",
     )
     parser.add_argument(
+        "--agent-run-store",
+        type=Path,
+        help=(
+            "agent runs' state directory (ADR 0203) the status tool reads read-only for per-run "
+            "stop requested/observed; requires --agent-loop-marker"
+        ),
+    )
+    parser.add_argument(
         "--person-enrollment-tool",
         action="store_true",
         help=(
@@ -1518,9 +1537,20 @@ def main(argv=None):
             "run it as a separate operator server with its own credential file"
         ),
     )
+    parser.add_argument(
+        "--agent-talk-tools",
+        action="store_true",
+        help=(
+            "register the owner's talk surface for live agents (tessera_agents, "
+            "tessera_agent_say, ..., ADR 0256). Every route is owner-only, so run it as a "
+            "separate operator server with a person's own credential file"
+        ),
+    )
     arguments = parser.parse_args(argv)
     if arguments.agent_loop_ledger is not None and arguments.agent_loop_marker is None:
         parser.error("--agent-loop-ledger requires --agent-loop-marker")
+    if arguments.agent_run_store is not None and arguments.agent_loop_marker is None:
+        parser.error("--agent-run-store requires --agent-loop-marker")
     # MCP SDK exception logging can include caller arguments. Never emit it to host logs.
     logging.disable(logging.CRITICAL)
     try:
@@ -1538,6 +1568,7 @@ def main(argv=None):
         or arguments.person_enrollment_tool
         or arguments.model_spend_resolve_tool
         or arguments.reasoning_grant_tool
+        or arguments.agent_talk_tools
     ):
         campaign_tools = False  # a decision flag alone is a decision-only server
     live = None
@@ -1551,6 +1582,7 @@ def main(argv=None):
         or arguments.person_enrollment_tool
         or arguments.model_spend_resolve_tool
         or arguments.reasoning_grant_tool
+        or arguments.agent_talk_tools
         or approve_only
     ):
         live = _live_actions(client)  # explicit --campaign-tools[/-no]: review still follows scopes
@@ -1581,18 +1613,23 @@ def main(argv=None):
         extra["agent_loop_marker"] = arguments.agent_loop_marker
         if arguments.agent_loop_ledger is not None:
             extra["agent_loop_ledger"] = arguments.agent_loop_ledger
+        if arguments.agent_run_store is not None:
+            extra["agent_run_store"] = arguments.agent_run_store
     if arguments.storage_retention_tool:
         extra["storage_retention_tool"] = True
     if arguments.model_spend_resolve_tool:
         extra["model_spend_resolve_tool"] = True
     if arguments.reasoning_grant_tool:
         extra["reasoning_grant_tool"] = True
+    if arguments.agent_talk_tools:
+        extra["agent_talk_tools"] = True
     decision_only = (
         arguments.approval_tool
         or arguments.review_decision_tool
         or arguments.person_enrollment_tool
         or arguments.model_spend_resolve_tool
         or arguments.reasoning_grant_tool
+        or arguments.agent_talk_tools
     ) and not arguments.storage_retention_tool
     if campaign_actions is not None:
         held = campaign_actions

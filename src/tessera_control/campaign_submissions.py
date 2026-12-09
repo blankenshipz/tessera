@@ -526,6 +526,13 @@ class CampaignSubmissionStore(CampaignStore):
                     )
                 lineage = plan["lineage"]
                 source_id = source["id"]
+            if getattr(spec, "preflight", None) is not None:
+                # ADR 0276: a preflight is derived from a submitted campaign; there is no way yet
+                # to bind one to an approved submission, so it would wait forever.
+                raise Conflict(
+                    "An approved submission cannot ask for a preflight yet: submit the campaign "
+                    "and approve it after its preflight passed."
+                )
             digest_value = spec_digest(spec)
             if body.expected_spec_digest is not None and digest_value != body.expected_spec_digest:
                 raise Conflict("Spec digest does not match expected_spec_digest.")
@@ -713,6 +720,11 @@ class CampaignSubmissionStore(CampaignStore):
         reason = program_budget.check_admission(
             connection, row["project_id"], row["per_run_budget_cap_cents"]
         )
+        if reason is None:
+            # ADR 0276: the preflight rules hold for an approved submission too.
+            from .campaign_preflight import admission_refusal
+
+            reason = admission_refusal(connection, row, spec)
         if reason is not None:
             raise refuse(reason)
         headroom = _headroom(connection, row["project_id"])

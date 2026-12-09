@@ -16,6 +16,7 @@ from .admin_models import (
 from .execution_api import Actor, Key, result
 from .external_agent_api import Actor as ExternalActor
 from .protected_secrets import ProtectedSecretStore
+from .route_access import declare_routes
 from .store import Forbidden
 
 # The project routes and the deployment-wide provider trust routes share one router so the
@@ -119,6 +120,25 @@ def reload_provider_trust(actor: Actor, key: Key, store: TrustStore):
     """Human only: re-read the configured file; there is no write route."""
     return result(store.reload(actor, key))
 
+
+declare_routes(
+    project_router,
+    {
+        "GET /admin/projects/{project_id}/records/{ident}/enrollment": "owner",
+        "GET /admin/projects/{project_id}/records/{ident}/salad-setup": "read",
+        "GET /admin/projects/{project_id}/records": "read",
+        "POST /admin/projects/{project_id}/records": "propose",
+        "POST /admin/projects/{project_id}/records/{ident}/commands": "propose",
+        "GET /admin/projects/{project_id}/audit": "owner",
+    },
+)
+declare_routes(
+    trust_router,
+    {
+        "GET /admin/provider-trust": "read",
+        "POST /admin/provider-trust/reload": "owner",
+    },
+)
 
 router.include_router(project_router)
 router.include_router(trust_router)

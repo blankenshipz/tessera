@@ -37,6 +37,14 @@ RestartPreventExitStatus=2
 KillMode=process
 OOMPolicy=continue
 TimeoutStopSec=30
+# Memory bound for this unit's cgroup: the executor and its route children together, at most
+# 1G of RAM plus 256M of swap. At the bound the kernel reclaims file cache and then OOM-kills the
+# largest process in the unit (OOMPolicy=continue keeps the rest). No MemoryHigh: above it the
+# kernel throttles every process here, including the route children that send the guardian's
+# heartbeats. Check MemoryPeak and MemorySwapPeak after a deploy; raise the bound only in a
+# drop-in (see README.md, "Executor memory").
+MemoryMax=1G
+MemorySwapMax=256M
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes

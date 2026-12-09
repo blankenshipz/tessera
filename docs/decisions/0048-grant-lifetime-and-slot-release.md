@@ -7,7 +7,10 @@ Implemented. No schema change. Amends the `grant_ttl_seconds` bound of
 settlement rules; it leaves the human reconcile routes and the unknown-attempt rules
 unchanged, and it is consistent with
 [ADR 0046](0046-automatic-not-started-reconciliation.md) (refused launches): see
-"Interaction with ADR 0046" below.
+"Interaction with ADR 0046" below. Amended by
+[ADR 0279](0279-parallel-stages-in-one-campaign.md) ("Shared input release"): a release
+renewal never revokes a release a parallel sibling stage still holds, and "a new release
+would end no later" compares whole seconds.
 
 ## Context
 

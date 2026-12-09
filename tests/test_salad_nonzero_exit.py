@@ -31,8 +31,9 @@ from tessera_control.salad_live_check import _note_start_evidence
 DIGEST = "d" * 64
 
 
-def _events(codes, names=("instance_started", "instance_exited"), outcome="read"):
-    return dict(outcome=outcome, events=list(names), exit_codes=list(codes), machines=2)
+def _events(codes, names=("instance_started", "instance_exited"), outcome="read", machines=1):
+    # One machine: two or more is move evidence (ADR 0264), which these exit rules do not test.
+    return dict(outcome=outcome, events=list(names), exit_codes=list(codes), machines=machines)
 
 
 class _Rt:

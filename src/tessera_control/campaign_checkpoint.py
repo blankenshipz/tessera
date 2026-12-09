@@ -29,6 +29,8 @@ from .late_bound_inputs import UNLABELLED, ResolvedStageInput
 # lane is merged.
 CHECKPOINT_PATH = "checkpoint.bin"
 CHECKPOINT_EVENT = "campaign.interrupted_checkpointed"
+# Recorded once when a recorded checkpoint was not bound to a retry (see ``resume_refusal``).
+REFUSED_EVENT = "campaign.checkpoint_resume_refused"
 # Recorded when a retry's composed input snapshot was built with the checkpoint in it.
 COMPOSED_EVENT = "campaign.checkpoint_snapshot_composed"
 # A checkpoint is derived from the stage's own inputs: the most restrictive class.
@@ -99,16 +101,78 @@ def salvaged_checkpoint(
     )
 
 
+def placed_image(
+    connection: sqlite3.Connection, campaign: Mapping[str, Any], attempt: Mapping[str, Any]
+) -> str | None:
+    """The image the attempt was actually placed with: its grant's ``pinned_image`` (read in the
+    campaign's own project), else None (no grant, another tenant's, or not a
+    digest-pinned reference). Never the spec stage's image."""
+    grant_id = attempt.get("grant_id")
+    if grant_id is None:
+        return None
+    row = connection.execute(
+        "SELECT pinned_image FROM execution_grants WHERE id=? AND project_id=?",
+        (grant_id, campaign.get("project_id")),
+    ).fetchone()
+    image = None if row is None else row[0]
+    return image if isinstance(image, str) and "@sha256:" in image else None
+
+
+def resume_refusal(payload: Mapping[str, Any], campaign: Mapping[str, Any], image: str | None):
+    """A closed code when the recorded checkpoint may not be resumed by an attempt placed on
+    ``image``, else None: ``spec_changed`` (another campaign spec wrote it), ``image_unknown``
+    (the event carries an image key but the image that wrote it, or the one the resuming
+    attempt runs, is unknown: fail closed) or ``image_changed`` (they differ). An event
+    recorded before a field was kept (no ``spec_digest``, no ``image`` key) is not checked on
+    that field."""
+    recorded = payload.get("spec_digest")
+    if recorded is not None and recorded != campaign.get("spec_digest"):
+        return "spec_changed"
+    if "image" in payload:
+        recorded = payload.get("image")
+        if recorded is None or image is None:
+            return "image_unknown"
+        if recorded != image:
+            return "image_changed"
+    return None
+
+
 def retry_checkpoint(
-    connection: sqlite3.Connection, campaign: Mapping[str, Any], stage_key: str
+    connection: sqlite3.Connection,
+    campaign: Mapping[str, Any],
+    stage_key: str,
+    *,
+    image: str | None = None,
 ) -> ResolvedStageInput | None:
     """The checkpoint for the next attempt (see ``retry_checkpoint_from``), else None."""
-    found = retry_checkpoint_from(connection, campaign, stage_key)
+    found = retry_checkpoint_from(connection, campaign, stage_key, image=image)
     return None if found is None else found[0]
 
 
+def refused_checkpoint(
+    connection: sqlite3.Connection,
+    campaign: Mapping[str, Any],
+    stage_key: str,
+    image: str | None,
+) -> tuple[str, str, int] | None:
+    """``(reason, digest, from_attempt)`` when the preceding attempt left a checkpoint that
+    ``resume_refusal`` refuses to bind, else None."""
+    event = _preceding_event(connection, campaign, stage_key)
+    if event is None:
+        return None
+    payload, attempt = event
+    reason = resume_refusal(payload, campaign, image)
+    if reason is None:
+        return None
+    return reason, str(payload.get("digest")), attempt
+
+
 def retry_checkpoint_from(
-    connection: sqlite3.Connection, campaign: Mapping[str, Any], stage_key: str
+    connection: sqlite3.Connection,
+    campaign: Mapping[str, Any],
+    stage_key: str,
+    *,
+    image: str | None = None,
 ) -> tuple[ResolvedStageInput, int] | None:
     """The checkpoint recorded for the attempt immediately before the one being (or about to
     be) run, else None.
@@ -117,6 +181,20 @@ def retry_checkpoint_from(
     A checkpoint of an earlier attempt is never resumed once a later attempt failed for another
     reason: that later run may have trained past, or away from, it, and a silent resume from a
     stale file is worse than a clean start."""
+    event = _preceding_event(connection, campaign, stage_key)
+    if event is None or resume_refusal(event[0], campaign, image) is not None:
+        return None
+    try:
+        return ResolvedStageInput.from_json(event[0]["input"]), event[1]
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _preceding_event(
+    connection: sqlite3.Connection, campaign: Mapping[str, Any], stage_key: str
+) -> tuple[dict[str, Any], int] | None:
+    """The recorded checkpoint payload of the highest-numbered failed attempt, with that
+    attempt's number."""
     last = connection.execute(
         """SELECT max(attempt) FROM campaign_stage_attempts
         WHERE campaign_id=? AND stage_key=? AND failure_class IS NOT NULL""",
@@ -135,9 +213,10 @@ def retry_checkpoint_from(
     if found is None:
         return None
     try:
-        return ResolvedStageInput.from_json(json.loads(found[0])["input"]), int(last[0])
-    except (KeyError, TypeError, ValueError):
+        payload = json.loads(found[0])
+    except ValueError:
         return None
+    return (payload, int(last[0])) if isinstance(payload, dict) else None
 
 
 def recorded_checkpoints(
@@ -204,3 +283,29 @@ def ever_composed(
         ).fetchone()
         is not None
     )
+
+
+def resumed_from(
+    connection: sqlite3.Connection, campaign: Mapping[str, Any], stage_key: str, attempt: int
+) -> dict[str, Any] | None:
+    """``{digest, bytes, from_attempt}`` of the checkpoint the given attempt was composed with
+    (receipt evidence), else None. Events recorded before ``from_attempt`` was kept give None."""
+    found = connection.execute(
+        """SELECT payload_json FROM events WHERE project_id=? AND event_type=?
+        AND json_extract(payload_json, '$.campaign_id') = ?
+        AND json_extract(payload_json, '$.stage_key') = ?
+        AND json_extract(payload_json, '$.attempt') = ?
+        ORDER BY rowid DESC LIMIT 1""",
+        (campaign["project_id"], COMPOSED_EVENT, campaign["id"], stage_key, attempt),
+    ).fetchone()
+    if found is None:
+        return None
+    try:
+        payload = json.loads(found[0])
+        return {
+            "digest": payload["checkpoint_digest"],
+            "bytes": ResolvedStageInput.from_json(payload["input"]).bytes,
+            "from_attempt": payload["from_attempt"],
+        }
+    except (KeyError, TypeError, ValueError):
+        return None

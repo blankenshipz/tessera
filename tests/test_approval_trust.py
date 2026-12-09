@@ -104,17 +104,19 @@ def test_issuing_human_session_still_works_with_bare_owner(client, state):
     assert client.get("/me", headers=credential).status_code == 200
 
 
-def test_task_approval_owner_without_label_is_refused(client, state):
+def test_task_approval_owner_without_label_is_admitted_as_unlabelled(client, state):
+    # ADR 0202: access is decided by the authenticated principal; a bare owner is admitted.
     _, task = draft_task(client, state, "a")
     response = client.post(
         f"/tasks/{task['id']}/approve",
         headers=mut(owner(state), "approve-a"),
         json=approve_body(task),
     )
-    assert response.status_code == 403
-    assert "human_session" in response.json()["detail"]
-    assert "X-Tessera-Automation" in response.json()["detail"]
-    assert events(state, "task.approved") == []
+    assert response.status_code == 200, response.text
+    (event,) = events(state, "task.approved")
+    assert event["credential_kind"] == "local_owner"
+    assert event["decision_class"] == "owner_unlabelled"
+    assert event["automation"] is False
 
 
 def test_task_approval_owner_with_label_is_recorded_as_automation(client, state):
@@ -364,14 +366,15 @@ REDUCE_ONLY_ENDPOINTS = {
 
 
 @pytest.mark.parametrize("name", sorted(DECISION_ENDPOINTS))
-def test_every_decision_family_refuses_bare_owner_but_not_labelled_callers(client, state, name):
+def test_every_decision_family_admits_bare_owner_past_the_trust_gate(client, state, name):
     path, body = DECISION_ENDPOINTS[name]
     human = issue(client, state, "human_session", "human")
-    bare = client.post(path, headers=mut(owner(state), "bare"), json=body)
-    assert bare.status_code == 403, bare.text
-    assert "X-Tessera-Automation" in bare.json()["detail"]
-    # Past the trust gate the unknown ids are simply not found / conflicting.
-    for headers in (mut(owner(state), "lab", **LABEL), mut(human, "human")):
+    # ADR 0202: the bare owner is admitted; unknown ids are simply not found / conflicting.
+    for headers in (
+        mut(owner(state), "bare"),
+        mut(owner(state), "lab", **LABEL),
+        mut(human, "human"),
+    ):
         response = client.post(path, headers=headers, json=body)
         assert response.status_code != 403 or "X-Tessera-Automation" not in response.text, name
         assert response.status_code in (404, 409, 422), (name, response.text)
@@ -447,7 +450,7 @@ def test_ingestion_reject_by_bare_owner_succeeds_and_stamps_provenance(tmp_path)
     assert "automation_label" not in event
 
 
-def test_ingestion_approve_by_bare_owner_is_refused_without_changing_state(tmp_path):
+def test_ingestion_approve_by_bare_owner_is_admitted_and_recorded_unlabelled(tmp_path):
     state_dir, proposal = _ingestion_proposal(tmp_path)
     client = TestClient(create_app(state_dir))
     response = client.post(
@@ -459,8 +462,10 @@ def test_ingestion_approve_by_bare_owner_is_refused_without_changing_state(tmp_p
             "rationale": "ok",
         },
     )
-    assert response.status_code == 403, response.text
-    assert events(state_dir, "research.dataset_ingestion_reviewed") == []
+    # ADR 0202: the bare owner is admitted by principal and recorded as unlabelled.
+    assert response.status_code == 200, response.text
+    (event,) = events(state_dir, "research.dataset_ingestion_reviewed")
+    assert event["decision_class"] == "owner_unlabelled"
 
 
 def test_desktop_owner_gated_action_outside_task_approval_is_unverified(tmp_path):

@@ -95,6 +95,54 @@ class ReviewRule(_Strict):
         return value
 
 
+SpecDigest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+MAX_PLAN_ITEMS = 32
+MAX_LAUNCHES_PER_DIGEST = 100
+MAX_STARTING_LIMIT = 64  # the steering command's own bound (MAX_CONCURRENT_LIMIT)
+StartingLimit = Annotated[int, Field(strict=True, ge=1, le=MAX_STARTING_LIMIT)]
+
+
+class LaunchPlanItem(_Strict):
+    """One pre-approved launch: the exact spec digest, how many campaigns with that digest the
+    delegation may approve in total (cancelled ones included; a count is never given back), and
+    optionally a starting concurrency limit for them that overrides the plan's."""
+
+    spec_digest: SpecDigest
+    max_launches: Annotated[int, Field(strict=True, ge=1, le=MAX_LAUNCHES_PER_DIGEST)]
+    starting_max_concurrent_stages: StartingLimit | None = None
+
+
+class LaunchPlan(_Strict):
+    """An owner-signed launch plan (ADR 0272). With one, a delegated approval covers only a
+    campaign whose spec digest is listed, only while that digest's count is not used up, and the
+    approval's own transaction sets the campaign's starting concurrency limit, so the runner
+    never reserves a stage before the limit is in place. It only narrows the delegation: every
+    other term (ceiling, per-run cap, providers, approvals, review rule) still applies."""
+
+    items: Annotated[list[LaunchPlanItem], Field(min_length=1, max_length=MAX_PLAN_ITEMS)]
+    starting_max_concurrent_stages: StartingLimit = 1
+
+    @field_validator("items")
+    @classmethod
+    def unique_digests(cls, value: list[LaunchPlanItem]) -> list[LaunchPlanItem]:
+        digests = [item.spec_digest for item in value]
+        if len(set(digests)) != len(digests):
+            raise ValueError("launch plan spec digests must be unique")
+        return value
+
+    def item(self, digest: str) -> LaunchPlanItem | None:
+        return next((item for item in self.items if item.spec_digest == digest), None)
+
+    def starting_limit(self, digest: str) -> int | None:
+        """The starting limit for a listed digest, or None when the digest is not listed."""
+        item = self.item(digest)
+        if item is None:
+            return None
+        if item.starting_max_concurrent_stages is not None:
+            return item.starting_max_concurrent_stages
+        return self.starting_max_concurrent_stages
+
+
 class DelegationTerms(_Strict):
     version: Literal[1] = TERMS_VERSION
     # A program the operator configured (program budgets); when set, the campaign's project must
@@ -112,12 +160,17 @@ class DelegationTerms(_Strict):
     # ADR 0150: the per-run Salad reviews this delegation may resolve. Absent from the
     # canonical form (and so from the terms digest) when unset: existing digests are unchanged.
     review_rule: ReviewRule | None = None
+    # ADR 0272: an optional launch plan of exact spec digests. Absent from the canonical form
+    # (and so from the terms digest) when unset, like the review rule.
+    launch_plan: LaunchPlan | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent_review_rule(self, handler):
         value = handler(self)
         if self.review_rule is None:
             value.pop("review_rule", None)
+        if self.launch_plan is None:
+            value.pop("launch_plan", None)
         return value
 
     @field_validator("allowed_providers")

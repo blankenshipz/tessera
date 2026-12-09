@@ -1,7 +1,9 @@
 # ADR 0061: campaign pause and resume, a lower-only concurrency limit, single-stage cancel
 
 Status: accepted. Builds on ADR 0038 (campaign runner), 0045 (gates), 0053 (resolving a confirmed
-exit) and 0055 (MCP steering tools), whose open list named all three.
+exit) and 0055 (MCP steering tools), whose open list named all three. Amended by ADR 0254: the
+concurrency limit may now also be raised (a person's limit only by a person), bounded by the
+project, operator and Salad route-width layers; section 2's lower-only rule is superseded.
 
 ## Context
 

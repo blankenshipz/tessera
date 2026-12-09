@@ -151,16 +151,18 @@ def test_refused_with_409_until_spend_limits_exist(world, capsys):
     _no_secret(world, out)
 
 
-def test_the_owner_without_an_automation_label_is_refused(world):
-    """The CLI always labels; the same request without the label is refused by the platform."""
+def test_the_owner_without_an_automation_label_is_admitted_unlabelled(world):
+    """The CLI always labels; ADR 0202: the same request without a label is admitted."""
     _limits(world)
     arguments = cli.parser().parse_args(_argv(world))
     seen: list = []
     transport = _transport(world, seen)("http://127.0.0.1:8765", world.owner["Authorization"])
     path = f"/projects/{world.project}/agent-authority-grants"
     status, _ = transport("POST", path, reasoning_body(arguments), "unlabelled-1")
-    assert status == 403 and "X-Tessera-Automation" not in seen[0][4]
-    assert world.rows("SELECT * FROM agent_authority_grants") == []
+    assert status == 201 and "X-Tessera-Automation" not in seen[0][4]
+    assert len(world.rows("SELECT * FROM agent_authority_grants")) == 1
+    (event,) = world.events("agent_authority.issued")
+    assert event["decision_class"] == "owner_unlabelled"
 
 
 def test_an_agent_credential_cannot_issue_through_the_cli(world, tmp_path, capsys):

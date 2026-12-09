@@ -3,7 +3,9 @@
 ## Status
 
 Accepted. Amends ADR 0207 (lease-window requeue), ADR 0205 (exposure after a create) and ADR 0058
-(infrastructure retries). No schema change and no migration. Nothing here loosens a claim,
+(infrastructure retries). No schema change and no migration. Amended by ADR 0254: the 1 to 4
+bounds on `salad_max_concurrent_routes` and `max_concurrent_paid_routes` are now 1 to
+`ROUTE_WIDTH_HARD_CAP` (16); the operator's files are the ceiling. Nothing here loosens a claim,
 admission, spend, cancel (reduce-only) or sealing guard.
 
 ## Context

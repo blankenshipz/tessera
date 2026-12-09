@@ -449,11 +449,15 @@ def test_finish_integrity_failure_is_recorded_not_deferred(tmp_path):
     h.control.items = [item("route_started")]
     actions = h.executor.run_once()
     assert "finish_deferred" not in [a["action"] for a in actions]
-    assert actions[-1] == {
-        "action": "outcome_recorded",
-        "attempt_id": "att_1",
-        "detail": "no_manifest",
-    }
+    assert actions[-2:] == [
+        {"action": "outcome_recorded", "attempt_id": "att_1", "detail": "no_manifest"},
+        # ADR 0263: the one closed no-manifest signal follows the recorded outcome.
+        {
+            "action": "attempt_ended_without_manifest",
+            "attempt_id": "att_1",
+            "detail": "receipt_passed",
+        },
+    ]
 
 
 # --- M9: an unconfirmed stop of a created group ----------------------------------------------

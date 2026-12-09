@@ -37,8 +37,10 @@ def is_stage_failure_stop(stop_reason: object) -> bool:
 
 
 def keeps_retry(failure_class: object) -> bool:
-    """True for a failure that cost nothing and is bounded by ``retry.infra_retries`` (or its
-    own repeat bound), so a sibling's failure does not end the stage's retries."""
+    """True for an infrastructure failure bounded by ``retry.infra_retries`` (or its own repeat
+    bound), so a sibling's failure does not end the stage's retries. Most cost nothing, but not
+    all: ``infra_salad_stopped_no_output`` (ADR 0278), for one, is a paid run that settles its
+    whole hold. Each retry still stays inside the approved ``infra_retries`` worst case."""
     return (
         is_infra_class(failure_class)
         or failure_class == REALLOCATED_PRECUSTODY

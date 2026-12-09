@@ -366,7 +366,7 @@ def test_a_capacity_report_lands_in_the_heartbeat_event(tmp_path):
     "bad",
     [
         dict(CAPACITY, max_concurrent_paid_routes=0),
-        dict(CAPACITY, max_concurrent_paid_routes=5),
+        dict(CAPACITY, max_concurrent_paid_routes=65),
         dict(CAPACITY, in_flight=-1),
         dict(CAPACITY, in_flight=65),
         dict(CAPACITY, leased_pending=65),

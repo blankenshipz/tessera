@@ -11,7 +11,7 @@ One executor serves every operator profile its config names (``profile`` or ``pr
 ADR 0070) for its worker principal, so a CPU profile (ADR 0062) placed beside a GPU one is
 leased and run by the same process; work for a profile it does not name is refused.
 
-Routes run one at a time unless ``max_concurrent_paid_routes`` (1 to 4, default 1) is raised;
+Routes run one at a time unless ``max_concurrent_paid_routes`` (1 to 64, default 1) is raised;
 then each child waits on its own thread and a further route starts only while the guardian's
 own ``max_open_billable_frames`` admits it (docs/campaigns.md, Salad GPU stage executor).
 
@@ -26,7 +26,6 @@ configuration checks only: no lock, no control database, no credential read, not
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import json
 import logging
@@ -56,7 +55,7 @@ from pydantic import (
 )
 
 from . import exit_codes, maintenance_lock
-from .campaign_infra_retry import SAFETY_STOP_CAUSES
+from .campaign_infra_retry import SAFETY_STOP_CAUSES, closed_stop_cause
 from .campaign_salad_lease_cap import needed_seconds
 from .campaign_salad_lease_lapse import window_shortfall
 from .remote_execution_models import SALAD_PROVISIONING_ALLOWANCE_SECONDS
@@ -72,10 +71,19 @@ from .salad_campaign_profiles import (
 )
 from .salad_events import closed_record
 from .salad_exit_watch import nonzero_exit_codes
+from .salad_no_manifest import (
+    NO_MANIFEST_ACTION,
+    NO_MANIFEST_REASONS,
+    outcome_reason,
+    route_lost_reason,
+)
+from .salad_output_upload import file_digest
 from .salad_precreate import launch_effects, sent_launch_effects
+from .salad_terminal_feed import TerminalFeed, default_feed_path, feed_entry
 from .salad_termination import provider_termination
 from .salad_workload_contract import WorkloadContractV1
 from .store import canonical_digest
+from .worker_models import SALAD_ROUTE_WIDTH_MAX
 
 CONFIG_SCHEMA = "tessera.salad.campaign-executor.v1"
 RECEIPT_NAME = "salad-live-receipt.json"
@@ -220,7 +228,10 @@ class ExecutorConfig(_Closed):
     # is the serial executor: each route's child runs to completion inside the pass. Above 1, a
     # further route starts only while the guardian's own status names a ``max_open_billable_frames``
     # that admits it (the executor never plans past the guardian's setting); otherwise it waits.
-    max_concurrent_paid_routes: Annotated[int, Field(ge=1, le=4)] = 1
+    max_concurrent_paid_routes: Annotated[int, Field(ge=1, le=SALAD_ROUTE_WIDTH_MAX)] = 1
+    # ADR 0263: the owner-only terminal-attempt feed (one JSON line per attempt end) a local
+    # watcher tails. Absolute; default ``<work_directory>/terminal-attempts.jsonl``.
+    terminal_feed_file: _Path | None = None
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True, populate_by_name=True)
 
@@ -231,6 +242,13 @@ class ExecutorConfig(_Closed):
 
         if not is_source_pin(value):
             raise ValueError(SOURCE_PIN_ERROR)
+        return value
+
+    @field_validator("terminal_feed_file")
+    @classmethod
+    def _absolute_feed(cls, value: str | None) -> str | None:
+        if value is not None and (not Path(value).is_absolute() or ".." in Path(value).parts):
+            raise ValueError("terminal_feed_file must be an absolute path")
         return value
 
     @model_validator(mode="after")
@@ -614,6 +632,9 @@ GROUP_STOP_RECHECK_SECONDS = 30.0
 # least ROUTE_LOST_SETTLE_SECONDS apart, with no receipt on disk at the second, so a live check
 # still writing its receipt is never reported lost. Failed reports are bounded per process.
 ROUTE_LOST_MARKER = "route-lost.json"
+# ADR 0263: the route's one ``attempt_ended_without_manifest`` journal action was emitted (a
+# restarted executor that replays a terminal report never emits a second one).
+NO_MANIFEST_MARKER = "ended-without-manifest.json"
 ROUTE_LOST_SETTLE_SECONDS = 120.0
 ROUTE_LOST_MAX_FAILURES = 5
 # The executor's step breaker (ADR 0212 addendum): an attempt whose pre-launch step (grant poll,
@@ -633,6 +654,11 @@ FINISH_MAX_DEFERRALS = 30
 FINISH_RETRY_SECONDS = 1800.0
 # Receipt reasons of a run whose exact stop could not be confirmed in the child (M9).
 STOP_UNRESOLVED_REASONS = frozenset({"stop_unresolved", "custody_stop_or_reconnect_unresolved"})
+# Final receipt reasons that name why the run ended but say nothing about whether its exact stop
+# was confirmed (ADR 0266): such a receipt with neither ``stop_confirmed`` nor
+# ``provider_stop_confirmed`` true is held for the guardian's confirmed stop exactly like a
+# STOP_UNRESOLVED_REASONS receipt, so a final reason never hides an unconfirmed stop.
+STOP_PENDING_FINAL_REASONS = frozenset({"container_exited_nonzero"})
 
 
 def _finish_transient(error: BaseException) -> bool:
@@ -749,6 +775,17 @@ def _renewal_refused(error: BaseException) -> bool:
     return isinstance(error, (Conflict, Forbidden, NotFound))
 
 
+def _lease_fenced(error: BaseException) -> bool:
+    """A refusal that proves the lease itself is over (ADR 0257): its grant is no longer active
+    (a cancel or the route's own stop fenced it), its epoch moved, it lapsed past renewal, or its
+    grant or authority expired. Renewing that same lease again can never succeed, so a renewer
+    stops and says so once. A worker that is only not ready or disconnected is a plain Conflict
+    and not fenced."""
+    from .execution import LeaseFenced
+
+    return isinstance(error, LeaseFenced)
+
+
 # How long the pass waits for the keepalive thread to stop after a child returns. A beat stuck
 # in a lock wait finishes on its own; the pass goes on without it (and records that).
 KEEPALIVE_JOIN_SECONDS = 5.0
@@ -790,6 +827,8 @@ class _Keepalive:
         self.leases = dict(leases)
         self.own = own
         self.own_refused: str | None = None
+        self.own_fenced = False
+        self._own_attempt = None if own is None else own[0]
         self.refused: dict[str, str] = {}
         self.transient: dict[str, int] = {}
         self.last_transient: dict[str, str] = {}
@@ -850,6 +889,9 @@ class _Keepalive:
             with self._lock:
                 if _renewal_refused(error):
                     self.own_refused = type(error).__name__
+                    # A fenced own lease (the route's own stop or a cancel fenced it) is not a
+                    # failure of the keepalive: kept apart from refusals in the counts.
+                    self.own_fenced = _lease_fenced(error)
                     self.own = None
                 else:
                     self.transient[own[0]] = self.transient.get(own[0], 0) + 1
@@ -864,6 +906,8 @@ class _Keepalive:
             return {
                 "refused": dict(self.refused),
                 "own_refused": self.own_refused,
+                "own_fenced": self.own_fenced,
+                "own_attempt": self._own_attempt,
                 "transient": dict(self.transient),
                 "last_transient": dict(self.last_transient),
                 "beats": self.beats,
@@ -891,7 +935,11 @@ def keepalive_counts(record: Mapping[str, Any]) -> dict[str, Any] | None:
     beyond the attempts' own), or None when the keepalive saw nothing to report."""
     transient = sum(record["transient"].values())
     failures = record["heartbeat_failures"]
-    own = 1 if record.get("own_refused") else 0
+    # A fenced own lease (ADR 0257: the route's own stop or a cancel fenced its grant) is the
+    # normal end of renewal, never a refusal, a give-up or a lapse: it is left out of these
+    # counts (the block's keys are unchanged) and noted once as ``running_lease_fenced``.
+    fenced = 1 if record.get("own_refused") and record.get("own_fenced") else 0
+    own = 1 if record.get("own_refused") and not fenced else 0
     if not (transient or failures or record["refused"] or own or record["join_timed_out"]):
         return None
     return {
@@ -949,11 +997,20 @@ class SaladCampaignExecutor:
         self.config, self.control = config, control
         self.route_runner, self.importer = route_runner, importer
         self.work_directory = Path(config.work_directory)
+        # ADR 0263: one closed line per attempt end, for a local watcher; never authority.
+        self.terminal_feed = TerminalFeed(
+            config.terminal_feed_file or default_feed_path(self.work_directory)
+        )
         self._leases: dict[str, tuple[str, int]] = {}
         # Attempts whose lease renewal was refused: never retried past the fence.
         self.fenced: dict[str, str] = {}
         # Consecutive transient renewal failures per listed, unfenced attempt (pass keepalive).
         self._renewal_streak: dict[str, int] = {}
+        # In-flight attempts whose own running lease control fenced (ADR 0257): no longer renewed
+        # by the pass, noted once. Never a fence of the attempt (``self.fenced``): the child and
+        # the finish still decide from control's answers. Dropped once the attempt is not in
+        # flight.
+        self._running_lease_fenced: set[str] = set()
         self._step = "grant_poll"  # the control call in flight, named on a recorded refusal
         # Attempts whose live check exited on its own with no receipt, until control has the
         # report (a failed report is re-sent on the next pass of this process only).
@@ -1000,6 +1057,9 @@ class SaladCampaignExecutor:
         self._refused: dict[str, str] = {}
         # Late-importable attempts with no receipt on disk, noted once per process.
         self._late_import_noted: set[str] = set()
+        # ADR 0263: attempts whose end without a manifest was journaled (in memory; the route's
+        # ``NO_MANIFEST_MARKER`` keeps it across a restart).
+        self._no_manifest_signalled: set[str] = set()
         # ADR 0212 addendum: per attempt, the first time the guardian's final read terminal with
         # no receipt on disk, the next time the guardian may be read, and failed reports.
         self._route_lost_seen: dict[str, float] = {}
@@ -1038,6 +1098,11 @@ class SaladCampaignExecutor:
         if concurrent:
             self._harvest()
         self.counters["item_errors_last_pass"] = 0
+        if self.terminal_feed.pending:
+            try:
+                self.terminal_feed.flush()
+            except Exception as error:  # noqa: BLE001 - class name only; retried next pass
+                self._note("terminal_feed_failed", None, type(error).__name__)
         try:
             items = self.control.work()
         except Exception as error:
@@ -1077,6 +1142,8 @@ class SaladCampaignExecutor:
         for attempt in set(self._renewal_streak) - listed:
             # An attempt control no longer lists has ended: its renewal streak goes with it.
             del self._renewal_streak[attempt]
+        # A fenced running lease (ADR 0257) is forgotten once its attempt has ended here.
+        self._running_lease_fenced &= listed | set(self._in_flight)
         if set(self._streaks) - listed - set(self._in_flight):
             # An attempt control no longer lists (unwound, refused, finished) ends its streak.
             for attempt in set(self._streaks) - listed - set(self._in_flight):
@@ -1156,6 +1223,8 @@ class SaladCampaignExecutor:
         self._termination_waited &= keep
         # A no-receipt report is only ever re-sent for a listed ``executing`` attempt.
         self.no_receipt &= keep
+        # The route's marker (or ``_no_receipt_resumed``) still holds a relisted attempt's signal.
+        self._no_manifest_signalled &= keep
 
     def _record_rejection(self, attempt_id: str, error: BaseException) -> None:
         """Make a control refusal visible on the stage (a short code); never alters the pass."""
@@ -1248,6 +1317,7 @@ class SaladCampaignExecutor:
         ]
         return {
             **self.counters,
+            "max_concurrent_paid_routes": self.config.max_concurrent_paid_routes,
             "breaker_open_attempts": len(open_steps),
             "longest_failure_streak": max(
                 (value["count"] for value in self._streaks.values()), default=0
@@ -1256,6 +1326,18 @@ class SaladCampaignExecutor:
 
     def _note(self, action: str, attempt_id: str | None, detail: str = "") -> None:
         self.log.append({"action": action, "attempt_id": attempt_id, "detail": detail})
+
+    def _signal_terminal(
+        self, item: Mapping[str, Any], reason: str | None, via: str, *, partial: bool = False
+    ) -> None:
+        """ADR 0263: append the attempt's one terminal line to the feed (once per attempt,
+        also across restarts). A failure is noted by class name and retried on later passes;
+        it never changes what was reported to control."""
+        try:
+            entry = feed_entry(item, reason=reason, via=via, at=self.wall_clock(), partial=partial)
+            self.terminal_feed.signal(entry)
+        except Exception as error:  # noqa: BLE001 - a notification aid, never authority
+            self._note("terminal_feed_failed", item.get("attempt_id"), type(error).__name__)
 
     def _profile_for(self, item: dict[str, Any]) -> SaladCampaignProfile | None:
         """The served profile the attempt's stage names, or None (never another one)."""
@@ -1497,15 +1579,23 @@ class SaladCampaignExecutor:
 
     def _renew_running(self, attempt: str) -> None:
         """Renew an in-flight route's own lease from the pass (concurrent mode). A refusal is
-        noted, never a fence here: the child and the finish decide from control's answers."""
+        noted, never a fence here: the child and the finish decide from control's answers.
+
+        A refusal that proves the lease is over (``_lease_fenced``: the route's own stop or a
+        cancel fenced its grant, its epoch moved, it lapsed) ends this pass's renewal of it and
+        is noted once as ``running_lease_fenced`` (ADR 0257), instead of being retried and noted
+        every pass until the child exits. A transient failure is still retried next pass."""
         lease = self._leases.get(attempt)
-        if lease is None or attempt in self.fenced:
+        if lease is None or attempt in self.fenced or attempt in self._running_lease_fenced:
             return
         try:
             self.control.renew(*lease)
         except Exception as error:  # noqa: BLE001 - noted; the child keeps its own renewals
             name = type(error).__name__
-            if _renewal_refused(error):
+            if _lease_fenced(error):
+                self._running_lease_fenced.add(attempt)
+                self._note("running_lease_fenced", attempt, name)
+            elif _renewal_refused(error):
                 self._note("running_lease_renewal_refused", attempt, name)
             else:
                 self._note("lease_renewal_transient", attempt, name)
@@ -1552,7 +1642,15 @@ class SaladCampaignExecutor:
         """Record, on the pass's thread, what the stopped keepalive thread saw; returns the
         snapshot it applied."""
         record = keepalive.snapshot()
-        if record["own_refused"]:
+        if record["own_refused"] and record.get("own_fenced"):
+            # ADR 0257: the route's own lease was fenced (its stop or a cancel): renewal ended,
+            # once; the pass does not renew it again either.
+            own_attempt = record.get("own_attempt")
+            if own_attempt not in self._running_lease_fenced:
+                self._note("running_lease_fenced", own_attempt, record["own_refused"])
+            if own_attempt is not None:
+                self._running_lease_fenced.add(own_attempt)
+        elif record["own_refused"]:
             self._note("running_lease_renewal_refused", None, record["own_refused"])
         for attempt, name in sorted(record["refused"].items()):
             if attempt not in self.fenced:
@@ -1987,6 +2085,8 @@ class SaladCampaignExecutor:
         self.no_receipt.discard(attempt)
         self._no_receipt_resumed.add(attempt)  # delivered: a later resume never repeats it
         self._note("no_receipt_reported", attempt)
+        self._signal_no_manifest(attempt, item["route_id"], "live_check_no_receipt")
+        self._signal_terminal(item, "live_check_no_receipt", "no_receipt")
 
     def _watch_begin(self, watch: Any, item: dict[str, Any], derived: Any) -> Path | None:
         """Start the descriptive watch for this route; None (no watch) on any failure."""
@@ -2153,6 +2253,9 @@ class SaladCampaignExecutor:
         self._route_lost_failures.pop(attempt, None)
         self.counters["routes_lost_reported_total"] += 1
         self._note("route_lost_reported", attempt, str(recorded["guardian_final"]["status"]))
+        reason = route_lost_reason(recorded["guardian_final"]["status"])
+        self._signal_no_manifest(attempt, route_id, reason)
+        self._signal_terminal(item, reason, "route_lost")
 
     def _never_launched(self, item: dict[str, Any]) -> bool:
         """True when the route has no create or start effect and names no provider group (a
@@ -2232,6 +2335,8 @@ class SaladCampaignExecutor:
         recorded["reported"] = True
         _write_private_json(marker, recorded)
         self._group_stop_failures.pop(attempt, None)
+        # No terminal signal here (ADR 0263): a group stop is evidence, not an outcome. The
+        # journal action and the feed line are written together when control accepts the outcome.
         self._note("group_stop_reported", attempt, recorded["guardian_status"])
 
     # -- step 5: custody import, upload, observation, outcome -------------------------------
@@ -2396,6 +2501,38 @@ class SaladCampaignExecutor:
         self._termination_waited.discard(attempt)
         self._final_retryable.pop(attempt, None)
         self._note("outcome_recorded", attempt, "manifest" if manifest_id else "no_manifest")
+        reason = None if manifest_id else outcome_reason(receipt, guardian_final)
+        if reason is not None:
+            self._signal_no_manifest(attempt, route_id, reason)
+        self._signal_terminal(item, reason, "finish", partial=partial and bool(manifest_id))
+
+    def _signal_no_manifest(self, attempt: str, route_id: str | None, reason: str) -> None:
+        """ADR 0263: journal ``attempt_ended_without_manifest`` once per attempt, with a closed
+        reason, after control accepted the terminal report (outcome, no receipt, route lost).
+
+        Once per attempt: in memory, and across a restart by a private marker in the route's
+        directory, written before the note (a lost marker write only falls back to the in-memory
+        guard). An attempt whose route directory does not exist here has only the in-memory
+        guard; its one report path (``_no_receipt_resumed``) is itself once per process.
+        Nothing else is changed: no lease, fence, custody, budget or verdict."""
+        if reason not in NO_MANIFEST_REASONS:
+            reason = "receipt_other"
+        if attempt in self._no_manifest_signalled:
+            return
+        self._no_manifest_signalled.add(attempt)
+        try:
+            directory = self._route_dir(route_id) if route_id else None
+        except ValueError:
+            directory = None
+        if directory is not None and directory.is_dir():
+            marker = directory / NO_MANIFEST_MARKER
+            if _read_private_json(marker) is not None:
+                return
+            try:
+                _write_private_json(marker, {"attempt_id": attempt, "reason": reason})
+            except Exception:  # noqa: BLE001 - the in-memory guard still holds in this process
+                pass
+        self._note(NO_MANIFEST_ACTION, attempt, reason)
 
     @staticmethod
     def _save_progress(path: Path, progress: dict[str, Any]) -> None:
@@ -2430,10 +2567,18 @@ class SaladCampaignExecutor:
         confirmed stop of the exact group, reported as termination evidence (ADR 0160).
 
         Bounded like a deferred finish; never for a stop the receipt or control already
-        confirmed, nor for a route with no create effect (there is no group to wait for)."""
+        confirmed, nor for a route with no create effect (there is no group to wait for).
+        A final reason in STOP_PENDING_FINAL_REASONS (ADR 0266) is held the same way: the reason
+        says why the run ended, the two confirmation flags say whether its stop was confirmed."""
         attempt = item["attempt_id"]
+        # ADR 0270: a stop tail the child left at its short bound (the guardian had stopped the
+        # exact group, control had not confirmed it) is held whatever its final reason.
+        bounded = receipt.get("stop_tail_bounded") is True
         if (
-            receipt.get("reason") not in STOP_UNRESOLVED_REASONS
+            (
+                receipt.get("reason") not in STOP_UNRESOLVED_REASONS | STOP_PENDING_FINAL_REASONS
+                and not bounded
+            )
             or receipt.get("stop_confirmed") is True
             or receipt.get("provider_stop_confirmed") is True
             or state.get("termination_confirmed") is True
@@ -2540,8 +2685,8 @@ class SaladCampaignExecutor:
         else:
             files = self.importer(item["route_id"], directory, profile)
         for entry in files:
-            data = (directory / entry["name"]).read_bytes()
-            if hashlib.sha256(data).hexdigest() != entry["sha256"] or len(data) != entry["bytes"]:
+            # Streamed: one bounded read at a time, never the whole file in memory.
+            if file_digest(directory / entry["name"]) != (entry["sha256"], entry["bytes"]):
                 raise ValueError("imported file differs from its manifest entry")
         if partial:
             manifest = self.control.upload_outputs(
@@ -2871,50 +3016,23 @@ class StoreControl:
         )
 
     def upload_outputs(self, lease_id, epoch, operation_id, directory, files, partial=False):
-        entries = []
-        for entry in files:
-            data = (Path(directory) / entry["name"]).read_bytes()
-            payload = dict(
-                expected_epoch=epoch,
-                operation_id=operation_id,
-                relative_path=entry["name"],
-                sha256=entry["sha256"],
-                content_base64=base64.b64encode(data).decode("ascii"),
-            )
-            key = _key("upload-" + entry["name"], operation_id)
-            _, uploaded = self.artifacts.upload_artifact(
-                self.worker, lease_id, key, canonical_digest(payload), payload
-            )
-            entries.append(
-                dict(
-                    id=uploaded["id"],
-                    relative_path=entry["name"],
-                    sha256=entry["sha256"],
-                    size=len(data),
-                )
-            )
-        placement = dict(
-            expected_epoch=epoch,
-            operation_id=operation_id,
-            artifacts=[{name: item[name] for name in ("id", "sha256", "size")} for item in entries],
-        )
-        self.artifacts.commit_project_artifacts(
-            self.worker,
+        """Upload the verified files, place them and record the manifest, in bounded memory:
+        each file is hashed and sent in fixed-size parts (``salad_output_upload``)."""
+        from .large_artifacts import LargeArtifactStore
+        from .salad_output_upload import OutputUploader
+
+        uploader = OutputUploader(self.artifacts, LargeArtifactStore(self.state_dir), self.worker)
+        return uploader.upload_outputs(
             lease_id,
-            _key("placement", operation_id),
-            canonical_digest(placement),
-            placement,
+            epoch,
+            operation_id,
+            directory,
+            files,
+            partial=partial,
+            placement_key=_key("placement", operation_id),
+            manifest_key=_key("manifest", operation_id),
+            single_key=lambda name: _key("upload-" + name, operation_id),
         )
-        payload = dict(expected_epoch=epoch, operation_id=operation_id, artifacts=entries)
-        if partial:
-            payload["partial"] = True
-        return self.artifacts.create_manifest(
-            self.worker,
-            lease_id,
-            _key("manifest", operation_id),
-            canonical_digest(payload),
-            payload,
-        )[1]
 
     def report_exited(self, lease_id, epoch, operation_id, provider_id, observed_at):
         payload = dict(
@@ -3057,6 +3175,8 @@ class StoreControl:
         return project_guardian_final(self.guardian_status(self.routes.get(self.worker, route_id)))
 
 
+# ``campaign_salad_attempts.guardian_final_json`` holds at most this many characters.
+_FINAL_STORE_LIMIT = 2000
 _GUARDIAN_FLAGS = (
     "orphan",
     "allocation_uncertain",
@@ -3203,6 +3323,11 @@ def project_guardian_final(
         # Additive: the guardian's first stop cause, only when the Salad safety plane stopped the
         # route for its own health (closed table); control classifies from this record alone.
         projected["safety_stop_cause"] = status["stop_cause"]
+    first_cause = closed_stop_cause(status.get("stop_cause"))
+    if first_cause is not None:
+        # Additive: the guardian's first stop cause as its own database keeps it (never the last
+        # cause a run happened to read), so control's rules need not trust the live receipt.
+        projected["stop_cause"] = first_cause
     from .salad_container_log import closed_container_log
 
     container_log = closed_container_log(status.get("container_log"))
@@ -3219,6 +3344,9 @@ def project_guardian_final(
         _GuardianFinal.model_validate(projected)
     except ValidationError:
         return None  # an unrecordable status must not lose the outcome
+    if "stop_cause" in projected and len(json.dumps(projected)) > _FINAL_STORE_LIMIT:
+        # The stored final is bounded; the additive cause never costs the record itself.
+        projected.pop("stop_cause")
     return projected
 
 
@@ -3470,6 +3598,11 @@ def main(argv=None) -> int:
         close = getattr(getattr(executor, "control", None), "close", None)
         if close is not None:
             close()
+        # A clean stop leaves no WAL behind (a no-op in rollback-journal mode).
+        from .db_journal import checkpoint_on_stop
+        from .store import DATABASE_NAME
+
+        checkpoint_on_stop(Path(config.state_dir) / DATABASE_NAME)
 
 
 def _setup_failed(error: BaseException) -> int:

@@ -12,6 +12,7 @@ from .external_agent_models import (
     CreateAgentProposal,
     PromoteAgentProposal,
 )
+from .route_access import declare_routes
 
 router = APIRouter()
 
@@ -111,3 +112,19 @@ def contexts(
 @router.get("/agent-contexts/{context_id}")
 def context(context_id: str, request: Request, actor: Actor):
     return request.app.state.external_agents.get_context(actor, context_id)
+
+
+declare_routes(
+    router,
+    {
+        "GET /external-agent/status": "read",
+        "POST /projects/{project_id}/agent-proposals": "propose",
+        "GET /projects/{project_id}/agent-proposals": "read",
+        "GET /agent-proposals/{proposal_id}": "read",
+        "POST /agent-proposals/{proposal_id}/promote": "owner",
+        "POST /projects/{project_id}/agent-contexts": "owner",
+        "POST /projects/{project_id}/agent-artifact-contexts": "owner",
+        "GET /projects/{project_id}/agent-contexts": "read",
+        "GET /agent-contexts/{context_id}": "read",
+    },
+)

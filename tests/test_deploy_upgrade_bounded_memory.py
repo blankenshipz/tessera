@@ -156,6 +156,25 @@ def test_the_object_declaration_reads_one_row_past_its_cap_not_the_table(tmp_pat
     assert selects and all("LIMIT 4" in s for s in selects)
 
 
+def test_the_real_cap_is_4096_and_one_more_placement_is_refused(tmp_path):
+    """ADR 0265: the cap is 4096 (was 1024); one past it is refused before any row is checked."""
+    from tessera_control import recovery
+    from tessera_control.store import StoreError
+
+    assert recovery.MAX_BACKUP_OBJECTS == 4096
+    assert recovery.MAX_MANIFEST_BYTES == 4 * 1024 * 1024
+    path = tmp_path / "bundle.sqlite3"
+    _bundle_database(path, legacy=0)
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO projects VALUES ('p', 'o')")
+        db.executemany(
+            "INSERT INTO project_artifact_placements (artifact_id, project_id) VALUES (?, 'p')",
+            [(f"a{n}",) for n in range(recovery.MAX_BACKUP_OBJECTS + 1)],
+        )
+    with pytest.raises(StoreError, match="^Backup exceeds its project artifact object count limit"):
+        recovery._bundle_entries(path, time.monotonic())
+
+
 def _rolled_back_plan(tmp_path):
     plan, _path, state = make_plan(tmp_path)
     document = run(plan, Fakes(), execute=True)

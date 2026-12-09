@@ -15,6 +15,7 @@ from .astra_models import (
     RegisterProposalDesign,
     RequestCoordinatorTurn,
 )
+from .route_access import declare_routes
 
 router = APIRouter(prefix="/astra")
 Actor = Annotated[dict[str, Any], Depends(principal)]
@@ -115,3 +116,22 @@ def register_design(
     return response(
         store.register_proposal_design(actor, key, proposal_id, **body.model_dump(mode="json"))
     )
+
+
+declare_routes(
+    router,
+    {
+        "POST /astra/projects/{project_id}/turns": "owner",
+        "POST /astra/turns/{turn_id}/claim": "propose",
+        "POST /astra/turns/next-claim": "propose",
+        "POST /astra/consumer/heartbeat": "propose",
+        "GET /astra/projects/{project_id}/consumer-status": "read",
+        "POST /astra/turns/{turn_id}/complete": "propose",
+        "POST /astra/turns/{turn_id}/fail": "propose",
+        "POST /astra/turns/{turn_id}/cancel": "owner",
+        "GET /astra/projects/{project_id}/conversation": "read",
+        "GET /astra/turns/{turn_id}": "read",
+        "GET /astra/projects/{project_id}/proposals": "read",
+        "POST /astra/proposals/{proposal_id}/register-design": "owner",
+    },
+)

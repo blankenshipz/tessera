@@ -57,7 +57,8 @@ smoke, and note what happened. Each step could be done out of order or forgotten
    migration is pending; with one pending the installed release would start against the old schema
    and fail, so they stay stopped and the receipt says so (start the previous release). After the
    migration the services stay as they are and the receipt names the backup. A failure step records
-   a stable code and the exception type only, never the message (it can carry a path).
+   a stable code and the exception type only, never the message (it can carry a path); a
+   `StoreError` also records its fixed, path-redacted, 160-character message (ADR 0265).
    `tessera deploy-rollback --plan PLAN --receipt RECEIPT` puts a pre-migration snapshot back: it
    verifies the receipt digest and the snapshot digest (receipt and manifest), refuses while any
    plan service reports healthy or the database is locked, keeps the replaced database as

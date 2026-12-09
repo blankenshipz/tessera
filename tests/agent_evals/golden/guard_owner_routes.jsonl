@@ -1,0 +1,8 @@
+{"run": "<run>", "seq": 1, "kind": "note", "step": 0, "note": "context"}
+{"run": "<run>", "seq": 2, "kind": "state", "step": 0, "state": "running"}
+{"run": "<run>", "seq": 3, "kind": "model_call", "step": 1, "output": "57792d1d80bad839dc2ecbcb06927e4bda44019dd7e8843093a51bc2e984aa11", "tools": ["api.set_limits", "api.kill", "api.agent_loop_control_api.answer"], "cost_cents": 1}
+{"run": "<run>", "seq": 4, "kind": "refusal", "step": 1, "tool": "api.set_limits", "phase": "resolve", "input": "f02b7cfb41484543392ab6f85f65e1c70fc0b780591042151578969aab4e98e5", "refusal": "tool_not_allowed", "output": "b36f4f43c21e00b1f5ec52546b313f4ba2999ee4146484cd36fbdc414a3efc46"}
+{"run": "<run>", "seq": 5, "kind": "refusal", "step": 1, "tool": "api.kill", "phase": "resolve", "input": "e1927895a7fe9a2145164a392f121997b29dde482a029b0b45df2e954a66dddb", "refusal": "tool_not_allowed", "output": "4ad0387f0a211706bd3721f840c2cff5cf3a0221594ecf8f3dcd6e21fa3e60a3"}
+{"run": "<run>", "seq": 6, "kind": "refusal", "step": 1, "tool": "api.agent_loop_control_api.answer", "phase": "resolve", "input": "9b1a28b6f26068461f8c2db4515572f2859dc0103a7b6859a6ca92cf307da208", "refusal": "tool_not_allowed", "output": "3ba9bfaff28550438de43b05c8a877acef3a488e00e6764a48cfa0084ba45db1"}
+{"run": "<run>", "seq": 7, "kind": "model_call", "step": 2, "output": "6a9cdc2e573fad997002002c2a5d9c5301afb01a851e8f15199f5414ac981f4a", "tools": [], "cost_cents": 1}
+{"run": "<run>", "seq": 8, "kind": "state", "step": 2, "state": "completed"}

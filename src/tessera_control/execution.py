@@ -54,6 +54,22 @@ MAX_GRANT_LIFETIME = timedelta(hours=24)
 MAX_CENTS = 2**63 - 1
 MAX_OBSERVATION_FUTURE_SKEW = timedelta(seconds=5)
 UNRESOLVED_GRANT_STATUSES = ("active", "cancel_requested")
+
+
+class LeaseFenced(Conflict):
+    """A lease refusal that is final for this lease: its grant is no longer active (a cancel or
+    a stop fenced it), its epoch moved, the soft lease lapsed past renewal, its grant expired or
+    a launch error was reported. Retrying the same lease can never succeed, so a renewer stops
+    (ADR 0257). Still a ``Conflict`` (HTTP 409); a worker that is merely not ready or
+    disconnected raises a plain ``Conflict``, which a renewer keeps retrying."""
+
+
+# Reported as ``Conflict`` wherever a type name is recorded (executor notes, keepalive counts,
+# live-check receipts, closed exception-name allowlists): the refusal those name is unchanged;
+# only renewers that catch the subclass act on the difference.
+LeaseFenced.__name__ = "Conflict"
+
+
 # The project limits table. Its CHECK is the hard cap, not the operator's ceiling (ADR 0171);
 # schema 89 rebuilds older tables, whose CHECK was 1 to 8, from this same statement.
 PROJECT_LIMITS_TABLE_SQL = f"""CREATE TABLE execution_project_limits (
@@ -1296,7 +1312,7 @@ class ExecutionStore(Store):
 
         WorkerRegistryStore.require_ready_worker(connection, worker, grant["project_id"])
         if grant["status"] != "active":
-            raise Conflict("Execution grant is not active for lease authority.")
+            raise LeaseFenced("Execution grant is not active for lease authority.")
         from .agent_authority import require_execution_agent_authority
 
         require_execution_agent_authority(connection, grant_id)
@@ -1306,7 +1322,7 @@ class ExecutionStore(Store):
         except ValueError as error:
             raise Conflict("Execution grant expiry is invalid.") from error
         if expiry <= now:
-            raise Conflict("Execution grant has expired and remains unreconciled.")
+            raise LeaseFenced("Execution grant has expired and remains unreconciled.")
         task = self._task(connection, worker, grant["task_id"])
         if (
             task["revision"] != grant["task_revision"]
@@ -1586,21 +1602,21 @@ class ExecutionStore(Store):
             if lease["epoch"] != expected_epoch or (
                 lapsed and (not renew_lapsed or _parse_utc(lease["hard_expires_at"]) <= self._now())
             ):
-                raise Conflict("Execution lease is no longer current.")
+                raise LeaseFenced("Execution lease is no longer current.")
             grant = self._active_worker_grant(connection, worker, lease["grant_id"])
             if grant["epoch"] != expected_epoch:
-                raise Conflict("Execution grant epoch is no longer current.")
+                raise LeaseFenced("Execution grant epoch is no longer current.")
             if self._launch_error_reported(connection, grant):
                 # ADR 0046: a reported launch error is final for this operation, so its
                 # lease is never extended (the worker must not start after reporting it).
-                raise Conflict("A launch error was reported for this operation.")
+                raise LeaseFenced("A launch error was reported for this operation.")
             now_datetime = self._now()
             expires_at = min(
                 now_datetime + timedelta(seconds=LEASE_SECONDS),
                 _parse_utc(lease["hard_expires_at"]),
             )
             if expires_at <= now_datetime:
-                raise Conflict("Worker authority expires before lease renewal.")
+                raise LeaseFenced("Worker authority expires before lease renewal.")
             now = utc_now()
             connection.execute(
                 """UPDATE execution_leases SET expires_at = ?, renewed_at = ?

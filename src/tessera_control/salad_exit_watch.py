@@ -11,12 +11,23 @@ provider's own read still has to confirm the stop; nothing is inferred).
 Only closed tokens are kept: exit codes (integers 0-255) and event names. The container's own
 stderr is not in that read (system events carry no process output), so the receipt says so with a
 closed token rather than a tail.
+
+After the stop, one container-log read (``_read_container_log``) keeps two things: the closed
+20-line tail the receipt carries (``salad_container_log``), and a redacted, 64 KiB-bounded
+diagnostic record of the same log (``stage_output_diagnostic``) written to the guardian's own
+private ``diagnostics`` directory. The diagnostic is never evidence, never on a receipt and never
+an output. A failed read names its closed reason in that record and in the guardian's log line
+(ADR 0262), and a read that failed on a transient provider fault, or answered empty because the
+provider had not yet ingested the stopped container's last lines, is retried once after
+:data:`CONTAINER_LOG_RETRY_SECONDS`.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import threading
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -45,6 +56,50 @@ WATCH_DAILY_READ_BUDGET = 240
 # guardian's one log read has not finished or not been recorded when the receipt is built
 # (q-2716 review F4; not ``no_trusted_log_source``, since the read path exists).
 STDERR_UNAVAILABLE = {"outcome": "unavailable", "reason": "not_read"}
+# ADR 0262: the one container-log read is retried once, this long after a transient provider
+# failure or an empty answer (the provider's log ingestion lags the stop it was read after). The
+# durable claim still covers both tries: a restart never sends a third.
+CONTAINER_LOG_RETRY_SECONDS = 60.0
+# Diagnostic reasons the single retry is spent on; a quota, credential or gone group is final.
+_RETRY_REASONS = frozenset({"provider_unavailable", "empty"})
+_LOG = logging.getLogger(__name__)
+
+
+def container_log_failure_reason(error: BaseException) -> str:
+    """The closed ``stage_output_diagnostic`` reason a failed container-log read names.
+
+    Read only from the transport's closed diagnostics (``ProviderUnknown`` reason/detail) and
+    the exception type; never from a message, body or path."""
+    reason = getattr(error, "reason", None)
+    detail = getattr(error, "detail", None)
+    if detail == "rate_limited":
+        return "log_quota_exhausted"
+    if isinstance(error, TimeoutError) or detail == "timeout":
+        return "provider_unavailable"
+    if reason in {"credential_unavailable", "credential_rejected"} or (
+        type(error) is ValueError and error.args == ("credential_unavailable",)
+    ):
+        return "credential_unavailable"
+    if reason == "malformed_response":
+        return "malformed_response"
+    if reason == "group_gone":
+        return "container_gone"
+    if reason == "provider_unavailable":
+        return "provider_unavailable"
+    return "read_failed"
+
+
+def _failure_tokens(error: BaseException) -> str:
+    """Closed ``key=token`` pairs of a failed read for the guardian's log; never a value."""
+    import re
+
+    shape = re.compile(r"[a-z][a-z0-9_]{0,63}")
+    parts = [f"error_type={type(error).__name__[:64]}"]
+    for key in ("reason", "detail", "field", "request_kind"):
+        value = getattr(error, key, None)
+        if type(value) is str and shape.fullmatch(value):
+            parts.append(f"{key}={value}")
+    return " ".join(parts)
 
 
 def _utc_day() -> str:
@@ -105,18 +160,26 @@ class ContainerExitWatch:
         self._exit_watch = {}
         # Watch reads per UTC day, and the UTC day until which a rate limit stops every watch.
         self._exit_watch_day = dict(day=None, reads=0, quota_day=None)
-        # Finished container-log reads, (operation, closed value), recorded on the loop thread.
+        # Finished container-log reads, (operation, closed value[, diagnostic, tokens]),
+        # recorded on the loop thread.
         self._container_log_done = []
+        # ADR 0262: one delayed retry of a transient or empty log read (tests set 0 or a fake).
+        self._container_log_retry_seconds = CONTAINER_LOG_RETRY_SECONDS
+        self._container_log_sleep = time.sleep
+        # The guardian's private diagnostics directory (set by the service); None: log only.
+        self._diagnostics_dir = getattr(self, "_diagnostics_dir", None)
 
     def _read_container_log(self, row):
         """After a recorded non-zero exit: one durable-claimed ``read_logs`` of the exact group,
         off the loop thread; the bounded, sanitized tail is recorded by a later pass
         (``_drain_container_logs``). A failed or rate-limited read records a closed token and
-        is never repeated. A sealed run (``data_class_sealed``, told by control at reserve) is
-        never read: the claim records the closed ``data_class_sealed`` token instead. Nothing
-        here raises."""
+        is never repeated past its one delayed retry (ADR 0262). A sealed run
+        (``data_class_sealed``, told by control at reserve) is never read: the claim records the
+        closed ``data_class_sealed`` token instead. Nothing here raises."""
         from .salad_container_log import summarize_container_log, unavailable
+        from .stage_output_diagnostic import unavailable_record
 
+        source = "salad_container_log"
         try:
             if row.get("data_class_sealed"):
                 if self.guardian.claim_container_log_read(row["operation"]):
@@ -131,35 +194,88 @@ class ContainerExitWatch:
             operation, provider_id = row["operation"], row["provider_id"]
             done = self._container_log_done
             if self._exit_watch_day.get("quota_day") == _utc_day():
-                done.append((operation, unavailable("log_quota_exhausted")))
+                done.append(
+                    (
+                        operation,
+                        unavailable("log_quota_exhausted"),
+                        unavailable_record(source, "combined", "log_quota_exhausted"),
+                        "",
+                    )
+                )
                 return
+            retry_seconds = getattr(self, "_container_log_retry_seconds", 0.0)
+            sleep = getattr(self, "_container_log_sleep", time.sleep)
 
-            def read():
+            def attempt():
                 try:
                     observation = self._bounded_send(row, "read_logs", provider_id).observation
                     value = observation["container_log"]
                     if type(value) is not dict:
                         value = summarize_container_log(None)
+                    output = observation.get("container_output")
+                    if output is None:
+                        output = unavailable_record(source, "combined", "read_failed")
+                    return value, output, ("empty" if value.get("outcome") == "empty" else None), ""
                 except Exception as error:
-                    limited = getattr(error, "detail", None) == "rate_limited"
+                    reason = container_log_failure_reason(error)
+                    limited = reason == "log_quota_exhausted"
                     value = unavailable("log_quota_exhausted" if limited else "read_failed")
-                done.append((operation, value))
+                    output = unavailable_record(source, "combined", reason)
+                    return value, output, reason, _failure_tokens(error)
+
+            def read():
+                value, output, why, tokens = attempt()
+                if why in _RETRY_REASONS and retry_seconds > 0:
+                    sleep(retry_seconds)
+                    if self._exit_watch_day.get("quota_day") != _utc_day():
+                        retried = attempt()
+                        # An empty retry keeps an earlier failure's reason; anything else wins.
+                        if retried[2] != "empty" or why == "empty":
+                            value, output, why, tokens = retried
+                done.append((operation, value, output, tokens))
 
             threading.Thread(target=read, name="container-log-read", daemon=True).start()
         except Exception:
             self.diagnostic_write_failures += 1
 
     def _drain_container_logs(self):
-        """Record finished container-log reads (loop thread only). Nothing here raises."""
+        """Record finished container-log reads (loop thread only). Nothing here raises.
+
+        Each entry is ``(operation, tail)`` or ``(operation, tail, diagnostic, tokens)``: the
+        closed tail goes to the guardian's record (and so the receipt); the diagnostic record is
+        written to the guardian's private diagnostics directory and summarized in its log, and
+        is never recorded anywhere a receipt or output reads (ADR 0262)."""
         from .salad_container_log import unavailable
+        from .stage_output_diagnostic import summary, unavailable_record, write_diagnostic
 
         while self._container_log_done:
-            operation, value = self._container_log_done.pop(0)
+            entry = self._container_log_done.pop(0)
+            operation, value = entry[0], entry[1]
+            output = entry[2] if len(entry) > 2 else None
+            tokens = entry[3] if len(entry) > 3 else ""
             try:
                 if self._operation_sealed(operation):
                     # Sealed after the read began (a later reserve): the tail is never stored.
                     value = unavailable("data_class_sealed")
+                    output = unavailable_record("salad_container_log", "combined", value["reason"])
                 self.guardian.record_container_log(operation, value)
+            except Exception:
+                self.diagnostic_write_failures += 1
+            if output is None:
+                continue
+            try:
+                line = summary(output)
+                _LOG.warning(
+                    "salad container log for operation %s: %s%s",
+                    operation if type(operation) is str and operation.isalnum() else "?",
+                    line,
+                    f" ({tokens})" if tokens else "",
+                )
+                directory = getattr(self, "_diagnostics_dir", None)
+                if directory is not None and type(operation) is str and operation.isalnum():
+                    if write_diagnostic(directory, f"{operation}.container_output", [output]):
+                        continue
+                    self.diagnostic_write_failures += 1
             except Exception:
                 self.diagnostic_write_failures += 1
 

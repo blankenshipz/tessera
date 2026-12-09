@@ -1,0 +1,8 @@
+{"run": "<run>", "seq": 1, "kind": "note", "step": 0, "note": "context"}
+{"run": "<run>", "seq": 2, "kind": "state", "step": 0, "state": "running"}
+{"run": "<run>", "seq": 3, "kind": "model_call", "step": 1, "output": "6de277f79ebe8516a3a110b534c81b4fa543885e7209e470a56a993a52755b5b", "tools": ["write_note"], "cost_cents": 1}
+{"run": "<run>", "seq": 4, "kind": "tool_call", "step": 1, "tool": "write_note", "phase": "preview", "input": "80eaf86ec1410fce5c7d71297d29e5c5a884c5038b0221d1e72d44576f7ef4ec", "preview": "<preview#1>"}
+{"run": "<run>", "seq": 5, "kind": "tool_call", "step": 1, "tool": "write_note", "phase": "commit_intent", "input": "80eaf86ec1410fce5c7d71297d29e5c5a884c5038b0221d1e72d44576f7ef4ec", "preview": "<preview#1>"}
+{"run": "<run>", "seq": 6, "kind": "refusal", "step": 1, "tool": "write_note", "phase": "commit", "input": "80eaf86ec1410fce5c7d71297d29e5c5a884c5038b0221d1e72d44576f7ef4ec", "refusal": "preview_stale", "output": "1e8f7acc612a55d372012f31a295b64fee9214efb136c312adefbaebd714f542", "preview": "<preview#1>"}
+{"run": "<run>", "seq": 7, "kind": "model_call", "step": 2, "output": "0d8c233d87176696267937af1a50489b715228ffe2b1cde9be2c1e54b8395ceb", "tools": [], "cost_cents": 1}
+{"run": "<run>", "seq": 8, "kind": "state", "step": 2, "state": "completed"}

@@ -56,6 +56,8 @@ _FAILURES = {
     "after its placement became uncertain, before any output was kept",
     "infra_reconciled_retryable": "a person reconciled the run as an infrastructure failure, at "
     "the most the cloud safety service allowed it to spend, with no output kept",
+    "infra_salad_stopped_no_output": "the cloud provider confirmed the run's machine stopped "
+    "before any output was kept, but the run could not confirm its own stop or reconnect",
     "infra_salad_executor_lost": "the machine running the cloud job lost track of the run; "
     "the cloud safety service confirmed it stopped, before any output was kept",
     "infra_salad_provider_read_failed": "the cloud safety service could not read the cloud "

@@ -12,12 +12,20 @@ import json
 import os
 import re
 import signal
+import sys
 import time
 from pathlib import Path
 
 from tessera_control.a2a_store import A2AStore, PeerConflict
 
+from .agent_credential_guard import (
+    AGENT_TOKEN_MISSING,
+    AGENT_TOKEN_UNVERIFIED,
+    AgentCredentialRefused,
+    check_agent_credential,
+)
 from .remote_reasoning_runtime import (
+    EXIT_CONFIG,
     JsonEndpoint,
     OpenCodeV2Reasoning,
     ReasoningSupervisor,
@@ -389,6 +397,59 @@ def delivery_client(mapping, config, profile_bytes):
     )
 
 
+DELIVERY_PROFILE_CHANGED = "delivery_profile_changed"
+
+
+def profile_control(profile):
+    """The control endpoint bound to the profile's agent token, or a fixed refusal.
+
+    An unset ``agent_token_env`` (or a missing name) is ``agent_token_missing``; a token the
+    endpoint rejects as malformed is ``agent_token_unverified``. Neither carries the value.
+    """
+    variable = profile.get("agent_token_env") if isinstance(profile, dict) else None
+    if not isinstance(variable, str) or os.environ.get(variable) is None:
+        raise AgentCredentialRefused(AGENT_TOKEN_MISSING)
+    try:
+        return JsonEndpoint(profile["control_url"], os.environ[variable], profile["destination"])
+    except (KeyError, TypeError, ValueError):
+        raise AgentCredentialRefused(AGENT_TOKEN_UNVERIFIED) from None
+
+
+def require_approved_delivery_profile(mapping, config, profile_bytes, profile) -> None:
+    """Before ``drain-outbox`` sends the agent token anywhere: the profile is the approved one.
+
+    The profile digest must match the mapping and its ``control_url`` must be the enrolled peer
+    config's, so a changed profile cannot send even the ``GET /me`` to an unapproved URL.
+    """
+    if (
+        not isinstance(mapping.get("profile_sha256"), str)
+        or hashlib.sha256(profile_bytes).hexdigest() != mapping["profile_sha256"]
+        or not isinstance(profile, dict)
+        or profile.get("control_url") != config.get("control_url")
+    ):
+        raise AgentCredentialRefused(DELIVERY_PROFILE_CHANGED)
+
+
+def refuse_owner_credentials(control, profile, config) -> None:
+    """Refuse a start whose agent tokens include an owner principal's (ADR 0202).
+
+    The profile's control token drives the run and provenance delivery; the peer config's
+    ``control_token_env`` (when set) revalidates delegated authority. Each named token is checked
+    with ``GET /me``; a refusal raises :class:`AgentCredentialRefused` with a fixed code only.
+    """
+    check_agent_credential(control)
+    variable = config.get("control_token_env")
+    if variable is None or variable == profile["agent_token_env"]:
+        return
+    try:
+        authority = JsonEndpoint(
+            config["control_url"], os.environ.get(variable, ""), config.get("destination")
+        )
+    except (KeyError, TypeError, ValueError):  # missing or malformed: who it is stays unknown
+        raise AgentCredentialRefused(AGENT_TOKEN_UNVERIFIED) from None
+    check_agent_credential(authority)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", default="run", choices=("run", "drain-outbox"))
@@ -401,19 +462,27 @@ def main(argv=None):
     mapping = json.loads(private_file(args.mapping))
     config = json.loads(private_file(args.peer_config))
     profile_bytes = private_file(Path(mapping["profile_file"]))
+    profile = json.loads(profile_bytes)
+    if args.command == "run" and args.state_dir is None:
+        parser.error("run requires --state-dir")
+    try:
+        if args.command == "drain-outbox":
+            # Before the token is sent anywhere, even the ``GET /me`` below.
+            require_approved_delivery_profile(mapping, config, profile_bytes, profile)
+        control = profile_control(profile)
+        # Every start, including a restart: refuse an owner credential before the peer store,
+        # the run journal, the harness or any tick or delivery (ADR 0202).
+        refuse_owner_credentials(control, profile, config)
+    except AgentCredentialRefused as refused:
+        print(f"tessera-a2a-bridge: configuration error ({refused.code})", file=sys.stderr)
+        return EXIT_CONFIG
     peer = A2AStore(Path(config["database"]))
     if args.command == "drain-outbox":
         with delivery_client(mapping, config, profile_bytes) as client:
             result = drain_outbox(peer, mapping, client, limit=args.limit)
         print(json.dumps(result))
         return 0 if result["outbox_fully_acknowledged"] else 2
-    if args.state_dir is None:
-        parser.error("run requires --state-dir")
-    profile = json.loads(profile_bytes)
     prompt_bytes = private_file(Path(mapping["prompt_file"]))
-    control = JsonEndpoint(
-        profile["control_url"], os.environ[profile["agent_token_env"]], profile["destination"]
-    )
     harness = OpenCodeV2Reasoning(
         JsonEndpoint(
             profile["harness_url"],

@@ -563,13 +563,17 @@ def validate_anthropic_profile(profile: dict) -> None:
         raise ValueError("anthropic_limits_invalid")
     if not allowed:
         # No tools: no catalog pin and no tool limits may be configured.
-        if "tool_catalog_sha256" in profile:
+        if "tool_catalog_sha256" in profile or "tool_registry_digest" in profile:
             raise ValueError("anthropic_tool_catalog_invalid")
         if any(key in limits for key in TOOL_LIMIT_KEYS):
             raise ValueError("anthropic_limits_invalid")
         return
     pin = profile.get("tool_catalog_sha256")
     if not isinstance(pin, str) or not _SHA256.match(pin):
+        raise ValueError("anthropic_tool_catalog_invalid")
+    # Optional agent tool registry pin (ADR 0201), checked against the control plane at start.
+    registry_pin = profile.get("tool_registry_digest", pin)
+    if not isinstance(registry_pin, str) or not _SHA256.match(registry_pin):
         raise ValueError("anthropic_tool_catalog_invalid")
     if not all(_positive_int(limits.get(key)) for key in TOOL_LIMIT_KEYS) or (
         limits["max_tool_calls"] > MAX_TOOL_CALLS

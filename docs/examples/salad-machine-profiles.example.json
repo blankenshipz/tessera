@@ -1,0 +1,153 @@
+{
+  "schema": "tessera.salad.campaign-profiles.v1",
+  "profiles": [
+    {
+      "name": "cpu-2c-4g",
+      "org_id": "org_example",
+      "project_id": "project_example",
+      "worker_principal_id": "principal_salad_executor",
+      "salad_organization": "example-org",
+      "salad_project": "tessera-research",
+      "country": "US",
+      "disk_mb": 16384,
+      "route_max_seconds": 4200,
+      "capability_environment_id": "salad-campaign",
+      "artifact_destination": "artifact-ref:quarantine",
+      "checkpoint_destination": "checkpoint-ref:external",
+      "monitor_profile": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "watchdog_profile": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "custody_host": "custody.example-tailnet.ts.net",
+      "credential_reference": "credential-ref:salad-management",
+      "credential_version": 1,
+      "allowed_image_digests": [
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "cpu_rate": {
+        "vcpu_hour_usd": "0.005",
+        "memory_gb_hour_usd": "0.001"
+      },
+      "cpu_millicores": 2000,
+      "memory_mb": 4096,
+      "max_run_cents": 50,
+      "max_task_cents": 200
+    },
+    {
+      "name": "cpu-16c-32g",
+      "org_id": "org_example",
+      "project_id": "project_example",
+      "worker_principal_id": "principal_salad_executor",
+      "salad_organization": "example-org",
+      "salad_project": "tessera-research",
+      "country": "US",
+      "disk_mb": 16384,
+      "route_max_seconds": 4200,
+      "capability_environment_id": "salad-campaign",
+      "artifact_destination": "artifact-ref:quarantine",
+      "checkpoint_destination": "checkpoint-ref:external",
+      "monitor_profile": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "watchdog_profile": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "custody_host": "custody.example-tailnet.ts.net",
+      "credential_reference": "credential-ref:salad-management",
+      "credential_version": 1,
+      "allowed_image_digests": [
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "cpu_rate": {
+        "vcpu_hour_usd": "0.005",
+        "memory_gb_hour_usd": "0.001"
+      },
+      "cpu_millicores": 16000,
+      "memory_mb": 32768,
+      "require_declared_vcpus": true,
+      "max_run_cents": 200,
+      "max_task_cents": 800
+    },
+    {
+      "name": "gpu-4090-16c-32g",
+      "org_id": "org_example",
+      "project_id": "project_example",
+      "worker_principal_id": "principal_salad_executor",
+      "salad_organization": "example-org",
+      "salad_project": "tessera-research",
+      "country": "US",
+      "disk_mb": 16384,
+      "route_max_seconds": 4200,
+      "capability_environment_id": "salad-campaign",
+      "artifact_destination": "artifact-ref:quarantine",
+      "checkpoint_destination": "checkpoint-ref:external",
+      "monitor_profile": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "watchdog_profile": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "custody_host": "custody.example-tailnet.ts.net",
+      "credential_reference": "credential-ref:salad-management",
+      "credential_version": 1,
+      "allowed_image_digests": [
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "gpu_class": "00000000-0000-4000-8000-000000004090",
+      "priority": "high",
+      "cpu_millicores": 16000,
+      "memory_mb": 32768,
+      "require_declared_vcpus": true,
+      "max_run_cents": 500,
+      "max_task_cents": 1500
+    },
+    {
+      "name": "gpu-4090-8c-16g",
+      "org_id": "org_example",
+      "project_id": "project_example",
+      "worker_principal_id": "principal_salad_executor",
+      "salad_organization": "example-org",
+      "salad_project": "tessera-research",
+      "country": "US",
+      "disk_mb": 16384,
+      "route_max_seconds": 4200,
+      "capability_environment_id": "salad-campaign",
+      "artifact_destination": "artifact-ref:quarantine",
+      "checkpoint_destination": "checkpoint-ref:external",
+      "monitor_profile": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "watchdog_profile": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "custody_host": "custody.example-tailnet.ts.net",
+      "credential_reference": "credential-ref:salad-management",
+      "credential_version": 1,
+      "allowed_image_digests": [
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "gpu_class": "00000000-0000-4000-8000-000000004090",
+      "priority": "high",
+      "cpu_millicores": 8000,
+      "memory_mb": 16384,
+      "require_declared_vcpus": true,
+      "max_run_cents": 500,
+      "max_task_cents": 1500
+    },
+    {
+      "name": "gpu-3090-8c-16g-batch",
+      "org_id": "org_example",
+      "project_id": "project_example",
+      "worker_principal_id": "principal_salad_executor",
+      "salad_organization": "example-org",
+      "salad_project": "tessera-research",
+      "country": "US",
+      "disk_mb": 16384,
+      "route_max_seconds": 4200,
+      "capability_environment_id": "salad-campaign",
+      "artifact_destination": "artifact-ref:quarantine",
+      "checkpoint_destination": "checkpoint-ref:external",
+      "monitor_profile": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "watchdog_profile": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "custody_host": "custody.example-tailnet.ts.net",
+      "credential_reference": "credential-ref:salad-management",
+      "credential_version": 1,
+      "allowed_image_digests": [
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "gpu_class": "00000000-0000-4000-8000-000000003090",
+      "priority": "batch",
+      "cpu_millicores": 8000,
+      "memory_mb": 16384,
+      "require_declared_vcpus": true,
+      "max_run_cents": 300,
+      "max_task_cents": 900
+    }
+  ]
+}

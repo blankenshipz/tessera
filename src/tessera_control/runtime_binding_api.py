@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 
 from .api import principal, worker_principal
 from .external_agent_api import Key
+from .route_access import declare_routes
 from .runtime_binding_models import (
     AllocateRuntimeOperation,
     ClaimRuntimeOperation,
@@ -143,3 +144,28 @@ def publisher_routes(prefix, dependency, audience):
 
 publisher_routes("", principal, "control")
 publisher_routes("/worker", worker_principal, "worker")
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/runtime-policies": "owner",
+        "POST /projects/{project_id}/runtime-enrollments": "owner",
+        "POST /projects/{project_id}/runtime-financial-assertions": "owner",
+        "POST /runtime-policies/{ref}/revoke": "owner",
+        "POST /runtime-enrollments/{ref}/revoke": "owner",
+        "POST /runtime-financial-assertions/{ref}/revoke": "owner",
+        "POST /runtime-bindings/resolve": "propose",
+        "POST /runtime-operations": "propose",
+        "POST /runtime-operations/{ref}/claim": "propose",
+        "POST /runtime-operations/{ref}/settle": "propose",
+        "GET /runtime-operations/{ref}": "read",
+        "GET /runtime-financial-assertions/{ref}": "read",
+        "POST /worker/runtime-bindings/resolve": "worker",
+        "POST /worker/runtime-operations": "worker",
+        "POST /worker/runtime-operations/{ref}/claim": "worker",
+        "POST /worker/runtime-operations/{ref}/settle": "worker",
+        "GET /worker/runtime-operations/{ref}": "worker",
+        "GET /worker/runtime-financial-assertions/{ref}": "worker",
+    },
+)

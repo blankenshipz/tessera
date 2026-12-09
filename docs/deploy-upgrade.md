@@ -35,7 +35,7 @@ The plan is a closed, owner-only (0600) JSON file; every path is absolute:
       "health_wait_seconds": 120
     },
     {
-      "name": "executor",
+      "name": "salad-executor",
       "stop_argv": ["systemctl", "stop", "tessera-salad-executor.service"],
       "restart_argv": ["systemctl", "start", "tessera-salad-executor.service"],
       "health": {"kind": "file", "path": "/run/tessera/executor-health.json", "max_age_seconds": 120}
@@ -49,6 +49,43 @@ command is an argument list run without a shell and with only `PATH` in its envi
 the service-health file the units write (its `last_loop_at` must be at or after the restart) or a loopback
 HTTP 2xx. A service without `stop_argv` is not stopped: execute refuses it unless the service sets
 `"writes_state": false`; the dry run and receipt list what is not stopped.
+
+### Main only, already-broken minor units, resuming (ADR 0261)
+
+- **Main only.** The dry run and execute refuse (`source.main_only` in the preflight) unless the
+  checkout at the plan's `repo_root` (default: the working directory) is on branch `main` and its
+  HEAD is the plan's `source_revision`. A plan without `source_revision` is refused. A queued
+  deploy needs the same: `deploy-request create` refuses (`main_only`) a plan whose `repo_root`
+  checkout is not on local `main` at the release, so the request is refused when it is made
+  rather than failing for good at its one fire.
+- **Core and minor units.** `control`, `salad-executor` and `salad-safety` are the core units: a
+  failing health check of one always halts. Any other service name is a minor unit (for example
+  `development-poll`, `local-control`). Right before the stop the command probes every service once
+  and records `pre_deploy_health` in the receipt. A minor unit that was already failing there and
+  still fails after its restart is a warning (`warnings`, and a `health:<name>` step with
+  `"warning": true`); the later services still start. A minor unit that was healthy before and
+  fails after halts as before. Name core services exactly as above, or they count as minor.
+- **Resume.** After a failed `--execute`, fix the cause and continue from the step it failed at:
+
+  ```
+  tessera deploy-upgrade --plan PLAN --execute --resume-from health:development-poll \
+      --receipt /var/lib/tessera/deploy-receipts/deploy-...json
+  ```
+
+  Resumable steps are the idempotent ones after the migrate: `config-fixes`, `install-venvs`,
+  `restart:<service>`, `health:<service>` (waits for health without a restart) and `smoke`. The
+  step must be the one the receipt failed at (a failed `install-venv:<venv>` resumes as
+  `install-venvs`); an earlier step ("already passed") or a later one ("would skip") is refused, as
+  are a receipt outside the plan's `receipt_dir` or with a broken digest, a different
+  `source_revision` or installed release, a stored schema that is not the latest or differs from
+  the receipt's post-migrate version, and a failure at or before the migrate (run the full upgrade
+  again: it takes a fresh backup). Services before a resumed start point get a health wait, not a
+  restart, and every resumed health wait needs a health file written after the resume started.
+  A resume refuses while a stoppable service it would restart reports healthy (it runs no lease
+  guard): stop a unit you started by hand first. A receipt can be resumed once; after that,
+  resume from the newer receipt. The new receipt has a `resume` block (step, start time, the old
+  receipt's digest and failed step) and keeps the old receipt's backup, so `deploy-rollback`
+  works with either receipt.
 
 ### Salad routes in flight
 

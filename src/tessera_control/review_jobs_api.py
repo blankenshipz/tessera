@@ -13,6 +13,7 @@ from .review_jobs_models import (
     SubmitCodeReview,
     SubmitReviewJob,
 )
+from .route_access import declare_routes
 
 router = APIRouter()
 
@@ -139,3 +140,19 @@ def resolve(finding_id: str, body: ResolveReviewFinding, request: Request, actor
             actor, finding_id, key, body.model_dump(mode="json")
         )
     )
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/review-jobs": "propose",
+        "POST /projects/{project_id}/code-reviews": "propose",
+        "GET /projects/{project_id}/review-jobs": "read",
+        "GET /review-jobs/{job_id}": "read",
+        "POST /review-jobs/{job_id}/approve-tier": "owner",
+        "POST /review-jobs/{job_id}/findings": "propose",
+        "GET /projects/{project_id}/review-findings": "read",
+        "GET /review-findings/{finding_id}": "read",
+        "POST /review-findings/{finding_id}/resolve": "owner",
+    },
+)

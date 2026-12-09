@@ -141,6 +141,88 @@ class HttpsGuardianRecordReader:
         except Exception:
             return None
 
+    def holds(self, reservation: str) -> tuple[bool, str | None] | None:
+        """Whether this guardian's own custody database holds ``reservation``, and the
+        guardian's ``group_label``, from its read-only ``holds`` answer; None on any error,
+        refusal or malformed reply (an older guardian refuses the operation). Never raises."""
+        if not _hex(reservation, 64):
+            return None
+        try:
+            reply = self._client._call({"operation": "holds", "reservation": reservation})
+        except Exception:
+            return None
+        if (
+            type(reply) is not dict
+            or set(reply) != HOLDS_REPLY_KEYS
+            or reply["reservation"] != reservation
+            or type(reply["held"]) is not bool
+            or not (reply["group_label"] is None or _label_ok(reply["group_label"]))
+        ):
+            return None
+        return reply["held"], reply["group_label"]
+
+
+HOLDS_REPLY_KEYS = frozenset({"reservation", "held", "group_label"})
+MIN_GUARDIAN_READERS = 2
+MAX_GUARDIAN_READERS = 8
+
+
+def _label_ok(value: object) -> bool:
+    from .salad_safety_service import GROUP_LABEL_PATTERN
+
+    return type(value) is str and GROUP_LABEL_PATTERN.fullmatch(value) is not None
+
+
+class GuardianReaderSet:
+    """Control's reads of several guardians on one Salad organization (one reader each).
+
+    Each guardian keeps its own custody database, so a reservation lives in exactly one of
+    them. Before every read, ``final`` read or settled-group delete, every guardian is asked
+    the read-only ``holds`` question; the call goes to the one guardian that holds the
+    reservation, and only when every guardian answered, every answer names a distinct
+    ``group_label`` and exactly one holds it. Anything else (a guardian unreachable, an
+    unlabelled or duplicated label, nobody or two holding it) answers None: no verdict, the
+    hold stays and the group is kept, exactly as when the single reader cannot answer.
+    Nothing is cached, so a second holder appearing later is still refused."""
+
+    def __init__(self, readers: list[Any]) -> None:
+        if not MIN_GUARDIAN_READERS <= len(readers) <= MAX_GUARDIAN_READERS:
+            raise ValueError("a guardian reader set needs 2 to 8 readers")
+        self._readers = tuple(readers)
+
+    @property
+    def readers(self) -> tuple[Any, ...]:
+        return self._readers
+
+    def owner(self, reservation: str) -> Any | None:
+        """The one reader whose guardian holds ``reservation``, else None. Never raises."""
+        answers = []
+        for reader in self._readers:
+            try:
+                answer = reader.holds(reservation)
+            except Exception:
+                return None
+            if answer is None:
+                return None
+            answers.append(answer)
+        labels = [label for _, label in answers]
+        if any(label is None for label in labels) or len(set(labels)) != len(labels):
+            return None
+        holders = [reader for reader, (held, _) in zip(self._readers, answers, strict=True) if held]
+        return holders[0] if len(holders) == 1 else None
+
+    def read(self, reservation: str) -> dict[str, Any] | None:
+        reader = self.owner(reservation)
+        return None if reader is None else reader.read(reservation)
+
+    def read_final(self, reservation: str) -> dict[str, Any] | None:
+        reader = self.owner(reservation)
+        return None if reader is None else reader.read_final(reservation)
+
+    def delete_settled_group(self, reservation: str) -> dict[str, Any] | None:
+        reader = self.owner(reservation)
+        return None if reader is None else reader.delete_settled_group(reservation)
+
 
 def load_reader_config(path: Path | str) -> dict[str, Any]:
     """The closed, validated reader config; ``ValueError`` (no value echoed) otherwise."""
@@ -178,3 +260,22 @@ def build_https_reader(path: Path | str) -> HttpsGuardianRecordReader:
 
     fields = load_reader_config(path)
     return HttpsGuardianRecordReader(SaladSafetyHTTPSClient(**fields))
+
+
+def build_https_reader_set(paths: list[str]) -> GuardianReaderSet:
+    """One reader per config file (``salad_guardian_reads``); each file is validated."""
+    if (
+        type(paths) is not list
+        or not MIN_GUARDIAN_READERS <= len(paths) <= MAX_GUARDIAN_READERS
+        or any(type(p) is not str or not p.startswith("/") for p in paths)
+        or len(set(paths)) != len(paths)
+    ):
+        raise ValueError("salad_guardian_reads must list 2 to 8 distinct absolute paths")
+    fields = [load_reader_config(path) for path in paths]
+    if len({(f["host"], f["certificate_sha256"]) for f in fields}) != len(fields):
+        raise ValueError("salad_guardian_reads must name distinct guardians")
+    from .salad_server import SaladSafetyHTTPSClient
+
+    return GuardianReaderSet(
+        [HttpsGuardianRecordReader(SaladSafetyHTTPSClient(**f)) for f in fields]
+    )

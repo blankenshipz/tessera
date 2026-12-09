@@ -8,7 +8,12 @@ campaigns. Nothing starts at import time; ``main`` is the console-script entry p
 A tick counts as failed when the action raises, its list call fails or is malformed, or it had
 ``submit_failed`` events and no successful submission. Refusals are not failures.
 
-Exit codes: 0 stopped cleanly, 2 configuration error, 3 halted after repeated failed ticks.
+Before the journal is opened or anything is called, the configured token is checked with one
+``GET /me``: an owner principal's token, a person's session, any human-role credential or an
+unreadable answer refuses the start with exit 78 and a fixed reason code (ADR 0202).
+
+Exit codes: 0 stopped cleanly, 2 configuration error, 3 halted after repeated failed ticks,
+78 the configured token is not a usable agent credential.
 """
 
 from __future__ import annotations
@@ -27,6 +32,7 @@ from typing import Any
 
 from tessera_agent.campaign_submit_action import CampaignSubmitAction, SubmitPolicy
 from tessera_agent.standing_loop import _API_KEY_VAR, ApiKeyPresent, KillSwitch
+from tessera_control.agent_credential_guard import AsyncWhoami, refuse_owner_credential
 
 EXIT_STOPPED, EXIT_CONFIG, EXIT_HALTED = 0, 2, 3
 _SLICE_SECONDS = 1.0
@@ -311,7 +317,13 @@ def main(argv=None) -> int:
     except ValueError as error:
         print(f"configuration invalid: {error}", file=sys.stderr)
         return EXIT_CONFIG
-    client = SubmissionActionClient(ControlClient(config))
+    control = ControlClient(config)
+    # Every start: refuse an owner credential before the journal, the action or any call that
+    # writes to the control plane (ADR 0202). Only a fixed code is printed, never the token.
+    refused = refuse_owner_credential(AsyncWhoami(control), "tessera-submit-runner")
+    if refused is not None:
+        return refused
+    client = SubmissionActionClient(control)
     kill = KillSwitch(settings.kill_switch)
     policy = SubmitPolicy(
         config.project_id, settings.max_submissions_per_tick, settings.max_attempts_per_tick

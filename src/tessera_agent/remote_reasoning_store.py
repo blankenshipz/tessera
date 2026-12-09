@@ -190,6 +190,81 @@ _TOOL_CALLS_TABLE = """
 _LOOP_ENDED = frozenset({"completed", "failed", "stopping", "stop_acknowledged", "stop_unknown"})
 
 
+# The agent loop's event-sourced run log (ADR 0203; ``agent_run_log`` reads and appends). Rows
+# hold ids, digests, cursors, costs and codes; the bodies a resume or replay needs (model outputs,
+# tool results, owner answers) sit in ``agent_run_bodies`` keyed by their own sha256. Each event
+# chains the previous event's hash, so an edited row or body is detected even if the triggers
+# below were dropped; ``agent_run_heads`` records each new head (seq and hash) in the same
+# transaction, so rows cut off the end of the log are detected too. Every table here is
+# append-only: the triggers refuse UPDATE and DELETE.
+AGENT_RUN_EVENT_KINDS = ("model_call", "tool_call", "refusal", "guard", "state", "note")
+_APPEND_ONLY_TABLES = (
+    "agent_runs",
+    "agent_run_events",
+    "agent_run_heads",
+    "agent_run_bodies",
+    "agent_run_requests",
+    "agent_notes",
+    "agent_memory",
+    "agent_proposals",
+    "agent_model_spend",
+)
+AGENT_RUN_LOG_TABLES = """
+  CREATE TABLE IF NOT EXISTS agent_runs (
+    id TEXT PRIMARY KEY, parent_run_id TEXT, project_id TEXT NOT NULL,
+    spec_json TEXT NOT NULL, spec_sha256 TEXT NOT NULL, synthetic INTEGER NOT NULL,
+    created_at REAL NOT NULL);
+  CREATE TABLE IF NOT EXISTS agent_run_events (
+    run_id TEXT NOT NULL, seq INTEGER NOT NULL, parent_run_id TEXT,
+    kind TEXT NOT NULL CHECK(kind IN ('model_call','tool_call','refusal','guard','state','note')),
+    step INTEGER NOT NULL, call_id TEXT, tool_name TEXT, phase TEXT,
+    input_sha256 TEXT, output_sha256 TEXT, as_of_cursor_in TEXT, as_of_cursor_out TEXT,
+    preview_digest TEXT, idempotency_key TEXT, model_call_receipt_id TEXT,
+    cost_cents INTEGER NOT NULL DEFAULT 0 CHECK(cost_cents >= 0),
+    refusal_code TEXT, state TEXT, code TEXT, body_sha256 TEXT,
+    observed_at REAL NOT NULL, prev_sha256 TEXT NOT NULL, row_sha256 TEXT NOT NULL,
+    PRIMARY KEY(run_id,seq), FOREIGN KEY(run_id) REFERENCES agent_runs(id));
+  CREATE TABLE IF NOT EXISTS agent_run_heads (
+    run_id TEXT NOT NULL, seq INTEGER NOT NULL, row_sha256 TEXT NOT NULL,
+    PRIMARY KEY(run_id,seq), FOREIGN KEY(run_id) REFERENCES agent_runs(id));
+  CREATE TABLE IF NOT EXISTS agent_run_bodies (sha256 TEXT PRIMARY KEY, body TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS agent_run_requests (
+    run_id TEXT NOT NULL, seq INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('stop','answer')),
+    question_id TEXT, body_sha256 TEXT, requested_by TEXT NOT NULL, requested_at REAL NOT NULL,
+    PRIMARY KEY(run_id,seq));
+  CREATE TABLE IF NOT EXISTS agent_notes (
+    project_id TEXT NOT NULL, scope TEXT NOT NULL CHECK(scope IN ('run','program')),
+    scope_id TEXT NOT NULL, version INTEGER NOT NULL, run_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE, note_sha256 TEXT NOT NULL,
+    body_sha256 TEXT NOT NULL, created_at REAL NOT NULL,
+    PRIMARY KEY(project_id,scope,scope_id,version));
+  CREATE TABLE IF NOT EXISTS agent_memory (
+    project_id TEXT NOT NULL, key TEXT NOT NULL, version INTEGER NOT NULL,
+    value TEXT NOT NULL, run_id TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE,
+    created_at REAL NOT NULL, PRIMARY KEY(project_id,key,version));
+  CREATE TABLE IF NOT EXISTS agent_proposals (
+    proposal_id TEXT NOT NULL, seq INTEGER NOT NULL, agent TEXT NOT NULL,
+    project_id TEXT NOT NULL, run_id TEXT,
+    state TEXT NOT NULL CHECK(state IN ('proposed','submitted','refused','approved','running',
+      'finished','failed','withdrawn')),
+    record_json TEXT NOT NULL, observed_at REAL NOT NULL,
+    PRIMARY KEY(proposal_id,seq));
+  CREATE TABLE IF NOT EXISTS agent_model_spend (
+    agent TEXT NOT NULL, run_id TEXT NOT NULL, seq INTEGER NOT NULL,
+    op TEXT NOT NULL CHECK(op IN ('reserved','settled','released')),
+    cents REAL NOT NULL CHECK(cents >= 0), utc_day TEXT NOT NULL, observed_at REAL NOT NULL,
+    PRIMARY KEY(run_id,seq,op));
+""" + "".join(
+    f"""
+  CREATE TRIGGER IF NOT EXISTS {table}_no_update BEFORE UPDATE ON {table}
+    BEGIN SELECT RAISE(ABORT, '{table} is append-only'); END;
+  CREATE TRIGGER IF NOT EXISTS {table}_no_delete BEFORE DELETE ON {table}
+    BEGIN SELECT RAISE(ABORT, '{table} is append-only'); END;"""
+    for table in _APPEND_ONLY_TABLES
+)
+
+
 # Seconds a connection waits for another writer's lock (several supervisors may share one
 # state dir) before an SQLite write fails.
 BUSY_TIMEOUT_SECONDS = 30.0
@@ -293,6 +368,7 @@ class ReasoningStore:
             PRIMARY KEY(run_id,seq), FOREIGN KEY(run_id) REFERENCES runs(id));
         """
             + _TOOL_CALLS_TABLE.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS")
+            + AGENT_RUN_LOG_TABLES
         )
 
     def _columns(self, table: str) -> set[str]:

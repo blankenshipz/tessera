@@ -281,17 +281,30 @@ def test_only_a_person_or_labelled_automation_issues(bare):
 
 
 @pytest.mark.real_owner_trust
-def test_bare_owner_is_refused_and_labelled_automation_recorded(bare):
+def test_bare_owner_is_admitted_by_principal_and_the_label_is_recorded(bare):
+    # ADR 0202: the owner decides by its credential; the label only labels the decision.
     labelled = {**bare.owner, "X-Tessera-Automation": "test-script"}
     body = {"project_id": bare.project, "provider_id": "*", "per_call_cents": 5, "daily_cents": 20}
     assert (
         bare.client.put(
-            "/model-spend/limits", json=body, headers={**labelled, **bare.key()}
+            "/model-spend/limits", json=body, headers={**bare.owner, **bare.key()}
         ).status_code
         == 200
     )
-    assert bare.issue().status_code == 403
+    assert bare.issue().status_code == 201
     assert bare.issue(headers=labelled).status_code == 201
+    issued = [
+        json.loads(row["payload_json"])
+        for row in bare.rows(
+            "SELECT payload_json FROM events WHERE event_type='agent_authority.issued' "
+            "ORDER BY cursor"
+        )
+    ]
+    assert [p["decision_class"] for p in issued] == [
+        "owner_unlabelled",
+        "owner_automation_labelled",
+    ]
+    assert issued[1]["automation_label"] == "test-script"
 
 
 def test_idempotent_replay_returns_the_same_grant(bare):

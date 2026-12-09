@@ -12,6 +12,7 @@ from .artifact_lineage import (
     LineageEdgeRequest,
     LineageNodeRequest,
 )
+from .route_access import declare_routes
 
 router = APIRouter()
 Actor = Annotated[dict[str, Any], Depends(principal)]
@@ -74,3 +75,16 @@ def node_lineage(
 @router.get(_BASE + "/export")
 def export_lineage(project_id: str, actor: Actor, store: StoreDependency) -> dict[str, Any]:
     return store.export_lineage(actor, project_id)
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/artifact-lineage/nodes": "owner",
+        "GET /projects/{project_id}/artifact-lineage/nodes": "read",
+        "GET /projects/{project_id}/artifact-lineage/nodes/{node_id}": "read",
+        "POST /projects/{project_id}/artifact-lineage/edges": "owner",
+        "GET /projects/{project_id}/artifact-lineage/nodes/{node_id}/lineage": "read",
+        "GET /projects/{project_id}/artifact-lineage/export": "read",
+    },
+)

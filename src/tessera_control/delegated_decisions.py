@@ -35,8 +35,10 @@ from .approval_trust import (
 from .campaign_models import parse_spec_json, spec_digest
 from .campaign_read_scope import own_decision_clause
 from .delegation_receipts import delegation_receipt_section  # noqa: F401 - re-exported
-from .delegation_rules import evaluate_approval, evaluate_gate
+from .delegation_rules import evaluate_approval, evaluate_gate, parse_terms
 from .delegation_terms import Identifier, Slug, _Strict
+from .self_approval import detail as self_approval_detail
+from .self_approval import self_approval_code
 from .store import (
     Conflict,
     Forbidden,
@@ -47,6 +49,7 @@ from .store import (
     _utc_string,
     utc_now,
 )
+from .tool_registry import ToolRefused
 
 DECIDE_SCOPE = "campaign:decide_delegated"
 Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
@@ -108,7 +111,8 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
 
     # -- approval --------------------------------------------------------------------------
 
-    def delegated_approve(self, principal, campaign_id, key, digest, payload):
+    def delegated_approve(self, principal, campaign_id, key, digest, payload, *, agent_run=None):
+        """``agent_run``: the caller's run identity from its headers (``self_approval``)."""
         try:
             body = DelegatedApprove.model_validate(payload)
         except ValidationError as error:
@@ -117,6 +121,10 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
         def command(connection, live):
             self._require_decider(connection, live)
             campaign = self._campaign(connection, live, campaign_id)
+            person = live["role"] == "human" and not self._external_scope(connection, live)
+            code = self_approval_code(connection, campaign, live, agent_run, person=person)
+            if code is not None:  # before any write; an escalation, not a delegation decision
+                raise ToolRefused(code, self_approval_detail(code))
             delegation = load_delegation(connection, body.delegation_id, campaign["org_id"])
             if (
                 campaign["revision"] != body.expected_revision
@@ -154,6 +162,12 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
                 )
                 if admission is not None:
                     reasons.append(admission.split(":", 1)[0])
+                # ADR 0276: the preflight rules hold for a delegated approval too.
+                from .campaign_preflight import admission_refusal
+
+                preflight = admission_refusal(connection, campaign, spec)
+                if preflight is not None:
+                    reasons.append(preflight.split(":", 1)[0])
             if reasons:
                 raise refuse(reasons)
             acting = _acting(live, delegation)
@@ -187,6 +201,24 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
                 "UPDATE campaigns SET status='running', revision=?, updated_at=? WHERE id=?",
                 (revision, now, campaign_id),
             )
+            # ADR 0272: a launch plan's starting limit lands in this same transaction, before
+            # the runner can see the campaign running, so no stage is reserved without it.
+            terms = parse_terms(delegation)
+            starting_limit = None
+            if terms is not None and terms.launch_plan is not None:
+                wanted = terms.launch_plan.starting_limit(campaign["spec_digest"])
+                if wanted is None:  # evaluate_approval refused an unlisted digest already
+                    raise refuse(["launch_plan_digest_not_listed"])
+                from .campaign_steering import apply_starting_limit
+
+                starting_limit = apply_starting_limit(
+                    connection,
+                    acting,
+                    campaign,
+                    wanted,
+                    revision=revision,
+                    delegation_id=delegation["id"],
+                )
             self._event(
                 connection,
                 acting,
@@ -240,6 +272,7 @@ class DelegatedDecisionStore(ApprovalDelegationCommands):
                 "updated_at": now,
                 "approval": approval,
                 "delegated_decision_id": decision_id,
+                **({"starting_limit": starting_limit} if starting_limit is not None else {}),
             }
 
         return self._run(

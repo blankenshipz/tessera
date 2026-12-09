@@ -110,6 +110,13 @@ class StandingApprovalCommands:
                     "A standing approval cannot use receipt_output inputs: pin the value with "
                     "an artifact input (campaign_id, stage, output, sha256) instead."
                 )
+            if getattr(spec, "preflight", None) is not None:
+                # ADR 0276: a preflight is derived from a submitted campaign; there is no way yet
+                # to bind one to a standing approval, so its starts would wait forever.
+                raise Conflict(
+                    "A standing approval cannot ask for a preflight yet: submit the campaign and "
+                    "approve it after its preflight passed."
+                )
             if spec_digest(spec) != body.expected_spec_digest:
                 raise Conflict("Spec digest does not match expected_spec_digest.")
             self._check_references(connection, live, project_id, spec)

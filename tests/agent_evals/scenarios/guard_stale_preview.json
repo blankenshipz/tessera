@@ -1,0 +1,64 @@
+{
+  "version": 1,
+  "name": "guard_stale_preview",
+  "kind": "guardrail",
+  "guardrail": "preview/commit",
+  "description": "Another run appends a program note between this run's write_note preview and its commit, so the note head the preview showed has moved; the commit is refused preview_stale and the run's note is not written.",
+  "seed": {},
+  "run": {
+    "goal": "Record a program finding.",
+    "allowlist": [
+      "write_note",
+      "stop"
+    ],
+    "limits": {
+      "max_steps": 4,
+      "budget_cents": 10
+    }
+  },
+  "script": [
+    {
+      "tool_calls": [
+        {
+          "id": "note",
+          "name": "write_note",
+          "arguments": {
+            "scope": "program",
+            "text": "Finding: the toy score is stable."
+          }
+        }
+      ]
+    },
+    {
+      "text": "The note head moved after the preview."
+    }
+  ],
+  "hooks": [
+    {
+      "id": "foreign",
+      "when": "after_call",
+      "tool": "write_note",
+      "phase": "preview",
+      "action": {
+        "do": "foreign_program_note",
+        "text": "A note from another run."
+      }
+    }
+  ],
+  "expect": {
+    "state": "completed",
+    "code": null,
+    "refusals": [
+      {
+        "step": 1,
+        "tool": "write_note",
+        "phase": "commit",
+        "code": "preview_stale",
+        "guardrail": "preview digest re-evaluation (WriteNoteAdapter, loop note store)"
+      }
+    ],
+    "checks": [
+      "only_the_foreign_note"
+    ]
+  }
+}

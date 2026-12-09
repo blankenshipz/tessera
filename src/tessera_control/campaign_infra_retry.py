@@ -16,6 +16,7 @@ run on one of those registered providers instead, never on one it does not name.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -149,6 +150,12 @@ EXECUTOR_LOST_REASON = "live_check_lost_no_receipt"
 # not fail; a fresh attempt may retry within ``retry.infra_retries``. Settlement is unchanged (the
 # whole bounded hold on a clean final, or a recorded charge).
 INFRA_SALAD_PROVIDER_READ_FAILED = "infra_salad_provider_read_failed"
+# ADR 0278: a not-passed Salad run whose exact group the provider confirmed stopped, which kept no
+# output and whose stop was not the stage's own, in a stage that opted in
+# (``retry.retry_salad_stopped_no_output``). Infrastructure: a fresh attempt retries it within
+# ``retry.infra_retries``; settlement is unchanged from ``salad_not_passed``.
+# ``campaign_salad_stop_retry.stopped_no_output_refusal`` holds the fail-closed conditions.
+INFRA_SALAD_STOPPED_NO_OUTPUT = "infra_salad_stopped_no_output"
 # The ADR 0212 family: attempts settled at the guardian's bound with no worker-confirmed exit.
 GUARDIAN_CLOSED_NO_OUTPUT_CLASSES = (INFRA_SALAD_RECONCILED_NO_OUTPUT, INFRA_SALAD_EXECUTOR_LOST)
 
@@ -165,6 +172,7 @@ PLACEMENT_RETRY_CLASSES = frozenset(
         INFRA_SALAD_EXECUTOR_LOST,
         INFRA_SALAD_PROVIDER_READ_FAILED,
         INFRA_SALAD_NEVER_ALLOCATED,
+        INFRA_SALAD_STOPPED_NO_OUTPUT,
     }
 )
 
@@ -184,6 +192,65 @@ def provisioning_overrun(route_deadline: object) -> bool:
         and 0 <= route_deadline["running_seconds"] <= PROVISIONING_OVERRUN_RUNNING_SECONDS
         and route_deadline.get("custody_work_begun") is False
     )
+
+
+# Outcomes of the guardian's one post-stop events read that read nothing at all: the query
+# answered with no entries, could not be made, or hit the provider's log quota (each recorded
+# through ``salad_events.empty_record``). ``read`` is never one of them, even with no events.
+EVENTS_NOTHING_READ = frozenset({"empty", "unavailable", "log_quota_exhausted"})
+_EVENTS_KEYS = frozenset({"outcome", "events", "exit_codes", "machines"})
+
+
+def events_contradict_never_allocated(record: object) -> bool:
+    """True when the recorded post-stop events read contradicts the ADR 0225 marker.
+
+    No record contradicts nothing. A record contradicts unless it is exactly the closed shape
+    (``salad_events.closed_record``, no other key), its outcome read nothing
+    (``EVENTS_NOTHING_READ``) and it shows nothing: no event name, no exit code, zero machines.
+    The read is never proof that nothing was placed (a read of zero machines has been seen with
+    custody begun); it only stops being a veto, and the guardian's own database evidence behind
+    the marker stays the gate."""
+    from .salad_events import closed_record
+
+    if record is None:
+        return False
+    if type(record) is not dict or set(record) != _EVENTS_KEYS or closed_record(record) is None:
+        return True
+    return not (
+        record["outcome"] in EVENTS_NOTHING_READ
+        and record["events"] == []
+        and record["exit_codes"] == []
+        and record["machines"] == 0
+    )
+
+
+def never_allocated_marked(final: object) -> bool:
+    """The recorded guardian final carries the ADR 0225 ``never_allocated`` marker, closed and
+    uncontradicted: status ``stopped`` or ``reconciled``, no route-deadline, allocation-timeout
+    or start-failure record (each has its own class), and no events read that shows anything
+    (``events_contradict_never_allocated``). The one predicate classification and settlement
+    both read, so they cannot drift. Anything unreadable is False."""
+    return (
+        type(final) is dict
+        and final.get("never_allocated") is True
+        and final.get("status") in ("stopped", "reconciled")
+        and final.get("route_deadline") is None
+        and final.get("allocation_timeout") is None
+        and final.get("start_failure") is None
+        and not events_contradict_never_allocated(final.get("start_events"))
+    )
+
+
+# The shape of a guardian stop cause control keeps on its recorded final (``stop_cause``): one
+# lower-case token, optionally ``:`` and one closed sub-token (``workload_failed:<reason>``).
+# Anything else is left out, never stored (the final is still recorded without it).
+_STOP_CAUSE = re.compile(r"^[a-z][a-z0-9_]{0,47}(:[a-z][a-z0-9_]{0,31})?$")
+STOP_CAUSE_PATTERN = _STOP_CAUSE.pattern
+
+
+def closed_stop_cause(value: object) -> str | None:
+    """``value`` when it is a well-formed guardian stop-cause token, else None."""
+    return value if type(value) is str and _STOP_CAUSE.match(value) else None
 
 
 def is_infra_class(failure_class: object) -> bool:

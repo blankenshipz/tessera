@@ -153,14 +153,15 @@ def test_chunked_staging_records_public_only_with_evidence_and_a_labelled_human(
                 "bad-" + json.dumps(bad),
                 {"expected_digest": digest, "inventory": manifest_body, "data_class": bad},
             )
-    # A bare owner credential cannot make the public decision.
-    with pytest.raises(Forbidden):
-        store.begin_upload(
-            _bare(owner),
-            project_id,
-            "bare",
-            {"expected_digest": digest, "inventory": manifest_body, "data_class": PUBLIC},
-        )
+    # ADR 0202: the owner credential decides by principal, without a label (it is recorded
+    # as owner_unlabelled when the snapshot completes).
+    status, _upload = store.begin_upload(
+        _bare(owner),
+        project_id,
+        "bare",
+        {"expected_digest": digest, "inventory": manifest_body, "data_class": PUBLIC},
+    )
+    assert status == 201
 
 
 def test_chunked_completion_may_declare_but_never_change_the_begin_declaration(tmp_path):
@@ -247,8 +248,8 @@ def test_legacy_adoption_defaults_private_and_accepts_an_evidenced_declaration(t
             capture,
             data_class={"data_class": "public"},
         )
-    with pytest.raises(Forbidden):
-        store.adopt_snapshot(_bare(owner), project_id, "bare", digest, capture, data_class=PUBLIC)
+    # ADR 0202: a bare owner is no longer refused here; access is decided by the credential
+    # and a decision without a label is recorded as owner_unlabelled (see test_approval_trust).
     _, public = store.adopt_snapshot(
         _labelled(owner), project_id, "pub", digest, capture, data_class=PUBLIC
     )

@@ -194,6 +194,27 @@ class AgentCampaignReads(CampaignStore):
         finally:
             connection.close()
 
+    def campaign_watch_facts(self, principal, campaign_id) -> dict[str, Any]:
+        """Per-attempt watchdog facts (``agent_campaign_ops.attempt_facts``): ids, codes,
+        timestamps, digests and booleans; unknown stays unknown. An agent principal reads only
+        campaigns it submitted (``not_own_campaign``); a person may read any readable one."""
+        from .agent_campaign_ops import _own, attempt_facts
+
+        connection = _connect(self.database_path)
+        try:
+            actor = self._reader(connection, principal, LOGS_SCOPE)
+            campaign = self._readable_campaign(connection, actor, campaign_id)
+            if actor["role"] != "human":
+                _own(campaign, actor)
+            view = attempt_facts(connection, campaign, org_id=actor["org_id"])
+            view["boundary"] = (
+                BOUNDARY + " Ids, codes, times and digests only; no output text, host or "
+                "credential. Unknown means no record was readable."
+            )
+            return view
+        finally:
+            connection.close()
+
     def campaign_grants(self, principal, campaign_id) -> dict[str, Any]:
         """Why a slot or release may still be held: each attempt's grant and data release.
 

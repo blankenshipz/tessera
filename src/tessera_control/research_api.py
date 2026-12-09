@@ -21,6 +21,7 @@ from .research_models import (
     RetractFinding,
     ReviseFinding,
 )
+from .route_access import declare_routes
 from .store import canonical_digest
 
 router = APIRouter()
@@ -191,3 +192,25 @@ def export_study(
     max_bytes: int = Query(default=1_000_000, ge=256, le=10_000_000),
 ) -> dict[str, Any]:
     return store.export_study(actor, study_id, {"max_bytes": max_bytes})
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/studies": "propose",
+        "POST /studies/{study_id}/variants": "propose",
+        "POST /variants/{variant_id}/record": "propose",
+        "POST /studies/{study_id}/sources": "propose",
+        "POST /sources/{source_id}/assess": "owner",
+        "POST /studies/{study_id}/findings": "propose",
+        "POST /findings/{finding_id}/revise": "owner",
+        "POST /findings/{finding_id}/accept": "owner",
+        "POST /findings/{finding_id}/reaffirm": "owner",
+        "POST /findings/{finding_id}/retract": "owner",
+        "POST /sources/{source_id}/correct": "owner",
+        "POST /studies/{study_id}/close": "owner",
+        "GET /projects/{project_id}/studies": "read",
+        "GET /studies/{study_id}": "read",
+        "GET /studies/{study_id}/export": "read",
+    },
+)

@@ -42,6 +42,10 @@ from urllib.request import Request
 
 from tessera_worker.opencode_http import OpenCodeHttpClient, _default_open
 
+from .agent_credential_guard import (
+    AgentCredentialRefused,
+    check_agent_credential,
+)
 from .anthropic_messages import (
     AnthropicMessagesReasoning,
     CapRefused,
@@ -465,6 +469,7 @@ class ReasoningSupervisor:
                 "pricing_cents_per_mtok",
                 "substitution_pricing_cents_per_mtok",
                 "tool_catalog_sha256",
+                "tool_registry_digest",
             )
             if k in profile
         }
@@ -1574,6 +1579,22 @@ def catalog(profile: dict) -> int:
     return 0
 
 
+def check_registry_pin(control, names, pinned: str) -> None:
+    """The run's tools as the control plane's agent tool registry sees them now (ADR 0201).
+
+    Opt-in by the profile's ``tool_registry_digest``: the registry builds the run toolset for
+    exactly the allowed names (refusing owner, non-loop-callable and unmounted tools) and
+    returns its digest. A refusal, or a digest other than the pin, blocks the tools with
+    ``catalog_digest_mismatch``; the MCP catalog pin above is checked as well, unchanged.
+    """
+    try:
+        answer = control.call("POST", "/agent-tools/toolset", {"names": sorted(names)})
+    except RuntimeBlocked:
+        raise ToolBridgeBlocked("catalog_digest_mismatch") from None
+    if not isinstance(answer, dict) or answer.get("catalog_digest") != pinned:
+        raise ToolBridgeBlocked("catalog_digest_mismatch")
+
+
 def refresh_spend_rows(store, ledger, run_id: str) -> None:
     """Show the control plane's view of reservations still open locally, in the report.
 
@@ -1611,6 +1632,21 @@ def _refresh_report_spend(store, profile: dict, found, control=None) -> None:
         return
 
 
+def refuse_owner_credential(control) -> None:
+    """Refuse to run with an owner principal's token (ADR 0202).
+
+    A run acts with its own agent credential, never the owner's: one whoami read (``GET /me``)
+    on the configured control endpoint, before anything is bound or called. A credential that
+    reads back as the root owner or a person's session, or any human-role credential, stops the
+    start with a configuration error; so does a control plane that cannot say who the token is.
+    The check itself is shared with every agent-side entry point (``agent_credential_guard``).
+    """
+    try:
+        check_agent_credential(control)
+    except AgentCredentialRefused as refused:
+        raise _Exit(EXIT_CONFIG, refused.code) from None
+
+
 class _Exit(Exception):
     """A closed exit: an exit code plus a sanitized reason code (never a value or secret)."""
 
@@ -1618,6 +1654,17 @@ class _Exit(Exception):
         super().__init__(reason)
         self.code = code
         self.reason = reason if _REASON.fullmatch(reason) else "startup_refused"
+
+
+def _agent_control(profile: dict) -> JsonEndpoint:
+    """The control endpoint bound to the profile's agent token (a missing token is refused)."""
+    variable = profile.get("agent_token_env")
+    if not isinstance(variable, str) or os.environ.get(variable) is None:
+        raise _Exit(EXIT_CONFIG, "agent_token_missing")
+    try:
+        return JsonEndpoint(profile["control_url"], os.environ[variable], profile["destination"])
+    except ValueError:
+        raise _Exit(EXIT_CONFIG, "agent_token_invalid") from None
 
 
 def _log(message: str) -> None:
@@ -1707,11 +1754,16 @@ def _main(argv=None):
     store = ReasoningStore(args.state_dir)
     lock = None
     bridge = None
+    control = None
     try:
         if args.command != "run":
             if args.command == "stop":
                 store.stop(profile["run_id"])
             if args.command == "report":
+                # Provenance is written with the configured token: the same start-time
+                # refusal of an owner credential as ``run``, before any write.
+                control = _agent_control(profile)
+                refuse_owner_credential(control)
                 with ProvenanceClient(
                     profile["control_url"],
                     os.environ[profile["agent_token_env"]],
@@ -1749,9 +1801,8 @@ def _main(argv=None):
                 raise _Exit(EXIT_CONFIG, "prompt_unreadable") from None
             if text is not None and (not text.strip() or len(text.encode()) > 8192):
                 raise _Exit(EXIT_CONFIG, "prompt_invalid")
-            variable = profile.get("agent_token_env")
-            if not isinstance(variable, str) or os.environ.get(variable) is None:
-                raise _Exit(EXIT_CONFIG, "agent_token_missing")
+            control = _agent_control(profile)
+            refuse_owner_credential(control)
             binding = {
                 k: profile[k]
                 for k in (
@@ -1772,11 +1823,6 @@ def _main(argv=None):
             except ValueError:
                 # The same run identity with another profile/prompt: never rebound.
                 raise _Exit(EXIT_REFUSED, "run_identity_rebind_refused") from None
-            control = JsonEndpoint(
-                profile["control_url"],
-                os.environ[profile["agent_token_env"]],
-                profile["destination"],
-            )
             tools_blocked = None
             if credentials_dir is not None:
                 options = {}
@@ -1787,6 +1833,10 @@ def _main(argv=None):
                         bridge = build_tool_bridge(profile, credentials_dir)
                         if catalog_sha256(bridge.tools()) != profile["tool_catalog_sha256"]:
                             raise ToolBridgeBlocked("tool_catalog_changed")
+                        if "tool_registry_digest" in profile:
+                            check_registry_pin(
+                                control, allowed_tools(profile), profile["tool_registry_digest"]
+                            )
                     except ToolBridgeBlocked as error:
                         code = str(error)
                         tools_blocked = code if _REASON.fullmatch(code) else "tool_bridge_blocked"
@@ -1846,7 +1896,7 @@ def _main(argv=None):
                 ) as collector:
                     store.drain_provenance(profile["run_id"], collector, profile["project_id"])
         if args.command in {"run", "report"}:
-            _refresh_report_spend(store, profile, found, control if args.command == "run" else None)
+            _refresh_report_spend(store, profile, found, control)
         printed = _receipt(store, row, profile["run_id"])
         print(printed)
         if args.command == "report":

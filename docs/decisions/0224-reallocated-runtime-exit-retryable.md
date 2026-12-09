@@ -4,6 +4,8 @@
 
 Accepted. Amends [ADR 0212](0212-reconciled-uncertain-no-output-retry.md) (and the non-zero-exit
 classification of the ADR 0196 and ADR 0197 amendments). No schema change and no migration.
+Amended by [ADR 0264](0264-unreadable-tail-reallocation-retryable.md): wider move evidence, and
+an unreadable log tail on a moved frame is retried as infrastructure.
 
 ## Context
 

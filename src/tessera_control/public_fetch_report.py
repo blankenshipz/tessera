@@ -20,6 +20,7 @@ from .egress_journal import LOCAL_CPU_ADAPTER
 from .execution import ExecutionStore
 from .migrations import plan_payload
 from .public_fetch_models import PublicFetchPlan, ReportPublicFetch
+from .route_access import declare_routes
 from .store import Conflict, NotFound, canonical_digest
 
 EVENT_TYPE = "execution.public_fetch_recorded"
@@ -170,3 +171,6 @@ def report_public_fetch(
         worker, operation_id, key, canonical_digest(payload), payload
     )
     return JSONResponse(response, status_code=status)
+
+
+declare_routes(router, {"POST /worker/operations/{operation_id}/public-fetch": "worker"})

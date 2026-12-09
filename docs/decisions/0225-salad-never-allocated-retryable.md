@@ -57,3 +57,43 @@ against a small estimate. Nothing ran, so this is provider capacity, not the sta
 - The claim is the guardian's own word plus control's contradiction checks; a receipt reason
   string never selects the class.
 - Verified with fakes only; nothing here has run against live Salad.
+
+## Amendment (2026-12-07): an events read that read nothing does not contradict the marker
+
+**What we saw.** Eleven real campaign losses between 29 November and 7 December all ended as
+`salad_not_passed` with a recorded guardian final whose post-stop events read was `empty` or
+`unavailable`, with no event names, no exit codes and zero machines. The guardian makes that one
+read after nearly every stop that did not retain output, and it records the read even when it
+returned nothing. Control's rule above treated *any* recorded events read as contradicting
+`never_allocated`, so none of these attempts could be retried as `infra_salad_never_allocated`,
+whatever the guardian's own database said.
+
+**Decision.** A recorded events read contradicts the marker only when it shows something or is
+not the closed shape:
+
+- it has any event name, any exit code, or more than zero machines; or
+- it is not exactly the closed record (`outcome`, `events`, `exit_codes`, `machines`, nothing
+  else, each well formed); or
+- its outcome is `read`.
+
+A closed record whose outcome read nothing (`empty`, `unavailable` or `log_quota_exhausted`) and
+that shows nothing no longer contradicts the marker. Every other condition is exactly as before:
+the marker itself (which the guardian writes only when its own database shows no instance
+latched, nothing seen running and custody positively not started), a closed final (`stopped` or
+`reconciled`), and no route-deadline, allocation-timeout or start-failure record.
+
+The events read is **never** proof that nothing was placed. Real receipts show a read of zero
+machines on runs where custody had begun. The read only stops being a veto; the guardian's own
+database evidence behind the marker stays the gate.
+
+One predicate (`campaign_infra_retry.never_allocated_marked`) is now used by the attempt's class,
+by the never-ran settlement path and by the provider-confirmed settlement widening, so
+classification and settlement cannot disagree.
+
+**This is a default behaviour change**, not an opt-in. An attempt that met it used to fail its
+stage permanently; it is now retried as `infra_salad_never_allocated` and settled at the
+guardian's estimate, exactly like any never-allocated frame. Retries come out of the stage's
+existing `retry.infra_retries`, which the approved worst case already counts, so spend stays
+inside what was approved. Spec digests are unchanged. No retry is admitted where output was
+retained, custody began, an exit code exists, or the guardian's database saw a machine placed or
+running. No schema change.

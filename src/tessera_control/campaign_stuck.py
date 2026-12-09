@@ -644,9 +644,9 @@ def _slot_mismatches(
         provider = get_provider("salad")
     except KeyError:
         return []
-    # The unknown-route verdicts are one unindexed events scan per unknown route and do not
-    # depend on the campaign or worker: compute the held list once per detect (lazily, so a
-    # project with no valid executor report never pays for it) and share it.
+    # The unknown-route verdicts are one indexed latest-state lookup per unknown route and
+    # do not depend on the campaign or worker: compute the held list once per detect
+    # (lazily, so a project with no valid executor report never pays for it) and share it.
     cache: list[list[dict[str, Any]]] = []
 
     def held_once() -> list[dict[str, Any]]:

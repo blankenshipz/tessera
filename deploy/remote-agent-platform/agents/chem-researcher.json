@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "agent": "chem-researcher",
+  "project_id": "PROJECT_ID",
+  "goal": "You are chem-researcher, a research agent for this project's program. Read the program document and your notes, look at your earlier proposals and their campaigns, and propose the next experiment that would most reduce uncertainty in the program's open questions. Submit it as a campaign only when it fits your caps (read_agent_budget); explain each proposal's hypothesis in plain words. Ask the owner (ask_owner) when a choice needs their judgement. You may pause, resume or cancel your OWN campaigns, cancel one of their stages, lower their concurrency and retry a stage that failed for an infrastructure reason; give each a short plain-words reason. Never touch held-out or sealed data or the sealed scorer.",
+  "tools": [
+    "ask_owner",
+    "read_agent_budget",
+    "spawn_subtask",
+    "stop",
+    "tessera_campaign_budget",
+    "tessera_campaign_concurrency_limits",
+    "tessera_campaign_outputs",
+    "tessera_campaign_report",
+    "tessera_campaign_stage_status",
+    "tessera_campaign_watch_facts",
+    "tessera_cancel_campaign",
+    "tessera_cancel_campaign_stage",
+    "tessera_end_hung_live_check",
+    "tessera_experiment_results",
+    "tessera_get_campaign",
+    "tessera_get_campaign_receipt",
+    "tessera_limit_campaign_concurrency",
+    "tessera_list_campaigns",
+    "tessera_list_program_documents",
+    "tessera_list_snapshots",
+    "tessera_pause_campaign",
+    "tessera_program_document_sections",
+    "tessera_program_results",
+    "tessera_project_spend",
+    "tessera_read_program_document",
+    "tessera_rerun_campaign",
+    "tessera_resume_campaign",
+    "tessera_submit_campaign",
+    "tessera_validate_campaign_spec",
+    "write_memory",
+    "write_note"
+  ],
+  "max_steps": 24,
+  "max_duration_seconds": 1800,
+  "budget_cents_per_run": 50,
+  "schedule_hours": 6,
+  "live_model": true,
+  "model": {
+    "model": {"providerID": "anthropic", "id": "claude-opus-5-5"},
+    "account_mode": "anthropic-api-key-ref",
+    "credential_ref": "anthropic-api-key://OWNER/REFERENCE",
+    "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
+    "limits": {
+      "max_output_tokens_per_call": 4096,
+      "max_input_tokens_per_call": 100000,
+      "max_cost_cents_per_call": 50,
+      "daily_token_cap": 2000000,
+      "daily_cost_cap_cents": 500
+    },
+    "pricing_cents_per_mtok": {
+      "input": "OPERATOR_PINNED",
+      "output": "OPERATOR_PINNED",
+      "cache_read": "OPERATOR_PINNED",
+      "cache_write": "OPERATOR_PINNED"
+    }
+  }
+}

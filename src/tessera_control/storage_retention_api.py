@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from .external_agent_api import Actor
+from .route_access import declare_routes
 from .store import Conflict, Forbidden, _connect
 
 router = APIRouter(prefix="/storage-retention")
@@ -121,3 +122,13 @@ def apply(request: Request, actor: Actor, body: ApplyBody):
             for item in receipt["failed"]
         ],
     }
+
+
+declare_routes(
+    router,
+    {
+        "GET /storage-retention/status": "read",
+        "POST /storage-retention/plan": "propose",
+        "POST /storage-retention/apply": "propose",
+    },
+)

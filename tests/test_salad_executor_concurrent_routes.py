@@ -279,6 +279,8 @@ def test_one_route_ending_without_a_receipt_does_not_affect_the_other(tmp_path):
     assert actions(log, "att_1") == [
         ("no_receipt", "refused:single_operation_orphan_exposure"),
         ("no_receipt_reported", ""),
+        # ADR 0263: the one closed terminal signal of an end without a manifest.
+        ("attempt_ended_without_manifest", "live_check_no_receipt"),
     ]
     # A receiptless end holds further concurrent starts until what is in flight drains; it is
     # never retried (its directory exists) and the other route is untouched.
@@ -413,7 +415,7 @@ def _private_config(tmp_path):
     }
 
 
-def test_max_concurrent_paid_routes_is_an_integer_from_one_to_four(tmp_path):
+def test_max_concurrent_paid_routes_is_an_integer_from_one_to_sixty_four(tmp_path):
     document = _private_config(tmp_path)
     path = tmp_path / "config.json"
 
@@ -423,11 +425,11 @@ def test_max_concurrent_paid_routes_is_an_integer_from_one_to_four(tmp_path):
         return load_config(path)
 
     assert load(document).max_concurrent_paid_routes == 1
-    for good in (1, 2, 3, 4):
+    for good in (1, 2, 3, 4, 32, 64):
         assert (
             load(dict(document, max_concurrent_paid_routes=good)).max_concurrent_paid_routes == good
         )
-    for bad in (0, 5, -1, True, False, "2", None, 2.0, [2]):
+    for bad in (0, 65, -1, True, False, "2", None, 2.0, [2]):
         with pytest.raises(ValueError):
             load(dict(document, max_concurrent_paid_routes=bad))
         with pytest.raises(ValidationError):

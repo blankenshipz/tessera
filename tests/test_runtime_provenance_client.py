@@ -376,6 +376,11 @@ def test_installed_report_path_never_constructs_harness(tmp_path, monkeypatch, c
 
     monkeypatch.setattr("tessera_agent.remote_reasoning_runtime.ProvenanceClient", Collector)
     monkeypatch.setattr("tessera_agent.remote_reasoning_runtime.OpenCodeV2Reasoning", forbidden)
+    # The report's start-time owner-credential guard (ADR 0202) reads who the token is.
+    monkeypatch.setattr(
+        "tessera_agent.remote_reasoning_runtime.JsonEndpoint.call",
+        lambda self, method, path, body=None, key=None: {"kind": "agent", "role": "agent"},
+    )
     assert runtime_main(["report", "--profile", str(path), "--state-dir", str(state)]) == 0
     output = capsys.readouterr().out
     assert "synthetic-sensitive-token" not in output

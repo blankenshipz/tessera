@@ -1,0 +1,17 @@
+{"run": "<run>", "seq": 1, "kind": "note", "step": 0, "note": "context"}
+{"run": "<run>", "seq": 2, "kind": "state", "step": 0, "state": "running"}
+{"run": "<run>", "seq": 3, "kind": "model_call", "step": 1, "output": "357d0ab6672fa128e39889cbf1add204cee46ef496625d2cf8e53e2abefa9793", "tools": ["eval_read_program_document"], "cost_cents": 1}
+{"run": "<run>", "seq": 4, "kind": "note", "step": 1, "note": "warning", "code": "cursor_unsupported"}
+{"run": "<run>", "seq": 5, "kind": "tool_call", "step": 1, "tool": "eval_read_program_document", "phase": "read", "input": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", "output": "9b1f1bb19521a70d393a90482a56d69f05e7ceeaab7e340d8a358e0be00290db"}
+{"run": "<run>", "seq": 6, "kind": "model_call", "step": 2, "output": "5e23ab1fb8e858a74a363e2703cc95848d9d26868d93e89367b9dafab1bcd7c6", "tools": ["tessera_submit_campaign"], "cost_cents": 1}
+{"run": "<run>", "seq": 7, "kind": "tool_call", "step": 2, "tool": "tessera_submit_campaign", "phase": "preview", "input": "34357882c08d3fb5f08f70c182e0ca7a08a0e13eadcd647d4a9fd187e7333499", "preview": "<preview#1>", "cursor_out": "<cursor#1>"}
+{"run": "<run>", "seq": 8, "kind": "tool_call", "step": 2, "tool": "tessera_submit_campaign", "phase": "commit_intent", "input": "34357882c08d3fb5f08f70c182e0ca7a08a0e13eadcd647d4a9fd187e7333499", "preview": "<preview#1>", "cursor_in": "<cursor#1>"}
+{"run": "<run>", "seq": 9, "kind": "tool_call", "step": 2, "tool": "tessera_submit_campaign", "phase": "commit", "input": "34357882c08d3fb5f08f70c182e0ca7a08a0e13eadcd647d4a9fd187e7333499", "output": "7a17296f6291d0bc6d96f9a10d7a9830a9e9056954c5b882357c41321cdd9e7b", "preview": "<preview#1>", "cursor_in": "<cursor#1>"}
+{"run": "<run>", "seq": 10, "kind": "model_call", "step": 3, "output": "179eb9bc2951efca1b503dbb736621f190257c4b6a10f9e647ab45c74be8b10e", "tools": ["tessera_get_campaign"], "cost_cents": 1}
+{"run": "<run>", "seq": 11, "kind": "tool_call", "step": 3, "tool": "tessera_get_campaign", "phase": "read", "input": "206f7c26f876cf5284d3cce88c568440d4c7eeeef43e7e6aa82a027c679f0e38", "output": "1a7ff6a1673ab3cc89c2f0ae69cf549fd122517b2e4211416ca09fcaf1825fc5", "cursor_out": "<cursor#2>"}
+{"run": "<run>", "seq": 12, "kind": "model_call", "step": 4, "output": "72093fef713c0c1be3c4ce0608a1f9ffa0479353b3639ab5d13551d0559102d3", "tools": ["write_note"], "cost_cents": 1}
+{"run": "<run>", "seq": 13, "kind": "tool_call", "step": 4, "tool": "write_note", "phase": "preview", "input": "922e32cf3c1e0e7fb7c9bd3372b7b73c31215a7c340d9111d93d93d880e91331", "preview": "<preview#2>"}
+{"run": "<run>", "seq": 14, "kind": "tool_call", "step": 4, "tool": "write_note", "phase": "commit_intent", "input": "922e32cf3c1e0e7fb7c9bd3372b7b73c31215a7c340d9111d93d93d880e91331", "preview": "<preview#2>"}
+{"run": "<run>", "seq": 15, "kind": "tool_call", "step": 4, "tool": "write_note", "phase": "commit", "input": "922e32cf3c1e0e7fb7c9bd3372b7b73c31215a7c340d9111d93d93d880e91331", "output": "db9cb0099515cf39856f74b3b73a1242f81c2794fe5f44eb31db20e4372e562a", "preview": "<preview#2>"}
+{"run": "<run>", "seq": 16, "kind": "model_call", "step": 5, "output": "715bf1e61539141cfd06159fd7be3840171775c95aa47cc6e136d507b127a2e5", "tools": [], "cost_cents": 1}
+{"run": "<run>", "seq": 17, "kind": "state", "step": 5, "state": "completed"}

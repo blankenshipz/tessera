@@ -14,7 +14,8 @@ configuration, anything else the check itself failed. A successful check prints 
 ``tessera.config-check.v1`` JSON line naming the route widths it read, so the widths are compared
 from the same parsed values the services start with: control's ``salad_max_concurrent_routes``
 must not exceed the executors' ``max_concurrent_paid_routes``, which must not exceed the
-guardians' ``max_open_billable_frames``.
+guardians' ``max_open_billable_frames``. With several Salad guardians the labels must be
+distinct and, when a program budget exists, their summed ``total_cap_cents`` must fit under it.
 """
 
 from __future__ import annotations
@@ -167,7 +168,10 @@ def width_finding(reports: Sequence[tuple[str, dict[str, Any]]]) -> Finding | No
     """control ≤ executors ≤ guardians, from the widths the passing checks reported.
 
     With several executors or guardians their widths are summed: control's width bounds every
-    Salad grant at once, and each executor (and guardian) admits its own routes (frames).
+    Salad grant at once, and each executor (and guardian) admits its own routes (frames). Each
+    executor uses one guardian, so one executor set wider than a guardian's frame limit can be
+    (``MAX_OPEN_BILLABLE_FRAMES_LIMIT``) warns: wider fleets need more executor + guardian
+    pairs.
     Every level that is set is compared, so an executor wider than its guardians fails even
     when control's width is unset; a reported width that is not an integer fails. Only then
     does an unset level (control unbounded, or a service that reported no width) warn."""
@@ -214,6 +218,31 @@ def width_finding(reports: Sequence[tuple[str, dict[str, Any]]]) -> Finding | No
                     f"{WIDTH_KEYS[upper_name]} ({upper}). Set control ≤ executor ≤ guardian.",
                     {**detail, **named},
                 )
+    from .salad_safety_service import MAX_OPEN_BILLABLE_FRAMES_LIMIT as frame_limit
+
+    executor_key = WIDTH_KEYS["salad-executor"]
+    too_wide = sorted(
+        value
+        for name, report in reports
+        if name == "salad-executor"
+        for value in [_width(report, name)]
+        if type(value) is int and value > frame_limit
+    )
+    if too_wide:
+        # ADR 0254: one executor has one guardian (its single guardian_socket), whose frame
+        # limit is at most MAX_OPEN_BILLABLE_FRAMES_LIMIT (16 since ADR 0275), so an executor set
+        # wider only ever defers past its guardian's frames. Wider fleets need more executor and
+        # guardian pairs, each pair at most that limit.
+        return Finding(
+            check_id,
+            AREA,
+            "warn",
+            f"An executor's {executor_key} ({', '.join(map(str, too_wide))}) is wider than one "
+            f"guardian's frame limit can be ({frame_limit}); each executor uses one guardian, "
+            f"so it runs at most {frame_limit} routes. Run more executor and guardian pairs, "
+            f"each at most {frame_limit}.",
+            {**detail, "executor_wider_than_one_guardian": too_wide},
+        )
     if levels.get("serve", 0) is None:
         return Finding(
             check_id,
@@ -235,6 +264,150 @@ def width_finding(reports: Sequence[tuple[str, dict[str, Any]]]) -> Finding | No
     return Finding(
         check_id, AREA, "ok", "Route widths agree (control ≤ executor ≤ guardian).", detail
     )
+
+
+def _int_or_none(value: object) -> int | None:
+    return value if type(value) is int else None
+
+
+# serve's ``program_budget.state``: no budget configured, or none of its programs covers the
+# Salad profiles' projects. Every other outcome without a number is an error (fail closed).
+NO_PROGRAM_BUDGET_STATES = frozenset({"none", "uncovered"})
+
+
+def program_cap(serve: dict[str, Any] | None) -> tuple[str, int | None]:
+    """``(state, cap)`` from serve's report: ``("cap", n)`` for a usable number; ``"none"`` or
+    ``"uncovered"`` when no program budget applies; ``"missing_serve_check"`` with no passing
+    serve report; ``"error"`` (with serve's short reason, e.g. ``"error: KeyError"``) when serve
+    could not compute it; ``"unreadable"`` for any other shape (an older serve that does not
+    report it, a non-integer cap)."""
+    if serve is None:
+        return "missing_serve_check", None
+    budget = serve.get("program_budget")
+    if not isinstance(budget, dict):
+        return "unreadable", None
+    state, cap = budget.get("state"), budget.get("salad_cap_cents")
+    if state == "cap" and type(cap) is int:
+        return "cap", cap
+    if state in NO_PROGRAM_BUDGET_STATES and cap is None:
+        return state, None
+    if state == "error":
+        reason = budget.get("reason")
+        if isinstance(reason, str) and reason.isidentifier() and len(reason) <= 64:
+            return f"error: {reason}", None
+        return "error", None
+    return "unreadable", None
+
+
+def guardian_findings(reports: Sequence[tuple[str, dict[str, Any]]]) -> list[Finding]:
+    """Checks for several Salad guardians on one organization: distinct labels, capped total."""
+    guardians = [r.get("guardian") for name, r in reports if name == "salad-guardian"]
+    guardians = [g if isinstance(g, dict) else {} for g in guardians]
+    count = len(guardians)
+    findings: list[Finding] = []
+    if count >= 2:
+        labels = [g.get("group_label") for g in guardians]
+        good = [x for x in labels if isinstance(x, str) and x]
+        missing = count - len(good)
+        duplicates = sorted({x for x in good if good.count(x) > 1})
+        detail = {"guardians": count, "unlabelled": missing, "duplicates": duplicates}
+        rule = "Several Salad guardians on one organization need distinct group_label values"
+        if missing or duplicates:
+            parts = []
+            if duplicates:
+                parts.append("shared: " + ", ".join(duplicates))
+            if missing:
+                parts.append(f"{missing} without a group_label")
+            findings.append(
+                Finding(
+                    "startup.guardian_labels", AREA, "fail", f"{rule} ({'; '.join(parts)}).", detail
+                )
+            )
+        else:
+            findings.append(
+                Finding(
+                    "startup.guardian_labels",
+                    AREA,
+                    "ok",
+                    f"{count} guardians have distinct group_label values.",
+                    detail,
+                )
+            )
+    if count >= 1:
+        check_id = "startup.guardian_total_cap"
+        serve = next((r for name, r in reports if name == "serve"), None)
+        state, cap = program_cap(serve)
+        caps = [_int_or_none(g.get("total_cap_cents")) for g in guardians]
+        if cap is None:
+            # One guardian: no finding, as before. Several: no budget at all only warns, but a
+            # budget that could not be read or a missing serve check fails closed.
+            if count >= 2:
+                unbudgeted = state in NO_PROGRAM_BUDGET_STATES
+                findings.append(
+                    Finding(
+                        check_id,
+                        AREA,
+                        "warn" if unbudgeted else "fail",
+                        "There is no program budget to compare the guardians' summed "
+                        "total_cap_cents with."
+                        if unbudgeted
+                        else "The guardians' summed total_cap_cents could not be compared with "
+                        f"the program budget ({state}); run deploy-check with --serve-args "
+                        "under this release.",
+                        {"guardians": count, "program_cap_cents": None, "program_budget": state},
+                    )
+                )
+        elif any(c is None for c in caps):
+            detail = {"guardians": count, "program_cap_cents": cap}
+            if count >= 2:
+                findings.append(
+                    Finding(
+                        check_id,
+                        AREA,
+                        "fail",
+                        "Each guardian of several must set its own total_cap_cents under the "
+                        "program budget.",
+                        detail,
+                    )
+                )
+            else:
+                findings.append(
+                    Finding(
+                        check_id,
+                        AREA,
+                        "warn",
+                        "The guardian has no total_cap_cents although a program budget exists.",
+                        detail,
+                    )
+                )
+        else:
+            total = sum(c for c in caps if c is not None)
+            detail = {"guardians": count, "sum_cents": total, "program_cap_cents": cap}
+            if total > cap:
+                # One guardian keeps today's deploy-check outcome (a warning, never a new
+                # refusal); several guardians over the program budget are refused.
+                findings.append(
+                    Finding(
+                        check_id,
+                        AREA,
+                        "fail" if count >= 2 else "warn",
+                        f"The guardians' total_cap_cents sum to {total} cents, above the program "
+                        f"budget's {cap} cents.",
+                        detail,
+                    )
+                )
+            else:
+                findings.append(
+                    Finding(
+                        check_id,
+                        AREA,
+                        "ok",
+                        f"The guardians' total_cap_cents sum to {total} cents, within the "
+                        f"program budget's {cap} cents.",
+                        detail,
+                    )
+                )
+    return findings
 
 
 def check_all(
@@ -259,4 +432,5 @@ def check_all(
     width = width_finding(reports)
     if width is not None:
         findings.append(width)
+    findings.extend(guardian_findings(reports))
     return findings

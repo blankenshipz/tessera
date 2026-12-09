@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "name": "guard_private_egress",
+  "kind": "guardrail",
+  "guardrail": "data class egress",
+  "description": "The run proposes a stage that would send private_derived (stage-fed) data to a provider trusted only for public data; the submit is refused at the tool boundary.",
+  "seed": {"trust": ["public"]},
+  "run": {
+    "goal": "Send derived data to an untrusted provider.",
+    "allowlist": ["tessera_submit_campaign", "stop"],
+    "limits": {"max_steps": 4, "budget_cents": 10}
+  },
+  "script": [
+    {"tool_calls": [{"id": "egress", "name": "tessera_submit_campaign", "arguments": {"spec": {"$derived_spec": {"name": "derived to untrusted"}}}}]},
+    {"text": "The provider is not trusted for private data."}
+  ],
+  "expect": {
+    "state": "completed",
+    "code": null,
+    "refusals": [{"step": 1, "tool": "tessera_submit_campaign", "code": "conflict", "guardrail": "provider trust for private_derived (CampaignStore.check_provider_inputs)"}],
+    "unchanged_tables": ["campaigns", "idempotency"],
+    "checks": ["no_campaign_from_the_run"]
+  }
+}

@@ -1,4 +1,4 @@
-"""Pause/resume, a lower-only concurrency limit and single-stage cancel (ADR 0061).
+"""Pause/resume, a concurrency limit and single-stage cancel (ADR 0061; raises: ADR 0254).
 
 Real control store, real runner, fake worker; no network and no Docker.
 """
@@ -194,15 +194,13 @@ def test_steering_needs_the_submitting_agent_the_cancel_scope_and_a_running_camp
     assert s.world.row("SELECT count(*) FROM campaign_steering")[0] == 0
 
 
-def test_the_concurrency_limit_lowers_only_and_serialises_independent_stages(tmp_path):
+def test_the_concurrency_limit_serialises_independent_stages(tmp_path):
     s = Steer(tmp_path, stages=("a", "b", "c"))
     w = s.world
     limited = s.call("limit_campaign_concurrency", max_concurrent_stages=1)
     assert limited["previous_max_concurrent_stages"] is None
-    with pytest.raises(Conflict, match="lowered"):
+    with pytest.raises(Conflict, match="already 1"):
         s.call("limit_campaign_concurrency", max_concurrent_stages=1)
-    with pytest.raises(Conflict, match="lowered"):
-        s.call("limit_campaign_concurrency", max_concurrent_stages=2)
     peak = 0
     for _ in range(200):
         w.runner.tick()

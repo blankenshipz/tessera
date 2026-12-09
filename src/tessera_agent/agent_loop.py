@@ -1,0 +1,2219 @@
+"""An open tool-calling agent loop with guards, an append-only replayable run log and kill
+switches (ADR 0203).
+
+Each step assembles the conversation, asks a ``ModelProvider`` for text or tool calls, runs
+every tool call at the tool boundary through the run's pinned ``RunToolset`` (ADR 0201), logs
+the result and repeats. The loop has no domain phases and never inspects what a tool means:
+a refusal comes back as a tool result ``{code, detail}`` and the model sees it. Guardrails live
+at the tool and API boundary; the loop only enforces run properties:
+
+* step budget, cost budget (reserved and settled through ``SpendLedger``), wall clock,
+  stuck detection (N identical ``(tool, input_sha256)`` calls, or M steps with no new output),
+  a per-run stop and the global kill. Guards are checked before every model call and before
+  every tool call and tool commit.
+* terminal states ``completed | budget_exhausted | step_limit | stopped | killed | failed``;
+  ``running`` and ``waiting_owner`` are not terminal.
+
+Routing (ADR 0201 point 6) is decided by the tool's manifest entry, never by the model: a
+``preview_commit`` tool goes only through ``.../preview`` then ``.../commit`` (with the preview
+digest and an idempotency key derived from it), a cursor-capable read only through
+``.../read``; the ordinary route is refused for both. The loop's own tools (``write_note``,
+``write_memory``, ``spawn_subtask``, ``ask_owner``, ``stop``) run in this process.
+
+State is a fold over the run log, so a crashed or parked run resumes from the log: a logged
+tool result is never re-executed, and a commit whose result was not logged is re-sent with the
+same idempotency key, which the server answers with the first result. ``replay`` re-drives a
+run from its logged model outputs against its logged tool outputs and asserts every digest.
+
+Only the ``FakeProvider`` runs in this tree. The Anthropic adapter
+(``agent_loop_anthropic``) needs the admission marker and an admitted tier to be constructed and
+is not enabled live.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import tempfile
+import time
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+from urllib.parse import quote, urlencode
+
+from tessera_control.agent_tool_preview import (
+    CallContext,
+    WriteNoteAdapter,
+    preview_digest,
+)
+from tessera_control.self_approval import RUN_HEADER, RUN_ROOT_HEADER
+from tessera_control.tool_registry import (
+    DelegationPin,
+    Refusal,
+    RunToolset,
+    ToolForbidden,
+    ToolRefused,
+    ToolRegistry,
+    ToolSpec,
+    refusal_kind,
+)
+
+from .agent_run_log import RunLog, RunLogCorrupt, digest
+from .model_spend_client import SpendLedger
+from .remote_reasoning_store import ReasoningStore
+from .standing_loop import KillSwitch
+
+TERMINAL_STATES = frozenset(
+    {"completed", "budget_exhausted", "step_limit", "stopped", "killed", "failed"}
+)
+ACTIVE_STATES = frozenset({"running", "waiting_owner"})
+# The loop's own tools: handlers in this process, never a control-plane route.
+LOOP_LOCAL_TOOLS = frozenset(
+    {"write_note", "write_memory", "spawn_subtask", "ask_owner", "stop", "read_agent_budget"}
+)
+# Rows that settle one proposed tool call (a preview row does not).
+FINAL_PHASES = frozenset({"read", "direct", "commit", "local", "resolve"})
+MAX_SUBTASK_DEPTH = 1
+_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
+_CODE = re.compile(r"[a-z][a-z0-9_]{1,63}\Z")
+_DETAIL_CAP = 500
+
+
+# -- limits and specs -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RunLimits:
+    max_steps: int = 16
+    budget_cents: int = 50
+    max_duration_seconds: int = 3600
+    stuck_repeat: int = 3
+    stuck_no_progress: int = 6
+    question_ttl_seconds: int = 7 * 24 * 3600
+
+    def __post_init__(self):
+        for name in self.__dataclass_fields__:
+            value = getattr(self, name)
+            if type(value) is not int or value < (0 if name == "budget_cents" else 1):
+                raise ValueError(f"invalid run limit: {name}")
+
+    def as_dict(self) -> dict[str, int]:
+        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+
+
+@dataclass(frozen=True)
+class RunOutcome:
+    run_id: str
+    state: str
+    code: str | None
+    final_text: str | None
+    spent_cents: int
+    steps: int
+    question: dict | None = None
+
+
+# -- providers ------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProviderStep:
+    """One model answer: final ``text``, or ``tool_calls`` (``{id, name, arguments}``)."""
+
+    text: str | None
+    tool_calls: tuple[dict, ...]
+    usage: Mapping[str, Any]
+    cost_cents: int
+    model_call_receipt_id: str | None
+
+
+class ProviderError(Exception):
+    """The provider could not answer; ``sent`` says whether a billable request may have gone."""
+
+    def __init__(self, code: str, *, sent: bool = False):
+        super().__init__(code)
+        self.code, self.sent = code, sent
+
+
+class ScriptExhausted(ProviderError):
+    """The fake provider was asked for more answers than its script holds."""
+
+    def __init__(self, index: int):
+        super().__init__("provider_script_exhausted")
+        self.index = index
+
+
+class ModelProvider(Protocol):
+    synthetic: bool
+    provider_id: str
+    model: str
+
+    def worst_case_cents(self, messages: Sequence[dict], tools: Sequence[dict]) -> int: ...
+
+    def step(self, messages: Sequence[dict], tools: Sequence[dict]) -> ProviderStep: ...
+
+    def for_child(self, child_run_id: str, goal: str) -> ModelProvider: ...
+
+
+def _model_turns(messages: Sequence[dict]) -> int:
+    return sum(1 for message in messages if message.get("role") == "assistant")
+
+
+class FakeProvider:
+    """Plays a scripted list of answers, deterministically, and fails loudly when it runs out.
+
+    The answer it plays is chosen by the number of assistant turns already in the
+    conversation, so a run restored from its log continues the script where it was.
+    A script entry is ``{"text": ...}`` or ``{"tool_calls": [{"name", "arguments", "id"?}]}``
+    with optional ``cost_cents`` (default 1) and ``worst_case_cents`` (default the cost).
+    ``subtasks`` maps a subtask goal to its own script.
+    """
+
+    synthetic = True
+    provider_id = "fake"
+    model = "fake-scripted"
+
+    def __init__(self, script: Sequence[Mapping[str, Any]], subtasks: Mapping[str, Any] = None):
+        self.script = [dict(entry) for entry in script]
+        self.subtasks = dict(subtasks or {})
+        self.calls = 0
+        for entry in self.script:
+            if ("text" in entry) == ("tool_calls" in entry) and not entry.get("tool_calls"):
+                if "text" not in entry:
+                    raise ValueError("fake script entries need text or tool_calls")
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> FakeProvider:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+        if isinstance(document, list):
+            return cls(document)
+        if not isinstance(document, dict) or not isinstance(document.get("responses"), list):
+            raise ValueError("a fake script is a list, or {responses: [...], subtasks: {...}}")
+        return cls(document["responses"], document.get("subtasks"))
+
+    def _entry(self, messages: Sequence[dict]) -> tuple[int, dict]:
+        index = _model_turns(messages)
+        if index >= len(self.script):
+            raise ScriptExhausted(index)
+        return index, self.script[index]
+
+    def worst_case_cents(self, messages, tools) -> int:
+        _, entry = self._entry(messages)
+        return int(entry.get("worst_case_cents", entry.get("cost_cents", 1)))
+
+    def step(self, messages, tools) -> ProviderStep:
+        index, entry = self._entry(messages)
+        self.calls += 1
+        calls = tuple(
+            {
+                "id": str(call.get("id") or f"call_{index}_{position}"),
+                "name": call["name"],
+                "arguments": dict(call.get("arguments") or {}),
+            }
+            for position, call in enumerate(entry.get("tool_calls") or ())
+        )
+        receipt = "fake:" + digest({"index": index, "entry": entry})[:24]
+        return ProviderStep(
+            text=entry.get("text"),
+            tool_calls=calls,
+            usage={"input_tokens": 0, "output_tokens": 0, "synthetic": True},
+            cost_cents=int(entry.get("cost_cents", 1)),
+            model_call_receipt_id=receipt,
+        )
+
+    def for_child(self, child_run_id: str, goal: str) -> FakeProvider:
+        script = self.subtasks.get(goal)
+        if script is None:
+            raise ScriptExhausted(0)
+        if isinstance(script, dict):
+            return FakeProvider(script.get("responses", []), script.get("subtasks"))
+        return FakeProvider(script)
+
+
+class SyntheticSpendControl:
+    """An in-process stand-in for the control plane's model-spend routes, for synthetic runs.
+
+    It answers the three ``SpendLedger`` requests, idempotently by key, and never denies:
+    the run's own cost budget is the guard. It records what happened so a test (or the CLI)
+    can show that every reservation was settled or released. It is not a ledger of real spend.
+    """
+
+    def __init__(self):
+        self.reservations: dict[str, dict] = {}
+        self._answers: dict[str, dict] = {}
+
+    def call(self, method: str, path: str, body: dict | None = None, key: str | None = None):
+        if key is not None and key in self._answers:
+            return self._answers[key]
+        if method == "POST" and path == "/model-spend/reservations":
+            call_id = f"synthetic-{len(self.reservations) + 1}"
+            micro = math.ceil(body["worst_case_cents"] * 1_000_000)
+            self.reservations[call_id] = {"status": "reserved", "reserved_micro_cents": micro}
+            answer = {
+                "allowed": True,
+                "call_id": call_id,
+                "status": "reserved",
+                "reserved_micro_cents": micro,
+            }
+        elif method == "POST" and path.endswith("/settlement"):
+            call_id = path.split("/")[-2]
+            micro = math.ceil(body["actual_cents"] * 1_000_000)
+            row = self.reservations[call_id]
+            row.update(status="settled", settled_micro_cents=micro)
+            answer = {
+                "call_id": call_id,
+                "status": "settled",
+                "settled_micro_cents": micro,
+                "over_reservation": micro > row["reserved_micro_cents"],
+                "cap_exceeded": False,
+            }
+        elif method == "POST" and path.endswith("/release"):
+            call_id = path.split("/")[-2]
+            self.reservations[call_id]["status"] = "released"
+            answer = {"call_id": call_id, "status": "released"}
+        else:
+            raise ValueError("unsupported synthetic spend request")
+        if key is not None:
+            self._answers[key] = answer
+        return answer
+
+
+# -- tool execution -------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ToolOutcome:
+    output: Any = None
+    refusal: Refusal | None = None
+    as_of_cursor_out: str | None = None
+    preview_digest: str | None = None
+    effect_summary: str | None = None
+    expires_at: str | None = None
+    cost_cents: int = 0
+    warnings: tuple[str, ...] = ()
+
+
+def _refused(code: str, detail: str) -> ToolOutcome:
+    return ToolOutcome(refusal=Refusal(code, detail[:_DETAIL_CAP]))
+
+
+class ToolExecutor(Protocol):
+    """``run_id`` and ``root_run_id`` (the root of the run's tree) are the loop's, never the
+    model's: a control-plane executor sends them as the call's run identity."""
+
+    def read(
+        self, spec: ToolSpec, arguments: dict, *, as_of_cursor, run_id, root_run_id=None
+    ) -> ToolOutcome: ...
+
+    def preview(
+        self, spec: ToolSpec, arguments: dict, *, as_of_cursor, run_id, root_run_id=None
+    ) -> ToolOutcome: ...
+
+    def commit(
+        self,
+        spec: ToolSpec,
+        arguments: dict,
+        *,
+        preview_digest,
+        idempotency_key,
+        run_id,
+        root_run_id=None,
+    ) -> ToolOutcome: ...
+
+    def direct(
+        self, spec: ToolSpec, arguments: dict, *, idempotency_key, run_id, root_run_id=None
+    ) -> ToolOutcome: ...
+
+
+def route_of(spec: ToolSpec) -> str:
+    """How a call to this tool must travel: ``local``, ``preview_commit``, ``read`` or
+    ``direct``. Decided by the manifest entry alone."""
+    entry = spec.entry
+    if entry.name in LOOP_LOCAL_TOOLS and entry.method == "LOCAL":
+        return "local" if not entry.preview_commit else "preview_commit"
+    if entry.preview_commit:
+        return "preview_commit"
+    if entry.as_of_cursor != "none" and not entry.mutates:
+        return "read"
+    return "direct"
+
+
+class ToolRouter:
+    """Sends each phase to the right executor and refuses the ordinary route for a tool that
+    must be previewed and committed, or read at a cursor (ADR 0201 point 6)."""
+
+    def __init__(self, remote: ToolExecutor, local: ToolExecutor | None = None):
+        self.remote, self.local = remote, local
+
+    def executor(self, spec: ToolSpec) -> ToolExecutor:
+        if spec.entry.method == "LOCAL":
+            if self.local is None:
+                raise ToolRefused("tool_unavailable", "No loop-local handler is mounted.")
+            return self.local
+        return self.remote
+
+    def read(self, spec, arguments, **kw) -> ToolOutcome:
+        if route_of(spec) != "read":
+            return _refused("invalid_request", f"{spec.name} is not a cursor read.")
+        return self.executor(spec).read(spec, arguments, **kw)
+
+    def preview(self, spec, arguments, **kw) -> ToolOutcome:
+        if route_of(spec) != "preview_commit":
+            return _refused("invalid_request", f"{spec.name} does not follow preview/commit.")
+        return self.executor(spec).preview(spec, arguments, **kw)
+
+    def commit(self, spec, arguments, **kw) -> ToolOutcome:
+        if route_of(spec) != "preview_commit":
+            return _refused("invalid_request", f"{spec.name} does not follow preview/commit.")
+        if not kw.get("preview_digest"):
+            return _refused("preview_required", "Preview this call first and commit its digest.")
+        return self.executor(spec).commit(spec, arguments, **kw)
+
+    def direct(self, spec, arguments, **kw) -> ToolOutcome:
+        route = route_of(spec)
+        if route == "preview_commit":
+            return _refused(
+                "preview_required", f"{spec.name} must be previewed and committed, never called."
+            )
+        if route == "read":
+            return _refused("invalid_request", f"{spec.name} is served only as a cursor read.")
+        return self.executor(spec).direct(spec, arguments, **kw)
+
+
+class ControlTransport(Protocol):
+    """``request(method, path, body, key, headers=None) -> (status, headers, body)``. ``body``
+    is a dict (a refusal body is ``{detail, code}``); response headers are lower-cased.
+    ``headers`` are extra request headers (the run identity a tool executor sends)."""
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: dict | None,
+        key: str | None,
+        headers: Mapping[str, str] | None = None,
+    ) -> tuple[int, Mapping[str, str], Any]: ...
+
+
+def _refusal_body(status: int, body: Any) -> Refusal:
+    code = body.get("code") if isinstance(body, dict) else None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if not isinstance(code, str) or not _CODE.fullmatch(code):
+        code = "forbidden" if status in (401, 403) else "invalid"
+    if not isinstance(detail, str):
+        detail = f"The control plane refused the call ({status})."
+    return Refusal(code, detail[:_DETAIL_CAP])
+
+
+def _cost(body: Any) -> int:
+    value = body.get("cost_cents") if isinstance(body, dict) else None
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _warnings(body: Any) -> tuple[str, ...]:
+    if not isinstance(body, dict):
+        return ()
+    found = body.get("warnings", body.get("warning", ()))
+    if isinstance(found, str):
+        found = [found]
+    if isinstance(found, dict):
+        found = [found]
+    codes = [item.get("code") if isinstance(item, dict) else item for item in found or ()]
+    return tuple(code for code in codes if isinstance(code, str) and _CODE.fullmatch(code))
+
+
+def _cursor(headers: Mapping[str, str], body: Any) -> str | None:
+    found = body.get("as_of_cursor") if isinstance(body, dict) else None
+    if not isinstance(found, str):
+        found = headers.get("x-tessera-cursor")
+    return found if isinstance(found, str) and 0 < len(found) <= 64 else None
+
+
+class ControlToolExecutor:
+    """Calls the control plane's agent-tool routes with the run's own credential. Never the
+    owner's: the transport carries whatever the loop host was given."""
+
+    def __init__(self, transport: ControlTransport, project_id: str):
+        self.transport, self.project_id = transport, project_id
+
+    def _path(self, spec: ToolSpec, phase: str) -> str:
+        return (
+            f"/projects/{quote(self.project_id, safe='')}/agent-tools/"
+            f"{quote(spec.name, safe='')}/{phase}"
+        )
+
+    @staticmethod
+    def _run_headers(run_id: str | None, root_run_id: str | None) -> dict[str, str] | None:
+        """The call's run identity (``self_approval``): set by the loop, never by the model."""
+        if run_id is None:
+            return None
+        return {RUN_HEADER: run_id, RUN_ROOT_HEADER: root_run_id or run_id}
+
+    def _send(self, method, path, body, key=None, run=None):
+        try:
+            if run is None:
+                status, headers, answer = self.transport.request(method, path, body, key)
+            else:
+                status, headers, answer = self.transport.request(
+                    method, path, body, key, headers=run
+                )
+        except Exception:  # noqa: BLE001 - sanitized: the model sees a code, never a trace
+            return None, {}, _refused("tool_transport_failed", "The control plane did not answer.")
+        headers = {str(k).lower(): v for k, v in (headers or {}).items()}
+        if status >= 400:
+            return status, headers, ToolOutcome(refusal=_refusal_body(status, answer))
+        return status, headers, answer
+
+    def read(self, spec, arguments, *, as_of_cursor, run_id, root_run_id=None) -> ToolOutcome:
+        _, headers, answer = self._send(
+            "POST",
+            self._path(spec, "read"),
+            {"arguments": arguments, "as_of_cursor": as_of_cursor},
+            run=self._run_headers(run_id, root_run_id),
+        )
+        if isinstance(answer, ToolOutcome):
+            return answer
+        output = answer.get("output", answer) if isinstance(answer, dict) else answer
+        return ToolOutcome(
+            output=output,
+            as_of_cursor_out=_cursor(headers, answer),
+            cost_cents=_cost(answer),
+            warnings=_warnings(answer),
+        )
+
+    def preview(self, spec, arguments, *, as_of_cursor, run_id, root_run_id=None) -> ToolOutcome:
+        _, headers, answer = self._send(
+            "POST",
+            self._path(spec, "preview"),
+            {"arguments": arguments, "as_of_cursor": as_of_cursor, "run_id": run_id},
+            run=self._run_headers(run_id, root_run_id),
+        )
+        if isinstance(answer, ToolOutcome):
+            return answer
+        if not isinstance(answer, dict):
+            return _refused("invalid", "The preview answer was not an object.")
+        refusal = answer.get("refusal")
+        if refusal is not None:
+            return ToolOutcome(
+                refusal=_refusal_body(409, refusal),
+                effect_summary=answer.get("effect_summary"),
+                as_of_cursor_out=_cursor(headers, answer),
+            )
+        found = answer.get("preview_digest")
+        if not isinstance(found, str) or not found:
+            return _refused("invalid", "The preview answer carried no digest.")
+        return ToolOutcome(
+            output=None,
+            preview_digest=found,
+            effect_summary=answer.get("effect_summary"),
+            expires_at=answer.get("expires_at"),
+            as_of_cursor_out=_cursor(headers, answer),
+            warnings=_warnings(answer),
+        )
+
+    def commit(
+        self, spec, arguments, *, preview_digest, idempotency_key, run_id, root_run_id=None
+    ) -> ToolOutcome:
+        _, headers, answer = self._send(
+            "POST",
+            self._path(spec, "commit"),
+            {"arguments": arguments, "preview_digest": preview_digest, "run_id": run_id},
+            idempotency_key,
+            run=self._run_headers(run_id, root_run_id),
+        )
+        if isinstance(answer, ToolOutcome):
+            return answer
+        output = answer.get("result") if isinstance(answer, dict) else answer
+        return ToolOutcome(
+            output=output,
+            preview_digest=preview_digest,
+            as_of_cursor_out=_cursor(headers, answer),
+            cost_cents=_cost(answer),
+            warnings=_warnings(answer),
+        )
+
+    def pin_delegation(self, delegation_id: str, names: Iterable[str]) -> DelegationPin | None:
+        """Ask the control plane to verify an owner delegation for this run
+        (``POST /agent-tools/toolset``): the pin it vouches for, or None (fail closed)."""
+        body = {
+            "names": sorted(set(names)),
+            "delegation_id": delegation_id,
+            "project_id": self.project_id,
+        }
+        _, _, answer = self._send("POST", "/agent-tools/toolset", body)
+        if not isinstance(answer, dict):
+            return None
+        pin = DelegationPin.from_dict(answer.get("delegation"))
+        if pin is None or (pin.delegation_id, pin.project_id) != (delegation_id, self.project_id):
+            return None
+        return pin
+
+    def direct(self, spec, arguments, *, idempotency_key, run_id, root_run_id=None) -> ToolOutcome:
+        entry = spec.entry
+        remaining = dict(arguments)
+        params = {"project_id": self.project_id}
+
+        def fill(match: re.Match) -> str:
+            name = match.group(1)
+            value = params.get(name, remaining.pop(name, None))
+            if value is None:
+                raise KeyError(name)
+            return quote(str(value), safe="")
+
+        try:
+            path = re.sub(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", fill, entry.path)
+        except KeyError as missing:
+            return _refused("invalid_request", f"Missing path argument: {missing.args[0]}.")
+        body = None
+        if entry.method == "GET":
+            if remaining:
+                path += "?" + urlencode(
+                    {k: v if isinstance(v, str) else json.dumps(v) for k, v in remaining.items()}
+                )
+        else:
+            body = remaining
+        _, headers, answer = self._send(
+            entry.method,
+            path,
+            body,
+            idempotency_key if entry.mutates else None,
+            run=self._run_headers(run_id, root_run_id),
+        )
+        if isinstance(answer, ToolOutcome):
+            return answer
+        return ToolOutcome(output=answer, cost_cents=_cost(answer), warnings=_warnings(answer))
+
+
+class RunNoteSink:
+    """The ``NoteSink`` (ADR 0201) for ``write_note``: notes appended to the run log's store."""
+
+    def __init__(self, log: RunLog, clock: Callable[[], float]):
+        self.log, self.clock = log, clock
+
+    @staticmethod
+    def _scope_id(ctx: CallContext, scope: str) -> str:
+        return ctx.run_id if scope == "run" else ctx.project_id
+
+    def head(self, ctx: CallContext, scope: str) -> str:
+        return f"v{self.log.note_head(ctx.project_id, scope, self._scope_id(ctx, scope))}"
+
+    def committed(self, ctx: CallContext, key: str) -> bool:
+        return self.log.note_by_key(key) is not None
+
+    def append(self, ctx: CallContext, note: Mapping[str, Any], key: str):
+        found = self.log.append_note(
+            ctx.project_id,
+            note["scope"],
+            self._scope_id(ctx, note["scope"]),
+            ctx.run_id,
+            dict(note),
+            key,
+            self.clock(),
+        )
+        return 201, {
+            "scope": found["scope"],
+            "version": found["version"],
+            "note_sha256": found["note_sha256"],
+        }
+
+
+class LoopLocalExecutor:
+    """``write_note`` (preview/commit, same contract as the control plane's adapter) and
+    ``write_memory`` (direct, idempotent by key). Both append-only, in the run log's store."""
+
+    def __init__(
+        self,
+        log: RunLog,
+        project_id: str,
+        clock: Callable[[], float],
+        budget: Any = None,
+    ):
+        self.log, self.project_id, self.clock = log, project_id, clock
+        self.notes = WriteNoteAdapter(RunNoteSink(log, clock))
+        # ``read_agent_budget``: the agent's policy view (``agent_policy.AgentBudget``), if any.
+        self.budget = budget
+
+    def _ctx(self, run_id: str) -> CallContext:
+        principal = {"id": f"loop_run:{run_id}", "org_id": "loop"}
+        return CallContext(principal, self.project_id, None, run_id)
+
+    def _evaluate(self, spec, arguments, run_id):
+        if spec.name != WriteNoteAdapter.name:
+            return None, _refused("invalid_request", f"{spec.name} has no preview.")
+        ctx = self._ctx(run_id)
+        evaluation = self.notes.evaluate(ctx, arguments)
+        if evaluation.refusal is not None or evaluation.effect is None:
+            refusal = evaluation.refusal or Refusal("invalid", "Nothing to commit.")
+            return None, ToolOutcome(refusal=refusal, effect_summary=evaluation.summary)
+        found = preview_digest(
+            spec.name, ctx, digest(dict(arguments)), digest(dict(evaluation.effect))
+        )
+        return (found, evaluation.summary), None
+
+    def read(self, spec, arguments, *, as_of_cursor, run_id, root_run_id=None) -> ToolOutcome:
+        return _refused("invalid_request", f"{spec.name} is not a read.")
+
+    def preview(self, spec, arguments, *, as_of_cursor, run_id, root_run_id=None) -> ToolOutcome:
+        found, refused = self._evaluate(spec, arguments, run_id)
+        if refused is not None:
+            return refused
+        return ToolOutcome(preview_digest=found[0], effect_summary=found[1])
+
+    def commit(
+        self, spec, arguments, *, preview_digest, idempotency_key, run_id, root_run_id=None
+    ) -> ToolOutcome:
+        ctx = self._ctx(run_id)
+        if not self.notes.already_committed(ctx, idempotency_key):
+            found, refused = self._evaluate(spec, arguments, run_id)
+            if refused is not None:
+                return refused
+            if found[0] != preview_digest:
+                return _refused(
+                    "preview_stale", "The state changed since the preview; preview again."
+                )
+        try:
+            _, output = self.notes.commit(ctx, arguments, idempotency_key)
+        except ToolRefused as error:
+            return ToolOutcome(refusal=error.refusal)
+        return ToolOutcome(output=output, preview_digest=preview_digest)
+
+    def direct(self, spec, arguments, *, idempotency_key, run_id, root_run_id=None) -> ToolOutcome:
+        if spec.name == "read_agent_budget":
+            if self.budget is None:
+                return _refused("agent_policy_unavailable", "This run has no agent policy.")
+            try:
+                return ToolOutcome(output=self.budget.view())
+            except Exception:  # noqa: BLE001 - fail closed, sanitized
+                return _refused("agent_policy_unavailable", "The agent's budget cannot be read.")
+        if spec.name != "write_memory":
+            return _refused("invalid_request", f"{spec.name} is not a direct loop tool.")
+        key, value = arguments.get("key"), arguments.get("value")
+        if (
+            set(arguments) != {"key", "value"}
+            or not isinstance(key, str)
+            or not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", key)
+            or not isinstance(value, str)
+            or len(value) > 4000
+        ):
+            return _refused("invalid_request", "write_memory takes a key and a string value.")
+        output = self.log.set_memory(
+            self.project_id, key, value, run_id, idempotency_key, self.clock()
+        )
+        return ToolOutcome(output=output)
+
+
+# -- stop, kill and owner answers -----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SignalView:
+    stop: dict | None = None
+    kill: dict | None = None
+    answers: Mapping[str, str] = field(default_factory=dict)
+    unavailable: bool = False
+
+
+class RunSignals(Protocol):
+    def poll(self, run_id: str) -> SignalView: ...
+
+    def ask(self, run_id: str, question_id: str, question: str, options: list[str]) -> bool: ...
+
+
+class LocalSignals:
+    """The operator's host: per-run stops and owner answers recorded in the run log's store
+    (by the owner CLI), and the global kill marker file (ADR 0089 semantics: a present,
+    unreadable or parentless marker is engaged; nothing here removes it)."""
+
+    def __init__(self, log: RunLog, kill_marker: Path | None):
+        self.log, self.switch = log, KillSwitch(kill_marker)
+
+    def poll(self, run_id: str) -> SignalView:
+        stop, answers = None, {}
+        for request in self.log.requests(run_id):
+            if request["kind"] == "stop" and stop is None:
+                stop = {"ref": f"local:{request['seq']}", "requested_at": request["requested_at"]}
+            elif request["kind"] == "answer":
+                answers[request["question_id"]] = self.log.body(request["body_sha256"])["answer"]
+        kill = {"ref": "marker", "requested_at": None} if self.switch.engaged() else None
+        return SignalView(stop=stop, kill=kill, answers=answers)
+
+    def ask(self, run_id, question_id, question, options) -> bool:
+        return True  # The question is in the run log; the owner CLI shows it.
+
+
+class ControlSignals:
+    """The control plane's per-run stop, project kill flag and owner answers
+    (``GET /projects/{id}/agent-runs/{run_id}/signals``). An unreadable answer is
+    ``unavailable``, which the loop treats as a stop (fail closed)."""
+
+    def __init__(self, transport: ControlTransport, project_id: str):
+        self.transport, self.project_id = transport, project_id
+
+    def _base(self, run_id: str) -> str:
+        return f"/projects/{quote(self.project_id, safe='')}/agent-runs/{quote(run_id, safe='')}"
+
+    def poll(self, run_id: str) -> SignalView:
+        try:
+            status, _, body = self.transport.request(
+                "GET", self._base(run_id) + "/signals", None, None
+            )
+        except Exception:  # noqa: BLE001
+            return SignalView(unavailable=True)
+        if status != 200 or not isinstance(body, dict) or body.get("run_id") != run_id:
+            return SignalView(unavailable=True)
+
+        def mark(found):
+            if not isinstance(found, dict) or type(found.get("cursor")) is not int:
+                return None
+            return {"ref": f"control:{found['cursor']}", "requested_at": found.get("recorded_at")}
+
+        answers = {
+            a["question_id"]: a["answer"]
+            for a in body.get("answers") or ()
+            if isinstance(a, dict)
+            and isinstance(a.get("question_id"), str)
+            and isinstance(a.get("answer"), str)
+        }
+        return SignalView(stop=mark(body.get("stop")), kill=mark(body.get("kill")), answers=answers)
+
+    def ask(self, run_id, question_id, question, options) -> bool:
+        try:
+            status, _, _ = self.transport.request(
+                "POST",
+                self._base(run_id) + "/questions",
+                {"question_id": question_id, "question": question, "options": options},
+                f"agent-question:{digest([run_id, question_id])[:48]}",
+            )
+        except Exception:  # noqa: BLE001
+            return False
+        return status in (200, 201)
+
+
+class CombinedSignals:
+    """Several sources (e.g. the local marker and the control plane): any stop or kill wins."""
+
+    def __init__(self, *sources: RunSignals):
+        self.sources = sources
+
+    def poll(self, run_id: str) -> SignalView:
+        views = [source.poll(run_id) for source in self.sources]
+        answers: dict[str, str] = {}
+        for view in views:
+            for key, value in view.answers.items():
+                answers.setdefault(key, value)
+        return SignalView(
+            stop=next((v.stop for v in views if v.stop), None),
+            kill=next((v.kill for v in views if v.kill), None),
+            answers=answers,
+            unavailable=any(v.unavailable for v in views),
+        )
+
+    def ask(self, run_id, question_id, question, options) -> bool:
+        return all(s.ask(run_id, question_id, question, options) for s in self.sources)
+
+
+# -- state: a fold over the run log ---------------------------------------------------------
+
+
+@dataclass
+class RunState:
+    run_id: str
+    spec: dict
+    parent_run_id: str | None
+    created_at: float
+    messages: list = field(default_factory=list)
+    state: str = "new"
+    code: str | None = None
+    final_text: str | None = None
+    steps: int = 0
+    spent_cents: int = 0
+    reserved_children: dict = field(default_factory=dict)
+    reserved_child_steps: dict = field(default_factory=dict)
+    child_steps: int = 0
+    pending: list = field(default_factory=list)
+    previews: dict = field(default_factory=dict)
+    intents: dict = field(default_factory=dict)
+    call_counts: Counter = field(default_factory=Counter)
+    seen_outputs: set = field(default_factory=set)
+    step_progress: bool = False
+    no_progress: int = 0
+    question: dict | None = None
+    active_seconds: float = 0.0
+    active_since: float | None = None
+    open_guard: dict | None = None
+    next_seq: int = 1
+
+    @property
+    def limits(self) -> RunLimits:
+        return RunLimits(**self.spec["limits"])
+
+    @property
+    def root_run_id(self) -> str:
+        """The root of this run's tree (its last ancestor; a top-level run is its own root)."""
+        ancestors = self.spec.get("ancestors") or ()
+        return ancestors[-1] if ancestors else self.run_id
+
+    @property
+    def remaining_cents(self) -> int:
+        return self.limits.budget_cents - self.spent_cents - sum(self.reserved_children.values())
+
+    @property
+    def steps_used(self) -> int:
+        """Model steps charged to this run: its own, its finished subtasks' and those reserved
+        for subtasks still running. A subtask's steps come out of the parent's budget."""
+        return self.steps + self.child_steps + sum(self.reserved_child_steps.values())
+
+    def elapsed(self, now: float) -> float:
+        running = 0.0 if self.active_since is None else max(0.0, now - self.active_since)
+        return self.active_seconds + running
+
+    def apply(self, event: Mapping[str, Any], body: Any) -> None:
+        kind, phase = event["kind"], event["phase"]
+        self.next_seq = event["seq"] + 1
+        if kind == "note":
+            note = body or {}
+            if note.get("type") == "context":
+                self.messages = list(note["messages"])
+            elif note.get("type") == "subtask_spawned":
+                self.reserved_children[event["call_id"]] = int(note["reserved_cents"])
+                self.reserved_child_steps[event["call_id"]] = int(note.get("reserved_steps", 0))
+            elif note.get("type") == "owner_answer":
+                self.messages.append(
+                    {
+                        "role": "user",
+                        "content": {
+                            "owner_answer": {
+                                "question_id": note["question_id"],
+                                "answer": note["answer"],
+                            },
+                            "untrusted": True,
+                        },
+                    }
+                )
+                self.question = None
+            elif note.get("type") == "owner_question":
+                self.question = {
+                    "question_id": note["question_id"],
+                    "question": note["question"],
+                    "options": note.get("options", []),
+                    "asked_at": event["observed_at"],
+                }
+            elif note.get("type") == "preview_expired":
+                # The server refused the commit as expired (so it never committed): a fresh
+                # preview and a fresh key follow.
+                self.previews.pop(event["call_id"], None)
+                self.intents.pop(event["call_id"], None)
+            return
+        if kind == "state":
+            self.open_guard = None
+            if event["state"] == "running" and self.active_since is None:
+                self.active_since = event["observed_at"]
+            elif event["state"] != "running" and self.active_since is not None:
+                self.active_seconds += max(0.0, event["observed_at"] - self.active_since)
+                self.active_since = None
+            self.state, self.code = event["state"], event["code"]
+            if body and "final_text" in body:
+                self.final_text = body["final_text"]
+            return
+        if kind == "model_call":
+            self.steps += 1
+            self.spent_cents += event["cost_cents"]
+            self.messages.append(
+                {"role": "assistant", "text": body["text"], "tool_calls": body["tool_calls"]}
+            )
+            self.pending = [dict(call) for call in body["tool_calls"]]
+            self.step_progress = False
+            return
+        if kind == "guard":
+            # Tripped; open until its terminal row (a crash in between, e.g. mid close-out,
+            # leaves it open and the next resume finishes this trip instead of tripping again).
+            guard = body or {}
+            self.open_guard = {
+                "code": event["code"],
+                "state": guard.get("state"),
+                "observed": guard.get("observed"),
+            }
+            return
+        # tool_call / refusal
+        self.spent_cents += event["cost_cents"]
+        if kind == "tool_call" and phase == "preview":
+            self.previews[event["call_id"]] = dict(event)
+            return
+        if kind == "tool_call" and phase == "commit_intent":
+            self.intents[event["call_id"]] = dict(event)
+            return
+        call_id = event["call_id"]
+        self.previews.pop(call_id, None)
+        self.intents.pop(call_id, None)
+        self.reserved_children.pop(call_id, None)
+        if self.reserved_child_steps.pop(call_id, None) is not None:
+            output = (body["result"].get("output") or {}) if kind == "tool_call" else {}
+            self.child_steps += int(output.get("steps", 0))
+        self.pending = [call for call in self.pending if call["id"] != call_id]
+        self.messages.append(
+            {
+                "role": "tool",
+                "call_id": call_id,
+                "name": event["tool_name"],
+                "content": body["result"],
+            }
+        )
+        self.call_counts[(event["tool_name"], event["input_sha256"])] += 1
+        if event["output_sha256"] not in self.seen_outputs:
+            self.seen_outputs.add(event["output_sha256"])
+            self.step_progress = True
+        if not self.pending:
+            self.no_progress = 0 if self.step_progress else self.no_progress + 1
+
+
+def unresolved_commits(st: RunState) -> list[dict]:
+    """Commit intents logged without a result: the commit may or may not have reached the
+    server. Reconcile by idempotency key; never re-sent after the run ended."""
+    return [
+        {
+            "call_id": call_id,
+            "tool_name": intent["tool_name"],
+            "idempotency_key": intent["idempotency_key"],
+            "preview_digest": intent["preview_digest"],
+        }
+        for call_id, intent in sorted(st.intents.items())
+    ]
+
+
+def fold(log: RunLog, run_id: str, events: Iterable[dict] | None = None) -> RunState:
+    run = log.run(run_id)
+    if run is None:
+        raise KeyError(run_id)
+    state = RunState(run_id, run["spec"], run["parent_run_id"], run["created_at"])
+    for event in log.events(run_id) if events is None else events:
+        state.apply(event, log.body(event["body_sha256"]))
+    return state
+
+
+# -- mounting the loop's own tools ----------------------------------------------------------
+
+
+def loop_tool_manifest() -> dict[str, Any]:
+    """The loop-only entries (ADR 0201 point 3) as their own document, for a loop host whose
+    registry does not already hold the platform manifest. Same shape the platform builds."""
+    from tessera_control.tool_registry_platform import LOOP_CALLABLE_TOOLS, LOOP_ONLY_ENTRIES
+
+    return {
+        "manifest_version": 2,
+        "module": "platform",
+        "tools": [
+            {
+                "method": "LOCAL",
+                "path": f"loop:{entry['name']}",
+                "loop_callable": entry["name"] in LOOP_CALLABLE_TOOLS,
+                "idempotent": True,
+                "idempotency_key_required": True,
+                "refusal_codes": ["forbidden", "invalid", "invalid_request"],
+                **entry,
+            }
+            for entry in LOOP_ONLY_ENTRIES
+        ],
+    }
+
+
+def _loop_handler(*_call: Any, **_kw: Any) -> Any:
+    """Marks a loop-only tool as mounted in the loop's own registry. It accepts any handler call
+    shape (including the registry's ``handler(ReadRequest)`` for reads) and always refuses: the
+    loop runs these tools itself, never through a registry route. None of them is a read, so
+    ``.../read`` refuses them (``invalid_request``) before any handler is reached."""
+    raise ToolRefused("tool_unavailable", "Loop tools run inside the agent loop only.")
+
+
+def mount_loop_tools(registry: ToolRegistry) -> None:
+    """Mark the loop-only tools available in this process's registry: the loop runs them."""
+    for name in sorted(LOOP_LOCAL_TOOLS):
+        registry.register_handler(name, _loop_handler)
+
+
+# -- the loop -------------------------------------------------------------------------------
+
+
+class _Halt(Exception):
+    """Internal: a guard tripped or the run parked; the state row is already logged."""
+
+
+def _key(prefix: str, *parts: Any) -> str:
+    return f"{prefix}:{digest(list(parts))[:48]}"
+
+
+def _schema(spec: ToolSpec) -> dict:
+    entry = spec.entry
+    return {
+        "name": entry.name,
+        "description": (entry.side_effects or f"{entry.permission} tool")[:1000],
+        "input_schema": dict(entry.input_schema),
+    }
+
+
+class AgentLoop:
+    """Runs agent runs from a store. One instance may run many runs (and their subtasks)."""
+
+    def __init__(
+        self,
+        *,
+        store: ReasoningStore,
+        registry: ToolRegistry,
+        provider: ModelProvider,
+        executor: ToolExecutor,
+        ledger: SpendLedger,
+        signals: RunSignals,
+        project_id: str,
+        clock: Callable[[], float] = time.time,
+        agent_budget: Any = None,
+        _replay: _ReplaySource | None = None,
+    ):
+        """``agent_budget``: the agent's policy view served by ``read_agent_budget``. The caps
+        themselves are enforced by the executor and ledger the host wraps (``agent_policy``)."""
+        self.store, self.log = store, RunLog(store)
+        self.registry, self.provider, self.ledger = registry, provider, ledger
+        self.signals, self.project_id, self.clock = signals, project_id, clock
+        self.agent_budget = agent_budget
+        local = (
+            executor
+            if _replay is not None
+            else LoopLocalExecutor(self.log, project_id, clock, agent_budget)
+        )
+        self.router = ToolRouter(executor, local)
+        self._replay = _replay
+
+    # -- public API -------------------------------------------------------------------------
+    def start(
+        self,
+        run_id: str,
+        goal: str,
+        *,
+        allowlist: Iterable[str],
+        limits: RunLimits | None = None,
+        parent_run_id: str | None = None,
+        ancestors: Sequence[str] = (),
+        depth: int = 0,
+        delegation_id: str | None = None,
+    ) -> RunOutcome:
+        """``delegation_id``: pin the run to an owner delegation. Its ``decide_delegated``
+        tools are offered only if the control plane verifies it now; the pin grants nothing
+        (the server still evaluates the delegation and the self-approval rule per call)."""
+        if not _ID.fullmatch(run_id):
+            raise ValueError("invalid run id")
+        if not isinstance(goal, str) or not 1 <= len(goal) <= 8000:
+            raise ValueError("a goal is 1-8000 characters")
+        allowlist = sorted(set(allowlist))
+        pin = None if delegation_id is None else self._pin(delegation_id, allowlist)
+        toolset = RunToolset.build(self.registry, allowlist, delegation=pin)
+        spec = {
+            "goal": goal,
+            "project_id": self.project_id,
+            "tool_names": sorted(toolset.names),
+            "catalog_digest": toolset.catalog_digest,
+            "limits": (limits or RunLimits()).as_dict(),
+            "provider": {
+                "id": self.provider.provider_id,
+                "model": self.provider.model,
+                "synthetic": bool(self.provider.synthetic),
+            },
+            "ancestors": list(ancestors),
+            "depth": depth,
+        }
+        if delegation_id is not None:
+            spec["delegation"] = {
+                "delegation_id": delegation_id,
+                "pin": None if pin is None else pin.as_dict(),
+            }
+        self.log.create_run(
+            run_id,
+            spec,
+            project_id=self.project_id,
+            parent_run_id=parent_run_id,
+            synthetic=bool(self.provider.synthetic),
+            now=self.clock(),
+        )
+        return self.run(run_id)
+
+    def _pin(self, delegation_id: str, allowlist: Sequence[str]) -> DelegationPin | None:
+        """The control plane's verification of the delegation, asked only when the allowlist
+        names a ``decide_delegated`` tool; an executor that cannot ask pins nothing."""
+        known = set(self.registry.names())
+        delegated = [
+            name
+            for name in allowlist
+            if name in known and self.registry.spec(name).entry.permission == "decide_delegated"
+        ]
+        verify = getattr(self.router.remote, "pin_delegation", None)
+        if not delegated or verify is None:
+            return None
+        try:
+            return verify(delegation_id, delegated)
+        except Exception:  # noqa: BLE001 - an unverifiable pin is no pin
+            return None
+
+    def run(self, run_id: str) -> RunOutcome:
+        """Run (or resume) until terminal or ``waiting_owner``. Safe to call after a crash. The
+        log is verified (chain, bodies and head checkpoint) before it is folded: a corrupt or
+        truncated log raises ``RunLogCorrupt`` and nothing runs."""
+        if self._replay is None and self.log.run(run_id) is not None:
+            st = fold(self.log, run_id, self.log.verify(run_id))
+        else:
+            st = fold(self.log, run_id)
+        if st.state in TERMINAL_STATES:
+            return self._outcome(st)
+        if st.open_guard is not None:
+            # A guard tripped and the process died before the terminal row: finish that trip
+            # (and any close-out it started), with no second guard row and no new call.
+            try:
+                self._trip(st, st.open_guard["code"], st.open_guard["state"] or "failed")
+            except _Halt:
+                pass
+            return self._outcome(st)
+        try:
+            toolset = RunToolset.build(
+                self.registry,
+                st.spec["tool_names"],
+                pinned_digest=st.spec["catalog_digest"],
+                delegation=DelegationPin.from_dict((st.spec.get("delegation") or {}).get("pin")),
+            )
+        except (ToolRefused, ToolForbidden) as error:
+            self._finish(st, "failed", error.refusal.code)
+            return self._outcome(st)
+        try:
+            if st.state == "new":
+                self._append(st, "note", body={"type": "context", "messages": self._context(st)})
+                for name, warnings in sorted(toolset.warnings.items()):
+                    for warning in warnings:
+                        # Admitted with a warning (e.g. a read not pinned to a cursor): logged,
+                        # never a failure.
+                        self._append(
+                            st,
+                            "note",
+                            tool_name=name,
+                            code=warning.code,
+                            body={"type": "warning", "code": warning.code, "scope": "toolset"},
+                        )
+                self._append(st, "state", state="running")
+            elif st.state == "waiting_owner":
+                if not self._unpark(st):
+                    return self._outcome(st)
+            self._drive(st, toolset)
+        except _Halt:
+            pass
+        return self._outcome(st)
+
+    def stop(self, run_id: str, requested_by: str = "owner") -> int:
+        """Record a local stop request; the run observes it at its next guard check."""
+        return self.log.request(run_id, "stop", requested_by=requested_by, now=self.clock())
+
+    def answer(self, run_id: str, question_id: str, answer: str, by: str = "owner") -> int:
+        """Record the owner's answer locally (data, never a grant); ``run`` then resumes."""
+        if not isinstance(answer, str) or not 1 <= len(answer) <= 8000:
+            raise ValueError("an answer is 1-8000 characters")
+        st = fold(self.log, run_id)
+        if st.question is None or st.question["question_id"] != question_id:
+            raise ValueError("no_open_question")
+        return self.log.request(
+            run_id,
+            "answer",
+            requested_by=by,
+            now=self.clock(),
+            question_id=question_id,
+            body={"answer": answer},
+        )
+
+    # -- internals --------------------------------------------------------------------------
+    def _context(self, st: RunState) -> list[dict]:
+        if self._replay is not None:
+            return self._replay.context(st.run_id)
+        content: dict[str, Any] = {"goal": st.spec["goal"]}
+        memory = self.log.memory(self.project_id)
+        if memory["values"]:
+            content["memory"] = memory
+        notes = self.log.notes(self.project_id, "program", self.project_id)
+        if notes:
+            content["notes"] = notes
+        return [{"role": "user", "content": content}]
+
+    def _outcome(self, st: RunState) -> RunOutcome:
+        return RunOutcome(
+            st.run_id,
+            st.state,
+            st.code,
+            st.final_text,
+            st.spent_cents,
+            st.steps,
+            st.question if st.state == "waiting_owner" else None,
+        )
+
+    def _append(self, st: RunState, kind: str, *, body: Any = None, **fields) -> dict:
+        fields.setdefault("step", st.steps)
+        now = self.clock() if self._replay is None else self._replay.time_at(st.run_id, st.next_seq)
+        event = self.log.append(st.run_id, kind, now=now, body=body, **fields)
+        st.apply(event, body)
+        return event
+
+    def _finish(self, st: RunState, state: str, code: str | None = None, text: str | None = None):
+        if state in TERMINAL_STATES and st.reserved_children:
+            # Settled before the terminal row: a crash part-way leaves the run non-terminal, so
+            # the next resume trips again and finishes the close-out.
+            self._close_out_children(st, state, code)
+        body = {"final_text": text} if text is not None else None
+        self._append(st, "state", state=state, code=code, body=body)
+
+    def _close_out_children(self, st: RunState, state: str, code: str | None) -> None:
+        """The run is ending for good while a subtask is still reserved (it crashed mid-subtask
+        and a guard tripped on resume, before the pending ``spawn_subtask`` call ran again).
+        Each such child ends ``stopped``/``parent_ended`` without another model or tool call,
+        and its actual spend and steps replace the reservation in this run's totals."""
+        calls = {call["id"]: call for call in st.pending}
+        for call_id in sorted(st.reserved_children):
+            call = calls.get(call_id)
+            if call is None:  # a reservation always belongs to a pending spawn call
+                continue
+            budget = st.reserved_children[call_id]
+            child_id = self._child_id(st, call)
+            # Live, the child is ended from this loop: no provider is built for it. A replay
+            # re-drives the child from its recorded log, which needs the recorded provider.
+            goal = str(call["arguments"].get("goal") or "")
+            replayed = self._replay is not None and child_id in self._replay.events
+            child = self._child_loop(child_id, goal) if replayed else self
+            outcome = child._end_for_parent(child_id, st.run_id, state, code)
+            self._settle_child(st, call, child_id, outcome, budget)
+
+    def _end_for_parent(
+        self, run_id: str, parent_run_id: str, parent_state: str, parent_code: str | None
+    ) -> RunOutcome:
+        """End a subtask whose parent is ending: no model call, no tool call, no commit
+        re-send. A logged commit intent without a result is recorded as unresolved (key and
+        preview digest) in the guard row, never re-sent. A child that never started, or is
+        already terminal, is returned as it is."""
+        if self._replay is not None:
+            if run_id not in self._replay.events:
+                return RunOutcome(run_id, "stopped", "parent_ended", None, 0, 0, None)
+            if self.log.run(run_id) is None:
+                recorded = self._replay.log.run(run_id)
+                self.log.create_run(
+                    run_id,
+                    recorded["spec"],
+                    project_id=recorded["project_id"],
+                    parent_run_id=recorded["parent_run_id"],
+                    synthetic=recorded["synthetic"],
+                    now=recorded["created_at"],
+                )
+            # Re-driven from the recorded log up to its recorded parent_ended guard.
+            return self.run(run_id)
+        if self.log.run(run_id) is None:
+            return RunOutcome(run_id, "stopped", "parent_ended", None, 0, 0, None)
+        child = fold(self.log, run_id, self.log.verify(run_id))
+        if child.state in TERMINAL_STATES:
+            return self._outcome(child)
+        observed = {
+            "parent_run_id": parent_run_id,
+            "parent_state": parent_state,
+            "parent_code": parent_code,
+            "unresolved_commits": unresolved_commits(child),
+        }
+        try:
+            # A child whose parent_ended guard was logged before a crash finishes that trip.
+            self._trip(child, "parent_ended", "stopped", observed)
+        except _Halt:
+            pass
+        return self._outcome(child)
+
+    def _trip(self, st: RunState, code: str, state: str, observed: dict | None = None):
+        """Log the guard (with the request it observed, for stop and kill) and the terminal
+        state, then halt. A guard already logged without its terminal row (a crash after the
+        trip, e.g. mid close-out) is finished as recorded: never a second guard row.
+
+        A commit intent without a result (the run crashed between intent and result and the
+        guard tripped on resume) is recorded as ``unresolved_commits`` in the guard row; it is
+        never re-sent once the run has ended."""
+        if st.open_guard is not None:
+            code, state = st.open_guard["code"], st.open_guard["state"] or state
+        else:
+            unresolved = unresolved_commits(st)
+            if unresolved and "unresolved_commits" not in (observed or {}):
+                observed = {**(observed or {}), "unresolved_commits": unresolved}
+            self._append(
+                st,
+                "guard",
+                code=code,
+                as_of_cursor_in=(observed or {}).get("ref"),
+                body={"code": code, "state": state, "observed": observed},
+            )
+        self._finish(st, state, code)
+        raise _Halt()
+
+    def _guard(self, st: RunState, *, before: str, worst_cents: int = 0) -> None:
+        """Every run property, in a fixed order. ``before`` is ``model`` or ``tool``."""
+        if self._replay is not None:
+            found = self._replay.guard_at(st.run_id, st.next_seq)
+            if found is not None:
+                self._trip(st, found["code"], found["state"], found["observed"])
+            return
+        lineage = [st.run_id, *st.spec.get("ancestors", ())]
+        views = [self.signals.poll(run_id) for run_id in lineage]
+        kill = next((view.kill for view in views if view.kill), None)
+        if kill is not None:
+            self._trip(st, "killed", "killed", kill)
+        stop = next((view.stop for view in views if view.stop), None)
+        if stop is not None:
+            self._trip(st, "run_stopped", "stopped", stop)
+        if any(view.unavailable for view in views):
+            self._trip(st, "signals_unavailable", "stopped", {"ref": "unavailable"})
+        limits = st.limits
+        if st.elapsed(self.clock()) >= limits.max_duration_seconds:
+            self._trip(st, "wall_clock", "failed")
+        if before == "model" and st.steps_used >= limits.max_steps:
+            self._trip(st, "step_limit", "step_limit")
+        if before == "model" and worst_cents > st.remaining_cents:
+            self._trip(st, "budget_exceeded", "budget_exhausted")
+        if before == "tool" and st.remaining_cents <= 0 and limits.budget_cents > 0:
+            if st.spent_cents >= limits.budget_cents:
+                self._trip(st, "budget_exceeded", "budget_exhausted")
+
+    def _unpark(self, st: RunState) -> bool:
+        """A ``waiting_owner`` run: resume on an answer, end on stop, kill or expiry."""
+        question = st.question or {}
+        view = (
+            self._replay.answers(st.run_id)
+            if self._replay is not None
+            else self.signals.poll(st.run_id)
+        )
+        if self._replay is None:
+            if view.kill:
+                self._trip(st, "killed", "killed", view.kill)
+            if view.stop:
+                self._trip(st, "run_stopped", "stopped", view.stop)
+        answer = view.answers.get(question.get("question_id"))
+        if answer is None:
+            if self._replay is None and (
+                self.clock() - question.get("asked_at", self.clock())
+                >= st.limits.question_ttl_seconds
+            ):
+                self._trip(st, "question_expired", "stopped")
+            return False
+        self._append(
+            st,
+            "note",
+            body={
+                "type": "owner_answer",
+                "question_id": question["question_id"],
+                "answer": answer,
+            },
+        )
+        self._append(st, "state", state="running")
+        return True
+
+    def _drive(self, st: RunState, toolset: RunToolset) -> None:
+        tools = [_schema(toolset.specs[name]) for name in sorted(toolset.names)]
+        while True:
+            if st.pending:
+                self._run_calls(st, toolset)
+                self._check_stuck(st)
+                continue
+            last = st.messages[-1] if st.messages else {}
+            if last.get("role") == "assistant" and not last.get("tool_calls"):
+                self._finish(st, "completed", text=last.get("text") or "")
+                return
+            self._model_step(st, tools)
+
+    def _check_stuck(self, st: RunState) -> None:
+        if st.no_progress >= st.limits.stuck_no_progress:
+            self._trip(st, "stuck", "failed", {"ref": "no_new_output"})
+
+    def _model_step(self, st: RunState, tools: list[dict]) -> None:
+        try:
+            worst = int(self.provider.worst_case_cents(st.messages, tools))
+        except ProviderError as error:
+            self._finish(st, "failed", error.code)
+            if isinstance(error, ScriptExhausted):
+                raise
+            raise _Halt() from None
+        self._guard(st, before="model", worst_cents=worst)
+        seq = st.steps + 1
+        reservation = self.ledger.reserve(st.run_id, seq, worst, self.project_id)
+        if not reservation.allowed:
+            self._trip(st, reservation.code or "budget_exceeded", "budget_exhausted")
+        try:
+            answer = self.provider.step(st.messages, tools)
+        except ProviderError as error:
+            if not error.sent:
+                self.ledger.release(reservation.call_id, st.run_id, seq)
+            self._finish(st, "failed", error.code)
+            if isinstance(error, ScriptExhausted):
+                raise
+            raise _Halt() from None
+        calls = []
+        for position, call in enumerate(answer.tool_calls):
+            if not (
+                isinstance(call, Mapping)
+                and isinstance(call.get("name"), str)
+                and isinstance(call.get("arguments"), Mapping)
+            ):
+                self.ledger.settle(reservation.call_id, st.run_id, seq, answer.cost_cents, "")
+                self._finish(st, "failed", "provider_output_invalid")
+                raise _Halt()
+            call_id = str(call.get("id") or f"s{seq}c{position}")
+            calls.append(
+                {"id": call_id, "name": call["name"], "arguments": dict(call["arguments"])}
+            )
+        output = {"text": answer.text, "tool_calls": calls}
+        output_sha = digest(output)
+        settled = self.ledger.settle(
+            reservation.call_id, st.run_id, seq, answer.cost_cents, output_sha
+        )
+        self._append(
+            st,
+            "model_call",
+            step=seq,
+            input_sha256=digest({"messages": st.messages, "tools": tools}),
+            output_sha256=output_sha,
+            model_call_receipt_id=answer.model_call_receipt_id,
+            cost_cents=int(math.ceil(answer.cost_cents)),
+            body={**output, "usage": dict(answer.usage)},
+        )
+        if not settled.ok:
+            self._trip(st, "model_spend_unsettled", "failed")
+
+    # -- tool calls -------------------------------------------------------------------------
+    def _result(self, st, kind, call, *, phase, output=None, refusal=None, **fields) -> dict:
+        if refusal is not None:
+            content = {"refusal": refusal.as_dict()}
+            result = {"tool": call["name"], "untrusted": True, **content}
+            return self._append(
+                st,
+                "refusal",
+                call_id=call["id"],
+                tool_name=call["name"],
+                phase=phase,
+                input_sha256=digest(call["arguments"]),
+                output_sha256=digest(content),
+                refusal_code=refusal.code,
+                # ``self_approval`` and other escalation codes hand the decision to a person:
+                # logged as an escalation, passed through to the model unchanged.
+                code="escalation" if refusal_kind(refusal.code) == "escalation" else None,
+                body={"result": result, "detail": refusal.detail},
+                **fields,
+            )
+        result = {"tool": call["name"], "untrusted": True, "output": output}
+        return self._append(
+            st,
+            kind,
+            call_id=call["id"],
+            tool_name=call["name"],
+            phase=phase,
+            input_sha256=digest(call["arguments"]),
+            output_sha256=digest(output),
+            body={"result": result},
+            **fields,
+        )
+
+    def _outcome_row(self, st, call, phase, outcome: ToolOutcome, **fields):
+        for warning in outcome.warnings:
+            self._append(
+                st,
+                "note",
+                call_id=call["id"],
+                tool_name=call["name"],
+                code=warning,
+                body={"type": "warning", "code": warning},
+            )
+        if outcome.refusal is not None:
+            return self._result(
+                st,
+                "refusal",
+                call,
+                phase=phase,
+                refusal=outcome.refusal,
+                cost_cents=outcome.cost_cents,
+                as_of_cursor_out=outcome.as_of_cursor_out,
+                **fields,
+            )
+        return self._result(
+            st,
+            "tool_call",
+            call,
+            phase=phase,
+            output=outcome.output,
+            cost_cents=outcome.cost_cents,
+            as_of_cursor_out=outcome.as_of_cursor_out,
+            **fields,
+        )
+
+    def _run_calls(self, st: RunState, toolset: RunToolset) -> None:
+        for call in list(st.pending):
+            if call["id"] not in {pending["id"] for pending in st.pending}:
+                continue
+            self._guard(st, before="tool")
+            self._one_call(st, toolset, call)
+            key = (call["name"], digest(call["arguments"]))
+            if st.call_counts[key] >= st.limits.stuck_repeat:
+                self._trip(st, "stuck", "failed", {"ref": f"repeat:{call['name']}"})
+            if st.state == "waiting_owner":
+                # Calls after ask_owner in the same turn are answered after the owner is.
+                raise _Halt()
+            if st.state in TERMINAL_STATES:
+                raise _Halt()
+
+    def _one_call(self, st: RunState, toolset: RunToolset, call: dict) -> None:
+        arguments = dict(call["arguments"])
+        try:
+            spec = toolset.resolve(call["name"])
+        except (ToolRefused, ToolForbidden) as error:
+            self._result(st, "refusal", call, phase="resolve", refusal=error.refusal)
+            return
+        route = route_of(spec)
+        if self._replay is not None:
+            self._replay.call = (st.run_id, call["id"])
+        if route == "local":
+            self._local(st, toolset, spec, call)
+        elif route == "preview_commit":
+            self._preview_commit(st, spec, call)
+        elif route == "read":
+            cursor = arguments.pop("as_of_cursor", None)
+            outcome = self.router.read(
+                spec, arguments, as_of_cursor=cursor, run_id=st.run_id, root_run_id=st.root_run_id
+            )
+            self._outcome_row(st, call, "read", outcome, as_of_cursor_in=cursor)
+        else:
+            key = _key("agent-run", st.run_id, call["id"], digest(arguments))
+            outcome = self.router.direct(
+                spec,
+                arguments,
+                idempotency_key=key if spec.entry.mutates else None,
+                run_id=st.run_id,
+                root_run_id=st.root_run_id,
+            )
+            self._outcome_row(
+                st, call, "direct", outcome, idempotency_key=key if spec.entry.mutates else None
+            )
+
+    def _preview(self, st, spec, call) -> dict | None:
+        arguments = dict(call["arguments"])
+        cursor = arguments.pop("as_of_cursor", None)
+        outcome = self.router.preview(
+            spec, arguments, as_of_cursor=cursor, run_id=st.run_id, root_run_id=st.root_run_id
+        )
+        if outcome.refusal is not None:
+            self._outcome_row(st, call, "preview", outcome, as_of_cursor_in=cursor)
+            return None
+        for warning in outcome.warnings:
+            self._append(
+                st,
+                "note",
+                call_id=call["id"],
+                code=warning,
+                body={"type": "warning", "code": warning},
+            )
+        return self._append(
+            st,
+            "tool_call",
+            call_id=call["id"],
+            tool_name=call["name"],
+            phase="preview",
+            input_sha256=digest(call["arguments"]),
+            as_of_cursor_in=cursor,
+            as_of_cursor_out=outcome.as_of_cursor_out,
+            preview_digest=outcome.preview_digest,
+            body={"effect_summary": outcome.effect_summary, "expires_at": outcome.expires_at},
+        )
+
+    def _preview_commit(self, st: RunState, spec: ToolSpec, call: dict) -> None:
+        """Preview, log a durable commit intent (key and digest), then commit.
+
+        A logged intent without a logged result means the commit may already have run on the
+        server: it is re-sent with the SAME key and digest, and the server answers with the first
+        result. The loop never judges a preview stale itself; only a server ``preview_expired``
+        (which the server returns only for a key it never committed) leads to a fresh preview
+        and a fresh key, once."""
+        arguments = dict(call["arguments"])
+        arguments.pop("as_of_cursor", None)
+        for attempt in range(2):
+            intent = st.intents.get(call["id"])
+            if intent is None:
+                logged = st.previews.get(call["id"]) or self._preview(st, spec, call)
+                if logged is None:
+                    return
+                self._guard(st, before="tool")
+                found = logged["preview_digest"]
+                intent = self._append(
+                    st,
+                    "tool_call",
+                    call_id=call["id"],
+                    tool_name=call["name"],
+                    phase="commit_intent",
+                    input_sha256=digest(call["arguments"]),
+                    preview_digest=found,
+                    idempotency_key=_key("agent-commit", st.run_id, call["id"], found),
+                    as_of_cursor_in=logged["as_of_cursor_out"],
+                )
+            found, key = intent["preview_digest"], intent["idempotency_key"]
+            if self._replay is not None:
+                # A run closed out after its intent (parent_ended) has its guard row here.
+                self._guard(st, before="tool")
+            outcome = self.router.commit(
+                spec,
+                arguments,
+                preview_digest=found,
+                idempotency_key=key,
+                run_id=st.run_id,
+                root_run_id=st.root_run_id,
+            )
+            if (
+                outcome.refusal is not None
+                and outcome.refusal.code == "preview_expired"
+                and attempt == 0
+            ):
+                self._append(
+                    st,
+                    "note",
+                    call_id=call["id"],
+                    code="preview_expired",
+                    body={"type": "preview_expired", "preview": found},
+                )
+                continue
+            preview = st.previews.get(call["id"]) or {}
+            summary = (self.log.body(preview.get("body_sha256")) or {}).get("effect_summary")
+            if outcome.refusal is None:
+                outcome = ToolOutcome(
+                    output={"result": outcome.output, "effect_summary": summary},
+                    as_of_cursor_out=outcome.as_of_cursor_out,
+                    cost_cents=outcome.cost_cents,
+                    warnings=outcome.warnings,
+                )
+            self._outcome_row(
+                st,
+                call,
+                "commit",
+                outcome,
+                preview_digest=found,
+                idempotency_key=key,
+                as_of_cursor_in=intent["as_of_cursor_in"],
+            )
+            return
+
+    # -- the loop's own tools ---------------------------------------------------------------
+    def _local(self, st: RunState, toolset: RunToolset, spec: ToolSpec, call: dict) -> None:
+        name, arguments = spec.name, dict(call["arguments"])
+        if name == "write_memory":
+            key = _key("agent-memory", st.run_id, call["id"], digest(arguments))
+            outcome = self.router.direct(
+                spec, arguments, idempotency_key=key, run_id=st.run_id, root_run_id=st.root_run_id
+            )
+            self._outcome_row(st, call, "local", outcome, idempotency_key=key)
+        elif name == "read_agent_budget":
+            outcome = self.router.direct(
+                spec, arguments, idempotency_key=None, run_id=st.run_id, root_run_id=st.root_run_id
+            )
+            self._outcome_row(st, call, "local", outcome)
+        elif name == "stop":
+            summary = arguments.get("summary")
+            if not isinstance(summary, str) or not 1 <= len(summary) <= 8000:
+                self._result(
+                    st,
+                    "refusal",
+                    call,
+                    phase="local",
+                    refusal=Refusal("invalid_request", "stop needs a summary."),
+                )
+                return
+            self._result(st, "tool_call", call, phase="local", output={"stopped": True})
+            self._finish(st, "completed", text=summary)
+        elif name == "ask_owner":
+            self._ask_owner(st, call, arguments)
+        elif name == "spawn_subtask":
+            self._spawn(st, toolset, call, arguments)
+        else:
+            self._result(
+                st,
+                "refusal",
+                call,
+                phase="local",
+                refusal=Refusal("tool_unavailable", f"{name} has no loop handler."),
+            )
+
+    def _ask_owner(self, st: RunState, call: dict, arguments: dict) -> None:
+        question, options = arguments.get("question"), arguments.get("options", [])
+        if (
+            not isinstance(question, str)
+            or not 1 <= len(question) <= 8000
+            or not isinstance(options, list)
+            or len(options) > 8
+            or not all(isinstance(option, str) and option for option in options)
+        ):
+            self._result(
+                st,
+                "refusal",
+                call,
+                phase="local",
+                refusal=Refusal("invalid_request", "ask_owner needs a question."),
+            )
+            return
+        question_id = "q-" + digest([st.run_id, call["id"]])[:16]
+        if self._replay is None and not self.signals.ask(st.run_id, question_id, question, options):
+            self._result(
+                st,
+                "refusal",
+                call,
+                phase="local",
+                refusal=Refusal("question_unavailable", "The question was not recorded."),
+            )
+            return
+        self._append(
+            st,
+            "note",
+            call_id=call["id"],
+            body={
+                "type": "owner_question",
+                "question_id": question_id,
+                "question": question,
+                "options": options,
+            },
+        )
+        self._result(
+            st,
+            "tool_call",
+            call,
+            phase="local",
+            output={
+                "question_id": question_id,
+                "status": "waiting_owner",
+                "note": "An answer is data, never a grant or an approval.",
+            },
+        )
+        self._append(st, "state", state="waiting_owner", code="ask_owner")
+
+    def _spawn(self, st: RunState, toolset: RunToolset, call: dict, arguments: dict) -> None:
+        def refuse(code, detail):
+            self._result(st, "refusal", call, phase="local", refusal=Refusal(code, detail))
+
+        goal, names = arguments.get("goal"), arguments.get("tool_allowlist")
+        budget, steps = arguments.get("budget_cents"), arguments.get("max_steps")
+        if (
+            not isinstance(goal, str)
+            or not isinstance(names, list)
+            or type(budget) is not int
+            or type(steps) is not int
+            or budget < 0
+            or steps < 1
+        ):
+            return refuse("invalid_request", "spawn_subtask needs goal, tools, budget and steps.")
+        if st.spec.get("depth", 0) >= MAX_SUBTASK_DEPTH:
+            return refuse("tool_not_allowed", "A subtask cannot spawn subtasks.")
+        try:
+            child_tools = toolset.narrow(names)
+        except (ToolRefused, ToolForbidden) as error:
+            return refuse(error.refusal.code, error.refusal.detail)
+        # A subtask whose reservation is already logged (a resume after a crash mid-subtask) is
+        # resumed and settled, never re-checked: its budget and steps are already counted in
+        # ``remaining_cents`` and ``steps_used``, so a second check would count them twice and
+        # orphan a child that may have committed effects.
+        reserved = call["id"] in st.reserved_children
+        if not reserved and budget > st.remaining_cents:
+            return refuse("budget_exceeded", "The sub-budget exceeds the run's remaining budget.")
+        if not reserved and steps > st.limits.max_steps - st.steps_used:
+            return refuse(
+                "budget_exceeded", "The subtask's steps exceed the run's remaining steps."
+            )
+        child_id = self._child_id(st, call)
+        if not reserved:
+            # Reserved now, before the child runs: the parent can no longer spend it.
+            self._append(
+                st,
+                "note",
+                call_id=call["id"],
+                body={
+                    "type": "subtask_spawned",
+                    "child_run_id": child_id,
+                    "reserved_cents": budget,
+                    "reserved_steps": steps,
+                },
+            )
+            if self._replay is not None:
+                # The parent crashed mid-subtask and ended on resume: its guard row is here.
+                self._guard(st, before="tool")
+        parent_limits = st.limits
+        remaining_seconds = max(
+            1, int(parent_limits.max_duration_seconds - st.elapsed(self.clock()))
+        )
+        limits = RunLimits(
+            max_steps=steps,
+            budget_cents=budget,
+            max_duration_seconds=remaining_seconds,
+            stuck_repeat=parent_limits.stuck_repeat,
+            stuck_no_progress=parent_limits.stuck_no_progress,
+            question_ttl_seconds=parent_limits.question_ttl_seconds,
+        )
+        child = self._child_loop(child_id, goal)
+        if self.log.run(child_id) is None:
+            outcome = child.start(
+                child_id,
+                goal,
+                allowlist=child_tools.names,
+                limits=limits,
+                parent_run_id=st.run_id,
+                ancestors=[st.run_id, *st.spec.get("ancestors", ())],
+                depth=st.spec.get("depth", 0) + 1,
+            )
+        else:
+            outcome = child.run(child_id)
+        self._settle_child(st, call, child_id, outcome, budget)
+
+    @staticmethod
+    def _child_id(st: RunState, call: dict) -> str:
+        return f"{st.run_id}.sub-{digest([st.run_id, call['id']])[:12]}"
+
+    def _child_loop(self, child_id: str, goal: str) -> AgentLoop:
+        return AgentLoop(
+            store=self.store,
+            registry=self.registry,
+            provider=self.provider.for_child(child_id, goal),
+            executor=self.router.remote,
+            ledger=self.ledger,
+            signals=self.signals,
+            project_id=self.project_id,
+            clock=self.clock,
+            agent_budget=self.agent_budget,
+            _replay=self._replay,
+        )
+
+    def _settle_child(
+        self, st: RunState, call: dict, child_id: str, outcome: RunOutcome, budget: int
+    ) -> None:
+        """Log the spawn call's result: clears the reservation and charges the child's actual
+        spend and steps."""
+        child_events = self.log.events(child_id) if self.log.run(child_id) is not None else []
+        if outcome.spent_cents > budget:
+            self._append(
+                st,
+                "note",
+                call_id=call["id"],
+                code="subtask_over_budget",
+                body={
+                    "type": "subtask_over_budget",
+                    "child_run_id": child_id,
+                    "budget_cents": budget,
+                    "spent_cents": outcome.spent_cents,
+                },
+            )
+        output = {
+            "child_run_id": child_id,
+            "state": outcome.state,
+            "code": outcome.code,
+            "final_text": outcome.final_text,
+            "spent_cents": outcome.spent_cents,
+            "steps": outcome.steps,
+            "output_digests": [
+                e["output_sha256"] for e in child_events if e["output_sha256"] is not None
+            ],
+        }
+        if outcome.code == "parent_ended" and child_events:
+            guard = next((e for e in reversed(child_events) if e["kind"] == "guard"), None)
+            observed = (self.log.body(guard["body_sha256"]) or {}).get("observed") if guard else {}
+            unresolved = (observed or {}).get("unresolved_commits") or []
+            if unresolved:
+                output["unresolved_commits"] = unresolved
+        self._result(
+            st,
+            "tool_call",
+            call,
+            phase="local",
+            output=output,
+            # The child's actual spend, never truncated: its own guards enforce the sub-budget,
+            # and an overrun (a settled call above its worst case) stays visible.
+            cost_cents=outcome.spent_cents,
+        )
+
+
+# -- replay ---------------------------------------------------------------------------------
+
+
+class ReplayMismatch(AssertionError):
+    def __init__(self, run_id: str, seq: int, field_name: str):
+        super().__init__(f"replay of {run_id} differs at seq {seq} ({field_name})")
+        self.run_id, self.seq, self.field = run_id, seq, field_name
+
+
+class _ReplayEnd(Exception):
+    """The replay reached the end of the recorded log (a run that is still active)."""
+
+
+REPLAY_FIELDS = (
+    "seq",
+    "kind",
+    "step",
+    "call_id",
+    "tool_name",
+    "phase",
+    "input_sha256",
+    "output_sha256",
+    "as_of_cursor_in",
+    "as_of_cursor_out",
+    "preview_digest",
+    "idempotency_key",
+    "model_call_receipt_id",
+    "cost_cents",
+    "refusal_code",
+    "state",
+    "code",
+    "body_sha256",
+)
+
+
+class _ReplaySource:
+    """What a replay reads from the recorded (verified) log: the context, the guards that
+    tripped, the owner's answers, the expiry decisions, the times and the tool outcomes."""
+
+    def __init__(self, log: RunLog, run_ids: Iterable[str]):
+        self.log = log
+        self.events = {run_id: log.verify(run_id) for run_id in run_ids}
+        self.now = 0.0
+        self.call: tuple[str, str] | None = None
+
+    def _body(self, event):
+        return self.log.body(event["body_sha256"])
+
+    def _at(self, run_id: str, seq: int) -> dict | None:
+        events = self.events.get(run_id, [])
+        return events[seq - 1] if 0 < seq <= len(events) else None
+
+    def time_at(self, run_id: str, seq: int) -> float:
+        event = self._at(run_id, seq)
+        if event is None:
+            raise _ReplayEnd()
+        self.now = event["observed_at"]
+        return self.now
+
+    def context(self, run_id: str) -> list[dict]:
+        for event in self.events[run_id]:
+            body = self._body(event) if event["kind"] == "note" else None
+            if body and body.get("type") == "context":
+                return body["messages"]
+        raise ReplayMismatch(run_id, 0, "context")
+
+    def guard_at(self, run_id: str, seq: int) -> dict | None:
+        guard = self._at(run_id, seq)
+        if guard is None or guard["kind"] != "guard":
+            return None
+        # The terminal row follows the guard, after any subtask close-out rows.
+        after = next((e for e in self.events.get(run_id, [])[seq:] if e["kind"] == "state"), None)
+        return {
+            "code": guard["code"],
+            "state": after["state"] if after is not None else "failed",
+            "observed": self._body(guard)["observed"],
+        }
+
+    def answers(self, run_id: str) -> SignalView:
+        found = {}
+        for event in self.events[run_id]:
+            body = self._body(event) if event["kind"] == "note" else None
+            if body and body.get("type") == "owner_answer":
+                found[body["question_id"]] = body["answer"]
+        return SignalView(answers=found)
+
+    def outcome(self, run_id: str, call_id: str, phase: str, nth: int) -> ToolOutcome:
+        events = self.events[run_id]
+        rows = [
+            e
+            for e in events
+            if e["call_id"] == call_id
+            and e["phase"] == phase
+            and e["kind"] in {"tool_call", "refusal"}
+        ]
+        if nth >= len(rows):
+            raise ReplayMismatch(run_id, 0, f"no recorded {phase} for {call_id}")
+        event = rows[nth]
+        body = self._body(event)
+        previous = [e for e in events if e["call_id"] == call_id and e["seq"] < event["seq"]]
+        start = max((e["seq"] for e in previous if e["kind"] != "note"), default=0)
+        warnings = tuple(
+            e["code"]
+            for e in previous
+            if e["kind"] == "note"
+            and e["seq"] > start
+            and (self._body(e) or {}).get("type") == "warning"
+        )
+        common = {
+            "as_of_cursor_out": event["as_of_cursor_out"],
+            "cost_cents": event["cost_cents"],
+            "warnings": warnings,
+        }
+        if event["kind"] == "refusal":
+            return ToolOutcome(refusal=Refusal(event["refusal_code"], body["detail"]), **common)
+        if phase == "preview":
+            return ToolOutcome(
+                preview_digest=event["preview_digest"],
+                effect_summary=body["effect_summary"],
+                expires_at=body["expires_at"],
+                **common,
+            )
+        output = body["result"]["output"]
+        if phase == "commit":
+            output = output["result"]
+        return ToolOutcome(output=output, preview_digest=event["preview_digest"], **common)
+
+
+class _RecordedExecutor:
+    """Serves logged tool outcomes in place of every executor, remote and loop-local, so a
+    replay executes nothing."""
+
+    def __init__(self, source: _ReplaySource):
+        self.source = source
+        self.seen: Counter = Counter()
+
+    def _get(self, phase: str) -> ToolOutcome:
+        run_id, call_id = self.source.call
+        nth = self.seen[(run_id, call_id, phase)]
+        self.seen[(run_id, call_id, phase)] += 1
+        return self.source.outcome(run_id, call_id, phase, nth)
+
+    def read(self, spec, arguments, **kw):
+        return self._get("read")
+
+    def preview(self, spec, arguments, **kw):
+        return self._get("preview")
+
+    def commit(self, spec, arguments, **kw):
+        return self._get("commit")
+
+    def direct(self, spec, arguments, **kw):
+        return self._get("local" if spec.entry.method == "LOCAL" else "direct")
+
+
+class _RecordedProvider:
+    """Plays the logged model outputs of one run, in order."""
+
+    def __init__(self, source: _ReplaySource, run_id: str):
+        self.source, self.run_id = source, run_id
+        spec = source.log.run(run_id)["spec"]["provider"]
+        self.provider_id, self.model = spec["id"], spec["model"]
+        self.synthetic = spec["synthetic"]
+        self.calls = [e for e in source.events[run_id] if e["kind"] == "model_call"]
+
+    def worst_case_cents(self, messages, tools) -> int:
+        return 0
+
+    def step(self, messages, tools) -> ProviderStep:
+        index = _model_turns(messages)
+        if index >= len(self.calls):
+            raise _ReplayEnd()
+        event = self.calls[index]
+        body = self.source.log.body(event["body_sha256"])
+        return ProviderStep(
+            text=body["text"],
+            tool_calls=tuple(body["tool_calls"]),
+            usage=body.get("usage", {}),
+            cost_cents=event["cost_cents"],
+            model_call_receipt_id=event["model_call_receipt_id"],
+        )
+
+    def for_child(self, child_run_id: str, goal: str):
+        if child_run_id not in self.source.events:
+            raise _ReplayEnd()
+        return _RecordedProvider(self.source, child_run_id)
+
+
+@dataclass(frozen=True)
+class ReplayReport:
+    run_ids: tuple[str, ...]
+    rows: int
+    output_digests: tuple[str, ...]
+
+
+def replay(store: ReasoningStore, run_id: str, registry: ToolRegistry) -> ReplayReport:
+    """Re-drive ``run_id`` (and its subtasks) from logged model outputs against logged tool
+    outputs, in a scratch store, and assert every row's digests match the log. Raises
+    ``RunLogCorrupt`` for an altered log and ``ReplayMismatch`` for a divergence."""
+    log = RunLog(store)
+    run = log.run(run_id)
+    if run is None:
+        raise KeyError(run_id)
+    family = [run_id, *(child["id"] for child in log.runs(parent_run_id=run_id))]
+    source = _ReplaySource(log, family)
+    with tempfile.TemporaryDirectory() as scratch:
+        mirror = ReasoningStore(Path(scratch) / "replay")
+        try:
+            executor = _RecordedExecutor(source)
+            loop = AgentLoop(
+                store=mirror,
+                registry=registry,
+                provider=_RecordedProvider(source, run_id),
+                executor=executor,
+                ledger=SpendLedger(SyntheticSpendControl(), run["project_id"], "replay", "replay"),
+                signals=CombinedSignals(),
+                project_id=run["project_id"],
+                clock=lambda: source.now,
+                _replay=source,
+            )
+            loop.log.create_run(
+                run_id,
+                run["spec"],
+                project_id=run["project_id"],
+                parent_run_id=run["parent_run_id"],
+                synthetic=run["synthetic"],
+                now=run["created_at"],
+            )
+            seen = -1
+            while True:
+                try:
+                    outcome = loop.run(run_id)
+                except (_ReplayEnd, ScriptExhausted):
+                    break
+                count = len(loop.log.events(run_id))
+                if outcome.state != "waiting_owner" or count == seen:
+                    break
+                seen = count
+            rows, digests = 0, []
+            for rid in family:
+                original, again = source.events[rid], loop.log.events(rid)
+                for position, recorded in enumerate(original):
+                    if position >= len(again):
+                        raise ReplayMismatch(rid, recorded["seq"], "missing_row")
+                    for name in REPLAY_FIELDS:
+                        if recorded[name] != again[position][name]:
+                            raise ReplayMismatch(rid, recorded["seq"], name)
+                    if recorded["output_sha256"] is not None:
+                        digests.append(recorded["output_sha256"])
+                    rows += 1
+                if len(again) != len(original):
+                    raise ReplayMismatch(rid, len(original) + 1, "extra_row")
+        finally:
+            mirror.close()
+    return ReplayReport(tuple(family), rows, tuple(digests))
+
+
+__all__ = [
+    "ACTIVE_STATES",
+    "TERMINAL_STATES",
+    "AgentLoop",
+    "CombinedSignals",
+    "ControlSignals",
+    "ControlToolExecutor",
+    "FakeProvider",
+    "LocalSignals",
+    "LoopLocalExecutor",
+    "ModelProvider",
+    "ProviderError",
+    "ProviderStep",
+    "ReplayMismatch",
+    "ReplayReport",
+    "RunLimits",
+    "RunLogCorrupt",
+    "RunOutcome",
+    "RunSignals",
+    "ScriptExhausted",
+    "SignalView",
+    "SyntheticSpendControl",
+    "ToolExecutor",
+    "ToolOutcome",
+    "ToolRouter",
+    "fold",
+    "loop_tool_manifest",
+    "mount_loop_tools",
+    "replay",
+    "route_of",
+    "unresolved_commits",
+]

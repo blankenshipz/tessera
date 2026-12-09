@@ -9,7 +9,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -195,34 +195,60 @@ def start_services(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     wall: Callable[[], float] = time.time,
+    tolerate: Collection[str] = (),
+    skip_first_restart: bool = False,
+    first_not_before: float | None = None,
 ) -> list[StepResult]:
     """Restart in order, waiting for health; stop at the first failure.
 
-    The probe is called as ``probe(health, not_before=restart_wall_time)``."""
+    The probe is called as ``probe(health, not_before=restart_wall_time)``. A health failure
+    of a service named in ``tolerate`` is recorded (not ok) and the next service is started
+    anyway; a restart failure always stops. ``skip_first_restart`` waits for the first
+    service's health without restarting it (a resumed ``health:<name>`` step); its health file
+    must then be written at or after ``first_not_before`` (wall-clock seconds)."""
     results: list[StepResult] = []
-    for service in services:
+    for position, service in enumerate(services):
         started = clock()
-        restarted_at = wall()
-        code, _ = _run(runner, service.restart_argv, service.command_timeout_seconds)
-        ok = code == 0
-        results.append(
-            StepResult("restart", service.name, ok, round(clock() - started, 3), f"exit {code}")
-        )
-        if not ok:
-            return results
-        waited_from = clock()
-        while True:
-            healthy, reason = probe(service.health, not_before=restarted_at)
-            elapsed = clock() - waited_from
-            if healthy:
-                results.append(StepResult("health", service.name, True, round(elapsed, 3), reason))
-                break
-            if elapsed >= service.health_wait_seconds:
-                detail = f"not healthy within {service.health_wait_seconds:g}s: {reason}"
-                results.append(StepResult("health", service.name, False, round(elapsed, 3), detail))
+        if skip_first_restart and position == 0:
+            restarted_at = first_not_before
+        else:
+            restarted_at = wall()
+            code, _ = _run(runner, service.restart_argv, service.command_timeout_seconds)
+            ok = code == 0
+            results.append(
+                StepResult("restart", service.name, ok, round(clock() - started, 3), f"exit {code}")
+            )
+            if not ok:
                 return results
-            sleep(POLL_INTERVAL_SECONDS)
+        result = wait_healthy(
+            service, probe=probe, sleep=sleep, clock=clock, not_before=restarted_at
+        )
+        results.append(result)
+        if not result.ok and service.name not in tolerate:
+            return results
     return results
+
+
+def wait_healthy(
+    service: ServiceLike,
+    *,
+    probe: Callable[..., tuple[bool, str]] = probe_health,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    not_before: float | None = None,
+) -> StepResult:
+    """Wait up to the service's ``health_wait_seconds`` for a healthy probe made with
+    ``not_before`` (wall-clock seconds); the ``health`` step result."""
+    waited_from = clock()
+    while True:
+        healthy, reason = probe(service.health, not_before=not_before)
+        elapsed = clock() - waited_from
+        if healthy:
+            return StepResult("health", service.name, True, round(elapsed, 3), reason)
+        if elapsed >= service.health_wait_seconds:
+            detail = f"not healthy within {service.health_wait_seconds:g}s: {reason}"
+            return StepResult("health", service.name, False, round(elapsed, 3), detail)
+        sleep(POLL_INTERVAL_SECONDS)
 
 
 _VERSION_CODE = "import importlib.metadata as m;print(m.version('tessera'))"

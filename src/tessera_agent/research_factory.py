@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from tessera_control.agent_credential_guard import check_agent_credential
 from tessera_control.public_capture import PublicCaptureAdapter
 from tessera_control.public_capture_outbox import PublicCaptureOutbox
 from tessera_control.public_capture_producer import NormalizedPublicMetadataProducer
@@ -366,6 +367,9 @@ class ProductionResearchFactory:
                     basic=True,
                 )
                 resources.extend([control, harness_endpoint])
+                # This role's first control call: refuse an owner principal's token before the
+                # observer, the state lease, MCP children or any write (ADR 0202).
+                check_agent_credential(control)
                 if self.ports is None:
                     observer = self.attested_observer(config, ref, binding, capture, resources)
                 else:

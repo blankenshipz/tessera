@@ -56,6 +56,8 @@ ScratchBytes = Annotated[int, Field(strict=True, ge=1024 * 1024, le=64 * 1024**3
 # from light ones. Neither a request nor a limit; the provider's own limits still apply.
 MemoryBytes = Annotated[int, Field(strict=True, ge=1024 * 1024, le=2048 * 1024**3)]
 Cents = Annotated[int, Field(strict=True, ge=0, le=5000)]
+# A spec that leaves out its budget cap gets this one ($25), pinned into its digest.
+DEFAULT_CAMPAIGN_BUDGET_CAP_CENTS = 2500
 
 # Experiment budget ceiling (experiment_budget_models.py ceiling_cents le=5000): a stage's
 # worst-case hold across all its attempts must fit under it.
@@ -109,11 +111,26 @@ StageInput = Annotated[SnapshotSource | StageSource, Field(discriminator="kind")
 DEFAULT_INFRA_EXIT_CODES = (137,)
 DEFAULT_INFRA_RETRIES = 0
 DEFAULT_REALLOCATION_RETRIES = 2
+# ADR 0270: extra fresh attempts after a startup failure (a reallocation before custody, or an
+# exit 1 whose output is empty or an already-seen crash), on top of ``max_reallocation_retries``.
+DEFAULT_STARTUP_RETRIES = 0
+MAX_STARTUP_RETRIES = 3
 # ADR 0060 addendum: pre-start moves to the next approved class or candidate (``RetryPolicy``).
 # One bound for both: a stage's profile plus at most ``MAX_ALTERNATE_PROFILES`` alternates
 # (ADR 0151) gives at most that many moves on one candidate.
 DEFAULT_CLASS_FALLBACKS = 0
 MAX_CLASS_FALLBACKS = 4
+
+
+# ADR 0278: bounds of a stage's ``checkpoint_every_seconds``, the reserved output paths it
+# needs (``salad_workload_contract.CHECKPOINT_OUTPUT_NAME`` and ``DIAGNOSTIC_OUTPUT_NAME``) and the
+# number of periodic checkpoint uploads the Salad runtime makes (``MAX_CHECKPOINT_UPLOADS`` less
+# the final checkpoint and diagnostic uploads). Tests assert they equal the contract's values.
+CHECKPOINT_EVERY_MIN_SECONDS = 60
+CHECKPOINT_EVERY_MAX_SECONDS = 3600
+CHECKPOINT_OUTPUT_PATH = "checkpoint.bin"
+DIAGNOSTIC_OUTPUT_PATH = "runtime-diagnostic.log"
+CHECKPOINT_PERIODIC_UPLOADS = 8
 
 
 class RetryPolicy(_Strict):
@@ -156,11 +173,28 @@ class RetryPolicy(_Strict):
     max_class_fallbacks: Annotated[int, Field(strict=True, ge=0, le=MAX_CLASS_FALLBACKS)] = (
         DEFAULT_CLASS_FALLBACKS
     )
+    # ADR 0270: fresh attempts after a startup failure, beyond ``max_reallocation_retries``
+    # (the two form one startup pool). Off unless the spec says so (submit writes the Salad
+    # default into a Salad stage that leaves it unset, before the digest); when on it is in the
+    # digest and counted in every exposure bound below, like ``infra_retries``. Absent (0) keeps
+    # every earlier spec digest and every earlier bound.
+    startup_retries: Annotated[int, Field(strict=True, ge=0, le=MAX_STARTUP_RETRIES)] = (
+        DEFAULT_STARTUP_RETRIES
+    )
+    # ADR 0278: a Salad attempt that did not pass, whose exact group the provider confirmed
+    # stopped and which kept no output, may be retried as infrastructure
+    # (``infra_salad_stopped_no_output``) within ``infra_retries`` instead of failing the stage.
+    # Off unless the spec says so; it adds no attempts beyond ``worst_case_attempts``.
+    retry_salad_stopped_no_output: StrictBool = False
 
     @model_serializer(mode="wrap")
     def _omit_defaults(self, handler):
         """Absent stays absent: a spec written before ADR 0058 keeps its digest."""
         value = handler(self)
+        if self.startup_retries == DEFAULT_STARTUP_RETRIES:
+            value.pop("startup_retries", None)
+        if not self.retry_salad_stopped_no_output:
+            value.pop("retry_salad_stopped_no_output", None)
         if self.max_class_fallbacks == DEFAULT_CLASS_FALLBACKS:
             value.pop("max_class_fallbacks", None)
         if self.infra_retries == DEFAULT_INFRA_RETRIES:
@@ -180,8 +214,11 @@ class RetryPolicy(_Strict):
         """Attempts the spec's experiment-ceiling check counts: scientific, infrastructure
         (ADR 0058) and class fallback (ADR 0060 addendum) attempts. Reallocation retries
         (ADR 0179) default to on and stay out of this bound so existing specs keep validating;
-        ``hold_attempts`` is the count every attempt's own hold is budgeted over."""
-        return self.max_attempts + self.infra_retries + self.max_class_fallbacks
+        ``hold_attempts`` is the count every attempt's own hold is budgeted over. Startup
+        retries (ADR 0270) are new and off by default, so they count here too."""
+        return (
+            self.max_attempts + self.infra_retries + self.max_class_fallbacks + self.startup_retries
+        )
 
     @property
     def hold_attempts(self) -> int:
@@ -189,6 +226,14 @@ class RetryPolicy(_Strict):
         pre-custody reallocation retries (ADR 0179). Alternate profiles / class fallbacks and
         reallocation retries are independent attempt-count dimensions."""
         return self.worst_case_attempts + self.max_reallocation_retries
+
+    @property
+    def startup_pool(self) -> int:
+        """ADR 0270: fresh attempts the stage may take after startup failures, both kinds
+        together (pre-custody reallocations and startup exit-1 crashes). Every one is inside
+        ``hold_attempts``. Exit-1 retries take at most ``startup_retries`` of it, the part the
+        experiment-ceiling check counts in ``worst_case_attempts``."""
+        return self.max_reallocation_retries + self.startup_retries
 
 
 class MetricSpec(_Strict):
@@ -456,16 +501,36 @@ def required_metric_names(stage: Any) -> frozenset[str]:
     )
 
 
+# A campaign's own bound on stages running at once. Absent (or 1) keeps today's behaviour:
+# a provider whose attempts may still be spending blocks every new positive hold of the
+# campaign, so Salad stages run one at a time. Above 1, every stage whose inputs are complete
+# may be dispatched while fewer than this many stages hold an unfinished attempt; a running
+# sibling no longer holds a new stage back (an unresolved cost still does), and the campaign
+# cap must cover every in-flight hold together. 64 matches the steering limit and route width.
+MAX_PARALLEL_STAGES = 64
+MaxParallelStages = Annotated[int, Field(strict=True, ge=1, le=MAX_PARALLEL_STAGES)]
+
+
 class CampaignSpec(_Strict):
     """Spec version 1: unchanged shape and digests (ADR 0038)."""
 
     version: Literal[1]
     name: Annotated[str, StringConstraints(min_length=1, max_length=200)]
-    budget_cap_cents: Cents
+    budget_cap_cents: Cents = DEFAULT_CAMPAIGN_BUDGET_CAP_CENTS
     currency: Literal["USD"] = "USD"
     deadline_seconds: Annotated[int, Field(strict=True, ge=60, le=7 * 86_400)]
     worker_principal_id: Identifier
     stages: Annotated[list[StageSpec], Field(min_length=1, max_length=32)]
+    # How many of this campaign's stages may hold an unfinished attempt at once. Absent keeps
+    # every existing digest and today's behaviour (see ``MaxParallelStages``).
+    max_parallel_stages: MaxParallelStages | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_parallel(self, handler):
+        value = handler(self)
+        if self.max_parallel_stages is None:
+            value.pop("max_parallel_stages", None)
+        return value
 
     @model_validator(mode="after")
     def _structure(self) -> CampaignSpec:
@@ -1102,6 +1167,43 @@ class StageV2(_Strict):
     # ADR 0234: what this stage's own failure (or unknown outcome) does to the rest of the
     # campaign; overrides the campaign-level value. Absent keeps the digest.
     on_stage_failure: StageFailurePolicy | None = None
+    # ADR 0278: how often the Salad runtime uploads the stage's latest complete checkpoint
+    # (its declared ``checkpoint.bin`` output) while the entry runs. Absent keeps the runtime's
+    # fixed interval and every earlier spec digest. The interval must let the runtime's bounded
+    # periodic uploads (CHECKPOINT_PERIODIC_UPLOADS) span the whole ``max_duration_seconds``, so a
+    # lost node never loses more than one interval of work to an exhausted upload budget.
+    checkpoint_every_seconds: (
+        Annotated[
+            int,
+            Field(strict=True, ge=CHECKPOINT_EVERY_MIN_SECONDS, le=CHECKPOINT_EVERY_MAX_SECONDS),
+        ]
+        | None
+    ) = None
+
+    @model_validator(mode="after")
+    def _checkpoint_interval(self) -> StageV2:
+        every = self.checkpoint_every_seconds
+        if every is None:
+            return self
+        paths = {output.path for output in self.outputs}
+        if CHECKPOINT_OUTPUT_PATH not in paths or DIAGNOSTIC_OUTPUT_PATH not in paths:
+            raise ValueError(
+                f"Stage {self.key} checkpoint_every_seconds needs declared outputs "
+                f"{CHECKPOINT_OUTPUT_PATH!r} and {DIAGNOSTIC_OUTPUT_PATH!r}"
+            )
+        seconds = int(self.max_duration_seconds)
+        if every > seconds:
+            raise ValueError(
+                f"Stage {self.key} checkpoint_every_seconds exceeds its max_duration_seconds"
+            )
+        if every * CHECKPOINT_PERIODIC_UPLOADS < seconds:
+            minimum = -(-seconds // CHECKPOINT_PERIODIC_UPLOADS)
+            raise ValueError(
+                f"Stage {self.key} checkpoint_every_seconds {every} leaves the end of the run "
+                f"without checkpoints: the runtime makes at most {CHECKPOINT_PERIODIC_UPLOADS} "
+                f"periodic uploads, so use at least {minimum} for max_duration_seconds {seconds}"
+            )
+        return self
 
     @model_validator(mode="after")
     def _one_image(self) -> StageV2:
@@ -1148,6 +1250,8 @@ class StageV2(_Strict):
         value = handler(self)
         if self.on_stage_failure is None:
             value.pop("on_stage_failure", None)
+        if self.checkpoint_every_seconds is None:
+            value.pop("checkpoint_every_seconds", None)
         if self.placement_tags is None:
             value.pop("placement_tags", None)
         if self.memory_bytes is None:
@@ -1195,10 +1299,67 @@ def parse_not_before(value: str | None) -> datetime | None:
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
 
 
+PREFLIGHT_DEFAULT_SECONDS = 120
+PREFLIGHT_MIN_SECONDS = 60
+PREFLIGHT_MAX_SECONDS = 900
+PREFLIGHT_DEFAULT_CENTS = 50
+PREFLIGHT_DEFAULT_ARGV = ("--preflight",)
+# Why a stage of a spec has no preflight stage: it is scored (evaluation or gate evidence), reads
+# sealed data (preflight never touches either), builds and pushes an image, or reads such a
+# stage's output.
+PreflightExclusion = Literal["evaluation", "sealed", "build", "upstream_excluded"]
+
+
+class PreflightPolicy(_Strict):
+    """A campaign that asks for a preflight (opt-in): it is admitted only after a preflight
+    campaign derived from its exact stored spec digest has succeeded. Each distinct stage type
+    runs once for at most ``seconds`` with ``append_argv`` added to its argv, under a campaign cap
+    of ``budget_cap_cents`` (counted against the same program budget as any campaign)."""
+
+    seconds: Annotated[
+        int, Field(strict=True, ge=PREFLIGHT_MIN_SECONDS, le=PREFLIGHT_MAX_SECONDS)
+    ] = PREFLIGHT_DEFAULT_SECONDS
+    budget_cap_cents: Annotated[int, Field(strict=True, ge=1, le=5000)] = PREFLIGHT_DEFAULT_CENTS
+    append_argv: Annotated[list[RawString4000], Field(max_length=16)] = Field(
+        default_factory=lambda: list(PREFLIGHT_DEFAULT_ARGV)
+    )
+    # False: stages whose argv and env differ only in numbers (and that may differ in inputs,
+    # metrics or durations) are one type; True: the argv and env must match exactly.
+    split_by_argv: bool = False
+
+
+class PreflightCover(_Strict):
+    stage: Key
+    covers: Annotated[list[Key], Field(min_length=1, max_length=MAX_STAGES_V2)]
+
+
+class PreflightExcluded(_Strict):
+    stage: Key
+    reason: PreflightExclusion
+
+
+class PreflightMark(_Strict):
+    """Marks a campaign as the preflight of another spec. Written by the derivation only; such a
+    campaign can never be scored: it may not declare seals, evaluation, gate evidence or roles,
+    and its outputs may not be referenced by another campaign."""
+
+    source_spec_digest: Sha256Digest
+    seconds: Annotated[int, Field(strict=True, ge=PREFLIGHT_MIN_SECONDS, le=PREFLIGHT_MAX_SECONDS)]
+    stages: Annotated[list[PreflightCover], Field(min_length=1, max_length=MAX_STAGES_V2)]
+    excluded: Annotated[list[PreflightExcluded], Field(max_length=MAX_STAGES_V2)] = []  # noqa: RUF012
+
+    @model_serializer(mode="wrap")
+    def _omit_empty(self, handler):
+        value = handler(self)
+        if not self.excluded:
+            value.pop("excluded", None)
+        return value
+
+
 class CampaignSpecV2(_Strict):
     version: Literal[2]
     name: Annotated[str, StringConstraints(min_length=1, max_length=200)]
-    budget_cap_cents: Cents
+    budget_cap_cents: Cents = DEFAULT_CAMPAIGN_BUDGET_CAP_CENTS
     currency: Literal["USD"] = "USD"
     deadline_seconds: Annotated[int, Field(strict=True, ge=60, le=7 * 86_400)]
     # Providers this campaign must never use (narrows; a stage naming one is refused).
@@ -1213,6 +1374,36 @@ class CampaignSpecV2(_Strict):
     # ADR 0234: ``continue`` (the default when absent): a failed or unknown stage holds only its
     # transitive dependants; ``stop``: the fail-fast stop of ADR 0038. Absent keeps the digest.
     on_stage_failure: StageFailurePolicy | None = None
+    # Opt-in preflight requirement; absent keeps every existing digest and today's admission.
+    preflight: PreflightPolicy | None = None
+    # Set only on a derived preflight campaign; absent keeps every existing digest.
+    preflight_of: PreflightMark | None = None
+    # See ``MaxParallelStages``; absent keeps every existing digest and today's behaviour.
+    max_parallel_stages: MaxParallelStages | None = None
+
+    @model_validator(mode="after")
+    def _preflight_shape(self) -> CampaignSpecV2:
+        if self.preflight_of is None:
+            if self.preflight is not None and self.preflight.budget_cap_cents > (
+                self.budget_cap_cents
+            ):
+                raise ValueError("preflight.budget_cap_cents exceeds the campaign budget_cap_cents")
+            return self
+        if self.preflight is not None:
+            raise ValueError("A preflight campaign cannot itself ask for a preflight")
+        if self.seals is not None:
+            raise ValueError("A preflight campaign cannot declare seals")
+        for stage in self.stages:
+            if (
+                stage.evaluation is not None
+                or stage.gate_evidence is not None
+                or stage.roles is not None
+            ):
+                raise ValueError(
+                    f"Preflight stage {stage.key} cannot declare evaluation, gate_evidence or "
+                    "roles: preflight outputs are never scored"
+                )
+        return self
 
     @field_validator("not_before")
     @classmethod
@@ -1234,6 +1425,12 @@ class CampaignSpecV2(_Strict):
             value.pop("seals", None)
         if self.on_stage_failure is None:
             value.pop("on_stage_failure", None)
+        if self.preflight is None:
+            value.pop("preflight", None)
+        if self.preflight_of is None:
+            value.pop("preflight_of", None)
+        if self.max_parallel_stages is None:
+            value.pop("max_parallel_stages", None)
         return value
 
     @model_validator(mode="after")
@@ -1242,6 +1439,15 @@ class CampaignSpecV2(_Strict):
         if len(encoded.encode()) > MAX_SPEC_BYTES_V2:
             raise ValueError("Campaign spec exceeds 1 MiB of canonical JSON")
         validate_structure(normalize(self))
+        if self.preflight is not None:
+            # ADR 0276: refused here rather than stranded at admission: some stage must be
+            # derivable into a valid preflight spec.
+            from .campaign_preflight import PreflightError, derive_preflight
+
+            try:
+                derive_preflight(self)
+            except PreflightError as error:
+                raise ValueError(str(error)) from None
         return self
 
 
@@ -1413,6 +1619,8 @@ class NormalStage:
     build: dict[str, Any] | None = None
     # ADR 0164: the roles the stage acts in (a sealed input needs its role here).
     roles: tuple[str, ...] = ()
+    # ADR 0278: v2 only; the Salad runtime's checkpoint upload interval, or None.
+    checkpoint_every_seconds: int | None = None
 
     @property
     def holdout(self) -> HoldoutClaimSpec | None:
@@ -1501,6 +1709,13 @@ class NormalSpec:
     # ADR 0234: the spec-level ``on_stage_failure``. A v1 spec keeps the fail-fast stop of
     # ADR 0038 (its shape is frozen); a v2 spec that omits the field continues.
     on_stage_failure: str = "continue"
+    # ``MaxParallelStages``: 1 (the default, also when the spec omits it) is today's behaviour.
+    max_parallel_stages: int = 1
+
+    @property
+    def parallel(self) -> bool:
+        """The campaign opted into running several stages at once."""
+        return self.max_parallel_stages > 1
 
     def failure_policy(self, key: str) -> str:
         """The ``on_stage_failure`` that governs a failure (or unknown outcome) of ``key``."""
@@ -1576,6 +1791,7 @@ def _normalize_v1(spec: CampaignSpec) -> NormalSpec:
         tuple(stages),
         spec.worker_principal_id,
         on_stage_failure=STAGE_FAILURE_STOP,
+        max_parallel_stages=spec.max_parallel_stages or 1,
     )
 
 
@@ -1708,6 +1924,7 @@ def _normalize_v2(spec: CampaignSpecV2) -> NormalSpec:
                 build=None if stage.build is None else stage.build.model_dump(mode="json"),
                 roles=tuple(stage.roles or ()),
                 on_stage_failure=stage.on_stage_failure,
+                checkpoint_every_seconds=stage.checkpoint_every_seconds,
             )
         )
     return NormalSpec(
@@ -1721,6 +1938,7 @@ def _normalize_v2(spec: CampaignSpecV2) -> NormalSpec:
         spec.not_before,
         tuple(spec.seals or ()),
         spec.on_stage_failure or STAGE_FAILURE_CONTINUE,
+        max_parallel_stages=spec.max_parallel_stages or 1,
     )
 
 
@@ -2065,7 +2283,8 @@ def validate_structure(spec: NormalSpec) -> None:
         if worst_hold > EXPERIMENT_CEILING_CENTS:
             raise ValueError(
                 f"Stage {stage.key} max_exposure_cents x (max_attempts + infra_retries"
-                f"{' + max_class_fallbacks' if stage.retry.max_class_fallbacks else ''}) = "
+                f"{' + max_class_fallbacks' if stage.retry.max_class_fallbacks else ''}"
+                f"{' + startup_retries' if stage.retry.startup_retries else ''}) = "
                 f"{worst_hold} "
                 f"exceeds the experiment budget ceiling of {EXPERIMENT_CEILING_CENTS} cents"
             )
@@ -2151,6 +2370,9 @@ def _validate_evaluation(spec: NormalSpec, stage: NormalStage) -> None:
         raise ValueError(
             f"{label}: a holdout claim requires retry.max_attempts of 1 and no infra_retries"
         )
+    if stage.retry.startup_retries:
+        # ADR 0270: a startup retry is another attempt; a holdout keeps its single attempt.
+        raise ValueError(f"{label}: a holdout claim allows no startup_retries")
     for other in spec.stages:
         if other.key == stage.key:
             continue
@@ -2375,6 +2597,9 @@ FAILURE_CLASSES = (
     "infra_salad_executor_lost",
     "infra_salad_provider_read_failed",
     "infra_salad_never_allocated",
+    # ADR 0278: a not-passed Salad run whose exact group the provider confirmed stopped, with
+    # no output kept, in a stage that opted in (``retry.retry_salad_stopped_no_output``).
+    "infra_salad_stopped_no_output",
     "start_failure_suspected",
     "salad_container_exited_nonzero",
     "provider_reallocated_before_custody",

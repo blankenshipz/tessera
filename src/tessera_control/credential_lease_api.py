@@ -12,6 +12,7 @@ from .credential_lease_models import (
     RevokeCredentialAccessLease,
 )
 from .credential_leases import CredentialAccessLeaseStore
+from .route_access import declare_routes
 from .store import canonical_digest
 
 router = APIRouter()
@@ -77,3 +78,15 @@ def revoke_lease(
 @router.post("/worker/credential-access-leases/{lease_id}/access")
 def access_lease(lease_id: str, worker: Worker, store: Store, request: Request) -> dict[str, str]:
     return store.issue_handle(worker, lease_id, request.app.state.fake_secret_backend)
+
+
+declare_routes(
+    router,
+    {
+        "POST /execution-grants/{grant_id}/credential-access-leases": "owner",
+        "GET /projects/{project_id}/credential-access-leases": "owner",
+        "POST /credential-access-leases/{lease_id}/renew": "owner",
+        "POST /credential-access-leases/{lease_id}/revoke": "owner",
+        "POST /worker/credential-access-leases/{lease_id}/access": "worker",
+    },
+)

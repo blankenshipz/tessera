@@ -76,7 +76,7 @@ def _bad_cases(tmp_path):
         ],
         "providers_width_out_of_range": [
             "--campaign-providers",
-            str(_providers(tmp_path, salad_max_concurrent_routes=9)),
+            str(_providers(tmp_path, salad_max_concurrent_routes=65)),
         ],
         "trust_malformed": [
             "--provider-trust",

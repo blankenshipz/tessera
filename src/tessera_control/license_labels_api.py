@@ -19,6 +19,7 @@ from .approval_trust import require_decision_actor
 from .campaign_store import CampaignStore
 from .execution_api import Actor, Key, result
 from .external_agent_api import Actor as ExternalActor
+from .route_access import declare_routes
 from .snapshots import SnapshotStore
 from .store import Forbidden, NotFound, StoreError, _connect, canonical_digest, utc_now
 
@@ -134,3 +135,12 @@ def add_license_labels(
 ):
     """Human only, add-only and idempotent: record labels on a snapshot."""
     return result(store.add(actor, project_id, snapshot_id, key, body))
+
+
+declare_routes(
+    router,
+    {
+        "GET /projects/{project_id}/snapshots/{snapshot_id}/license-labels": "read",
+        "POST /projects/{project_id}/snapshots/{snapshot_id}/license-labels": "owner",
+    },
+)

@@ -346,8 +346,13 @@ assert (
 assert REQUEST_SECONDS <= ADMIN_ACCEPT_WINDOW_SECONDS
 
 # Operator range of ``max_open_billable_frames`` (ADR 0041 section 7.2, resolved question 4b):
-# default 1, at most this many frames that may still bill at once.
-MAX_OPEN_BILLABLE_FRAMES_LIMIT = 4
+# default 1, at most this many frames that may still bill at once. The range was 1..4; counts
+# in that original range keep every bound and charge they had (ORIGINAL_MAX_OPEN_BILLABLE_FRAMES
+# below). Counts above it scale the pass gap, the liveness clocks and their ceiling linearly, and
+# charge the per-frame tick interval at admission instead of the pass gap (admission_gap_seconds).
+MAX_OPEN_BILLABLE_FRAMES_LIMIT = 16
+ORIGINAL_MAX_OPEN_BILLABLE_FRAMES = 4
+assert 1 <= ORIGINAL_MAX_OPEN_BILLABLE_FRAMES <= MAX_OPEN_BILLABLE_FRAMES_LIMIT
 # The unseen-run gap above is sized for a loop pass that reads ONE open frame. Each further open
 # frame adds its own first-attempt provider requests to every pass (its retries share the pass's
 # per-kind windows, already in LOOP_PASS_ALLOWANCE_SECONDS). Worst case per frame and pass: the
@@ -579,9 +584,21 @@ IPC_PASS_CALL_LIMIT = 64
 # frame later). A configured bound below its default refuses startup, and none may exceed this
 # ceiling. The route deadline and the running cap are checked before these clocks and are
 # unchanged, and admission already charges each run its whole per-run cap.
-LIVENESS_BOUND_MAX_SECONDS = 2 * (
-    UNSEEN_RUN_GAP_SECONDS + (MAX_OPEN_BILLABLE_FRAMES_LIMIT - 1) * EXTRA_FRAME_PASS_SECONDS
-)
+# LIVENESS_BOUND_MAX_SECONDS is that ceiling for every count in the original range 1..4 (216 s,
+# twice the four-frame gap), so a bound refused there before is still refused. A larger count
+# has its own ceiling, twice its own gap (liveness_bound_max_seconds); the widest is
+# LIVENESS_BOUND_CEILING_SECONDS.
+LIVENESS_BOUND_MAX_SECONDS = 2 * unseen_run_gap_seconds(ORIGINAL_MAX_OPEN_BILLABLE_FRAMES)
+
+
+def liveness_bound_max_seconds(frames):
+    """The most a configured liveness bound (heartbeat silence or missed poll) may be for
+    ``frames``: LIVENESS_BOUND_MAX_SECONDS for the original range 1..4, else twice the pass gap
+    for that count (its own default missed-poll bound, so a default is never refused)."""
+    return max(LIVENESS_BOUND_MAX_SECONDS, 2 * unseen_run_gap_seconds(frames))
+
+
+LIVENESS_BOUND_CEILING_SECONDS = liveness_bound_max_seconds(MAX_OPEN_BILLABLE_FRAMES_LIMIT)
 
 
 def frame_tick_interval_seconds(frames):
@@ -589,9 +606,40 @@ def frame_tick_interval_seconds(frames):
     ``frames`` frames may bill at once. Each pass starts one frame later (``_loop_pass``), so
     once per cycle a frame moves from first in one pass to last in the next: one start-to-start
     gap plus most of the next pass, at most twice the admitted pass gap. Clamped to
-    LIVENESS_BOUND_MAX_SECONDS (which it never exceeds for an admitted frame count). The
+    liveness_bound_max_seconds (which it never exceeds for an admitted frame count). The
     guardian's missed-poll clock defaults to this, never to the start-to-start gap alone."""
-    return min(2 * unseen_run_gap_seconds(frames), LIVENESS_BOUND_MAX_SECONDS)
+    return min(2 * unseen_run_gap_seconds(frames), liveness_bound_max_seconds(frames))
+
+
+def admission_gap_seconds(frames):
+    """Unseen billed time charged on top of the running window: at admission, when accrual is
+    backdated without an earlier unseen poll, and at begin-once. For the original range 1..4 it
+    is the pass gap, exactly as before. Above it, a frame's own deadline and running cap are
+    only checked when the pass reaches that frame, and with the rotation two ticks of one frame
+    may be up to frame_tick_interval_seconds apart, so that whole interval is charged: a stop
+    found late never bills past what admission counted. More frames only ever charge more."""
+    if frames <= ORIGINAL_MAX_OPEN_BILLABLE_FRAMES:
+        return unseen_run_gap_seconds(frames)
+    return frame_tick_interval_seconds(frames)
+
+
+for _frames in range(1, MAX_OPEN_BILLABLE_FRAMES_LIMIT + 1):
+    # Every admitted count's default bounds fit its own ceiling, and no ceiling passes the widest.
+    assert unseen_run_gap_seconds(_frames) <= frame_tick_interval_seconds(_frames)
+    assert frame_tick_interval_seconds(_frames) == 2 * unseen_run_gap_seconds(_frames)
+    assert frame_tick_interval_seconds(_frames) <= liveness_bound_max_seconds(_frames)
+    assert liveness_bound_max_seconds(_frames) <= LIVENESS_BOUND_CEILING_SECONDS
+    assert unseen_run_gap_seconds(_frames) <= admission_gap_seconds(_frames)
+    if _frames <= ORIGINAL_MAX_OPEN_BILLABLE_FRAMES:
+        # The original range keeps its ceiling and its charge.
+        assert liveness_bound_max_seconds(_frames) == LIVENESS_BOUND_MAX_SECONDS
+        assert admission_gap_seconds(_frames) == unseen_run_gap_seconds(_frames)
+    else:
+        assert admission_gap_seconds(_frames) >= frame_tick_interval_seconds(_frames)
+    if _frames > 1:
+        # The charge never shrinks as the count grows.
+        assert admission_gap_seconds(_frames) >= admission_gap_seconds(_frames - 1)
+del _frames
 
 
 # ADR 0228: a settled frame's group is deleted no sooner than this after the guardian first
@@ -782,7 +830,8 @@ def liveness_bounds(max_open_billable_frames, heartbeat_silence_seconds, missed_
     (unseen_run_gap_seconds): heartbeats are answered between frames, so the start-to-start gap
     bounds it. The missed poll is judged per frame, and frame rotation lets one frame's ticks be
     up to about twice that gap apart, so it defaults to frame_tick_interval_seconds. A configured
-    bound below its floor (the same default), above LIVENESS_BOUND_MAX_SECONDS, or not a finite
+    bound below its floor (the same default), above liveness_bound_max_seconds for the frame count
+    (LIVENESS_BOUND_MAX_SECONDS for counts 1..4), or not a finite
     number is refused with a closed message naming it (the guardian then refuses to start): a
     slow healthy pass must never read as a silent controller or a missed poll."""
     gap = unseen_run_gap_seconds(max_open_billable_frames)
@@ -802,7 +851,7 @@ def liveness_bounds(max_open_billable_frames, heartbeat_silence_seconds, missed_
             raise ValueError("invalid_" + name + "_seconds")
         if value < floor:
             raise ValueError(name + refusal)
-        if value > LIVENESS_BOUND_MAX_SECONDS:
+        if value > liveness_bound_max_seconds(max_open_billable_frames):
             raise ValueError("invalid_" + name + "_seconds")
         bounds.append(float(value))
     return tuple(bounds)
@@ -837,6 +886,7 @@ def validate_service_parameters(
     max_prestart_rebinds=3,
     prestart_read_deadline_seconds=DEFAULT_PRESTART_READ_DEADLINE_SECONDS,
     restart_resume_seconds=0,
+    group_label=None,
 ):
     """Refuse (ValueError, a closed message naming the setting) a service parameter out of range.
 
@@ -865,7 +915,8 @@ def validate_service_parameters(
         or provisioning_deadline_seconds < allocation_deadline_seconds
     ):
         raise ValueError("invalid_provisioning_deadline")
-    # ADR 0041 resolved question 4b: an operator setting, an integer 1..4 (bool refused).
+    # ADR 0041 resolved question 4b: an operator setting, an integer from 1 to
+    # MAX_OPEN_BILLABLE_FRAMES_LIMIT (bool refused).
     # Every per-frame invariant holds per frame; the total cap is checked in aggregate with
     # the insert, and the unseen-run gap grows with the number of frames a pass may read.
     if (
@@ -895,7 +946,18 @@ def validate_service_parameters(
         or not 0 <= restart_resume_seconds <= MAX_RESTART_RESUME_SECONDS
     ):
         raise ValueError("invalid_restart_resume_seconds")
+    # Optional operator name of this guardian among several on one Salad organization. It names
+    # the guardian (control routes its reads by who holds a reservation; deploy-check refuses
+    # two guardians with one label); it never widens what the guardian may act on, which stays
+    # exactly the groups of its own reservations.
+    if group_label is not None and (
+        type(group_label) is not str or not GROUP_LABEL_PATTERN.fullmatch(group_label)
+    ):
+        raise ValueError("invalid_group_label")
     return provisioning_deadline_seconds
+
+
+GROUP_LABEL_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 
 
 class SaladSafetyService(ContainerExitWatch):
@@ -924,6 +986,7 @@ class SaladSafetyService(ContainerExitWatch):
         heartbeat_silence_seconds=None,
         missed_poll_seconds=None,
         restart_resume_seconds=0,
+        group_label=None,
     ):
         # Named, validated settings, one validator shared with ``--check-config``: see
         # validate_service_parameters for each range.
@@ -937,7 +1000,9 @@ class SaladSafetyService(ContainerExitWatch):
             heartbeat_silence_seconds=heartbeat_silence_seconds,
             missed_poll_seconds=missed_poll_seconds,
             restart_resume_seconds=restart_resume_seconds,
+            group_label=group_label,
         )
+        self.group_label = group_label
         # ADR 0238: liveness clocks sized to the admitted pass gap for the frame count.
         self.heartbeat_silence_seconds, self.missed_poll_seconds = liveness_bounds(
             max_open_billable_frames, heartbeat_silence_seconds, missed_poll_seconds
@@ -947,6 +1012,9 @@ class SaladSafetyService(ContainerExitWatch):
         self.provisioning_deadline_seconds = provisioning_deadline_seconds
         self.max_open_billable_frames = max_open_billable_frames
         self.unseen_run_gap_seconds = unseen_run_gap_seconds(max_open_billable_frames)
+        # What admission, backdated accrual and begin-once charge: the pass gap for counts 1..4,
+        # the per-frame tick interval above them (admission_gap_seconds).
+        self.admission_gap_seconds = admission_gap_seconds(max_open_billable_frames)
         self.total_cap_cents = total_cap_cents
         # Optional: where the guardian pulls input snapshots from (loopback HTTP or HTTPS).
         self.inputs = (
@@ -1117,6 +1185,8 @@ class SaladSafetyService(ContainerExitWatch):
         # The one system-events read per stopped operation runs off the loop thread.
         self._start_events_done = []
         self._start_events_threads = []
+        # ADR 0262: redacted stage-output diagnostics (never evidence) in the private state dir.
+        self._diagnostics_dir = root / "diagnostics"
         self._init_exit_watch()
         self.next_close_check = {}
         self.next_rate = {}
@@ -3367,7 +3437,7 @@ class SaladSafetyService(ContainerExitWatch):
                     # No earlier unseen poll: it may have run up to one poll gap.
                     (
                         int(latch),
-                        now - self.unseen_run_gap_seconds,
+                        now - self.admission_gap_seconds,
                         int(latch),
                         now,
                         row["reservation"],
@@ -3382,7 +3452,7 @@ class SaladSafetyService(ContainerExitWatch):
                         "UPDATE reservations SET first_running_at=MIN(?, "
                         "COALESCE(last_unseen_at,?)) WHERE reservation=? "
                         "AND first_running_at IS NULL",
-                        (now - self.unseen_run_gap_seconds, now, row["reservation"]),
+                        (now - self.admission_gap_seconds, now, row["reservation"]),
                     )
             elif _positively_not_running(observation):
                 # Only positive evidence that nothing runs yet may advance this;
@@ -3549,6 +3619,19 @@ class SaladSafetyService(ContainerExitWatch):
                 max_open_billable_frames=self.max_open_billable_frames,
                 observed_at=self.loop_at,
             )
+        if action == "holds":
+            # Read-only ownership answer for control's reader of several guardians: whether
+            # this guardian's own custody database holds ``reservation``, and this guardian's
+            # label. Local rows only: no provider call, no write, no loop-freshness gate (it
+            # changes nothing and is never a verdict).
+            if type(reservation) is not str or not re.fullmatch(r"[0-9a-f]{64}", reservation):
+                raise ValueError("invalid_admin_request")
+            held = self.db.execute(
+                "SELECT 1 FROM reservations WHERE reservation=?", (reservation,)
+            ).fetchone()
+            return dict(
+                reservation=reservation, held=held is not None, group_label=self.group_label
+            )
         now = self.clock()
         if action == "reserve":
             from .experiment_budget_models import SaladBudgetBinding
@@ -3666,8 +3749,9 @@ class SaladSafetyService(ContainerExitWatch):
             running = self._running_window(profile.execution, request, body["deadline"] - now)
             # Billed time can exceed the running window by up to one unseen poll gap.
             # With more than one frame allowed, a pass may read every open frame (see
-            # unseen_run_gap_seconds), so the gap charged here is the configured one.
-            billed = running + self.unseen_run_gap_seconds
+            # unseen_run_gap_seconds), so the gap charged here is the configured one; above
+            # four frames it is the per-frame tick interval (admission_gap_seconds).
+            billed = running + self.admission_gap_seconds
             if rate * Decimal(str(billed)) * 100 / 3600 > profile.execution.max_cost_cents:
                 raise ValueError("budget_insufficient")
             # Accounting writes (it commits), so bring every frame up to date before the
@@ -4826,7 +4910,7 @@ class SaladSafetyService(ContainerExitWatch):
                     "seen_running_at=COALESCE(seen_running_at,?) "
                     "WHERE operation=? AND begun=0 AND recovery=0",
                     (
-                        self.clock() - self.unseen_run_gap_seconds,
+                        self.clock() - self.admission_gap_seconds,
                         self.clock(),
                         row["operation"],
                     ),
@@ -5502,10 +5586,19 @@ GUARDIAN_CONFIG_OPTIONAL = {
     "restart_resume_seconds": "int",
     "unix_socket": "path",
     "proxy_uid": "uid",
+    # Several guardians on one Salad organization: this guardian's unique label (see
+    # validate_service_parameters). Absent or null: today's single unlabelled guardian.
+    "group_label": "text",
 }
 # Optional keys whose JSON null means "not set" (the service accepted null for these).
 GUARDIAN_CONFIG_NULLABLE = frozenset(
-    {"total_cap_cents", "provisioning_deadline_seconds", "control_origin", "unix_socket"}
+    {
+        "total_cap_cents",
+        "provisioning_deadline_seconds",
+        "control_origin",
+        "unix_socket",
+        "group_label",
+    }
 )
 
 
@@ -5581,6 +5674,9 @@ def validate_guardian_config(cfg):
         "missed_poll_seconds": cfg.get("missed_poll_seconds"),
         "restart_resume_seconds": cfg.get("restart_resume_seconds", DEFAULT_RESTART_RESUME_SECONDS),
     }
+    if cfg.get("group_label") is not None:
+        # Passed only when set, so an unlabelled config builds exactly today's service.
+        params["group_label"] = cfg["group_label"]
     try:
         validate_service_parameters(**params)
     except ValueError as error:
@@ -5772,6 +5868,12 @@ def main(argv=None):
                     "program": "salad-guardian",
                     "status": "ok",
                     "widths": {"max_open_billable_frames": params["max_open_billable_frames"]},
+                    # Compared across several guardians by deploy-check: unique labels and a
+                    # summed total cap within the program budget.
+                    "guardian": {
+                        "group_label": params.get("group_label"),
+                        "total_cap_cents": params["total_cap_cents"],
+                    },
                     "notes": [
                         "jwks_not_fetched",
                         "key_and_token_contents_not_read",

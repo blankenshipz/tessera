@@ -13,7 +13,8 @@ def create_campaign_steering_schema(connection: sqlite3.Connection) -> None:
     """Shared by the migration and fresh databases so both converge."""
     for statement in (
         # One row per steered campaign. ``paused`` stops NEW stage reservations only.
-        # ``max_concurrent_stages`` is a lower-only cap on stages with an unfinished attempt.
+        # ``max_concurrent_stages`` caps stages with an unfinished attempt (raised or lowered,
+        # ADR 0254; no upper CHECK, the command bounds a raise).
         """CREATE TABLE IF NOT EXISTS campaign_steering (
         campaign_id TEXT PRIMARY KEY REFERENCES campaigns(id),
         org_id TEXT NOT NULL REFERENCES organizations(id),

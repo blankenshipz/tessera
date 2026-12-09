@@ -11,6 +11,16 @@ skipped and reported, so it never uses up the keep-last floor nor protects itsel
 a restorable one. Only complete, verified backups that are direct, non-symlink children of the
 backup root are ever listed as candidates. Deletion re-verifies the
 bundle immediately before removing it and never follows symlinks.
+
+The keep-last floor counts each series on its own: the deploy-upgrade command's backups of
+extra state directories (``backup-extra<N>-<stamp>``) are a series per index, and everything
+else is the control database's series. A small extra backup therefore never takes a slot that
+a control database backup needs.
+
+An unrestorable backup is removed only through the explicit ``remove_unrestorable`` path
+(``plan_unrestorable`` and ``delete_unrestorable``): a control database series bundle that has a
+manifest file, has been quiet for a day and that restore's validation definitely rejects. The
+caller refuses that path unless at least two restorable control database backups remain.
 """
 
 from __future__ import annotations
@@ -30,7 +40,13 @@ from pathlib import Path
 from typing import Any
 
 from tessera_control.migrations import LATEST_SCHEMA_VERSION
+from tessera_control.recovery import MAX_MANIFEST_BYTES as _MAX_BUNDLE_MANIFEST_BYTES
 from tessera_control.storage_retention_models import MIN_KEEP, Candidate, RetentionPolicy
+from tessera_control.storage_retention_verify_cache import (
+    FingerprintError,
+    VerifyCache,
+    fingerprint,
+)
 
 MANIFEST_NAME = "manifest.json"
 SNAPSHOT_NAME = "snapshot.sqlite3"
@@ -45,10 +61,79 @@ _MAX_MANIFEST_BYTES = 1 << 20
 ROOT_UNREADABLE_PATH = "."
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _BACKUP_ID = re.compile(r"[0-9a-f]{32}")
+_EXTRA_SERIES = re.compile(r"^backup-extra(\d{1,4})-\d{8}T\d{6}Z$")
+MAIN_SERIES = "control"
+UNRESTORABLE_KIND = "unrestorable_backup"
+UNRESTORABLE_QUIET = timedelta(hours=24)  # never touch a directory something may still be writing
+MIN_RESTORABLE_FOR_REMOVAL = 2  # the operator's standing rule for removing unrestorable backups
 
 
 class BackupRetentionError(Exception):
-    """A backup bundle failed verification; nothing was deleted."""
+    """A backup bundle failed verification; nothing was deleted.
+
+    ``category`` says what kind of failure it was, which only the explicit unrestorable removal
+    reads: ``content`` (the bytes are wrong: a digest, integrity, metadata or missing-object
+    failure, or a manifest that does not parse), ``schema`` (an intact backup of another
+    schema version, which an older or newer release could restore) or ``unknown`` (anything
+    else, including every read, permission, lock, size-bound or time-limit error). Only a
+    ``content`` failure is ever a reason to remove a backup."""
+
+    def __init__(self, message: str, category: str = "unknown") -> None:
+        super().__init__(message)
+        self.category = category
+
+
+CONTENT, SCHEMA, UNKNOWN = "content", "schema", "unknown"
+# Restore's own fixed refusal texts (recovery.py) that mean the bundle's bytes are wrong.
+_CONTENT_REFUSALS = {
+    "Backup changed while it was being verified.",  # snapshot digest or size mismatch
+    "Backup metadata does not match its manifest.",
+    "Backup database integrity validation failed.",
+    "Backup checksum or metadata is invalid.",  # schema version is checked before restore runs
+    "Recovery artifact object size does not match its declaration.",
+    "Recovery artifact object checksum does not match its declaration.",
+}
+# Texts that are content failures only when caused by the right underlying error.
+_MISSING_OBJECT = "Recovery artifact object is missing or unsafe."
+_MANIFEST_INVALID = "Backup manifest is invalid."
+_DATABASE_INVALID = "Backup database validation failed."
+# An intact backup of a schema this release does not hold.
+_SCHEMA_REFUSALS = {
+    "Backup schema does not match supported control tables.",
+    "Backup database schema or recovery state is unsupported.",
+}
+
+
+def _restore_refusal(error: Exception) -> BackupRetentionError:
+    """Classify restore's refusal; the reason names restore's own fixed text, never a path."""
+    message = str(error)
+    cause = error.__cause__
+    if message in _CONTENT_REFUSALS:
+        category = CONTENT
+    elif message == _MISSING_OBJECT:
+        category = CONTENT if isinstance(cause, FileNotFoundError) else UNKNOWN
+    elif message == _MANIFEST_INVALID:
+        # Only bytes that do not parse (JSON or UTF-8) are wrong content. Without a cause restore
+        # is refusing a format or key set it does not know, which a newer release may write.
+        category = CONTENT if isinstance(cause, ValueError) else UNKNOWN
+    elif message == _DATABASE_INVALID:
+        content = isinstance(cause, sqlite3.DatabaseError) and not isinstance(
+            cause, sqlite3.OperationalError
+        )
+        category = CONTENT if content else UNKNOWN
+    elif message in _SCHEMA_REFUSALS:
+        category = SCHEMA
+    else:
+        category = UNKNOWN  # time limit, size bound, unsafe or unexpected layout, ...
+    if category == SCHEMA:
+        return BackupRetentionError(f"schema mismatch (not corruption): {message[:160]}", SCHEMA)
+    return BackupRetentionError(f"restore would reject it: {message[:200]}", category)
+
+
+def series_of(name: str) -> str:
+    """Which keep-last series a backup directory belongs to (see the module docstring)."""
+    match = _EXTRA_SERIES.fullmatch(name)
+    return f"extra{int(match.group(1))}" if match else MAIN_SERIES
 
 
 def _parse_time(value: str) -> datetime:
@@ -124,8 +209,9 @@ def _manifest(directory: Path) -> dict[str, Any]:
 
 
 def _bundle_manifest(directory: Path) -> dict[str, Any]:
-    encoded = _read_regular(directory / MANIFEST_NAME, _MAX_MANIFEST_BYTES)
-    if len(encoded) > _MAX_MANIFEST_BYTES:
+    # A bundle manifest is the one recovery writes, so it has recovery's bound (ADR 0265).
+    encoded = _read_regular(directory / MANIFEST_NAME, _MAX_BUNDLE_MANIFEST_BYTES)
+    if len(encoded) > _MAX_BUNDLE_MANIFEST_BYTES:
         raise BackupRetentionError("manifest too large")
     manifest = json.loads(encoded)
     if not isinstance(manifest, dict):
@@ -154,20 +240,97 @@ def _bundle_manifest(directory: Path) -> dict[str, Any]:
 def _verify_restorable(directory: Path, manifest: dict[str, Any]) -> None:
     """Pass only what `tessera restore` would accept (its own validation, object digests too).
 
-    Never cached: the content is hashed on every call, so a bundle that rotted (even keeping
-    its size and modification time) can never be counted as restorable, and so can never
-    cause the last restorable backup to be deleted."""
+    Never cached: the content is hashed on every call. Planning and the sweep may go through
+    ``_verify_cached`` instead; every check that guards a deletion calls this directly, so a
+    bundle that rotted (even keeping its size and modification time) can never cause the last
+    restorable backup to be deleted."""
     from tessera_control import recovery
 
     if manifest.get("format") == "pre_migration_snapshot":
         _verify_snapshot(directory, manifest)
         return
+    format_version = manifest.get("format_version")
+    if format_version not in (
+        recovery.LEGACY_BACKUP_FORMAT_VERSION,
+        recovery.BACKUP_FORMAT_VERSION,
+    ):
+        shown = format_version if type(format_version) is int else type(format_version).__name__
+        raise BackupRetentionError(
+            f"schema mismatch (not corruption): backup format {shown}, this release reads "
+            f"{recovery.LEGACY_BACKUP_FORMAT_VERSION} and {recovery.BACKUP_FORMAT_VERSION}",
+            SCHEMA,
+        )
+    if set(manifest) != _manifest_keys(format_version):
+        raise BackupRetentionError(
+            "schema mismatch (not corruption): manifest fields differ from this release's "
+            f"format {format_version}",
+            SCHEMA,
+        )
+    schema = manifest.get("schema_version")
+    if type(schema) is int and schema != LATEST_SCHEMA_VERSION:
+        raise BackupRetentionError(
+            f"schema mismatch (not corruption): backup schema {schema}, "
+            f"this release {LATEST_SCHEMA_VERSION}",
+            SCHEMA,
+        )
     try:
         checked = recovery.verify_restorable(directory)
-    except (recovery.StoreError, sqlite3.Error, OSError, ValueError, KeyError) as error:
+    except recovery.StoreError as error:
+        raise _restore_refusal(error) from error
+    except sqlite3.OperationalError as error:  # locked, unopenable, interrupted: no verdict
+        raise BackupRetentionError(f"restore would reject it: {_why(error)}") from error
+    except sqlite3.DatabaseError as error:  # malformed database file
+        raise BackupRetentionError(f"restore would reject it: {_why(error)}", CONTENT) from error
+    except (sqlite3.Error, OSError, ValueError, KeyError) as error:
         raise BackupRetentionError(f"restore would reject it: {_why(error)}") from error
     if checked["backup_id"] != manifest["backup_id"] or checked["sha256"] != manifest["sha256"]:
         raise BackupRetentionError("manifest changed during verification")
+
+
+_LEGACY_MANIFEST_KEYS = frozenset(
+    {
+        "backup_id",
+        "created_at",
+        "event_watermark",
+        "format_version",
+        "schema_version",
+        "sha256",
+        "size",
+    }
+)
+
+
+def _manifest_keys(format_version: int) -> frozenset[str]:
+    """The manifest keys restore requires for this format (recovery's ``_read_manifest``)."""
+    from tessera_control import recovery
+
+    if format_version == recovery.BACKUP_FORMAT_VERSION:
+        return _LEGACY_MANIFEST_KEYS | {"objects", "legacy_artifact_ids"}
+    return _LEGACY_MANIFEST_KEYS
+
+
+def _verify_cached(directory: Path, manifest: dict[str, Any], cache: VerifyCache | None) -> None:
+    """``_verify_restorable``, answered from the cache when this exact bundle verified recently.
+
+    A success is remembered only when the bundle's identity was the same before and after the
+    hash, so a bundle changed while it was read is never remembered."""
+    if cache is None:
+        _verify_restorable(directory, manifest)
+        return
+    try:
+        before = fingerprint(directory)
+    except FingerprintError:
+        _verify_restorable(directory, manifest)
+        return
+    if cache.hit(directory.name, before, manifest):
+        return
+    _verify_restorable(directory, manifest)
+    try:
+        after = fingerprint(directory)
+    except FingerprintError:
+        return
+    if after == before:
+        cache.record(directory.name, before, manifest)
 
 
 def _verify_snapshot(directory: Path, manifest: dict[str, Any]) -> None:
@@ -180,7 +343,7 @@ def _verify_snapshot(directory: Path, manifest: dict[str, Any]) -> None:
         raise BackupRetentionError("snapshot directory holds unexpected files")
     size, digest = _hash_regular(directory / SNAPSHOT_NAME)
     if size != manifest["size"] or digest != manifest["sha256"]:
-        raise BackupRetentionError("snapshot does not match its manifest")
+        raise BackupRetentionError("snapshot does not match its manifest", CONTENT)
     try:
         connection = sqlite3.connect(
             # immutable: a snapshot taken from a WAL-mode database keeps the WAL header, and a
@@ -191,18 +354,25 @@ def _verify_snapshot(directory: Path, manifest: dict[str, Any]) -> None:
         )
         try:
             if connection.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                raise BackupRetentionError("snapshot database failed its integrity check")
+                raise BackupRetentionError("snapshot database failed its integrity check", CONTENT)
             rows = connection.execute("SELECT schema_version FROM schema_meta").fetchall()
         finally:
             connection.close()
     except sqlite3.Error as error:
+        malformed = isinstance(error, sqlite3.DatabaseError) and not isinstance(
+            error, sqlite3.OperationalError
+        )
         raise BackupRetentionError(
-            f"snapshot database unreadable: {type(error).__name__}"
+            f"snapshot database unreadable: {type(error).__name__}",
+            CONTENT if malformed else UNKNOWN,
         ) from error
     if rows != [(manifest["schema_version"],)]:
-        raise BackupRetentionError("snapshot schema version does not match its manifest")
+        raise BackupRetentionError("snapshot schema version does not match its manifest", CONTENT)
     if manifest["schema_version"] > LATEST_SCHEMA_VERSION:
-        raise BackupRetentionError("snapshot schema is newer than this release supports")
+        raise BackupRetentionError(
+            "schema mismatch (not corruption): snapshot schema is newer than this release",
+            SCHEMA,
+        )
 
 
 _COMPANION_CONTENT = re.compile(r"^config-\d+\.json$")
@@ -253,13 +423,14 @@ def _tree_bytes(directory: Path) -> int:
 
 
 def list_backups(
-    root: Path, *, verify: bool = True
+    root: Path, *, verify: bool = True, cache: VerifyCache | None = None
 ) -> tuple[list[Candidate], list[dict[str, str]]]:
     """Return bundles (decision "keep") and skipped children with a reason.
 
     With ``verify`` (the default) every bundle is checked with restore's own validation,
-    reading all its bytes; without it only the manifest is read (cheap, for ``plan_backups``,
-    which verifies just the bundles whose verdict matters)."""
+    reading all its bytes unless ``cache`` remembers it unchanged; without it only the manifest
+    is read (cheap, for ``plan_backups``, which verifies just the bundles whose verdict
+    matters)."""
     candidates: list[Candidate] = []
     skipped: list[dict[str, str]] = []
     try:
@@ -295,7 +466,7 @@ def list_backups(
             continue
         try:
             if verify:
-                _verify_restorable(child, manifest)
+                _verify_cached(child, manifest, cache)
             size = _tree_bytes(child)
             companion = _companion(root, name)
             if companion is not None:
@@ -341,10 +512,15 @@ def select_backups(
         reverse=True,
     )
     floor = max(policy.backup_keep_last or 0, MIN_KEEP)
+    floor_reason = ["keep_last"] if policy.backup_keep_last else ["min_keep"]
     decisions: list[tuple[str, list[str]]] = []
-    for index, entry in enumerate(ordered):
-        if index < floor:
-            decisions.append(("keep", ["keep_last"] if policy.backup_keep_last else ["min_keep"]))
+    seen: dict[str, int] = {}
+    for entry in ordered:
+        series = series_of(entry.path)
+        rank = seen.get(series, 0)
+        seen[series] = rank + 1
+        if rank < floor:  # the floor is per series: an extra backup never takes a main slot
+            decisions.append(("keep", list(floor_reason)))
         elif policy.backup_max_age_days is not None and _parse_time(entry.created_at) < (
             now - timedelta(days=policy.backup_max_age_days)
         ):
@@ -358,10 +534,10 @@ def select_backups(
             freed = sum(
                 ordered[i].size_bytes for i, (d, _) in enumerate(decisions) if d == "delete"
             )
-            for index in range(len(ordered) - 1, floor - 1, -1):
+            for index in range(len(ordered) - 1, -1, -1):
                 if free + freed >= threshold:
                     break
-                if decisions[index][0] == "keep":
+                if decisions[index][0] == "keep" and decisions[index][1] != floor_reason:
                     decisions[index] = ("delete", ["disk_pressure"])
                     freed += ordered[index].size_bytes
     return [
@@ -413,9 +589,10 @@ def delete_backup(root: Path, candidate: Candidate) -> dict[str, Any]:
     return result
 
 
-def verify_candidate(root: Path, candidate: Candidate) -> None:
-    """Re-hash one listed bundle with restore's validation; raises if restore would reject it
-    or if it is no longer the bundle that was listed."""
+def verify_candidate(root: Path, candidate: Candidate, cache: VerifyCache | None = None) -> None:
+    """Re-hash one listed bundle with restore's validation (or, with ``cache``, accept a recent
+    verification of the unchanged bundle); raises if restore would reject it or if it is no
+    longer the bundle that was listed. Deletion guards never pass a cache."""
     directory = root / candidate.path
     if candidate.path in {"", ".", ".."} or os.sep in candidate.path or directory.is_symlink():
         raise BackupRetentionError("backup is not a plain direct child")
@@ -423,7 +600,7 @@ def verify_candidate(root: Path, candidate: Candidate) -> None:
         manifest = _manifest(directory)
         if manifest["backup_id"] != candidate.ref or manifest["sha256"] != candidate.sha256:
             raise BackupRetentionError("manifest changed since planning")
-        _verify_restorable(directory, manifest)
+        _verify_cached(directory, manifest, cache)
     except (OSError, ValueError) as error:
         raise BackupRetentionError(f"backup no longer verifies: {_why(error)}") from error
 
@@ -434,21 +611,32 @@ def plan_backups(
     *,
     now: datetime,
     free_bytes: Callable[[], int] | int,
+    cache: VerifyCache | None = None,
+    verify_all_bundles: bool = False,
+    min_restorable_main: int = 0,
 ) -> tuple[list[Candidate], list[dict[str, str]]]:
     """Plan with bounded hashing: only bundles whose verdict matters are read in full.
 
-    Those are the newest restorable bundles that fill the keep floor (they are what must
-    survive) and every bundle selected for deletion (an unrestorable one is reported, never
+    Those are the newest restorable bundles that fill each series' keep floor (they are what
+    must survive) and every bundle selected for deletion (an unrestorable one is reported, never
     deleted). A bundle kept only because it is young or inside the keep window is not hashed.
+    With ``cache``, a bundle that verified recently and has not changed is not hashed again.
+
+    ``verify_all_bundles`` verifies every bundle (needed to find every unrestorable one), and
+    ``min_restorable_main`` keeps verifying kept control database bundles, newest first, until
+    that many kept ones are known to restore (or none is left to check).
     """
-    cheap, skipped = list_backups(root, verify=False)
+    cheap, skipped = list_backups(root, verify=verify_all_bundles, cache=cache)
     ordered = sorted(cheap, key=lambda c: (_parse_time(c.created_at), c.ref), reverse=True)
     floor = max(policy.backup_keep_last or 0, MIN_KEEP)
-    verified: set[str] = set()  # by directory name: copies of one bundle share a backup id
+    # by directory name: copies of one bundle share a backup id
+    verified: set[str] = {c.path for c in ordered} if verify_all_bundles else set()
 
     def check(entry: Candidate) -> bool:
+        if entry.path in verified:
+            return True
         try:
-            verify_candidate(root, entry)
+            verify_candidate(root, entry, cache)
         except (OSError, BackupRetentionError) as error:
             skipped.append(
                 {"path": entry.path, "reason": f"restore would reject it: {_why(error)}"}
@@ -457,17 +645,29 @@ def plan_backups(
         verified.add(entry.path)
         return True
 
-    restorable: list[Candidate] = []
-    for entry in ordered:  # newest first until the floor is filled with restorable bundles
-        if len(restorable) >= floor:
-            break
-        if check(entry):
-            restorable.append(entry)
-    rest = ordered[ordered.index(restorable[-1]) + 1 :] if len(restorable) >= floor else []
-    pool = restorable + rest
+    groups: dict[str, list[Candidate]] = {}
+    for entry in ordered:
+        groups.setdefault(series_of(entry.path), []).append(entry)
+    pool: list[Candidate] = []
+    for entries in groups.values():
+        restorable: list[Candidate] = []
+        stop = len(entries)
+        for index, entry in enumerate(entries):  # newest first until the floor is filled
+            if len(restorable) >= floor:
+                stop = index
+                break
+            if check(entry):
+                restorable.append(entry)
+        pool += restorable + entries[stop:]
     while True:
         result = select_backups(pool, policy, now=now, free_bytes=free_bytes)
         unverified = [c for c in result if c.decision == "delete" and c.path not in verified]
+        if not unverified and min_restorable_main:
+            kept_main = [
+                c for c in result if c.decision == "keep" and series_of(c.path) == MAIN_SERIES
+            ]
+            if distinct_backups([c for c in kept_main if c.path in verified]) < min_restorable_main:
+                unverified = [c for c in kept_main if c.path not in verified][:1]
         if not unverified:
             # Bundles kept without being read in full say so; the timer's sweep checks them.
             return [
@@ -481,20 +681,191 @@ def plan_backups(
                 pool = [c for c in pool if c.path != entry.path]
 
 
-def verify_all(root: Path) -> dict[str, Any]:
-    """Fully verify every bundle (restore's validation): how many restore, and which do not.
+def restorable_main_kept(candidates: list[Candidate]) -> list[Candidate]:
+    """Kept control database bundles that this plan verified (newest first)."""
+    return [
+        c
+        for c in candidates
+        if c.kind == "backup"
+        and c.decision == "keep"
+        and series_of(c.path) == MAIN_SERIES
+        and "unverified" not in c.reasons
+    ]
 
-    An unreadable backup root is reported as ``error`` (the sweep then fails), never as
-    "nothing is wrong"."""
-    entries, skipped = list_backups(root, verify=True)
+
+def _newest_change(directory: Path) -> datetime:
+    """The latest modification or change time of the directory or anything under it."""
+    stack = [directory]
+    info = directory.lstat()
+    newest = max(info.st_mtime_ns, info.st_ctime_ns)
+    while stack:
+        with os.scandir(stack.pop()) as entries:
+            for entry in entries:
+                item = entry.stat(follow_symlinks=False)
+                newest = max(newest, item.st_mtime_ns, item.st_ctime_ns)
+                if stat.S_ISDIR(item.st_mode):
+                    stack.append(Path(entry.path))
+    return datetime.fromtimestamp(newest / 1e9, UTC)
+
+
+def _unrestorable_verdict(root: Path, name: str, now: datetime) -> str | None:
+    """Why restore definitely rejects this backup, or None when it is not removable.
+
+    Removable only when: a plain direct child of the root in the control database series, with a
+    regular manifest file (so its writer finished or gave up), nothing in it changed for
+    ``UNRESTORABLE_QUIET``, and restore's own validation rejects it for its content (a
+    ``content`` failure, see ``BackupRetentionError``). A backup of another schema version, any
+    read, permission, lock, size-bound or time-limit error, and a bundle that verifies are
+    never removable."""
+    if series_of(name) != MAIN_SERIES or name in {"", ".", ".."} or "/" in name:
+        return None
+    directory = root / name
+    try:
+        info = directory.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return None
+        if directory.resolve().parent != root.resolve():
+            return None
+        has_manifest = False
+        for manifest_name in (MANIFEST_NAME, SNAPSHOT_MANIFEST_NAME):
+            try:
+                manifest_info = (directory / manifest_name).lstat()
+            except FileNotFoundError:
+                continue
+            has_manifest = has_manifest or stat.S_ISREG(manifest_info.st_mode)
+        if not has_manifest:
+            return None
+        if _newest_change(directory) > now - UNRESTORABLE_QUIET:
+            return None
+    except OSError:
+        return None
+    try:
+        manifest = _manifest(directory)
+    except BackupRetentionError as error:
+        return f"manifest unreadable: {error}" if error.category == CONTENT else None
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:  # bytes that do not parse
+        return f"manifest unreadable: {_why(error)}"
+    except (OSError, ValueError):  # unreadable, or fields a newer release may write: no verdict
+        return None
+    try:
+        _verify_restorable(directory, manifest)  # never from the cache
+    except BackupRetentionError as error:
+        # Only wrong bytes are a verdict: another schema version, or any read, permission,
+        # lock or time-limit error, leaves the backup alone.
+        return str(error)[:200] if error.category == CONTENT else None
+    except (OSError, sqlite3.Error, ValueError, KeyError):
+        return None
+    return None
+
+
+def plan_unrestorable(
+    root: Path, skipped: list[dict[str, str]], *, now: datetime
+) -> tuple[list[Candidate], list[dict[str, str]]]:
+    """Turn the skipped control database backups restore definitely rejects into deletions.
+
+    The identity fingerprint stands in for the digest, so apply refuses if the directory
+    changed after it was listed. Everything else stays in ``skipped`` as before."""
+    candidates: list[Candidate] = []
+    remaining: list[dict[str, str]] = []
+    for item in skipped:
+        name = item.get("path", "")
+        verdict = None if name == ROOT_UNREADABLE_PATH else _unrestorable_verdict(root, name, now)
+        if verdict is None:
+            remaining.append(item)
+            continue
+        directory = root / name
+        try:
+            print_ = fingerprint(directory)
+            size = _tree_bytes(directory)
+            changed = _newest_change(directory)
+        except (OSError, FingerprintError):
+            remaining.append(item)
+            continue
+        candidates.append(
+            Candidate(
+                kind=UNRESTORABLE_KIND,
+                ref=name,
+                path=name,
+                size_bytes=size,
+                sha256=print_,
+                created_at=changed.isoformat(),
+                decision="delete",
+                reasons=["unrestorable", verdict],
+            )
+        )
+    return candidates, remaining
+
+
+def delete_unrestorable(root: Path, candidate: Candidate, *, now: datetime) -> dict[str, Any]:
+    """Remove one listed unrestorable backup. Raises and deletes nothing unless it is still the
+    same directory (identity fingerprint) and restore still definitely rejects it. Config copies
+    kept beside it are left in place."""
+    if candidate.kind != UNRESTORABLE_KIND or candidate.decision != "delete":
+        raise BackupRetentionError("not an unrestorable backup candidate")
+    name = candidate.path
+    if not name or name in {".", ".."} or "/" in name or "\\" in name or os.sep in name:
+        raise BackupRetentionError("backup path must be a direct child name")
+    directory = root / name
+    try:
+        if fingerprint(directory) != candidate.sha256:
+            raise BackupRetentionError("backup changed since planning")
+    except FingerprintError as error:
+        raise BackupRetentionError(f"backup is unreadable: {error}") from error
+    if _unrestorable_verdict(root, name, now) is None:
+        raise BackupRetentionError("backup is no longer definitely unrestorable")
+    try:
+        if fingerprint(directory) != candidate.sha256:
+            raise BackupRetentionError("backup changed since planning")
+    except FingerprintError as error:
+        raise BackupRetentionError(f"backup is unreadable: {error}") from error
+    size = _tree_bytes(directory)
+    shutil.rmtree(directory)  # does not follow symlinks
+    return {"ref": candidate.ref, "path": name, "size_bytes": size, "sha256": candidate.sha256}
+
+
+def distinct_backups(candidates: list[Candidate]) -> int:
+    """How many different backups these are: copies of one bundle share a backup id."""
+    return len({c.ref for c in candidates})
+
+
+def require_restorable_main(root: Path, plan: list[Candidate], minimum: int) -> None:
+    """Before removing an unrestorable backup: re-hash (never from the cache) kept control
+    database bundles, newest first, until ``minimum`` different backups (by backup id) restore;
+    raise otherwise."""
+    passed: set[str] = set()
+    for entry in restorable_main_kept(plan):
+        if entry.ref in passed:
+            continue  # a copy of a backup already counted adds nothing
+        try:
+            verify_candidate(root, entry)
+        except (OSError, BackupRetentionError):
+            continue
+        passed.add(entry.ref)
+        if len(passed) >= minimum:
+            return
+    raise BackupRetentionError(
+        f"fewer than {minimum} restorable control database backups would remain"
+    )
+
+
+def verify_all(root: Path, cache: VerifyCache | None = None) -> dict[str, Any]:
+    """Verify every bundle (restore's validation): how many restore, and which do not.
+
+    With ``cache``, a bundle that verified within the cache's age and has not changed since is
+    counted without being hashed again. An unreadable backup root is reported as ``error`` (the
+    sweep then fails), never as "nothing is wrong"."""
+    entries, skipped = list_backups(root, verify=True, cache=cache)
     result: dict[str, Any] = {
         "restorable": len(entries),
         "unrestorable": [
             s
             for s in skipped
             if s["path"] != "."
+            and "schema mismatch" not in s["reason"]
             and any(w in s["reason"] for w in ("restore would reject", "incomplete", "manifest"))
         ],
+        # intact backups of another schema version: not restorable by this release, not corrupt
+        "schema_mismatch": [s for s in skipped if "schema mismatch" in s["reason"]],
         "skipped": len(skipped),
     }
     unreadable = [s for s in skipped if s["path"] == "."]
@@ -507,8 +878,15 @@ def reverify_kept(root: Path, plan: list[Candidate]) -> None:
     """Before any deletion: re-hash the bundles the plan relies on to survive (the keep floor).
 
     Closes the gap between planning and deleting; raises if ANY of them no longer verifies
-    (stricter than "none still restores", and safe: nothing is deleted)."""
-    floor = [c for c in plan if c.decision == "keep" and c.reasons in (["keep_last"], ["min_keep"])]
+    (stricter than "none still restores", and safe: nothing is deleted). Never reads the
+    verification cache."""
+    floor = [
+        c
+        for c in plan
+        if c.kind == "backup"
+        and c.decision == "keep"
+        and c.reasons in (["keep_last"], ["min_keep"])
+    ]
     if not floor:
         raise BackupRetentionError("no restorable backup is being kept")
     for entry in floor:

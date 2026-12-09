@@ -16,6 +16,7 @@ from .astra_status_models import (
     RequestExplainStatusTurn,
     SettleExplainStatusTurn,
 )
+from .route_access import declare_routes
 
 router = APIRouter(prefix="/astra")
 Actor = Annotated[dict[str, Any], Depends(principal)]
@@ -47,3 +48,19 @@ def answer(turn_id: str, body: SettleExplainStatusTurn, actor: Actor, key: Key, 
 def uncertain(turn_id: str, body: SettleExplainStatusTurn, actor: Actor, key: Key, store: Records): return _response(store.uncertain(actor, key, turn_id, **body.model_dump(mode="json")))
 @router.post("/explain-status-turns/{turn_id}/cancel")
 def cancel(turn_id: str, body: SettleExplainStatusTurn, actor: Actor, key: Key, store: Records): return _response(store.cancel(actor, key, turn_id, **body.model_dump(mode="json")))
+
+
+declare_routes(
+    router,
+    {
+        "POST /astra/projects/{project_id}/explain-status-turns": "owner",
+        "GET /astra/projects/{project_id}/explain-status-turns": "read",
+        "GET /astra/explain-status-turns/{turn_id}": "read",
+        "POST /astra/explain-status-turns/{turn_id}/claim": "propose",
+        "POST /astra/explain-status-turns/{turn_id}/tool-intent": "propose",
+        "POST /astra/explain-status-turns/{turn_id}/tool-result": "propose",
+        "POST /astra/explain-status-turns/{turn_id}/answer": "propose",
+        "POST /astra/explain-status-turns/{turn_id}/uncertain": "propose",
+        "POST /astra/explain-status-turns/{turn_id}/cancel": "owner",
+    },
+)

@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
 from .api import idempotency_key, principal
+from .route_access import declare_routes
 from .snapshot_composition import ComposeSnapshot
 from .store import canonical_digest
 
@@ -21,3 +22,11 @@ def compose(project_id: str, body: ComposeSnapshot, request: Request, actor: Act
         actor, project_id, key, canonical_digest(payload), payload
     )
     return JSONResponse(status_code=status, content=result)
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/composed-snapshots": "decide_delegated",
+    },
+)

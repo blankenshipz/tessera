@@ -332,6 +332,7 @@ class ArtifactManifestStore(ArtifactStore):
                         or hashlib.sha256(content).hexdigest() != row["sha256"]
                     ):
                         raise Conflict("Quarantined artifact integrity check failed.")
+                    del content  # one stored file in memory at a time, not two
                 remaining -= row["size"]
                 any_late = any_late or bool(row["late"])
                 verified.append(

@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Request
 from .execution_api import Actor, Key, result
 from .remote_execution import RemoteExecutionStore
 from .remote_execution_models import RemoteCommand, RemoteProposal
+from .route_access import declare_routes
 
 router = APIRouter()
 
@@ -36,3 +37,14 @@ def inspect(ident: str, actor: Actor, store: Routes):
 @router.post("/remote-executions/{ident}/commands")
 def command(ident: str, body: RemoteCommand, actor: Actor, key: Key, store: Routes):
     return result(store.command(actor, ident, key, body.model_dump(mode="json")))
+
+
+declare_routes(
+    router,
+    {
+        "POST /tasks/{task_id}/remote-executions": "propose",
+        "GET /tasks/{task_id}/remote-executions": "read",
+        "GET /remote-executions/{ident}": "read",
+        "POST /remote-executions/{ident}/commands": "owner",
+    },
+)

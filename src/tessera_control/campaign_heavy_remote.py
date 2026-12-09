@@ -275,7 +275,7 @@ def _decide(
             outcome = skip(unfit, str(error), profile=profile.name)
             first = first or outcome
             continue
-        estimate = candidate_estimate_cents(stage, profile)
+        estimate = candidate_estimate_cents(stage, profile, getattr(provider, "guardian_frames", 1))
         bounds = (
             ("over_operator_cap", setting.max_exposure_cents, "the operator's max_exposure_cents"),
             ("over_stage_cap", stage.max_exposure_cents, "the stage's max_exposure_cents"),

@@ -158,7 +158,7 @@ def test_a_granted_attempt_with_no_salad_row_yet_still_counts(tmp_path):
 def test_unset_width_is_unbounded_and_bad_widths_are_refused():
     assert SaladRouteProvider().free_slots(None, None, None) is None
     assert SaladRouteProvider().slot_free(None, None, None) is True
-    for bad in (0, 5, True, "2"):
+    for bad in (0, 65, True, "2"):
         with pytest.raises(ValueError, match="salad_max_concurrent_routes"):
             register_from_config({"salad_max_concurrent_routes": bad})
 

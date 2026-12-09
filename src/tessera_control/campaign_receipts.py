@@ -10,7 +10,7 @@ from typing import Any
 
 from . import campaign_allocation_instability, campaign_salad_fallback
 from . import campaign_class_fallback as class_fallback
-from .campaign_checkpoint import recorded_checkpoints
+from .campaign_checkpoint import CHECKPOINT_PATH, recorded_checkpoints, resumed_from
 from .campaign_gates import unlock_receipt_section
 from .campaign_heavy_guard import recorded as recorded_heavy_guards
 from .campaign_heavy_guard import refusals as recorded_heavy_refusals
@@ -689,6 +689,28 @@ def _attempt_entry(
     scratch = _scratch(connection, attempt, spec_stage)
     if scratch is not None:
         entry["scratch"] = scratch
+    # Only a stage that declares the checkpoint output can have resumed from one, so other
+    # receipts make no extra read.
+    owner = (
+        connection.execute(
+            "SELECT project_id FROM campaigns WHERE id=?", (attempt["campaign_id"],)
+        ).fetchone()
+        if CHECKPOINT_PATH in {output.path for output in getattr(spec_stage, "outputs", ())}
+        else None
+    )
+    resumed = (
+        None
+        if owner is None
+        else resumed_from(
+            connection,
+            {"id": attempt["campaign_id"], "project_id": owner[0]},
+            attempt["stage_key"],
+            attempt["attempt"],
+        )
+    )
+    if resumed is not None:
+        # The salvaged checkpoint this attempt resumed from, and the attempt that wrote it.
+        entry["resumed_from_checkpoint"] = resumed
     if is_infra_class(attempt["failure_class"]):
         # ADR 0058: the attempt ended for an infrastructure reason; the reason is the recorded
         # detail ("retry N of M allowed" names the bound, not a retry that ran). Whether a later
@@ -1004,6 +1026,10 @@ def build_receipt(
                             if profiles is None
                             else _attempt_salad_profile(connection, current, spec_stage, attempt)
                         ),
+                        # The machine a Salad attempt asked for (profile, vCPUs, memory, GPU
+                        # class, priority), from its route's reviewed selection; absent for an
+                        # attempt with no Salad route, so other receipts keep their shape.
+                        **_attempt_salad_resources(connection, attempt),
                     }
                     for attempt in attempts
                     if attempt["stage_key"] == stage["stage_key"]
@@ -1138,6 +1164,13 @@ def _attempt_salad_profile(
     even when a switch named its attempt number (ADR 0151, ADR 0060)."""
     name = campaign_salad_fallback.attempt_profile(connection, campaign, spec_stage, dict(attempt))
     return {} if name is None else {"salad_profile": name}
+
+
+def _attempt_salad_resources(connection: sqlite3.Connection, attempt: Any) -> dict[str, Any]:
+    from .salad_attempt_resources import attempt_resources
+
+    section = attempt_resources(connection, attempt["id"])
+    return {} if section is None else {"salad_resources": section}
 
 
 def _review_delegation(connection: sqlite3.Connection, approval: Any) -> dict[str, Any]:

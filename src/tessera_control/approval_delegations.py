@@ -26,7 +26,7 @@ from . import program_budget
 from .approval_trust import decision_provenance, require_decision_actor
 from .campaign_read_scope import own_decision_clause, reads_every_campaign
 from .campaign_store import CampaignStore
-from .delegation_rules import approval_count, committed_cents
+from .delegation_rules import approval_count, committed_cents, digest_approval_count
 from .delegation_terms import MAX_DELEGATION_DAYS, DelegationTerms, _Strict
 from .store import (
     Conflict,
@@ -225,6 +225,26 @@ def _summary(row: sqlite3.Row | dict, now: datetime | None = None) -> dict[str, 
     return result
 
 
+def _launch_plan_usage(connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    """ADR 0272: per listed digest, how many launches the plan allows and how many are used."""
+    try:
+        plan = parse_terms(row).launch_plan
+    except (ValueError, TypeError, ValidationError):
+        return {}
+    if plan is None:
+        return {}
+    return {
+        "launch_plan": [
+            {
+                "spec_digest": item.spec_digest,
+                "launched": digest_approval_count(connection, row["id"], item.spec_digest),
+                "max_launches": item.max_launches,
+            }
+            for item in plan.items
+        ]
+    }
+
+
 def _decision(row: sqlite3.Row) -> dict[str, Any]:
     return {
         **{k: v for k, v in dict(row).items() if k != "evaluation_json"},
@@ -364,6 +384,12 @@ class ApprovalDelegationCommands(CampaignStore):
                     "budget_ceiling_cents": terms.budget_ceiling_cents,
                     "per_run_cap_cents": terms.per_run_cap_cents,
                     "allowed_providers": list(terms.allowed_providers),
+                    # ADR 0272, additive: how many exact digests a launch plan pre-approves.
+                    **(
+                        {}
+                        if terms.launch_plan is None
+                        else {"launch_plan_items": len(terms.launch_plan.items)}
+                    ),
                     **provenance,
                 },
             )
@@ -461,6 +487,7 @@ class ApprovalDelegationCommands(CampaignStore):
                 {
                     "committed_cents": committed_cents(connection, row["id"]),
                     "approvals": approval_count(connection, row["id"]),
+                    **_launch_plan_usage(connection, row),
                 }
                 if reads_every_campaign(actor)
                 else {"withheld": "usage sums campaigns other principals submitted"}

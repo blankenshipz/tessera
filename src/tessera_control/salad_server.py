@@ -20,7 +20,7 @@ import uuid
 
 from .execution_targets import require_admission_hook
 from .provider_inputs import ProviderInputStore
-from .remote_execution import RemoteExecutionStore
+from .remote_execution import RemoteExecutionStore, digest_only
 from .remote_execution_models import ProviderReadback, derived_salad_argv
 from . import salad_presend
 from .remote_execution_salad import (
@@ -719,6 +719,7 @@ class TrustedSaladExecutionStore(RemoteExecutionStore):
             canonical_digest([ident, effect_id]),
             command,
             audience="worker",
+            stub_response=digest_only,
         )[1]
 
     def get(self, actor, ident):

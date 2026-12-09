@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 
 from .gate_evidence_api import Actor, Evidence, Key, response
 from .gate_evidence_models import CreatePairedReplicateGroup, CreateReplicateGroup, RecordMetric
+from .route_access import declare_routes
 from .store import canonical_digest
 
 router = APIRouter()
@@ -53,3 +54,16 @@ def create_paired_group(
 @router.get("/paired-replicate-groups/{group_id}")
 def get_paired_group(group_id: str, actor: Actor, store: Evidence) -> dict[str, Any]:
     return store.get_paired_group(actor, group_id)
+
+
+declare_routes(
+    router,
+    {
+        "POST /experiment-attempts/{attempt_id}/metric-records": "owner",
+        "GET /experiment-attempts/{attempt_id}/metric-records": "read",
+        "POST /projects/{project_id}/replicate-groups": "owner",
+        "GET /replicate-groups/{group_id}": "read",
+        "POST /projects/{project_id}/paired-replicate-groups": "owner",
+        "GET /paired-replicate-groups/{group_id}": "read",
+    },
+)

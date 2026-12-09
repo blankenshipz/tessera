@@ -39,8 +39,12 @@ MAX_BACKUP_BYTES = 1 << 30
 MAX_CONFIGURABLE_BACKUP_BYTES = 64 << 30
 MAX_BACKUP_SECONDS = 30
 _BYTE_LIMIT: ContextVar[int] = ContextVar("recovery_byte_limit", default=MAX_BACKUP_BYTES)
-MAX_MANIFEST_BYTES = 1024 * 1024
-MAX_BACKUP_OBJECTS = 1024
+# A manifest entry is at most ~590 bytes of compact JSON (a 200-character artifact id, four
+# 64-hex fields, a size and an availability) and a legacy id at most ~203, so the worst case
+# for both lists at the object cap is 4096 * (590 + 203) ~= 3.25 MB, under the 4 MiB
+# manifest bound (ADR 0265). Raise them together, never one without the other.
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+MAX_BACKUP_OBJECTS = 4096
 MAX_PROJECT_OBJECT_BYTES = 16 * 1024 * 1024
 LEGACY_BACKUP_FORMAT_VERSION = 1
 BACKUP_FORMAT_VERSION = 2

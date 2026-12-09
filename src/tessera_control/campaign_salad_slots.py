@@ -30,6 +30,8 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from .worker_models import SALAD_ROUTE_WIDTH_MAX
+
 CAPACITY_STALE_SECONDS = 300
 
 HELD_LIVE = "live_route"
@@ -112,7 +114,7 @@ def executor_report(reader: _Reader, worker: str) -> dict[str, Any] | None:
         return report
     maximum = capacity.get("max_concurrent_paid_routes")
     if not (
-        _is_int(maximum, 1, 4)
+        _is_int(maximum, 1, SALAD_ROUTE_WIDTH_MAX)
         and _is_int(capacity.get("in_flight"))
         and _is_int(capacity.get("leased_pending"))
     ):
@@ -217,9 +219,9 @@ def _stage_keys(reader: _Reader) -> dict[str, Any]:
 
 
 def unknown_holders(reader: _Reader) -> list[dict[str, Any]]:
-    """The ``unknown`` holders with the route-end verdict: ONE events scan per unknown route
-    (``unknown_route_slot_holders``). Compute once per pass and hand it to ``_held`` /
-    ``slot_mismatch`` instead of letting every call repeat it."""
+    """The ``unknown`` holders with the route-end verdict: ONE indexed latest-state lookup
+    per unknown route (``unknown_route_slot_holders``). Compute once per pass and hand it
+    to ``_held`` / ``slot_mismatch`` instead of letting every call repeat it."""
     from .campaign_provider_salad import unknown_route_slot_holders
 
     stage_of = _stage_keys(reader)

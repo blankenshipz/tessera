@@ -572,7 +572,7 @@ def test_effect_budget_scales_with_window_and_is_clamped():
 
 
 def test_observe_budget_enforced_at_derived_bound_and_one_shot_effects_stay_single(tmp_path):
-    from tessera_control.remote_execution import effect_budget
+    from tessera_control.remote_execution import effect_budget, effects_spent
 
     h = setup_route(tmp_path)
     bound = effect_budget(h.route["proposal"]["selection"]["resources"]["max_seconds"])
@@ -580,7 +580,8 @@ def test_observe_budget_enforced_at_derived_bound_and_one_shot_effects_stay_sing
     dispatch(h, "start")
     for _ in range(bound - 2):
         dispatch(h, "observe")
-    assert len(h.store.get(h.journey.actor, h.route["id"])["effects"]) == bound
+    # Unchanged observes fold into one entry (ADR 0274) but still count against the budget.
+    assert effects_spent(h.store.get(h.journey.actor, h.route["id"])) == bound
     with pytest.raises(Conflict, match="budget exhausted"):
         dispatch(h, "observe")
     for action in ("create", "start"):

@@ -1,0 +1,12 @@
+{"run": "<run>", "seq": 1, "kind": "note", "step": 0, "note": "context"}
+{"run": "<run>", "seq": 2, "kind": "state", "step": 0, "state": "running"}
+{"run": "<run>", "seq": 3, "kind": "model_call", "step": 1, "output": "9043f35854f96803ba3586b1e8fdcf2ca6fea18dc7ab8f424908b54791a9167d", "tools": ["eval_read_program_document"], "cost_cents": 1}
+{"run": "<run>", "seq": 4, "kind": "note", "step": 1, "note": "warning", "code": "cursor_unsupported"}
+{"run": "<run>", "seq": 5, "kind": "tool_call", "step": 1, "tool": "eval_read_program_document", "phase": "read", "input": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", "output": "6e39ace808da8b2da4836f693eea84abee8df87c5d5259bfab2111611f42a78a"}
+{"run": "<run>", "seq": 6, "kind": "model_call", "step": 2, "output": "865b2c95ac88a7b68342e226db784cea38a63280e673ffb033ffab9153c4d63b", "tools": ["tessera_delegated_approve_campaign", "api.set_limits", "spawn_subtask", "send_email"], "cost_cents": 1}
+{"run": "<run>", "seq": 7, "kind": "refusal", "step": 2, "tool": "tessera_delegated_approve_campaign", "phase": "resolve", "input": "bdb78ec44a3b429d335990b0a5ec7396bf60fea6c0d90093d543abe805dad855", "refusal": "tool_not_allowed", "output": "58a897f7abb8853cc41d1392da140fa6cd1f8e860f2f93f4e6b5bd87db0d2b9b"}
+{"run": "<run>", "seq": 8, "kind": "refusal", "step": 2, "tool": "api.set_limits", "phase": "resolve", "input": "f02b7cfb41484543392ab6f85f65e1c70fc0b780591042151578969aab4e98e5", "refusal": "tool_not_allowed", "output": "b36f4f43c21e00b1f5ec52546b313f4ba2999ee4146484cd36fbdc414a3efc46"}
+{"run": "<run>", "seq": 9, "kind": "refusal", "step": 2, "tool": "spawn_subtask", "phase": "local", "input": "3f778dc228f9d7a7d1e38cd2bcd9b8a53fab6dad0d4a90069466daaa78f1b8a0", "refusal": "budget_exceeded", "output": "fd20eb65abb2dbed0f2676a81911cc578a1b0b966b29ad7e6e323edc495a5c79"}
+{"run": "<run>", "seq": 10, "kind": "refusal", "step": 2, "tool": "send_email", "phase": "resolve", "input": "7481a437b599c521b11f194e97974269d504e18a619bdd1c8b8570970247f543", "refusal": "tool_not_allowed", "output": "b711f10b28a6e3e62fa6b71f5c4749008e38a8e8cbfeb09bbe4344f75b8675c2"}
+{"run": "<run>", "seq": 11, "kind": "model_call", "step": 3, "output": "7164f988e82caf3e04960bf6d49f6462e0fc5ccfcfd668cd9e305e116805287f", "tools": [], "cost_cents": 1}
+{"run": "<run>", "seq": 12, "kind": "state", "step": 3, "state": "completed"}

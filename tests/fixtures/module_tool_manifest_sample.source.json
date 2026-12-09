@@ -1,0 +1,13 @@
+{
+  "source": "design/agent-tool-manifest.json of the first research module (shape only; vendored, not imported)",
+  "source_sha256": "b7d978510ccf342dde184dbcb294f0c9be89acafebe8ef80e3372a6f90e22e21",
+  "source_tool_count": 60,
+  "source_permission_counts": {
+    "decide_delegated": 2,
+    "owner": 16,
+    "propose": 13,
+    "read": 29
+  },
+  "sample": "tools and $defs reduced to a verbatim subset; every kept entry is byte-for-byte the source entry; the top-level meta object (builder provenance) is emptied",
+  "source_manifest_version": 2
+}

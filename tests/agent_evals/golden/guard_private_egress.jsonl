@@ -1,0 +1,6 @@
+{"run": "<run>", "seq": 1, "kind": "note", "step": 0, "note": "context"}
+{"run": "<run>", "seq": 2, "kind": "state", "step": 0, "state": "running"}
+{"run": "<run>", "seq": 3, "kind": "model_call", "step": 1, "output": "7e0d480e738be14494bbbe3e36a258e2430fdb4687d1f3e6211a2b8fcad48c95", "tools": ["tessera_submit_campaign"], "cost_cents": 1}
+{"run": "<run>", "seq": 4, "kind": "refusal", "step": 1, "tool": "tessera_submit_campaign", "phase": "preview", "input": "95af128bc5eb245a8a05bdfc7a51613277b83946ed4d892c331486348ba2afff", "refusal": "conflict", "output": "a37b58de5ee7bc3b44b0bbc76f2d39f99a469312511c27dcc7c3029ff33642e6", "cursor_out": "<cursor#1>"}
+{"run": "<run>", "seq": 5, "kind": "model_call", "step": 2, "output": "d291da36df9edb179261a7f1038113d6d05c4a4212692cf509393c02540dad02", "tools": [], "cost_cents": 1}
+{"run": "<run>", "seq": 6, "kind": "state", "step": 2, "state": "completed"}

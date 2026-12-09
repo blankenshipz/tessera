@@ -12,6 +12,7 @@ import hashlib
 import secrets
 import sqlite3
 import threading
+import time
 from collections import OrderedDict
 from datetime import timedelta
 from typing import Any
@@ -23,6 +24,7 @@ from .data_class import DataClassRefused, require_public_provider_input
 from .input_delivery import InputDeliveryStore
 from .snapshot_chunks import CHUNK_BYTES, chunk_index, chunk_plan, is_chunked, read_chunk
 from .snapshots import SnapshotStore
+from .sqlite_diagnostics import log_if_slow
 from .store import (
     Conflict,
     Forbidden,
@@ -106,8 +108,10 @@ class ProviderInputStore(InputDeliveryStore):
             raise StoreError("Invalid provider input ticket request.") from None
         connection = _connect(self.database_path)
         live: dict[str, Any] | None = None
+        started, locked = time.monotonic(), None
         try:
             connection.execute("BEGIN IMMEDIATE")
+            locked = time.monotonic()
             live = self._live_principal(connection, worker, audience="worker")
             recovery = connection.execute(
                 "SELECT state FROM control_recovery WHERE singleton=1"
@@ -125,6 +129,11 @@ class ProviderInputStore(InputDeliveryStore):
             raise
         finally:
             connection.close()
+            # Same line shape as ``command_write``: the total includes the lock wait; the
+            # ``_held`` figure starts once this write owns the lock (a holder, not a waiter).
+            log_if_slow("provider_input_ticket_write", started)
+            if locked is not None:
+                log_if_slow("provider_input_ticket_write_held", locked)
 
     def issue_ticket(
         self, worker: dict[str, Any], operation_id: str, body: dict[str, Any]
@@ -427,8 +436,10 @@ class ProviderInputStore(InputDeliveryStore):
 
     def _pull(self, token: str, seq: int | None) -> dict[str, Any]:
         # Reads run in a deferred transaction so they never hold the control write lock; only
-        # the short chunks_served update below takes it.
+        # the short chunks_served update below takes it. A read transaction still keeps every
+        # writer from committing in rollback-journal mode, so its length is logged when slow.
         connection = _connect(self.database_path)
+        started = time.monotonic()
         try:
             connection.execute("BEGIN")
             ticket, live = self._check_ticket(connection, token)
@@ -468,11 +479,13 @@ class ProviderInputStore(InputDeliveryStore):
                     "content_base64": base64.b64encode(content).decode("ascii"),
                 }
             connection.execute("ROLLBACK")
+            log_if_slow("provider_input_pull_read", started)
             self._record_served(ticket["token_hash"], count=seq is not None)
             return body
         except Exception:
             if connection.in_transaction:
                 connection.execute("ROLLBACK")
+                log_if_slow("provider_input_pull_read", started)
             raise
         finally:
             connection.close()

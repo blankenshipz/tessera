@@ -10,6 +10,7 @@ from typing import Annotated, Any, NoReturn
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -22,7 +23,7 @@ from .approval_trust import (
 )
 from .campaign_providers import providers_configured
 from .concurrency_ceiling import operator_concurrency_ceiling
-from .deployment import DeploymentConfig, backend_status, readiness_status
+from .deployment import DeploymentConfig, RequestGate, readiness_status
 from .models import (
     ApproveTask,
     CreateCredential,
@@ -32,6 +33,12 @@ from .models import (
     ReviseTaskPlan,
 )
 from .request_limits import RequestLimitsMiddleware
+from .route_access import (
+    AUTOMATION_LABEL_NOT_OWNER,
+    OWNER_ROUTE_DENIED,
+    declare_routes,
+    route_permission,
+)
 from .store import Conflict, Forbidden, NotFound, Store, StoreError, _token_hash, canonical_digest
 
 
@@ -44,24 +51,75 @@ class RejectBrowserOriginsMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+class AccessRefused(Forbidden):
+    """A 403 with a stable machine-readable ``code`` next to ``detail`` (ADR 0202)."""
+
+    def __init__(self, code: str, detail: str):
+        super().__init__(detail)
+        self.code = code
+
+
+def _route_permission(request: Request) -> str | None:
+    route = request.scope.get("route")
+    return None if route is None else route_permission(route, request.method)
+
+
+def _owner_only(permission: str | None) -> bool:
+    # An undeclared route is owner-only until it is classified (fail closed).
+    return permission is None or permission == "owner"
+
+
+def _refuse_label(automation: str | None, delegation: str | None) -> None:
+    if automation is not None or delegation is not None:
+        raise AccessRefused(
+            AUTOMATION_LABEL_NOT_OWNER,
+            "X-Tessera-Automation and X-Tessera-Delegation label owner credentials only; "
+            "this credential is not an owner principal.",
+        )
+
+
+def _refuse_owner_route() -> NoReturn:
+    raise AccessRefused(
+        OWNER_ROUTE_DENIED,
+        "This route is for the owner: only the root owner credential or an enrolled person's "
+        "session may use it.",
+    )
+
+
 def principal(
     request: Request,
     authorization: Annotated[str | None, Header()] = None,
     automation: Annotated[str | None, Header(alias=AUTOMATION_HEADER)] = None,
     delegation: Annotated[str | None, Header(alias=DELEGATION_HEADER)] = None,
 ) -> dict[str, str]:
+    """Authenticate the bearer token and decide route access from the credential (ADR 0202).
+
+    Owner routes admit only an owner principal (``Store.owner_access``); every other
+    credential is refused before the handler runs. The automation and delegation headers are
+    labels an owner principal may put on its own requests; they never decide access, and a
+    non-owner credential that sends one is refused rather than silently labelled.
+    """
     if authorization is None or not authorization.startswith("Bearer "):
         _unauthorized()
     token = authorization.removeprefix("Bearer ")
     if not token or token.strip() != token:
         _unauthorized()
+    store = request.app.state.store
+    permission = _route_permission(request)
     try:
-        actor = request.app.state.store.authenticate(token)
+        actor = store.authenticate(token)
     except Forbidden:
+        _refuse_worker_token(store, token, permission, automation, delegation)
         _unauthorized()
-    request.app.state.store.check_credential_route(actor, request.method, request.url.path)
+    owner = store.owner_access(actor)
+    if not owner:
+        _refuse_label(automation, delegation)
+        if _owner_only(permission):
+            _refuse_owner_route()
+    store.check_credential_route(actor, request.method, request.url.path)
     if automation is not None:
-        # Only a label: it never grants authority, it marks decisions as automation.
+        # Only a label on an owner principal: it never grants authority, it marks decisions
+        # as automation.
         if not valid_automation_label(automation):
             raise StoreError(
                 "X-Tessera-Automation must be a non-empty label of at most 128 characters."
@@ -78,6 +136,25 @@ def principal(
             )
         actor[DELEGATION_KEY] = delegation
     return actor
+
+
+def _refuse_worker_token(
+    store: Store,
+    token: str,
+    permission: str | None,
+    automation: str | None,
+    delegation: str | None,
+) -> None:
+    """A worker token never authenticates on a control route; say why on owner routes and on
+    a spoofed label, and keep the plain 401 everywhere else."""
+    if not (_owner_only(permission) or automation is not None or delegation is not None):
+        return
+    try:
+        store.authenticate_worker(token)
+    except Forbidden:
+        return
+    _refuse_label(automation, delegation)
+    _refuse_owner_route()
 
 
 def idempotency_key(value: Annotated[str | None, Header(alias="Idempotency-Key")] = None) -> str:
@@ -179,10 +256,15 @@ def create_app(
     # ``tessera serve`` sets this once provider registration completed; plain apps leave None.
     app.state.providers_required = False
 
+    request_gate = RequestGate(state_dir)
+    app.state.request_gate = request_gate
+
     @app.middleware("http")
     async def readiness_gate(request: Request, call_next: Any) -> Any:
         if request.url.path not in {"/health", "/health/live", "/health/ready"}:
-            status = backend_status(state_dir)
+            # The probe is a blocking SQLite read that may wait out a lock: run it off the
+            # event loop so one locked probe never stalls every other request (ADR 0267).
+            status = await run_in_threadpool(request_gate.status)
             # A held recovery is intentionally served for authenticated forensics;
             # Store rejects every mutation there. Schema/state failures admit no API.
             if status["status"] != "ready" and status["reason"] != "recovery_hold":
@@ -270,6 +352,20 @@ def create_app(
     from .model_spend_api import router as model_spend_router
 
     app.include_router(model_spend_router)
+    # Declared here rather than in the router module, which another change owns (ADR 0202).
+    declare_routes(
+        model_spend_router,
+        {
+            "POST /model-spend/reservations": "propose",
+            "POST /model-spend/reservations/{call_id}/settlement": "propose",
+            "POST /model-spend/reservations/{call_id}/release": "propose",
+            "POST /model-spend/reservations/{call_id}/resolution": "owner",
+            "GET /model-spend/reservations/{call_id}": "read",
+            "GET /model-spend": "read",
+            "GET /model-spend/limits": "read",
+            "PUT /model-spend/limits": "owner",
+        },
+    )
     app.state.storage_retention_state_dir = state_dir
     app.include_router(storage_retention_router)
     app.include_router(credential_health_router)
@@ -315,6 +411,11 @@ def create_app(
 
     app.state.agent_loop_control = AgentLoopControlStore(state_dir)
     app.include_router(agent_loop_control_router)
+    from .agent_talk import AgentTalkStore
+    from .agent_talk_api import router as agent_talk_router
+
+    app.state.agent_talk = AgentTalkStore(state_dir)
+    app.include_router(agent_talk_router)
     from .people import PeopleStore
     from .people_api import router as people_router
 
@@ -358,6 +459,13 @@ def create_app(
     app.state.provider_inputs = ProviderInputStore(state_dir)
     app.include_router(execution_router)
     app.include_router(execution_run_receipt_router)
+    declare_routes(
+        execution_run_receipt_router,
+        {
+            "POST /worker/external-operations/{operation_id}/run-receipt": "worker",
+            "GET /external-operations/{operation_id}/run-receipt": "read",
+        },
+    )
     app.include_router(provider_inputs_router)
     app.include_router(egress_journal_router)
     app.include_router(stage_watch_router)
@@ -382,6 +490,16 @@ def create_app(
     from .campaign_stuck_api import router as campaign_stuck_router
 
     app.include_router(campaign_stuck_router)
+    declare_routes(
+        campaign_stuck_router,
+        {
+            "GET /projects/{project_id}/campaign-stuck": "read",
+            "GET /projects/{project_id}/campaign-stuck/heavy-local-audit": "read",
+            "POST /projects/{project_id}/campaign-stuck/scan": "propose",
+            "PUT /projects/{project_id}/campaign-stuck/settings": "owner",
+            "POST /projects/{project_id}/campaign-stuck/{finding_id}/acknowledge": "propose",
+        },
+    )
     from .agent_campaign_reads import AgentCampaignReads
     from .agent_campaign_reads_api import router as agent_campaign_reads_router
 
@@ -407,7 +525,25 @@ def create_app(
     app.state.delegated_decisions = DelegatedDecisionStore(state_dir)
     app.state.approval_delegations = app.state.delegated_decisions
     app.include_router(approval_delegations_router)
+    declare_routes(
+        approval_delegations_router,
+        {
+            "POST /projects/{project_id}/approval-delegations": "owner",
+            "GET /projects/{project_id}/approval-delegations": "read",
+            "GET /approval-delegations/{delegation_id}": "read",
+            "POST /approval-delegations/{delegation_id}/revoke": "owner",
+            "GET /approval-delegations/{delegation_id}/decisions": "read",
+        },
+    )
     app.include_router(delegated_decisions_router)
+    declare_routes(
+        delegated_decisions_router,
+        {
+            "POST /campaigns/{campaign_id}/delegated-approval": "decide_delegated",
+            "POST /campaigns/{campaign_id}/delegated-gate-decision": "decide_delegated",
+            "GET /projects/{project_id}/delegation-escalations": "read",
+        },
+    )
     from .reasoning_admissions import ReasoningAdmissionCommands
     from .reasoning_admissions_api import router as reasoning_admissions_router
 
@@ -421,11 +557,19 @@ def create_app(
 
     app.state.salad_unclaimed = SaladUnclaimedStore(state_dir)
     app.include_router(salad_unclaimed_router)
+    declare_routes(
+        salad_unclaimed_router,
+        {"POST /execution-grants/{grant_id}/reconcile-unclaimed-salad": "owner"},
+    )
     from .salad_retryable_reconcile import SaladRetryableReconcileStore
     from .salad_retryable_reconcile_api import router as salad_retryable_router
 
     # ADR 0216: a person's reconcile of an unknown attempt as retryable infrastructure.
     app.state.salad_retryable_reconcile = SaladRetryableReconcileStore(state_dir)
+    declare_routes(
+        salad_retryable_router,
+        {"POST /execution-grants/{grant_id}/reconcile-retryable-salad": "owner"},
+    )
     app.include_router(salad_retryable_router)
     app.include_router(artifact_router)
     app.include_router(large_artifact_router)
@@ -454,6 +598,10 @@ def create_app(
     app.include_router(astra_router)
     app.include_router(astra_status_router)
     app.include_router(handoff_router)
+    from .agent_tools_api import router as agent_tools_router
+    from .tool_registry import ESCALATION_CODES
+
+    app.include_router(agent_tools_router)
     app.add_middleware(
         TrustedHostMiddleware,
         allowed_hosts=list(deployment.trusted_hosts),
@@ -476,7 +624,18 @@ def create_app(
             status = 422
         else:
             status = 400
-        return JSONResponse(status_code=status, content={"detail": str(error)})
+        content: dict[str, Any] = {"detail": str(error)}
+        code = getattr(error, "code", None)
+        if isinstance(error, AccessRefused):
+            content["code"] = error.code
+        elif getattr(error, "registry_refusal", False) and isinstance(code, str) and code:
+            # Only route-access refusals, registry refusals and refusals relayed by the
+            # registry-wrapped agent tool routes (ADR 0201) gain a stable code; every other
+            # body stays {detail}.
+            content["code"] = code
+            if code in ESCALATION_CODES:
+                content["escalation"] = True
+        return JSONResponse(status_code=status, content=content)
 
     @app.get("/me")
     def me(actor: Annotated[dict[str, Any], Depends(principal)]) -> dict[str, Any]:
@@ -671,6 +830,37 @@ def create_app(
         snapshot_id: str, actor: Annotated[dict[str, Any], Depends(principal)]
     ) -> dict[str, Any]:
         return snapshots.get_snapshot(actor, snapshot_id)
+
+    declare_routes(
+        app.router,
+        {
+            "GET /health/live": "public",
+            "GET /health": "public",
+            "GET /health/ready": "public",
+            "GET /me": "read",
+            "GET /recovery": "read",
+            "GET /operator/health": "owner",
+            "GET /operator/audit": "owner",
+            "GET /credentials": "owner",
+            "POST /credentials": "owner",
+            # Any credential may revoke itself; revoking another needs the owner (store.py).
+            "POST /credentials/{credential_id}/revoke": "propose",
+            "POST /credentials/{credential_id}/renew": "owner",
+            "GET /projects": "read",
+            "POST /projects": "owner",
+            "GET /projects/{project_id}": "read",
+            "GET /projects/{project_id}/tasks": "read",
+            "POST /projects/{project_id}/tasks": "propose",
+            "GET /tasks/{task_id}": "read",
+            "GET /tasks/{task_id}/revisions": "read",
+            "GET /tasks/{task_id}/plans/{plan_digest}": "read",
+            "PUT /tasks/{task_id}/plan": "owner",
+            "POST /tasks/{task_id}/approve": "owner",
+            "GET /projects/{project_id}/labbook": "read",
+            "GET /projects/{project_id}/snapshots": "read",
+            "GET /snapshots/{snapshot_id}": "read",
+        },
+    )
 
     if campaign_runner_interval is not None:
         # In-process campaign runner: started and stopped with the ASGI lifespan, composed

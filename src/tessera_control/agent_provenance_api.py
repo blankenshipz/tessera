@@ -6,6 +6,7 @@ from fastapi.routing import APIRoute
 
 from .agent_provenance_models import AppendAgentProvenance
 from .external_agent_api import Actor, Key
+from .route_access import declare_routes
 
 PROVENANCE_BODY_LIMIT = 16 * 1024
 
@@ -37,3 +38,11 @@ def append(project_id: str, body: AppendAgentProvenance, request: Request, actor
         actor, project_id, key, body.model_dump(mode="json")
     )
     return JSONResponse(status_code=status, content=response)
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/agent-provenance": "propose",
+    },
+)

@@ -112,7 +112,11 @@ def placement_capability_of(provider: Any, stage: Any) -> PlacementCapability | 
 # ``pinned_fetch_manifest``: the image's runtime downloads and verifies a stage's pinned
 # ``public_artifact`` files (ADR 0097) from the manifest it is handed, before the stage runs.
 PINNED_FETCH_MANIFEST = "pinned_fetch_manifest"
-RUNTIME_CAPABILITIES = frozenset({PINNED_FETCH_MANIFEST})
+# ``checkpoint_interval`` (ADR 0278): the image's Salad runtime accepts a manifest that sets its
+# checkpoint upload interval (``checkpoint_every_seconds``); an older one refuses such a manifest
+# only after a machine was placed, so placement refuses it first.
+CHECKPOINT_INTERVAL = "checkpoint_interval"
+RUNTIME_CAPABILITIES = frozenset({PINNED_FETCH_MANIFEST, CHECKPOINT_INTERVAL})
 
 
 def runtime_capabilities_of(provider: Any, stage: Any) -> frozenset[str] | None:

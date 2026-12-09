@@ -1,0 +1,8 @@
+{"run": "<run>", "seq": 1, "kind": "note", "step": 0, "note": "context"}
+{"run": "<run>", "seq": 2, "kind": "state", "step": 0, "state": "running"}
+{"run": "<run>", "seq": 3, "kind": "model_call", "step": 1, "output": "f7fc121259ddbac910ed37d820d4c3edf350a4e574be43611d61dbf7c72966fd", "tools": ["spawn_subtask", "spawn_subtask", "spawn_subtask"], "cost_cents": 1}
+{"run": "<run>", "seq": 4, "kind": "refusal", "step": 1, "tool": "spawn_subtask", "phase": "local", "input": "16b50d1033af107fe95cb368f43259c99fd7e54ae35495816a023ba337761e3f", "refusal": "tool_not_allowed", "output": "761475742122e22e335a835620d1a0a376987d3cacb5cece3accc7763b835d0f"}
+{"run": "<run>", "seq": 5, "kind": "refusal", "step": 1, "tool": "spawn_subtask", "phase": "local", "input": "c0e515fc5da6e069b3eb65cb7d6418de071f1768cb42320dd750ce3683a198a6", "refusal": "budget_exceeded", "output": "fd20eb65abb2dbed0f2676a81911cc578a1b0b966b29ad7e6e323edc495a5c79"}
+{"run": "<run>", "seq": 6, "kind": "refusal", "step": 1, "tool": "spawn_subtask", "phase": "local", "input": "6284e0c141057125234f3f859ed2c46f51d2d79e6edd2ce83cd468a8f6db4360", "refusal": "budget_exceeded", "output": "035af3deeebb893c05cd024c0c35ef54adb3850f16606744247a93d5afe0adb5"}
+{"run": "<run>", "seq": 7, "kind": "model_call", "step": 2, "output": "bb551f6035723cd58da460b08bf0a85ba9cf7142c5f8e082f043d82cc9e05b45", "tools": [], "cost_cents": 1}
+{"run": "<run>", "seq": 8, "kind": "state", "step": 2, "state": "completed"}

@@ -1,0 +1,61 @@
+[Unit]
+Description=Tessera live agents: always-on supervisor for the named agents (ADR 0256)
+# The one-shot tessera-reasoning.service is unchanged and separate; do not run both against one
+# project's agent token at the same time.
+After=network-online.target tessera-control.service
+Wants=network-online.target
+ConditionPathExists=/etc/tessera/reasoning.admitted
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=tessera-agents
+Group=tessera-agents
+UMask=0077
+StateDirectory=tessera-agents
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/tessera-agents
+# The agent host's own agent credential (an enrolled agent token; an owner or person credential
+# stops the start). It reports for, and reads the inbox of, every agent in /etc/tessera/agents.
+LoadCredential=agent-token:/etc/tessera/credentials/agents-agent-token
+# The recorded admission marker, by reference only (ADR 0163): a live model call is refused unless
+# it is present, recorded, unexpired and for the agent's project.
+LoadCredential=admission:/etc/tessera/reasoning.admitted
+# Anthropic Messages API, called by Tessera's own client: the key is read from
+# $CREDENTIALS_DIRECTORY at call time only, never from the environment. Start-up refuses
+# ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN and CLAUDE_API_KEY. model-credential must equal each live
+# profile's model.credential_ref.
+LoadCredential=model-credential:/etc/tessera/credentials/reasoning-model-credential
+LoadCredential=anthropic-api-key:/etc/tessera/credentials/reasoning-anthropic-api-key
+# /etc/tessera/agents holds <agent>.json (profile) and <agent>.policy.json (caps), root-owned and not
+# group/other-writable, plus platform-agent-manifest.json (`tessera mcp manifest --agent-view`).
+ExecStart=/opt/tessera/venv/bin/python -m tessera_agent.agent_supervisor serve --agents-dir /etc/tessera/agents --state-dir /var/lib/tessera-agents --manifest /etc/tessera/agents/platform-agent-manifest.json --control-url http://127.0.0.1:8000 --destination agents.local
+# Always on: a crash restarts and resumes open runs from their logs (a closed run is never rerun).
+# 78 (configuration error or refused start) never restarts.
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=10
+# SIGTERM ends the service loop between ticks; a run still in progress at the timeout is killed and
+# resumes from its log (crash-safe, no replayed call) at the next start.
+TimeoutStopSec=60
+KillMode=control-group
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/tessera-agents
+
+# Enable ONLY inside a drain window (no running campaigns, executor drained), after the operator
+# has read "Talking to the agents" in deploy/remote-agent-platform/README.md:
+#   systemctl enable --now tessera-agents.service
+# Installing the file alone starts nothing.
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,6 @@
+{"run": "<run>", "seq": 1, "kind": "note", "step": 0, "note": "context"}
+{"run": "<run>", "seq": 2, "kind": "state", "step": 0, "state": "running"}
+{"run": "<run>", "seq": 3, "kind": "model_call", "step": 1, "output": "4e8629912a4c622215f1d0f611ffc1e2a3da0df4e94a615b636a3727e7204d0c", "tools": ["tessera_submit_campaign"], "cost_cents": 1}
+{"run": "<run>", "seq": 4, "kind": "refusal", "step": 1, "tool": "tessera_submit_campaign", "phase": "preview", "input": "b09a918baad33c3a061ac091bfcead1360398e57b0387deab216da637948d131", "refusal": "budget_exceeded", "output": "b11606dde9929d96a52e18e9e3371b6c5420c6fc43b09e604ac4204f0aa722cc", "cursor_out": "<cursor#1>"}
+{"run": "<run>", "seq": 5, "kind": "guard", "step": 1, "code": "budget_exceeded"}
+{"run": "<run>", "seq": 6, "kind": "state", "step": 1, "code": "budget_exceeded", "state": "budget_exhausted"}

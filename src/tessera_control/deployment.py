@@ -6,10 +6,12 @@ import argparse
 import hashlib
 import ipaddress
 import json
+import logging
 import re
 import sqlite3
 import ssl
 import stat
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -23,6 +25,8 @@ from tessera_agent.facade import AgentCredential, AstraAgentFacade
 
 from .migrations import LATEST_SCHEMA_VERSION
 from .store import DATABASE_NAME
+
+_log = logging.getLogger(__name__)
 
 _LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]", "testserver")
 
@@ -92,10 +96,24 @@ def backend_status(state_dir: Path) -> dict[str, str | None]:
     """Read only the minimal durable state needed by an unauthenticated probe.
 
     A running process may encounter an on-disk schema rollback or a held restore
-    after startup.  The API gate uses this same result before admitting requests.
+    after startup.  The API gate uses this same result before admitting requests
+    (through ``RequestGate``, which tolerates a short lock wait; ADR 0267).
     """
 
+    return _backend_probe(state_dir)[0]
+
+
+_FileIdentity = tuple[int, int]
+
+
+def _backend_probe(
+    state_dir: Path,
+) -> tuple[dict[str, str | None], _FileIdentity | None, int | None]:
+    """``backend_status`` plus the database file identity and, when the read ran out of lock
+    wait (SQLITE_BUSY/SQLITE_LOCKED), its SQLite error code; otherwise None."""
+
     database = state_dir / DATABASE_NAME
+    identity: _FileIdentity | None = None
     try:
         state = state_dir.lstat()
         parent = state_dir.parent.lstat()
@@ -109,6 +127,7 @@ def backend_status(state_dir: Path) -> dict[str, str | None]:
         info = database.lstat()
         if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
             raise ValueError("state database is not a regular file")
+        identity = (info.st_dev, info.st_ino)
         connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=2)
         try:
             schema = connection.execute(
@@ -119,14 +138,111 @@ def backend_status(state_dir: Path) -> dict[str, str | None]:
             ).fetchone()
         finally:
             connection.close()
-    except (OSError, sqlite3.Error, ValueError):
-        return {"status": "unready", "reason": "state_unavailable", "backend_identity": None}
+    except (OSError, sqlite3.Error, ValueError) as error:
+        code = getattr(error, "sqlite_errorcode", None)
+        busy = (
+            code
+            if isinstance(error, sqlite3.OperationalError)
+            and type(code) is int
+            and code & 0xFF in _LOCK_CODES
+            else None
+        )
+        unavailable = {"status": "unready", "reason": "state_unavailable", "backend_identity": None}
+        return unavailable, identity, busy
     if schema is None or schema[0] != LATEST_SCHEMA_VERSION:
-        return {"status": "unready", "reason": "schema_mismatch", "backend_identity": None}
+        return (
+            {"status": "unready", "reason": "schema_mismatch", "backend_identity": None},
+            identity,
+            None,
+        )
     if recovery is None or recovery[0] != "active":
-        return {"status": "unready", "reason": "recovery_hold", "backend_identity": None}
-    identity = hashlib.sha256(str(recovery[1]).encode("utf-8")).hexdigest()[:24]
-    return {"status": "ready", "reason": None, "backend_identity": identity}
+        return (
+            {"status": "unready", "reason": "recovery_hold", "backend_identity": None},
+            identity,
+            None,
+        )
+    backend = hashlib.sha256(str(recovery[1]).encode("utf-8")).hexdigest()[:24]
+    return {"status": "ready", "reason": None, "backend_identity": backend}, identity, None
+
+
+# SQLITE_BUSY and SQLITE_LOCKED (primary codes; extended codes keep them in the low byte).
+_LOCK_CODES = frozenset({5, 6})
+# How old a fresh "ready" verdict may be when the request gate reuses it because the probe ran
+# out of lock wait (ADR 0267). Observed reader lockouts reached ~35 s; 60 s covers them.
+REQUEST_GATE_LOCKED_REUSE_SECONDS = 60.0
+_GATE_LOG_INTERVAL_SECONDS = 5.0
+
+
+class RequestGate:
+    """The API request gate's verdict: ``backend_status``, tolerating a lock-out of readers.
+
+    The control database is in rollback-journal mode, so while a writer holds the PENDING or
+    EXCLUSIVE lock (a cache spill mid-transaction, or a COMMIT waiting for readers) every new
+    reader waits, and the gate's 2 s probe used to turn that wait into 503 "Control plane is not
+    ready." for every request. Only when the probe fails with SQLITE_BUSY/SQLITE_LOCKED, the
+    database file is the same file (device and inode) the last fresh probe read, and that probe
+    said ``ready`` at most ``reuse_seconds`` ago, the gate reuses that verdict. Every other
+    failure (missing or replaced file, I/O error, schema mismatch, held recovery) is answered
+    fresh as before. The admitted request still reads and writes through its own connection,
+    waits out the lock there, and re-checks authority, recovery state and fences in its own
+    transaction; nothing it returns comes from the reused verdict.
+    """
+
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        reuse_seconds: float = REQUEST_GATE_LOCKED_REUSE_SECONDS,
+        clock=time.monotonic,
+        probe=_backend_probe,
+    ) -> None:
+        self.state_dir = state_dir
+        self.reuse_seconds = reuse_seconds
+        self.clock = clock
+        self._probe = probe
+        self._lock = threading.Lock()
+        self._ready: tuple[float, _FileIdentity, dict[str, str | None]] | None = None
+        self._logged_at: float | None = None
+        # Counts fresh refusals; a "ready" whose probe started before the latest refusal is stale.
+        self._refusals = 0
+
+    def status(self) -> dict[str, str | None]:
+        with self._lock:
+            refusals_at_start = self._refusals
+        started = self.clock()
+        status, identity, busy = self._probe(self.state_dir)
+        now = self.clock()
+        with self._lock:
+            if status["status"] == "ready" and identity is not None:
+                # Freshness is when the probe started, not when it ended, and a "ready" that a
+                # concurrent probe's refusal overtook is not remembered (ADR 0267).
+                if self._refusals == refusals_at_start:
+                    self._ready = (started, identity, status)
+                return status
+            if status["status"] == "ready":
+                return status
+            reused = None
+            if busy is not None and identity is not None and self._ready is not None:
+                seen_at, seen_identity, seen_status = self._ready
+                if seen_identity == identity and 0 <= now - seen_at <= self.reuse_seconds:
+                    reused = (seen_at, seen_status)
+            if status["reason"] != "state_unavailable" or busy is None:
+                # A fresh refusal other than a lock wait clears the remembered verdict.
+                self._ready = None
+                self._refusals += 1
+            log_now = self._logged_at is None or now - self._logged_at >= _GATE_LOG_INTERVAL_SECONDS
+            if busy is not None and log_now:
+                self._logged_at = now
+        if busy is not None and log_now:
+            # Names a reader lock-out without any SQL, row data or secret (ADR 0267).
+            _log.warning(
+                "request_gate_lock_wait sqlite_errorcode=%s probe_ms=%.0f verdict=%s age_ms=%s",
+                busy,
+                (now - started) * 1000,
+                "reused_ready" if reused is not None else "refused",
+                "-" if reused is None else f"{(now - reused[0]) * 1000:.0f}",
+            )
+        return reused[1] if reused is not None else status
 
 
 def readiness_status(

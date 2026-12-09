@@ -6,6 +6,7 @@ from fastapi import APIRouter, Query
 
 from .gate_evidence_api import Actor, Evidence, Key, response
 from .gate_evidence_models import AttachProgramOutcome, CreateResearchProgram
+from .route_access import declare_routes
 from .store import canonical_digest
 
 router = APIRouter()
@@ -45,3 +46,14 @@ def list_research_programs(
 @router.get("/research-programs/{program_id}")
 def get_research_program(program_id: str, actor: Actor, store: Evidence) -> dict[str, Any]:
     return store.get_research_program(actor, program_id)
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/research-programs": "owner",
+        "POST /research-programs/{program_id}/outcomes": "owner",
+        "GET /projects/{project_id}/research-programs": "read",
+        "GET /research-programs/{program_id}": "read",
+    },
+)

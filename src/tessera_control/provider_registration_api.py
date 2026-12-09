@@ -20,6 +20,7 @@ from .approval_trust import require_decision_actor
 from .execution_api import Actor, Key, result
 from .external_agent_api import Actor as ExternalActor
 from .external_agents import ExternalAgentStore
+from .route_access import declare_routes
 from .store import LOCAL_ORG_ID, Conflict, Forbidden, Store, _connect, canonical_digest, utc_now
 
 CHANGED = "provider_config.changed"
@@ -290,3 +291,13 @@ def read_salad_gpu_classes(
 def register_campaign_provider(body: RegistrationBody, actor: Actor, key: Key, store: Registration):
     """Human only: validate and write one provider or profile change; applies at next start."""
     return result(store.register(actor, key, body))
+
+
+declare_routes(
+    router,
+    {
+        "GET /admin/campaign-providers": "read",
+        "GET /admin/campaign-providers/salad-gpu-classes": "read",
+        "POST /admin/campaign-providers": "owner",
+    },
+)

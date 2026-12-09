@@ -134,14 +134,12 @@ def test_human_creates_pending_approval_with_provenance(sub):
     assert event["payload"]["submission_approval_id"] == record["id"]
 
 
-@pytest.mark.parametrize("who", ["scoped_agent", "plain_agent", "worker", "bare_owner"])
+@pytest.mark.parametrize("who", ["scoped_agent", "plain_agent", "worker"])
 def test_only_a_human_session_creates(sub, who):
     actor = {
         "scoped_agent": lambda: sub.agent(["campaign:read", SUBMIT, "campaign:submit"]),
         "plain_agent": lambda: sub.env.agent(None, name="plain"),
         "worker": lambda: sub.env.worker,
-        # The root owner credential without an automation label is not a decision actor.
-        "bare_owner": lambda: {k: v for k, v in sub.env.owner.items() if k != AUTOMATION_KEY},
     }[who]()
     body = sub.body()
     with pytest.raises(Forbidden):
@@ -149,6 +147,16 @@ def test_only_a_human_session_creates(sub, who):
             actor, sub.env.project["id"], "k", canonical_digest(body), body
         )
     assert sub.env.query("SELECT count(*) AS n FROM campaign_submission_approvals")[0]["n"] == 0
+
+
+def test_bare_owner_creates_and_is_recorded_unlabelled(sub):
+    # ADR 0202: the root owner is admitted by principal, with or without a label.
+    actor = {k: v for k, v in sub.env.owner.items() if k != AUTOMATION_KEY}
+    body = sub.body()
+    _, record = sub.store.create_submission_approval(
+        actor, sub.env.project["id"], "k", canonical_digest(body), body
+    )
+    assert record["decision_class"] == "owner_unlabelled"
 
 
 def test_create_validates_digest_cap_and_window(sub):

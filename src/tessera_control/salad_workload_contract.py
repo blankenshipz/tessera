@@ -372,11 +372,20 @@ def check_gpu_runtime_manifest_rules(manifest, input_declared, redirect_hosts=()
     manifest has exactly one entry in total (URL-fetched or input-sourced).
     """
     expected_keys = {"schema", "fetches"} | ({"redirect_hosts"} if redirect_hosts else set())
-    if set(manifest) != expected_keys or manifest.get("redirect_hosts", []) != list(redirect_hosts):
+    if set(manifest) - {"checkpoint_every_seconds"} != expected_keys or manifest.get(
+        "redirect_hosts", []
+    ) != list(redirect_hosts):
         raise ValueError(
             "gpu_runtime_v1 manifest keys must be schema and fetches, plus redirect_hosts "
-            "equal to egress.redirect_hosts exactly when that is non-empty"
+            "equal to egress.redirect_hosts exactly when that is non-empty, and optionally "
+            "checkpoint_every_seconds"
         )
+    if "checkpoint_every_seconds" in manifest:
+        every = manifest["checkpoint_every_seconds"]
+        if type(every) is not int or not 60 <= every <= 3600:
+            raise ValueError(
+                "gpu_runtime_v1 manifest checkpoint_every_seconds must be an integer in 60..3600"
+            )
     items = []
     for row in manifest["fetches"]:
         if is_image_item(row):

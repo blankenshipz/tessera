@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, Request
 from . import credential_health, worker_enrollment_health
 from .external_agent_api import Actor as ExternalActor
 from .external_agents import ExternalAgentStore
+from .route_access import declare_routes
 from .store import Forbidden, _connect
 
 router = APIRouter()
@@ -71,3 +72,6 @@ def read_credential_health(actor: ExternalActor, store: Health):
     worker credential's expiry, seven-day bound and severity ('ok'|'warning'|'critical'|
     'expired'). Never a value."""
     return store.read(actor)
+
+
+declare_routes(router, {"GET /credential-health": "read"})

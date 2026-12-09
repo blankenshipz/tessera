@@ -42,8 +42,14 @@ from . import (
     program_budget,
 )
 from .campaign_infra_retry import is_infra_class
-from .campaign_models import NormalStage, _validate_provider, stage_on_candidate, stage_provider
-from .campaign_providers import PINNED_FETCH_MANIFEST, runtime_capabilities_of
+from .campaign_models import (
+    SALAD_PROVIDER,
+    NormalStage,
+    _validate_provider,
+    stage_on_candidate,
+    stage_provider,
+)
+from .campaign_providers import CHECKPOINT_INTERVAL, PINNED_FETCH_MANIFEST, runtime_capabilities_of
 from .concurrency_ceiling import operator_concurrency_ceiling
 from .store import Conflict
 
@@ -272,15 +278,44 @@ def free_slots(rt: Any, ctx: Any, provider: Any, stage: NormalStage) -> int | No
 def required_runtime_capabilities(stage: NormalStage) -> frozenset[str]:
     """The runtime capabilities the stage needs from whatever executor runs it, read from the
     spec only. A stage with a pinned ``public_artifact`` input (ADR 0097) hands the executor a
-    pinned-fetch manifest, so it needs ``pinned_fetch_manifest``; any other stage needs none."""
+    pinned-fetch manifest, so it needs ``pinned_fetch_manifest``. A Salad candidate of a stage
+    that sets ``checkpoint_every_seconds`` (ADR 0278) carries it in its runtime manifest, so it
+    needs ``checkpoint_interval``. Any other stage needs none."""
+    required = set()
     if any(getattr(item, "kind", None) == "public_artifact" for item in stage.inputs):
-        return frozenset({PINNED_FETCH_MANIFEST})
-    return frozenset()
+        required.add(PINNED_FETCH_MANIFEST)
+    if (
+        getattr(stage, "checkpoint_every_seconds", None) is not None
+        and stage.provider == SALAD_PROVIDER
+    ):
+        required.add(CHECKPOINT_INTERVAL)
+    return frozenset(required)
 
 
-def runtime_floor_skip(provider: Any, stage: NormalStage) -> Skip | None:
+_SAME = object()
+
+
+def placed_stage(rt: Any, ctx: Any, stage: NormalStage) -> NormalStage | None:
+    """The candidate ``stage`` as its next attempt is actually placed: on the class (Salad
+    profile) its recorded switches name (``campaign_class_fallback.on_current_class``), whose
+    declared image capabilities are the ones that count, never the spec stage's own profile.
+    A stage that needs no runtime capability is returned as is (nothing read). None when the
+    placed stage cannot be read: the floor then refuses (fail closed)."""
+    if not required_runtime_capabilities(stage):
+        return stage
+    try:
+        return campaign_class_fallback.on_current_class(rt, ctx, stage.key, stage)
+    except Exception:  # noqa: BLE001 - an unreadable placement is unknown, never admitted
+        return None
+
+
+def runtime_floor_skip(provider: Any, stage: NormalStage, placed: Any = _SAME) -> Skip | None:
     """``runtime_image_below_floor`` when the candidate ``stage`` (on its provider) needs a
     runtime capability its executor image does not declare, else None.
+
+    ``placed`` is the stage as its attempt is actually placed (``placed_stage``): the image
+    and profile whose declared capabilities are read. Left out, it is ``stage`` itself; None
+    (the placed image is unknown) refuses.
 
     Fails closed: a provider that cannot say what its image supports (no
     ``runtime_capabilities`` hook, or it reports None) is refused for such a stage with the same
@@ -289,7 +324,9 @@ def runtime_floor_skip(provider: Any, stage: NormalStage) -> Skip | None:
     required = required_runtime_capabilities(stage)
     if not required:
         return None
-    declared = runtime_capabilities_of(provider, stage)
+    if placed is _SAME:
+        placed = stage
+    declared = None if placed is None else runtime_capabilities_of(provider, placed)
     if declared is None:
         return Skip(
             stage.provider,
@@ -349,6 +386,8 @@ def _check(
     except ValueError as error:
         return Skip(pid, "provider_invalid", str(error)[:300])
     hold = stage.max_exposure_cents
+    # Read before the connection: the placed profile may come from recorded switches.
+    placed = placed_stage(rt, ctx, stage)
     with rt.connection() as connection:
         try:
             provider.check_stage(connection, campaign["project_id"], stage)
@@ -357,7 +396,7 @@ def _check(
                 return Skip(pid, "credential_unavailable", str(error)[:300])
             return Skip(pid, "not_enrolled", str(error)[:300])
         # After the provider's own check, so a profile of another tenant is never consulted.
-        floor = runtime_floor_skip(provider, stage)
+        floor = runtime_floor_skip(provider, stage, placed)
         if floor is not None:
             return floor
         try:

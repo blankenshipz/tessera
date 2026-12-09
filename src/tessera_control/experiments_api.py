@@ -29,6 +29,7 @@ from .experiments_models import (
     ReviseExperimentDesign,
     UpdateConclusion,
 )
+from .route_access import declare_routes
 from .store import canonical_digest
 
 router = APIRouter()
@@ -274,3 +275,33 @@ def export(
     max_bytes: int = Query(default=EXPORT_DEFAULT_BYTES, ge=256, le=EXPORT_MAX_BYTES),
 ) -> dict[str, Any]:
     return records.export_experiment(actor, experiment_id, {"max_bytes": max_bytes})
+
+
+declare_routes(
+    router,
+    {
+        "GET /experiments/{experiment_id}/budget": "read",
+        "POST /experiments/{experiment_id}/budget/authorization": "decide_delegated",
+        "POST /experiments/{experiment_id}/budget/charges": "owner",
+        "POST /experiments/{experiment_id}/budget/bounds": "owner",
+        "GET /projects/{project_id}/experiments": "read",
+        "POST /projects/{project_id}/experiments": "decide_delegated",
+        "POST /experiments/{experiment_id}/designs": "owner",
+        "POST /experiment-variants/{variant_id}/attempts": "owner",
+        "POST /experiment-variants/{variant_id}/admitted-attempts": "decide_delegated",
+        "POST /experiment-admitted-attempts/{attempt_id}/dispatch": "owner",
+        "POST /worker/kubernetes-dispatches/next/claim": "worker",
+        "POST /worker/kubernetes-dispatches/{dispatch_id}/claim": "worker",
+        "POST /experiment-admitted-attempts/{attempt_id}/resolve": "decide_delegated",
+        "POST /experiment-admitted-attempts/{attempt_id}/result-assessment": "owner",
+        "POST /experiment-attempts/{attempt_id}/artifacts": "decide_delegated",
+        "POST /experiment-attempts/{attempt_id}/measurements": "owner",
+        "POST /experiment-attempts/{attempt_id}/derived-measurements": "decide_delegated",
+        "POST /experiments/{experiment_id}/conclusions": "owner",
+        "PUT /conclusions/{conclusion_id}": "owner",
+        "POST /conclusions/{conclusion_id}/review": "owner",
+        "POST /conclusions/{conclusion_id}/amendments": "owner",
+        "GET /experiments/{experiment_id}/export": "read",
+        "GET /experiments/{experiment_id}": "read",
+    },
+)

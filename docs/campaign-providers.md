@@ -556,8 +556,12 @@ GPU profile whose `gpu_hour_usd` is `"0.30"`:
 
 With alternate profiles (twins) the stage also needs `retry.max_class_fallbacks` of at least 1,
 and every listed twin's `max_run_cents` must cover the hold of the costliest twin. The estimate
-assumes the guardian allows one open frame: with `max_open_billable_frames` above 1 it charges a
-longer gap per frame, so set an explicit candidate `max_exposure_cents` above the estimate. While
+charges the guardian's admission gap for the frame count the operator records in the providers
+file as `"salad_guardian_max_open_billable_frames": N` (1 to 16, absent means 1, the figures
+above). Set it to the guardian's `max_open_billable_frames`: the estimate then adds the same gap
+the guardian charges at reserve (its pass gap up to 4 frames, the per-frame check interval above
+4), so a hold equal to the estimate is admitted. A value lower than the guardian's makes such
+holds refused at reserve (`budget_insufficient`); a higher one only holds more. While
 an instance is still pulling its image after the group reads `running`, the guardian projects the
 remaining route window at the rate, not the run, and stops the attempt (`cost_cap`) if that passes
 the hold: with a slow-pulling image, keep `route_max_seconds` near 5100 or give the candidate an
@@ -586,8 +590,12 @@ credential *reference*, and a worker credential is a file path. The file is read
 Provider ids and worker principal ids are placeholders for enrolled principals; the
 deployment's real file is not kept in the repository.
 
-`"salad_max_concurrent_routes": N` (an integer from 1 to 4) records the Salad executor's
-`max_concurrent_paid_routes` for control (ADR 0208). Control then issues no more Salad grants at
+`"salad_max_concurrent_routes": N` (an integer from 1 to 64; absent means unbounded, as before)
+records the Salad executors' summed `max_concurrent_paid_routes` for control (ADR 0208, ADR 0275).
+A width above what the guardians allow is refused by deploy-check (control at most the executors,
+the executors at most their guardians' `max_open_billable_frames`), and every concurrent route
+still holds its own money inside the campaign cap and the program caps, so a wider setting never
+admits more concurrent holds than those caps allow. Control then issues no more Salad grants at
 once than that many routes can run: an attempt holds a slot from its grant until its route ends
 or it reaches a terminal status, whatever its status in between (`granted`, `admitted`,
 `running`, ...), and a stage that finds every slot taken waits at `campaign.stage_waiting_slot` before any grant or
@@ -645,14 +653,56 @@ The GPU profile is the same with `"gpu_class": "<GPU class UUID>"` instead of `c
 A CPU profile may add `"fallback_profiles": ["cpu-2c-4g-alt"]` (one to three other CPU
 profiles of the same file, each its own entry; optional, absent by default).
 
+**Bigger machines.** A stage gets a bigger or faster machine by naming a bigger profile
+(`salad.profile`, or one of its `alternate_profiles`); the profile file stays the allow-list, so a
+spec can choose only among the shapes the operator wrote. `cpu_millicores` (whole vCPUs, Salad
+takes 1 to 16), `memory_mb` (up to 61440), `gpu_class` and the cents ceilings set the machine and
+its money bounds; a CPU profile's hold check uses its own `cpu_rate` at its own size, and a GPU
+route is checked against the published rate of its class. Two optional fields, absent by default
+(today's behaviour):
+
+- `"priority": "high" | "batch"` (GPU profiles only). Absent or `high` is today's high priority,
+  with unchanged route digests. `batch` asks Salad for its cheaper priority, which may be
+  preempted; it is part of the reviewed route, sent in the create body, required on readback, and
+  the route is priced at Salad's published `batch` rate (a class without one is refused). The
+  pre-start availability read still counts high-priority capacity only.
+- `"require_declared_vcpus": true`. A stage placed on this profile must declare
+  `TESSERA_DECLARED_VCPUS=<the profile's vCPUs>` (in the workload `env`, or as an
+  `env TESSERA_DECLARED_VCPUS=N` argv token), so code that pins its threads reads the same CPU
+  count the container is created with. When the stage does not declare it, the route's reviewed
+  workload environment gets it from the profile (so the route's digests then include it, exactly
+  as if the stage had declared it). A different value is refused at submit, on an operator
+  fallback move, and when the route is derived, as is a stage with no room left in its
+  environment.
+- `"verify_cpu_quota": true` (needs `require_declared_vcpus`). The route's environment also gets
+  `TESSERA_VERIFY_CPU_QUOTA=1`, and the reviewed GPU runtime then reads the container's cgroup CPU
+  quota before it fetches, claims or runs anything. If the quota is missing, unlimited,
+  unreadable or not the declared vCPUs, the run fails at once with the closed reason
+  `cpu_quota_unreadable`, `cpu_quota_mismatch` or `cpu_quota_declaration`. Only an image the
+  operator declared with the `cpu_quota_check` capability may run on such a profile; another is
+  refused, never run unchecked. A stage may not set the switch to anything else.
+
+Each Salad attempt's receipt carries `salad_resources`: the profile, `vcpus`, `memory_mb`,
+`disk_mb`, `gpu_class`, `gpu_count` and `priority` read from the route's own reviewed selection
+(a CPU-only route records `provider_lowest_for_cpu_only`, since Salad runs it at its lowest
+priority whatever is sent). `docs/examples/salad-machine-profiles.example.json` has example
+profiles: the 2 vCPU / 4 GB CPU baseline, a 16 vCPU / 32 GB CPU one, high-priority RTX 4090 ones
+at 16 vCPU / 32 GB and 8 vCPU / 16 GB, and a batch-priority RTX 3090 one. Their GPU class ids are
+placeholders: replace them with ids from `tessera providers gpu-classes` or the provider's class
+list.
+
 Optional `image_capabilities` maps an allowlisted image digest to the runtime capabilities the
 operator has verified that image has, e.g. `"image_capabilities": {"sha256:<64 hex>":
 ["pinned_fetch_manifest"]}` for a runtime image built with pinned-fetch manifest support (the
-`file` items a stage's `public_artifact` pins become). The only name so far is
-`pinned_fetch_manifest`; a key that is not in `allowed_image_digests`, or an unknown name, is
+`file` items a stage's `public_artifact` pins become). The names are `pinned_fetch_manifest`
+and `checkpoint_interval` (the image's runtime accepts a manifest that sets
+`checkpoint_every_seconds`, ADR 0278; a Salad candidate of a stage that sets it needs this
+capability); a key that is not in `allowed_image_digests`, or an unknown name, is
 refused. It defaults to empty, so existing profiles keep loading and stages without pinned
 public inputs run as before, but a pinned-fetch stage is refused on an image with no entry
-(`runtime_image_below_floor`, capability unknown) until the operator declares it. Declare it only
+(`runtime_image_below_floor`, capability unknown) until the operator declares it. The other name
+is `cpu_quota_check`, for an image whose runtime has the CPU quota check, which a
+`verify_cpu_quota` profile requires. Declare it only
 for an image rebuilt from a runtime that has the support; an older image is refused at placement
 rather than handed a manifest it cannot process.
 
@@ -1050,6 +1100,14 @@ Stage status shows the code; the campaign receipt carries `salad_termination` fo
 frame's guardian record itself and settles at the guardian-bounded hold only on a `stopped`
 verdict it read. Without the file, a Salad stage never settles on the bounded hold: the hold stays
 until a human records the charge. The cost estimate still comes from the executor's recorded final.
+
+Several executor/guardian pairs (ADR 0280): instead of `salad_guardian_read`, set
+`"salad_guardian_reads": ["/abs/pair-a-read.json", "/abs/pair-b-read.json", ...]` (2 to 8 files,
+one per guardian, each a different guardian; not together with `salad_guardian_read` or
+`--salad-guardian-read`). Before each read control asks every guardian whether it holds the
+frame (`holds`) and reads only the single holder; if any guardian does not answer, two claim it
+or labels are missing or repeated, nothing is read and the hold stays. Upgrade every guardian
+before enabling it (an older guardian refuses `holds`).
 
 Frames already in flight across an upgrade keep the verdict digest the earlier executor-final code
 recorded. A later `stopped` read still settles them, but that frame's verdict digest then differs

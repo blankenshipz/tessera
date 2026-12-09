@@ -35,6 +35,16 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .campaign_models import TERMINAL_CAMPAIGN
+from .experiments import (
+    RETAINED_OUTPUT_INELIGIBLE,
+    RETAINED_OUTPUT_LATE,
+    RETAINED_OUTPUT_NOT_LINKED,
+    RETAINED_VALUE_MISSING,
+)
+from .project_artifact_retention import (
+    EVIDENCE_ARTIFACT_NOT_IN_PROJECT,
+    PROJECT_ARTIFACT_RESERVED,
+)
 from .store import Conflict, Forbidden, StoreError
 
 # The steps after verification that only record what already happened.
@@ -44,6 +54,7 @@ POST_VERIFICATION_STEPS = frozenset(
         "custody_release",
         "resolve_attempt",
         "link_artifacts",
+        "derive_measurement",
         "reconcile_grant",
         "register_lineage_node",
         "record_lineage_edge",
@@ -56,6 +67,50 @@ MAX_HELD_BACKOFF_SECONDS = 600.0
 # A rebuilt request takes the next slot of this stride: ``ordinal % 1000`` (the slot) is kept.
 REBUILD_STRIDE = 1_000_000
 HELD_PREFIX = "held:"
+# The derive step uses Conflict both for a refusal a retry can clear (a stale revision, a
+# placement not committed yet, a custody integrity failure, degraded retention, a different
+# backend) and for one it never can: a missing pointer value (ADR 0253), or an output that is
+# otherwise not eligible evidence or not this attempt's (ADR 0259). Only the former is a
+# bookkeeping hold; the latter is recorded as a not-recorded measurement with a closed code, so a
+# finished run measures and settles.
+#
+# A late output is always held, never recorded as not recorded (ADR 0259 as amended by ADR
+# 0260): a late required metric of a paid run could only be settled ``metrics_incomplete``, and
+# that is never decided by a replay or an automatic retry. The derive first applies the
+# completion-output rule itself (ADR 0260), so a verified run's own outputs, late only because its
+# own completion stop fenced the grant, are measured. Any other late output stays held at the
+# replay bound and shows as ``bookkeeping_needs_operator`` in stage status until the owner's
+# re-judge (or an explicit operator decision) settles it.
+DERIVE_VALUE_MISSING = RETAINED_VALUE_MISSING
+# Message fragment -> closed code of a derive refusal that a replay cannot change.
+DERIVE_NOT_RECORDED: dict[str, str] = {
+    RETAINED_VALUE_MISSING: "value_missing",
+    RETAINED_OUTPUT_INELIGIBLE: "output_ineligible",
+    RETAINED_OUTPUT_NOT_LINKED: "output_not_linked",
+    EVIDENCE_ARTIFACT_NOT_IN_PROJECT: "output_not_in_project",
+    PROJECT_ARTIFACT_RESERVED: "output_reserved_for_deletion",
+}
+
+
+def derive_refusal_code(message: str | None) -> str | None:
+    """The closed code of a derive refusal a replay cannot change, or None (ADR 0259)."""
+    text = message or ""
+    if RETAINED_OUTPUT_LATE in text:
+        return None  # a late output is always held (ADR 0260), never recorded as not recorded
+    for fragment, code in DERIVE_NOT_RECORDED.items():
+        if fragment in text:
+            return code
+    return None
+
+
+def is_holdable_refusal(step: str, error: BaseException) -> bool:
+    """True when ADR 0237/0253/0259 should hold this refusal instead of failing the step."""
+    if not isinstance(error, (Conflict, Forbidden, StoreError)):
+        return False
+    if step == "derive_measurement" and isinstance(error, Conflict):
+        return derive_refusal_code(str(error)) is None
+    return True
+
 
 HELD_EVENT = "campaign.bookkeeping_held"
 NEEDS_OPERATOR_EVENT = "campaign.bookkeeping_needs_operator"

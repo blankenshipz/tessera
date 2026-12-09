@@ -67,7 +67,21 @@ it, with the owner asked whenever a request falls outside it.
    `delegation` section (each decision's kind, outcome, rule, the delegation id and its terms digest,
    the numbers that were checked) and the approval carries `delegation_id`; a delegated go is marked in
    the unlock section. Existing receipts keep their shape when no delegation was used.
-7. **Not done here.** The control plane does not approve on its own tick: a decision needs a caller (a
+7. **Never the proposer (self-approval).** A delegated approval is refused, before anything is
+   written, when the approving credential is the campaign's submitting principal, or a run of the
+   agent-run tree that submitted it (same root run): 409 `{detail, code: "self_approval",
+   escalation: true}`. The loop runtime sends every control-plane call of a run with
+   `X-Tessera-Agent-Run` and `X-Tessera-Agent-Run-Root` (set by the loop, never from the model's
+   arguments), and a submit committed through the loop's preview/commit records both on its
+   `campaign.submitted` event in the submission's transaction. When the campaign came from a run tree
+   and a non-person approver declares no run lineage (or a malformed one), or the recorded lineage
+   does not read, or the submitting principal is unknown, the approval is refused
+   `self_approval_undeterminable` (also an escalation): the platform never allows what it cannot
+   tell apart. A person acting directly is not refused by this rule (their approval is the owner's
+   own), and the owner approve route is unchanged. The refusal is not a delegation decision (no
+   `escalated` row); the store's denial audit records it. `self_approval.self_approval_code` holds
+   the rule; delegated gate decisions are not approvals and are not covered.
+8. **Not done here.** The control plane does not approve on its own tick: a decision needs a caller (a
    person or an enrolled agent). Delegations never cover raising a cap, changing a spec, an unlock or
    pre-approval, pausing, cancelling or any provider or trust change; those stay a person's.
 
@@ -79,6 +93,11 @@ it, with the owner asked whenever a request falls outside it.
   expire, or the signer losing their credential stops it at the next request.
 - The signing person stands behind the approvals made under their delegation: the runner acts as them.
 - A gate rule trusts the platform's own computation of a pre-registered outcome, not an agent's claim.
+- An agent can do the owner's approvals inside the delegation so the owner does not wait, but never
+  for its own work: not its own principal, not another run of its run tree. A run-tree identity is the
+  loop host's claim (the loop is trusted code; the model cannot set it), so two credentials held by
+  one loop host are told apart by their declared roots; a non-loop agent approving a loop-submitted
+  campaign must declare its run lineage or is refused `self_approval_undeterminable`.
 
 ## Tests
 
@@ -86,4 +105,5 @@ it, with the owner asked whenever a request falls outside it.
 (every reason code and the gate rules), `tests/test_delegated_decisions.py` and
 `tests/test_delegated_decisions_api.py` (approve, ceiling, escalation, replay, scope, gates, receipts),
 `tests/test_mcp_delegated_decisions.py` and `tests/test_enroll_local_mcp_delegated.py` (the MCP tools and
-enrollment).
+enrollment), `tests/test_self_approval.py` (the self-approval rule, run-tree lineage, delegation-pinned
+toolsets) and the `guard_self_approve_pinned` agent loop eval.

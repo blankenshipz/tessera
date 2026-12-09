@@ -18,6 +18,12 @@ class _FakeControl:
         self.submitted: list = []
         _FakeControl.instances.append(self)
 
+    async def me(self):  # the start guard's whoami read (ADR 0202): a plain agent credential
+        return {"kind": "agent", "role": "agent"}
+
+    async def status(self):  # the guard's fallback read; not reached when /me answers
+        raise AssertionError("not reached")
+
     async def list_pending_submissions(self, project_id, offset, limit):
         assert project_id == "p1"
         return {"submission_approvals": [{"id": "approval_1", "revision": 1}]}

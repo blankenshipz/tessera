@@ -192,13 +192,15 @@ def test_an_agent_credential_cannot_issue_even_with_the_tool_registered(world):
 
 
 @pytest.mark.real_owner_trust
-def test_the_owner_credential_is_refused_without_an_automation_label(world):
+def test_the_owner_credential_is_admitted_without_an_automation_label(world):
+    # ADR 0202: access is decided by principal; the unlabelled owner is recorded owner_unlabelled.
     world.labelled_limits()
     owner_token = world.owner["Authorization"].removeprefix("Bearer ")
     server = world.server(owner_token, "owner", reasoning_grant_tool=True)
-    with pytest.raises(ToolError, match="HTTP 403"):
-        _call(server, TOOL, world.arguments())  # this adapter never sends a label
-    assert world.rows("SELECT * FROM agent_authority_grants") == []
+    _call(server, TOOL, world.arguments())  # this adapter never sends a label
+    assert len(world.rows("SELECT * FROM agent_authority_grants")) == 1
+    (event,) = world.events("agent_authority.issued")
+    assert event["decision_class"] == "owner_unlabelled"
 
 
 @pytest.mark.parametrize(

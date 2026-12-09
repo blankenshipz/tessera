@@ -1,0 +1,329 @@
+"""What the platform declares about its own tools (ADR 0201).
+
+The route walk and the MCP listing supply names, routes and schemas; this module supplies what
+code cannot infer: each route's permission tier, which tools a loop may call, which mutating
+tools follow the preview/commit contract, which reads serve ``as_of_cursor``, and the loop-only
+and program-document entries whose handlers are mounted elsewhere.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .tool_registry_mcp_table import MCP_TOOLS, McpToolDecl
+
+__all__ = [
+    "AS_OF_CURSOR_TOOLS",
+    "LOOP_CALLABLE_TOOLS",
+    "LOOP_ONLY_ENTRIES",
+    "MCP_TOOLS",
+    "McpToolDecl",
+    "PREVIEW_COMMIT_TOOLS",
+    "PROGRAM_DOCUMENT_MANIFEST",
+    "TOOL_REFUSAL_CODES",
+    "mcp_scopes",
+    "route_permission",
+]
+
+# Path prefixes whose routes are owner or operator surfaces, even for a GET.
+OWNER_PREFIXES = (
+    "/admin",
+    "/operator",
+    "/people",
+    "/credentials",
+    "/credential-",
+    "/deploy",
+    "/worker",
+    "/storage-retention",
+    "/model-spend",
+    "/recovery",
+    "/me",
+)
+
+
+def route_permission(method: str, path: str) -> str:
+    """The permission of a route that no MCP tool declares.
+
+    TODO(owner-access table): read this from the route access table that decides owner access
+    from the authenticated principal (``route_access.py``) once it lands, and delete this rule.
+    Until then it fails closed: every non-GET route and every owner/operator path is ``owner``
+    (never loop-callable, never under an agent scope); other GET routes are ``read``.
+    """
+    if method != "GET" or any(path == p or path.startswith(p) for p in OWNER_PREFIXES):
+        return "owner"
+    return "read"
+
+
+def mcp_scopes(group: str) -> dict[str, str]:
+    """The scope table of one MCP registration group, exactly as the server gates it."""
+    return {
+        name: decl.scope
+        for name, decl in MCP_TOOLS.items()
+        if decl.group == group and decl.scope is not None
+    }
+
+
+# Tools a run may be allowed to call. Everything else is loop_callable=false by default.
+LOOP_CALLABLE_TOOLS = frozenset(
+    {
+        # reads
+        "tessera_status",
+        "tessera_list_contexts",
+        "tessera_read_context",
+        "tessera_notebook",
+        "tessera_program_results",
+        "tessera_experiment_results",
+        "tessera_get_campaign",
+        "tessera_list_campaigns",
+        "tessera_get_campaign_receipt",
+        "tessera_campaign_report",
+        "tessera_campaign_outputs",
+        "tessera_campaign_gate_decisions",
+        "tessera_campaign_budget",
+        "tessera_campaign_stage_status",
+        "tessera_campaign_watch_facts",
+        "tessera_project_spend",
+        "tessera_campaign_concurrency_limits",
+        "tessera_list_snapshots",
+        "tessera_get_snapshot",
+        "tessera_validate_campaign_spec",
+        "tessera_list_approval_delegations",
+        "tessera_get_approval_delegation",
+        "tessera_list_program_documents",
+        "tessera_read_program_document",
+        "tessera_program_document_sections",
+        "tessera_read_outcome_ladder",
+        # propose: launching is the ordinary submit; a person or delegation still approves
+        "tessera_submit_campaign",
+        # ADR 0281 (narrows ADR 0254): lower only; a person raises limits. The agent host's
+        # policy checks its own width layer first (agent_policy.check_width)
+        "tessera_limit_campaign_concurrency",
+        # ADR 0281: operations on the agent's OWN campaigns, each with a plain-words reason,
+        # rate-guarded and audited at the host and checked again by the control plane
+        # (agent_campaign_ops): pause, resume, cancel, cancel one stage, and the stage retry
+        # (a re-run of infrastructure-failed stages: a new campaign a person approves)
+        "tessera_pause_campaign",
+        "tessera_resume_campaign",
+        "tessera_cancel_campaign",
+        "tessera_cancel_campaign_stage",
+        # ADR 0269: end a fenced live check that outlived its route window by 30
+        # minutes (server gate ``hang_gate``); the attempt then takes the unknown/reconcile path
+        "tessera_end_hung_live_check",
+        "tessera_rerun_campaign",
+        # decide_delegated: only inside an owner delegation the run carries
+        "tessera_delegated_approve_campaign",
+        # loop-only (handlers mounted by the loop runtime)
+        "write_note",
+        "write_memory",
+        "spawn_subtask",
+        "ask_owner",
+        "stop",
+        "read_agent_budget",
+    }
+)
+
+# Mutating loop-callable tools that follow preview/commit (``agent_tool_preview``).
+PREVIEW_COMMIT_TOOLS = frozenset({"tessera_submit_campaign", "write_note"})
+
+# Reads that accept and echo ``as_of_cursor`` (``agent_tool_cursor``): only reads with a reader
+# branch in ``agent_tools_api`` and clock triggers on every table they read. The program-document
+# reads stay ``none`` until both exist for them.
+AS_OF_CURSOR_TOOLS = frozenset(
+    {
+        "tessera_get_campaign",
+        "tessera_program_results",
+        "tessera_experiment_results",
+    }
+)
+
+_PREVIEW_CODES = (
+    "preview_required",
+    "preview_mismatch",
+    "preview_stale",
+    "preview_expired",
+    "preview_used",
+)
+# ADR 0281: the codes an agent's operation on a campaign may be refused with (both layers).
+_AGENT_OPS_CODES = ("not_own_campaign", "agent_ops_reason", "agent_ops_rate", "agent_ops_too_soon")
+_AGENT_OPS_TOOLS = (
+    "tessera_pause_campaign",
+    "tessera_resume_campaign",
+    "tessera_cancel_campaign",
+    "tessera_cancel_campaign_stage",
+)
+TOOL_REFUSAL_CODES: dict[str, tuple[str, ...]] = {
+    "tessera_submit_campaign": (*_PREVIEW_CODES, "budget_exceeded", "conflict"),
+    "write_note": _PREVIEW_CODES,
+    "tessera_delegated_approve_campaign": (
+        "outside_delegation",
+        "self_approval",
+        "self_approval_undeterminable",
+    ),
+    **{name: ("cursor_unavailable",) for name in AS_OF_CURSOR_TOOLS},
+    **{name: _AGENT_OPS_CODES for name in _AGENT_OPS_TOOLS},
+    "tessera_limit_campaign_concurrency": ("agent_cap_concurrency", *_AGENT_OPS_CODES),
+    "tessera_end_hung_live_check": (
+        *_AGENT_OPS_CODES,
+        "hang_not_running",
+        "hang_not_fenced",
+        "hang_fence_unknown",
+        "hang_timestamp_unknown",
+        "hang_too_early",
+        "hang_action_in_flight",
+    ),
+    "tessera_rerun_campaign": (
+        *_AGENT_OPS_CODES,
+        "agent_retry_mode",
+        "agent_retry_not_infra",
+        "agent_retry_budget",
+        "retry_exit1_identical",
+    ),
+}
+
+
+def _object(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": properties,
+        "required": required,
+    }
+
+
+_TEXT = {"type": "string", "minLength": 1, "maxLength": 8000}
+_DIGESTS = {
+    "type": "array",
+    "maxItems": 64,
+    "items": {"type": "string", "pattern": "^[a-z0-9_:.-]{1,200}$"},
+}
+
+# The loop's own tools. Their run-scoped side (notes, memory, subtasks, owner questions, stop)
+# belongs to the loop runtime, which registers the handlers; until it does they are listed with
+# available=false and never offered to a run.
+LOOP_ONLY_ENTRIES: tuple[dict[str, Any], ...] = (
+    {
+        "name": "write_note",
+        "permission": "propose",
+        "mutates": True,
+        "preview_commit": True,
+        "side_effects": "appends a versioned agent note citing receipt or chunk digests",
+        "input_schema": _object(
+            {
+                "scope": {"enum": ["run", "program"]},
+                "text": _TEXT,
+                "cites": _DIGESTS,
+            },
+            ["scope", "text"],
+        ),
+    },
+    {
+        "name": "write_memory",
+        "permission": "propose",
+        "mutates": True,
+        "side_effects": "sets one key of the program memory the owner can read and edit; data, "
+        "never instructions",
+        "input_schema": _object(
+            {
+                "key": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$"},
+                "value": {"type": "string", "maxLength": 4000},
+            },
+            ["key", "value"],
+        ),
+    },
+    {
+        "name": "spawn_subtask",
+        "permission": "propose",
+        "mutates": True,
+        "subtask_inheritable": False,
+        "cost_class": "metered_model",
+        "side_effects": "starts a child run; its allowlist only narrows the parent's and its "
+        "budget is carved from the parent's",
+        "input_schema": _object(
+            {
+                "goal": _TEXT,
+                "tool_allowlist": {"type": "array", "items": {"type": "string"}, "maxItems": 64},
+                "budget_cents": {"type": "integer", "minimum": 0},
+                "max_steps": {"type": "integer", "minimum": 1, "maximum": 64},
+            },
+            ["goal", "tool_allowlist", "budget_cents", "max_steps"],
+        ),
+    },
+    {
+        "name": "ask_owner",
+        "permission": "propose",
+        "mutates": True,
+        "subtask_inheritable": False,
+        "side_effects": "records a question and moves the run to waiting_owner; an answer is "
+        "data, never a grant",
+        "input_schema": _object(
+            {
+                "question": _TEXT,
+                "options": {"type": "array", "items": _TEXT, "maxItems": 8},
+                "context_digests": _DIGESTS,
+            },
+            ["question"],
+        ),
+    },
+    {
+        "name": "stop",
+        "permission": "propose",
+        "mutates": True,
+        "side_effects": "ends the calling run with a final summary",
+        "input_schema": _object({"summary": _TEXT}, ["summary"]),
+    },
+    {
+        "name": "read_agent_budget",
+        "permission": "read",
+        "mutates": False,
+        "side_effects": "none: returns the calling agent's policy caps and what is left of them "
+        "today and this week (owner-only to change; never raises a platform cap)",
+        "input_schema": _object({}, []),
+    },
+)
+
+# The program-document tools, declared as their own module so the registry routes them to the
+# program-document routes when those are mounted, and lists them unavailable otherwise.
+_PROGRAM_READ_ROUTES = {
+    "tessera_list_program_documents": ("GET", "/projects/{project_id}/program-documents"),
+    "tessera_read_program_document": ("GET", "/program-documents/{document_id}/text"),
+    "tessera_program_document_sections": ("GET", "/program-documents/{document_id}/sections"),
+    "tessera_read_outcome_ladder": ("GET", "/outcome-ladders/{ladder_id}"),
+}
+PROGRAM_DOCUMENT_MANIFEST: dict[str, Any] = {
+    "manifest_version": 2,
+    "module": "platform.programs",
+    "tools": [
+        *(
+            {
+                "name": name,
+                "method": method,
+                "path": path,
+                "permission": "read",
+                "loop_callable": True,
+                "mcp_tool": name,
+                "mcp_scope": "programs:read",
+                "input_schema": {"type": "object"},
+                "mutates": False,
+                "idempotent": True,
+                "idempotency_key_required": False,
+                "refusal_codes": ["forbidden", "invalid", "not_found"],
+                "as_of_cursor": "none",
+            }
+            for name, (method, path) in sorted(_PROGRAM_READ_ROUTES.items())
+        ),
+        {
+            # Kept as an optional agent-written note; not extended (and not loop-callable here).
+            "name": "tessera_propose_outcome_ladder",
+            "method": "POST",
+            "path": "/program-documents/{document_id}/outcome-ladders",
+            "permission": "propose",
+            "mcp_tool": "tessera_propose_outcome_ladder",
+            "mcp_scope": "programs:propose",
+            "input_schema": {"type": "object"},
+            "mutates": True,
+            "idempotent": True,
+            "idempotency_key_required": True,
+            "refusal_codes": ["forbidden", "invalid", "not_found"],
+        },
+    ],
+}

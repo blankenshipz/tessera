@@ -552,6 +552,9 @@ Evaluate every privileged operation as principal + action + resource + context.
 Humans, desktop partners, remote agents, supervisors, jobs, evaluators, publishers,
 and integrations have distinct identities. Roles supply defaults, not unlimited
 authority. Separate read/edit/execute/delegate/approve/publish/administer.
+The control API decides owner access from the authenticated credential through one route access table
+([ADR 0202](docs/decisions/0202-owner-access-from-principal.md)); self-asserted request headers only label
+an owner principal's decisions and never grant access. Agent-run credentials are never owner principals.
 
 Effective authority is the intersection of current organizational restrictions,
 principal/resource eligibility, approved session/task scope, and active parent

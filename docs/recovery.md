@@ -93,6 +93,16 @@ uv run --locked tessera db compact --state-dir .tessera --dry-run   # checks onl
 uv run --locked tessera db compact --state-dir .tessera [--backup-root /safe/place] [--min-free-bytes N]
 ```
 
+To see which tables take the space first, run the read-only report on the stopped database
+(it writes nothing, not even a lock file; ADR 0271):
+
+```sh
+uv run --locked tessera db table-sizes --state-dir .tessera [--top 20] [--max-seconds 900]
+```
+
+It reads every page once and holds a read lock while it does, so keep services stopped until
+it finishes; it stops itself at `--max-seconds`.
+
 Preconditions, all checked before anything is written: the maintenance lock
 (`<state-dir>/.maintenance.lock`) is free; the database is at the current schema (run
 `tessera migrate` first if not), is not a held restore and not a symbolic link; a backup root
@@ -130,6 +140,34 @@ To roll back after a successful run, stop the service and restore the kept bundl
 `GET /operator/health` reports a `database` object (freelist statistics) and raises a
 `db_compaction_recommended` warning when the reclaimable space is at least 64 MiB and at least
 25% of the file. The alert only recommends; nothing compacts on its own.
+
+## Control database journal mode (WAL switch)
+
+The control database is in rollback-journal mode (`delete`) unless switched. In that mode one
+long read transaction parks every writer at commit; in WAL mode it does not. The mode is stored
+in the database file; no service changes it. To switch, stop `tessera serve`, the Salad executor
+and anything else that opens the database, then (ADR 0268):
+
+```sh
+uv run --locked tessera db journal-mode --state-dir .tessera --to wal --dry-run   # checks only, writes nothing
+uv run --locked tessera db journal-mode --state-dir .tessera --to wal             # or --to delete to switch back
+uv run --locked tessera db checkpoint --state-dir .tessera                        # fold a leftover WAL in (after a crash)
+```
+
+The switch takes the maintenance lock exclusively, refuses while any other connection is open,
+folds any WAL into the database, switches, and checks that the file header records the new mode
+and that no `-wal`, `-shm` or `-journal` file remains (exit 1 if one does). Each run leaves a
+receipt under `<state-dir>/db-journal-mode/`. It is a header change plus a checkpoint, so it
+does not grow with the database size.
+
+In WAL mode every control connection checkpoints automatically and truncates the WAL back to
+64 MiB once no reader needs it; a long reader lets it grow by what is written meanwhile, and
+`sqlite_wal_large` is logged when it passes 1 GiB. `tessera serve` and the executor checkpoint
+as they stop. `deploy-upgrade`'s services-stopped backup refuses when a WAL still holds frames;
+run `tessera db checkpoint` and retry. Backups are always written in rollback-journal mode, so a
+restored database is in `delete` mode until it is switched again. Read-only tools leave empty
+`-wal`/`-shm` files next to a WAL database; they hold no data, and the checkpoint removes them.
+Rollback: stop services, `tessera db journal-mode --to delete`, start.
 
 ## Stale local-pilot workers and expired reservations
 
@@ -270,3 +308,21 @@ only when `auto_apply` is true. Status: `GET /storage-retention/status`, MCP
 `tessera_storage_retention_status`.
 
 `tessera retention verify` re-hashes every backup with restore's own validation and receipts which would not restore; the serve timer runs it daily (`backup_verify_interval_hours`) and status reports the last sweep.
+
+Planning and `verify` remember a backup that verified and has not changed on disk since, for
+`backup_verify_interval_hours`, so it is not re-hashed each step; `retention verify --full`
+re-hashes everything. The checks right before a deletion always hash in full (ADR 0271). Two
+options apply to `plan` and `apply`, and an apply needs the same options as its plan:
+
+```sh
+uv run --locked tessera retention plan --state-dir .tessera --backups-only          # skip the artifact walk
+uv run --locked tessera retention plan --state-dir .tessera --remove-unrestorable   # also list unrestorable control database backups
+uv run --locked tessera retention apply --state-dir .tessera --remove-unrestorable --plan-digest <digest>
+```
+
+`--remove-unrestorable` lists only control database backups that have a manifest file, have
+not changed for 24 hours and whose content is wrong (digest, integrity, metadata, a missing
+object or an unparseable manifest), and it is refused unless at least two different restorable
+control database backups remain. A backup of another schema version is reported as a schema
+mismatch and kept; one that cannot be read is kept. The keep-last count applies separately
+to `backup-extra<N>-<stamp>` backups of extra state directories.

@@ -29,7 +29,7 @@ from .approval_trust import (
     require_decision_actor,
 )
 from .migrations import LATEST_SCHEMA_VERSION, migrate_database, plan_digest
-from .sqlite_diagnostics import log_connection_pragmas_once, log_if_slow
+from .sqlite_diagnostics import log_connection_pragmas_once, log_if_slow, log_wal_size_if_large
 
 SCHEMA_VERSION = LATEST_SCHEMA_VERSION
 DATABASE_NAME = "tessera.sqlite3"
@@ -93,11 +93,29 @@ def _database_path(state_dir: Path) -> Path:
 # How long an official control connection waits out another writer's lock before raising
 # "database is locked". A transient control write lock has been observed to last about 30 s
 # (a runner tick or campaign cancel holding the rollback journal), so 10 s turned it into
-# failed heartbeats and readiness errors. The database stays in rollback-journal mode: official
-# backup/restore (recovery.py) normalizes snapshots to journal_mode=DELETE and rejects -wal/-shm
-# sidecars, so WAL is not used. Intentionally non-blocking paths (compaction, recovery probes)
-# keep their own busy_timeout=0 and are not affected.
+# failed heartbeats and readiness errors. Connections never change the journal mode: it is
+# stored in the file and only the offline ``tessera db journal-mode`` switch changes it
+# (db_journal.py). Backups are always written in rollback-journal mode (recovery.py), whatever
+# the live file uses. Intentionally non-blocking paths (compaction, recovery probes) keep their
+# own busy_timeout=0 and are not affected.
 CONTROL_BUSY_TIMEOUT_SECONDS = 45
+
+# In WAL mode the log is checkpointed into the database by the committing connection once it
+# holds this many pages (SQLite's default, set explicitly). A reader's snapshot pins the frames
+# after its start, so while a long read runs the log grows by what is written meanwhile; once
+# no reader needs it the next checkpoint lets the log restart and it is truncated back to
+# CONTROL_JOURNAL_SIZE_LIMIT_BYTES instead of keeping its high-water size on disk. Both are
+# per-connection settings and change nothing in rollback-journal mode.
+CONTROL_WAL_AUTOCHECKPOINT_PAGES = 1000
+CONTROL_JOURNAL_SIZE_LIMIT_BYTES = 64 << 20
+
+# In rollback-journal mode a writer whose dirty pages outgrow the page cache (default 2 MiB,
+# about 500 pages) spills them into the database file in mid-transaction, which takes the
+# EXCLUSIVE lock and locks every reader out until COMMIT; readers otherwise only wait during
+# COMMIT itself. A writer may keep up to this many pages (about 32 MiB at 4 KiB pages) before it
+# spills (ADR 0267). Not a multiple of 256 on purpose: SQLite also uses the value's low 8 bits
+# as the on/off test, so 256, 4096 or 8192 would disable spilling altogether (8 or 16 would not).
+CONTROL_CACHE_SPILL_PAGES = 8191
 
 # A caller that must not sit in a SQLite lock wait (the Salad live check's keepalive: its guardian
 # beat may not wait behind another writer) lowers the wait for the connections it opens. A
@@ -129,7 +147,11 @@ def _connect(database_path: Path) -> sqlite3.Connection:
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute(f"PRAGMA busy_timeout = {int(wait * 1000)}")
+    connection.execute(f"PRAGMA cache_spill = {CONTROL_CACHE_SPILL_PAGES}")
+    connection.execute(f"PRAGMA wal_autocheckpoint = {CONTROL_WAL_AUTOCHECKPOINT_PAGES}")
+    connection.execute(f"PRAGMA journal_size_limit = {CONTROL_JOURNAL_SIZE_LIMIT_BYTES}")
     log_connection_pragmas_once(connection, "control")
+    log_wal_size_if_large(database_path)
     return connection
 
 
@@ -204,7 +226,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
             schema_version INTEGER NOT NULL
         );
-        INSERT INTO schema_meta (singleton, schema_version) VALUES (1, 93);
+        INSERT INTO schema_meta (singleton, schema_version) VALUES (1, 96);
 
         CREATE TABLE organizations (
             id TEXT PRIMARY KEY,
@@ -488,6 +510,14 @@ def _create_schema(connection: sqlite3.Connection) -> None:
     from .output_lookup_indexes import create_output_lookup_indexes
 
     create_output_lookup_indexes(connection)
+    from .campaign_receipt_revisions import create_receipt_revisions_schema
+    from .route_state_lookup import create_route_latest_state_indexes
+
+    create_route_latest_state_indexes(connection)
+    create_receipt_revisions_schema(connection)
+    from .agent_tool_cursor import create_agent_tool_schema
+
+    create_agent_tool_schema(connection)
 
 
 def _lock_wait_ran_out(error: sqlite3.Error) -> bool:
@@ -625,6 +655,28 @@ def canonical_digest(payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+# Marks an idempotency row that keeps only a digest of the command's response, not the
+# response itself. No full response ever carries this key.
+IDEMPOTENCY_STUB_KEY = "idempotency_stub"
+
+
+def idempotency_stub(response: dict[str, Any], **anchors: Any) -> dict[str, Any]:
+    """A small stand-in for a command response in the idempotency table.
+
+    It keeps the response's canonical digest and size, plus any ``anchors`` a replay needs
+    to rebuild the exact response from durable state (see ``Store._mutate``'s
+    ``replay_stub``). Used where storing the whole response would copy large state that is
+    already kept elsewhere.
+    """
+    encoded = json.dumps(response, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return {
+        **anchors,
+        IDEMPOTENCY_STUB_KEY: "digest_only",
+        "digest": hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
+        "bytes": len(encoded.encode("utf-8")),
+    }
+
+
 class Store:
     def __init__(self, state_dir: Path):
         self.database_path = _database_path(state_dir)
@@ -642,6 +694,32 @@ class Store:
         connection = _connect(self.database_path)
         try:
             check_route(connection, actor, method, path)
+        finally:
+            connection.close()
+
+    def owner_access(self, actor: dict[str, Any]) -> bool:
+        """Whether an authenticated control credential is an owner principal (ADR 0202).
+
+        Owner principals are the root ``local_owner`` and a ``human_session`` that is neither an
+        external-agent credential nor a smoke approver. Agent and worker credentials (with or
+        without a reasoning grant or an agent-run purpose) never are. Decided from the stored
+        credential alone; no request header is consulted.
+        """
+        if actor.get("role") != "human":
+            return False
+        if actor.get("kind") == "local_owner":
+            return self._is_root_owner(actor)
+        if actor.get("kind") != "human_session":
+            return False
+        from .smoke_credentials import approver_grant
+
+        connection = _connect(self.database_path)
+        try:
+            external = connection.execute(
+                "SELECT 1 FROM external_agent_scopes WHERE credential_id=?",
+                (actor["credential_id"],),
+            ).fetchone()
+            return external is None and approver_grant(connection, actor) is None
         finally:
             connection.close()
 
@@ -1544,14 +1622,27 @@ class Store:
         *,
         audience: str = "control",
         replay_guard: Any | None = None,
+        stub_response: Any | None = None,
+        replay_stub: Any | None = None,
     ) -> tuple[int, dict[str, Any]]:
+        """Run ``command`` once per idempotency key, in one write transaction.
+
+        By default the full response is stored and a same-key, same-request retry returns
+        it. ``stub_response(status, response)`` stores a small digest stub (see
+        ``idempotency_stub``) in the same row and transaction instead. A retry of a stubbed
+        row is answered only through ``replay_stub(connection, principal, stub)``, which must
+        rebuild a response whose canonical digest equals the stub's; without
+        ``replay_stub``, or on a digest mismatch, the retry is refused with Conflict.
+        """
         connection = _connect(self.database_path)
         live_principal: dict[str, Any] | None = None
         lineage_token = None
         recovery_state: str | None = None
         write_started = time.monotonic()
+        write_locked: float | None = None
         try:
             connection.execute("BEGIN IMMEDIATE")
+            write_locked = time.monotonic()
             live_principal = self._live_principal(connection, principal, audience=audience)
             if live_principal.get("kind") == "human_session":
                 from .smoke_credentials import check_route
@@ -1580,6 +1671,17 @@ class Store:
                 if existing["request_digest"] != digest:
                     raise Conflict("Idempotency key was already used with a different request.")
                 response = json.loads(existing["response_json"])
+                if (
+                    stub_response is not None
+                    and isinstance(response, dict)
+                    and IDEMPOTENCY_STUB_KEY in response
+                ):
+                    if replay_stub is None:
+                        raise Conflict("This command keeps no replayable response; read state.")
+                    stub = response
+                    response = replay_stub(connection, live_principal, stub)
+                    if canonical_digest(response) != stub["digest"]:
+                        raise Conflict("Replayed response no longer matches its recorded digest.")
                 if replay_guard is not None:
                     replay_guard(connection, live_principal, response)
                 connection.execute("COMMIT")
@@ -1604,7 +1706,11 @@ class Store:
                     path,
                     digest,
                     status,
-                    json.dumps(response, separators=(",", ":"), sort_keys=True),
+                    json.dumps(
+                        response if stub_response is None else stub_response(status, response),
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    ),
                     utc_now(),
                 ),
             )
@@ -1637,6 +1743,10 @@ class Store:
                 _EVENT_LINEAGE.reset(lineage_token)
             connection.close()
             log_if_slow("command_write", write_started)
+            # ``command_write`` includes the wait for the lock; this one starts once the write
+            # owns it, so a slow line names a holder rather than a waiter (ADR 0258).
+            if write_locked is not None:
+                log_if_slow("command_write_held", write_locked)
 
     @staticmethod
     def _project(
@@ -1677,10 +1787,13 @@ class Store:
                     (actor["credential_id"],),
                 ).fetchone()
             )
-        if principal.get(AUTOMATION_KEY):
-            actor[AUTOMATION_KEY] = principal[AUTOMATION_KEY]
-        if principal.get(DELEGATION_KEY):
-            actor[DELEGATION_KEY] = principal[DELEGATION_KEY]
+        # The automation labels belong to owner principals only (ADR 0202): the API refuses them
+        # from any other credential, and they are never carried onto a non-human actor.
+        if actor["role"] == "human":
+            if principal.get(AUTOMATION_KEY):
+                actor[AUTOMATION_KEY] = principal[AUTOMATION_KEY]
+            if principal.get(DELEGATION_KEY):
+                actor[DELEGATION_KEY] = principal[DELEGATION_KEY]
         if external:
             raise Forbidden("External agents must use scoped external-agent endpoints.")
         return actor

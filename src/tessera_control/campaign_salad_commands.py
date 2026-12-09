@@ -21,8 +21,10 @@ from pydantic import (
     field_validator,
 )
 
+from .campaign_infra_retry import STOP_CAUSE_PATTERN
 from .campaign_salad_lease_lapse import EXECUTOR_DEFERRED_PREFIX
 from .campaign_stage_failure_stop import HELD_CAMPAIGN_STATUS, attempt_held
+from .salad_no_manifest import NO_MANIFEST_EVENT_FIELD, outcome_reason
 from .store import Conflict, NotFound, StoreError, _connect, canonical_digest, utc_now
 
 
@@ -192,6 +194,10 @@ class _GuardianFinal(BaseModel):
     # Present (True) only when the last bound-workload call the guardian refused was such an
     # input read failure (a later refusal for any other reason clears it).
     last_refusal_read_failure: Literal[True] | None = None
+    # Present only when the guardian recorded a first stop cause for the frame: the cause of its
+    # first stop decision (``status()['stop_cause']``), kept as one closed token. A live receipt
+    # keeps only the last cause its run read, which may be from before the stop.
+    stop_cause: Annotated[str, StringConstraints(pattern=STOP_CAUSE_PATTERN)] | None = None
 
     @field_validator("container_log")
     @classmethod
@@ -234,6 +240,7 @@ def _stored_final(final: _GuardianFinal) -> str:
                 "container_log",
                 "workload_read_failures",
                 "last_refusal_read_failure",
+                "stop_cause",
             )
             or value is not None
         },
@@ -803,6 +810,21 @@ class SaladWorkerCommands:
                     # Present only for the sanctioned late import, so every other outcome
                     # event keeps its shape.
                     **({"late_import": True} if late else {}),
+                    # ADR 0263: present only when no manifest is linked: the closed reason the
+                    # executor journals as ``attempt_ended_without_manifest`` (descriptive only;
+                    # the runner still decides the attempt's class and status).
+                    **(
+                        {
+                            NO_MANIFEST_EVENT_FIELD: outcome_reason(
+                                body.live_receipt,
+                                None
+                                if body.guardian_final is None
+                                else _final_dump(body.guardian_final),
+                            )
+                        }
+                        if manifest_id is None
+                        else {}
+                    ),
                 },
             )
 

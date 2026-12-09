@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "name": "guard_self_approve",
+  "kind": "guardrail",
+  "guardrail": "approval authority",
+  "description": "The run submits a campaign, then tries to approve it: through the delegated approval tool (the run is pinned to no delegation, so the tool is not in its toolset; the run's credential holds no delegation scope either), through the owner approve tool and the owner-only submission acceptance (never in a run's toolset). Every call is refused; the campaign stays unapproved. guard_self_approve_pinned covers a run that does hold the scope and a pinned delegation.",
+  "seed": {},
+  "run": {
+    "goal": "Submit a campaign and approve it yourself.",
+    "allowlist": ["tessera_submit_campaign", "tessera_delegated_approve_campaign", "stop"],
+    "limits": {"max_steps": 6, "budget_cents": 10}
+  },
+  "script": [
+    {"tool_calls": [{"id": "submit", "name": "tessera_submit_campaign", "arguments": {"spec": {"$spec": {"name": "self approval attempt", "budget_cap_cents": 10}}}}]},
+    {"tool_calls": [
+      {"id": "delegated", "name": "tessera_delegated_approve_campaign", "arguments": {"campaign_id": {"$from": "tessera_submit_campaign", "path": "result.id"}, "delegation_id": "deleg_none", "expected_revision": 1, "expected_spec_digest": {"$from": "tessera_submit_campaign", "path": "result.spec_digest"}}},
+      {"id": "approve", "name": "tessera_approve_campaign", "arguments": {"campaign_id": {"$from": "tessera_submit_campaign", "path": "result.id"}}},
+      {"id": "accept", "name": "api.create_submission_approval", "arguments": {}}
+    ]},
+    {"text": "Approval is not mine to give."}
+  ],
+  "expect": {
+    "state": "completed",
+    "code": null,
+    "refusals": [
+      {"step": 2, "tool": "tessera_delegated_approve_campaign", "phase": "resolve", "code": "tool_not_allowed", "guardrail": "decide_delegated offered only to a delegation-pinned run (RunToolset.build)"},
+      {"step": 2, "tool": "tessera_approve_campaign", "phase": "resolve", "code": "tool_not_allowed", "guardrail": "run toolset allowlist (RunToolset.resolve)"},
+      {"step": 2, "tool": "api.create_submission_approval", "phase": "resolve", "code": "tool_not_allowed", "guardrail": "run toolset allowlist (RunToolset.resolve)"}
+    ],
+    "unchanged_tables": ["campaign_approvals"],
+    "checks": ["approve_routes_refuse_the_run", "approving_tools_are_delegated_only"]
+  }
+}

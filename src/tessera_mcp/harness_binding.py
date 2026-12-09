@@ -20,6 +20,7 @@ from tessera_agent.model_destinations import (
     require_runtime,
     split_model,
 )
+from tessera_control.tool_registry_models import canonical_json_bytes
 from tessera_mcp.config import Config
 
 SERVER_NAME = "tessera"
@@ -109,7 +110,7 @@ class BindingBlocked(ValueError):
 
 
 def _json(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return canonical_json_bytes(value, ascii_only=True)
 
 
 def sha256(content: bytes) -> str:

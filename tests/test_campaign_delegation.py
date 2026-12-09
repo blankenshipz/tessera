@@ -116,7 +116,8 @@ def test_owner_approval_class_and_label_are_carried(tmp_path):
     # without the marker the same unlabelled owner is refused (next test).
 
 
-def test_bare_owner_cannot_approve_without_label(tmp_path):
+def test_bare_owner_approves_and_is_recorded_unlabelled(tmp_path):
+    # ADR 0202: the root owner is admitted by principal, with or without a label.
     env = Env(tmp_path)
     owner = {key: value for key, value in env.owner.items() if key != "automation_label"}
     campaign = env.submit(owner)
@@ -124,9 +125,9 @@ def test_bare_owner_cannot_approve_without_label(tmp_path):
         "expected_revision": campaign["revision"],
         "expected_spec_digest": campaign["spec_digest"],
     }
-    with pytest.raises(Forbidden, match="human_session"):
-        env.store.approve_campaign(owner, campaign["id"], "a", canonical_digest(body), body)
-    assert env.query("SELECT count(*) AS n FROM campaign_approvals")[0]["n"] == 0
+    env.store.approve_campaign(owner, campaign["id"], "a", canonical_digest(body), body)
+    rows = env.query("SELECT decision_class FROM campaign_approvals")
+    assert [r["decision_class"] for r in rows] == ["owner_unlabelled"]
 
 
 def test_marker_without_intent_is_refused_and_writes_nothing(tmp_path):

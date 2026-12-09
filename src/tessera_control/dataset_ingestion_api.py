@@ -12,6 +12,7 @@ from .dataset_ingestion_models import (
     RegisterDatasetSnapshot,
     ReviewIngestionProposal,
 )
+from .route_access import declare_routes
 from .store import canonical_digest
 
 router = APIRouter()
@@ -68,3 +69,14 @@ def review_ingestion_proposal(
         actor, proposal_id, key, canonical_digest(payload), payload
     )
     return JSONResponse(status_code=status, content=response)
+
+
+declare_routes(
+    router,
+    {
+        "POST /studies/{study_id}/dataset-snapshots": "propose",
+        "GET /studies/{study_id}/dataset-snapshots": "read",
+        "POST /studies/{study_id}/dataset-ingestion-proposals": "propose",
+        "POST /dataset-ingestion-proposals/{proposal_id}/review": "owner",
+    },
+)

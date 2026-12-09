@@ -18,6 +18,7 @@ from . import deploy_check, deploy_state
 from .deploy_check import Finding
 from .external_agent_api import Actor as ExternalActor
 from .provider_registration_api import ProviderRegistrationStore, registration_store
+from .route_access import declare_routes
 
 router = APIRouter(prefix="/admin/deploy-check")
 Registration = Annotated[ProviderRegistrationStore, Depends(registration_store)]
@@ -48,3 +49,11 @@ def read_deploy_check(actor: ExternalActor, store: Registration, request: Reques
     )
     report["scope"] = "control-plane"
     return report
+
+
+declare_routes(
+    router,
+    {
+        "GET /admin/deploy-check": "read",
+    },
+)

@@ -18,6 +18,7 @@ from .agent_research_models import (
 )
 from .external_agent_api import Actor, Key
 from .external_agent_models import PromoteAgentProposal
+from .route_access import declare_routes
 
 router = APIRouter()
 
@@ -189,3 +190,26 @@ def agent_notebook(
         limit=limit,
         max_bytes=max_bytes,
     )
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/agent-authority-requests": "propose",
+        "GET /projects/{project_id}/agent-authority-requests": "read",
+        "POST /projects/{project_id}/agent-authority-grants": "owner",
+        "GET /agent-authority-grants/{grant_id}": "read",
+        "POST /agent-authority-grants/{grant_id}/revoke": "owner",
+        "POST /agent-authority-grants/{grant_id}/delegate": "propose",
+        "POST /agent-authority-grants/{grant_id}/consume": "propose",
+        "POST /projects/{project_id}/agent-workflow-proposals": "propose",
+        "GET /projects/{project_id}/agent-workflow-proposals": "read",
+        "GET /agent-research-proposals/{proposal_id}": "read",
+        "POST /agent-research-proposals/{proposal_id}/promote": "owner",
+        "POST /agent-research-proposals/{proposal_id}/decline": "owner",
+        "POST /projects/{project_id}/agent-observations": "propose",
+        "POST /projects/{project_id}/agent-review-requests": "propose",
+        "GET /projects/{project_id}/agent-notebook/export": "read",
+        "GET /projects/{project_id}/agent-notebook": "read",
+    },
+)

@@ -32,6 +32,8 @@ from .campaign_infra_retry import (
     REALLOCATED_PRECUSTODY,
     SAFETY_STOP_CAUSES,
     SALAD_INTERRUPTED,
+    closed_stop_cause,
+    never_allocated_marked,
     provisioning_overrun,
 )
 from .campaign_models import SALAD_BACKEND, SALAD_RUNTIME, SALAD_TARGET, SaladStageSpec
@@ -71,12 +73,15 @@ from .campaign_salad_lease_cap import admission_refusal as lease_cap_admission_r
 from .campaign_store import SALAD_REFUSAL
 from .models import ExecutionSpec
 from .remote_execution_models import salad_route_window_refusal
+from .route_width import ROUTE_WIDTH_ERROR, is_route_width
 from .salad_alternate_profiles import operator_chain, profile_order
 from .salad_campaign_profiles import (
     PROFILES_SCHEMA,
     SaladCampaignProfile,
     SaladCampaignProfiles,
+    cpu_quota_image_refusal,
     stage_has_nonpublic_input,
+    vcpu_declaration_refusal,
 )
 from .salad_exit_watch import FAILURE_CLASS as EXIT_FAILURE_CLASS
 from .salad_exit_watch import container_exit_receipt
@@ -135,46 +140,117 @@ def _provider_moved_final(final: Any) -> bool:
     )
 
 
+# ADR 0264: closed tokens naming the guardian-recorded evidence that the provider moved the run's
+# allocation, in the order they are checked (the first that holds is named).
+MOVE_EVIDENCE = ("move_record", "machines", "allocation_changed")
+# ADR 0264: the runtime's status line could not be read (the tail is unavailable, empty or not
+# recorded), custody had begun, and the guardian's record shows a move.
+TAIL_UNREADABLE_SIGNAL = "tail_unreadable_reallocated"
+
+
+def _move_evidence(final: Any) -> str | None:
+    """The first ``MOVE_EVIDENCE`` token the guardian's own recorded final supports, else None.
+
+    * ``move_record``: ``_provider_moved_final`` (the strongest record);
+    * ``machines``: its closed system-events read saw the group on two or more distinct
+      machines (Salad moved the allocation at least once);
+    * ``allocation_changed``: its recorded stop reason is the allocation change.
+
+    Only the guardian's final is read, never the live receipt's words, and never exit codes.
+    ``allocation_uncertain`` alone is not evidence: the executor's projection defaults a missing
+    flag to True (an unclean final), which says nothing about a move."""
+    from .salad_events import closed_record
+
+    if type(final) is not dict:
+        return None
+    if _provider_moved_final(final):
+        return "move_record"
+    events = closed_record(final.get("start_events"))
+    if events is not None and events["outcome"] == "read" and events["machines"] >= 2:
+        return "machines"
+    if final.get("reason") == "allocation_changed":
+        return "allocation_changed"
+    return None
+
+
+def _tail_unreadable(container_log: Any) -> str | None:
+    """A closed token when the recorded tail could not show the runtime's last word (none
+    recorded, malformed, ``unavailable`` for any closed reason, or ``empty``), else None. A
+    tail that was read and holds lines is readable even with no status line in it."""
+    from .salad_container_log import closed_container_log
+
+    closed = closed_container_log(container_log)
+    if closed is None:
+        return "not_recorded"
+    if closed["outcome"] == "unavailable":
+        return closed["reason"]
+    if closed["outcome"] == "empty":
+        return "empty"
+    return None
+
+
 def _runtime_exit_on_moved_frame(final: Any, receipt: Any) -> str | None:
     """``infra_salad_reallocated`` detail for a recorded non-zero exit the provider move caused,
     else None (the exit stays ``salad_container_exited_nonzero``, permanent).
 
-    Needs the guardian's own final to show a provider move, and then one of:
+    One of:
 
-    * the runtime's last status line in the guardian's log tail names a custody or input
-      refusal (``RUNTIME_CUSTODY_REASONS``) and no status line names ``entry``; or
-    * the tail holds no runtime status line (unavailable, unread, sealed or cut) and the run
-      never began custody (the receipt's ``custody_work_begun`` is exactly False, from the
-      guardian's status), so the stage's code never ran.
+    * ADR 0224: the guardian's own move record (``_provider_moved_final``), and the runtime's
+      last status line in the guardian's log tail names a custody or input refusal
+      (``RUNTIME_CUSTODY_REASONS``) with no status line naming ``entry``, or the tail holds no
+      runtime status line and the run never began custody (the receipt's ``custody_work_begun``
+      is exactly False, from the guardian's status), so the stage's code never ran (signal
+      ``runtime_exit``); or
+    * ADR 0264: any guardian move evidence (``_move_evidence``: the move record, two or more
+      machines in its system-events read, or an ``allocation_changed`` stop reason), the tail
+      could not be read at all (``_tail_unreadable``), and the first rule did not apply (signal
+      ``tail_unreadable_reallocated``). A crash on a moved allocation is infrastructure unless
+      something positively names the stage's own code; the infra retry bound still caps the
+      attempts. Only this branch reads the wider evidence, so a readable tail keeps the ADR 0224
+      and ADR 0227 rules exactly as they were.
 
     The tail is untrusted text, so it only narrows what the guardian's record shows: a status
-    line naming ``entry``/``entry_timeout`` anywhere keeps the exit permanent, and an
-    unavailable or unreadable tail with custody begun stays permanent (an unknown cause is not
-    loosened). Exit codes are never consulted (``infra_exit_codes`` is unchanged)."""
+    line naming ``entry``/``entry_timeout`` anywhere, a last failed line naming another
+    stage-side reason, or a readable tail with no status line keeps the exit permanent. Without
+    move evidence it stays permanent whatever the tail says. Exit codes are never consulted
+    (``infra_exit_codes`` is unchanged)."""
     from .salad_container_log import runtime_status_lines
 
-    if not _provider_moved_final(final):
+    evidence = _move_evidence(final)
+    if evidence is None:
         return None
-    lines = runtime_status_lines(final.get("container_log"))
+    moved = evidence == "move_record"
+    container_log = final.get("container_log")
+    lines = runtime_status_lines(container_log)
     if any(line.get("reason") in RUNTIME_ENTRY_REASONS for line in lines):
         return None
     failed = [line for line in lines if line.get("status") == "failed"]
     last = failed[-1] if failed else None
     begun = receipt.get("custody_work_begun") if type(receipt) is dict else None
+    signal = RUNTIME_EXIT_SIGNAL
     if last is not None:
         # The runtime said why it failed: only a custody or input refusal is the move's doing.
         # A pre-claim failure (argv, manifest, fetch, install) is the stage's own, even though
         # custody never began, and a crash loop is what makes the provider move a group.
-        if last.get("reason") not in RUNTIME_CUSTODY_REASONS:
+        if not moved or last.get("reason") not in RUNTIME_CUSTODY_REASONS:
             return None
         step = f", step {last['step']}" if "step" in last else ""
         cause = f"the runtime reported {last['reason']}{step}"
-    elif begun is False:
+    elif moved and begun is False:
         cause = "custody never began"
     else:
-        return None
+        unreadable = _tail_unreadable(container_log)
+        if unreadable is None:
+            # A tail that was read and names no status line is not an unreadable one.
+            return None
+        signal = TAIL_UNREADABLE_SIGNAL
+        cause = f"the log tail was unreadable ({unreadable}); move evidence {evidence}"
     return (
-        f"{INFRA_SALAD_REALLOCATED}: signal={RUNTIME_EXIT_SIGNAL}; the container exited non-zero "
+        f"{INFRA_SALAD_REALLOCATED}: signal={signal}; the container exited non-zero "
+        f"after the provider moved the allocation ({cause}); no record names the stage's own "
+        "code as the failure"
+        if signal == TAIL_UNREADABLE_SIGNAL
+        else f"{INFRA_SALAD_REALLOCATED}: signal={signal}; the container exited non-zero "
         f"after the provider moved the allocation ({cause}); the stage's own code did not fail"
     )[:500]
 
@@ -304,11 +380,12 @@ def route_end_confirmed(state: Mapping[str, Any] | None) -> bool:
 def unknown_route_slot_holders(rt: RunnerServices) -> list[dict[str, Any]]:
     """``unknown`` Salad attempts that hold a slot: grant not reconciled and route end not
     confirmed by control. One ``{attempt_id, campaign_id, reason}`` per holder."""
+    from .route_state_lookup import ROUTE_LATEST_STATE_SQL
+
     held: list[dict[str, Any]] = []
     for row in rt.rows(UNKNOWN_ROUTE_SQL):
         state = rt.one(
-            """SELECT payload_json FROM events WHERE event_type='remote_execution.state'
-            AND json_extract(payload_json,'$.id')=? ORDER BY cursor DESC LIMIT 1""",
+            ROUTE_LATEST_STATE_SQL,
             (row["route_id"],),
         )
         try:
@@ -547,7 +624,13 @@ class SaladRouteProvider:
         manifest_size_reader: Callable[[str], int | None] | None = None,
         route_width: int | None = None,
         settled_group_cleanup: bool = True,
+        guardian_frames: int = 1,
     ) -> None:
+        # The Salad guardian's ``max_open_billable_frames`` as the operator records it for
+        # control (``salad_guardian_max_open_billable_frames``, default 1). Only the adapter's
+        # hold estimate reads it, to charge the same admission gap the guardian charges; it
+        # never widens a cap or admits anything by itself.
+        self.guardian_frames = guardian_frames
         # Automatic deletion of settled container groups through the guardian
         # (``salad_settled_cleanup``); the operator's ``salad_settled_group_cleanup``.
         self.settled_group_cleanup = settled_group_cleanup is True
@@ -741,7 +824,9 @@ class SaladRouteProvider:
             if not items or not is_image_item(items[0]) or items[0]["argv"] != list(stage.argv):
                 raise ValueError("the manifest must be the stage's argv as its one image entry")
             files, hosts = public_file_items(stage)
-            if manifest != adapted_manifest(list(stage.argv), files, hosts):
+            # ADR 0278: the checkpoint interval is in the manifest exactly when the stage sets it.
+            every = getattr(stage, "checkpoint_every_seconds", None)
+            if manifest != adapted_manifest(list(stage.argv), files, hosts, every):
                 raise ValueError(
                     "the manifest must be the image entry plus exactly the stage's pinned files"
                 )
@@ -882,6 +967,10 @@ class SaladRouteProvider:
         )
         if refusal is not None:
             raise Conflict(f"Salad stage refused: {refusal}.")
+        # A profile that requires it: the stage's declared vCPU count is the container's own.
+        refusal = vcpu_declaration_refusal(profile, config.workload)
+        if refusal is not None:
+            raise Conflict(f"Salad stage refused: {refusal}.")
         refusal = public_artifact_refusal(stage, config)
         if refusal is not None:
             raise Conflict(f"Salad stage refused: {refusal}.")
@@ -900,6 +989,9 @@ class SaladRouteProvider:
                 f'"sha256:{stage.image.split("@sha256:", 1)[-1]}" to allowed_image_digests of '
                 f"profile {profile.name!r}."
             )
+        refusal = cpu_quota_image_refusal(profile, stage.image)
+        if refusal is not None:
+            raise Conflict(f"Salad stage refused: {refusal}.")
         if stage.max_exposure_cents > profile.max_run_cents:
             raise Conflict("Salad stage exposure exceeds the profile's per-run ceiling.")
         if not profile.gpu:
@@ -1098,8 +1190,10 @@ class SaladRouteProvider:
         moved = None if exited is None else _runtime_exit_on_moved_frame(final, receipt)
         if moved is not None:
             # A provider move broke the run's custody calls, not the stage's own code: the
-            # guardian's own final shows the move, and either the run never began custody or
-            # the GPU runtime's status line names a custody/input refusal (never ``entry``).
+            # guardian's own final shows the move, and either the run never began custody,
+            # the GPU runtime's status line names a custody/input refusal (never ``entry``), or
+            # the tail could not be read at all (ADR 0264: a crash is infrastructure unless a
+            # record positively names the stage's code).
             # Infrastructure, retried within ``retry.infra_retries`` and settled like any
             # provider-moved attempt (``_runtime_exit_on_moved_frame``).
             return Observation(
@@ -1429,18 +1523,22 @@ class SaladRouteProvider:
 
     @classmethod
     def _guardian_never_allocated(cls, rt: RunnerServices, attempt: Mapping[str, Any]) -> bool:
-        """The recorded guardian final carries ``never_allocated`` and nothing contradicts it: no
-        recorded exit, route-deadline record or allocation timeout (each has its own class), and
-        the final is closed. Missing or unknown evidence is False (today's behaviour)."""
-        if cls._guardian_record(rt, attempt, "never_allocated") is not True:
+        """The recorded guardian final carries ``never_allocated`` and nothing contradicts it
+        (``campaign_infra_retry.never_allocated_marked``, the predicate settlement reads too).
+        Missing or unknown evidence is False (today's behaviour)."""
+        if rt is None or attempt.get("id") is None:
             return False
-        return (
-            cls._guardian_record(rt, attempt, "status") in {"stopped", "reconciled"}
-            and cls._guardian_record(rt, attempt, "route_deadline") is None
-            and cls._guardian_record(rt, attempt, "allocation_timeout") is None
-            and cls._guardian_record(rt, attempt, "start_events") is None
-            and cls._guardian_record(rt, attempt, "start_failure") is None
+        row = rt._one(
+            "SELECT guardian_final_json FROM campaign_salad_attempts WHERE attempt_id=?",
+            (attempt["id"],),
         )
+        if row is None or row["guardian_final_json"] is None:
+            return False
+        try:
+            final = json.loads(row["guardian_final_json"])
+        except ValueError:
+            return False
+        return never_allocated_marked(final)
 
     @staticmethod
     def _allocation_timeout(
@@ -1917,6 +2015,15 @@ class SaladRouteProvider:
                 if final.get(key):
                     # Closed tokens only (event names, exit codes, machine count).
                     fields["guardian_" + key] = final[key]
+            if final.get("never_allocated") is True:
+                # The recorded final's own ADR 0225 marker, as stored (whether a recorded events
+                # read contradicts it is the class's question, not this field's).
+                fields["guardian_never_allocated"] = True
+            first_cause = closed_stop_cause(final.get("stop_cause"))
+            if first_cause is not None:
+                # The guardian's first stop cause as control recorded it (a live receipt's
+                # ``guardian_stop_cause`` is only the last cause its run read).
+                fields["guardian_first_stop_cause"] = first_cause
             exited = container_exit_receipt(final.get("start_events"), final.get("container_log"))
             if exited is not None:
                 fields["guardian_container_exit"] = exited
@@ -2015,6 +2122,7 @@ def register_provider_instance(
     guardian_reader: Any = None,
     route_width: int | None = None,
     settled_group_cleanup: bool = True,
+    guardian_frames: int = 1,
 ) -> ComputeProvider:
     """Register (or replace, when this module registered it before) the ``salad`` provider."""
     candidate = SaladRouteProvider(
@@ -2023,6 +2131,7 @@ def register_provider_instance(
         guardian_reader,
         route_width=route_width,
         settled_group_cleanup=settled_group_cleanup,
+        guardian_frames=guardian_frames,
     )
     instance = replace_provider(candidate) if _REGISTERED else register_provider(candidate)
     if not _REGISTERED:
@@ -2058,15 +2167,45 @@ def register_from_config(config: dict | None) -> None:
         from .guardian_record_reader import build_https_reader
 
         reader = build_https_reader(guardian_read)
+    guardian_reads = (config or {}).get("salad_guardian_reads")
+    if guardian_reads is not None:
+        # Several executor/guardian pairs on one Salad organization: control asks the one
+        # guardian that holds each reservation (``GuardianReaderSet``). Exclusive with the
+        # single ``salad_guardian_read``.
+        if guardian_read is not None:
+            raise ValueError("set salad_guardian_read or salad_guardian_reads, not both")
+        from .guardian_record_reader import build_https_reader_set
+
+        reader = build_https_reader_set(guardian_reads)
     width = (config or {}).get("salad_max_concurrent_routes")
-    if width is not None and (
-        isinstance(width, bool) or not isinstance(width, int) or not 1 <= width <= 4
-    ):
-        raise ValueError("salad_max_concurrent_routes must be an integer from 1 to 4")
+    if width is not None and (not is_route_width(width)):
+        raise ValueError("salad_max_concurrent_routes " + ROUTE_WIDTH_ERROR)
     cleanup = _settled_group_cleanup(config)
+    frames = _guardian_frames(config)
     register_provider_instance(
-        profiles, directory, reader, route_width=width, settled_group_cleanup=cleanup
+        profiles,
+        directory,
+        reader,
+        route_width=width,
+        settled_group_cleanup=cleanup,
+        guardian_frames=frames,
     )
+
+
+def _guardian_frames(document: dict | None) -> int:
+    """``salad_guardian_max_open_billable_frames``: the guardian's frame count as the operator
+    records it for control, an integer from 1 to the guardian's limit; absent or null is 1."""
+    value = (document or {}).get("salad_guardian_max_open_billable_frames")
+    if value is None:
+        return 1
+    from .worker_models import SALAD_GUARDIAN_FRAMES_MAX
+
+    if type(value) is not int or not 1 <= value <= SALAD_GUARDIAN_FRAMES_MAX:
+        raise ValueError(
+            "salad_guardian_max_open_billable_frames must be an integer from 1 to "
+            f"{SALAD_GUARDIAN_FRAMES_MAX}"
+        )
+    return value
 
 
 def _settled_group_cleanup(document: dict | None) -> bool:
@@ -2086,11 +2225,10 @@ def config_sections() -> tuple[ConfigSection, ...]:
         if document.get("salad_profiles") is not None:
             SaladCampaignProfiles.model_validate(document["salad_profiles"])
         width = document.get("salad_max_concurrent_routes")
-        if width is not None and (
-            isinstance(width, bool) or not isinstance(width, int) or not 1 <= width <= 4
-        ):
-            raise ValueError("salad_max_concurrent_routes must be an integer from 1 to 4")
+        if width is not None and (not is_route_width(width)):
+            raise ValueError("salad_max_concurrent_routes " + ROUTE_WIDTH_ERROR)
         _settled_group_cleanup(document)
+        _guardian_frames(document)
 
     def describe(entry: dict) -> dict:
         profile = SaladCampaignProfile.model_validate(entry)
@@ -2098,7 +2236,11 @@ def config_sections() -> tuple[ConfigSection, ...]:
             "resource_class": "gpu" if profile.gpu else "cpu",
             "gpu_class": profile.gpu_class,
             "cpu_millicores": profile.cpu_millicores,
+            "vcpus": profile.vcpus,
             "memory_mb": profile.memory_mb,
+            "priority": profile.salad_priority if profile.gpu else None,
+            "require_declared_vcpus": profile.require_declared_vcpus,
+            "verify_cpu_quota": profile.verify_cpu_quota,
             "disk_mb": profile.disk_mb,
             "route_max_seconds": profile.route_max_seconds,
             "max_run_cents": profile.max_run_cents,

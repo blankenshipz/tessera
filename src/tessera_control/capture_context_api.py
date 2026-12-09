@@ -5,6 +5,7 @@ from fastapi import APIRouter, Request, Response
 from .capture_context_models import CaptureContextsReply, ResolveCaptureContexts
 from .external_agent_api import Actor
 from .public_capture_contexts import resolve_separated_capture_contexts
+from .route_access import declare_routes
 from .store import Forbidden, _connect
 
 router = APIRouter()
@@ -36,3 +37,11 @@ def resolve(
         }
     finally:
         connection.close()
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/agent-capture-contexts/resolve": "read",
+    },
+)

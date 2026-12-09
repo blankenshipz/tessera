@@ -1,0 +1,211 @@
+"""Retry a not-passed Salad run that the provider confirmed stopped and that kept nothing.
+
+Today a Salad attempt whose live receipt did not pass, and that no narrower rule explains, fails
+permanently as ``salad_not_passed`` and with it the stage. Many of those runs ended on Salad's side
+or ours (a node lost and the stop or the reconnect could not be confirmed by the child, our own
+control stalling) after the provider's own read confirmed the exact group stopped. A stage may opt
+in (``retry.retry_salad_stopped_no_output``) to have such an attempt end as
+``infra_salad_stopped_no_output`` instead: a fresh attempt (new operation, own claim and hold)
+retries it within ``retry.infra_retries``, which the approved worst case already counts.
+
+Every condition below must hold, else the attempt keeps ``salad_not_passed`` (fail closed). Only
+control's own records are read; a field on the live receipt can refuse, never admit by itself:
+
+* the verdict is ``failed`` with control's verify detail ``live receipt not passed: <reason>``,
+  which control writes only after the route confirmed termination, the provider's read said
+  ``stopped`` and a confirmed exited worker observation exists;
+* the receipt's reason is in the closed table ``RETRYABLE_REASONS`` (an unconfirmed stop or
+  reconnect, an unresolved run, a provider stop custody could not seal): never a workload's own
+  failure, a non-zero exit, a start failure, a cancel, a create refusal or a platform fault;
+* the executor's recorded guardian final is ``stopped``, or ``reconciled`` by the provider's own
+  confirmed stop (never an operator attestation), and clean (no orphan, escalation, budget fence
+  or unknown rate) with none of the records that select another class (a route deadline, an
+  allocation timeout, a start failure, a container log, an output retained before a move, a
+  safety-plane cause, a never-allocated frame);
+* nothing was kept: no manifest on the attempt or its Salad row, no manifest or artifact under its
+  grant, no passed receipt, no output named or hashed on it, no cancel that retained an output;
+* the guardian's first stop cause is recorded: control's recorded final keeps it
+  (``stop_cause``) and is read first; only a final without one falls back to the cause the
+  receipt carries as the run read it (none recorded refuses: it may be a read from before the
+  stop). That cause is a provider move or a safety-plane
+  cause (never the stage's own deadline, a budget or cost cap, a control cancel, a retained output
+  or the workload's failure) and the driver's cancel cause, if any, is one of our own liveness
+  bounds (never completion, the deadline, a budget, a guardian refusal or control's own stop).
+
+Outputs of the attempt are never accepted and its settlement is unchanged: it settles exactly as
+the ``salad_not_passed`` attempt it was (the whole bounded hold on a clean final, or a recorded
+charge). Nothing here writes.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Mapping
+from typing import Any
+
+from .campaign_infra_retry import INFRA_SALAD_STOPPED_NO_OUTPUT, SAFETY_STOP_CAUSES
+
+NOT_PASSED_CLASS = "salad_not_passed"
+# The detail control's verify step writes for a not-passed receipt with a confirmed stop
+# (``SaladCampaignDriver.verify_outcome``); the runner stores it with a ``salad:`` prefix.
+NOT_PASSED_DETAIL = "live receipt not passed: "
+# Receipt reasons of a run that ended on an unresolved stop, reconnect or run, not on anything the
+# stage decided (salad_live_check): the catch-all of the verify tail, the stop poll's own failure,
+# the poll loop's failure and a provider-confirmed stop whose custody could not be sealed.
+RETRYABLE_REASONS = frozenset(
+    {
+        "custody_stop_or_reconnect_unresolved",
+        "stop_unresolved",
+        "execution_or_output_unresolved",
+        "provider_stopped_custody_unsealed",
+    }
+)
+# The guardian's first stop causes that are not the stage's: a provider move, or the safety plane
+# stopping for its own health (only a recorded cause admits; see ``_receipt_refusal``).
+RETRYABLE_STOP_CAUSES = frozenset({"allocation_changed"}) | SAFETY_STOP_CAUSES
+# The driver's own cancel causes that are liveness bounds of our infrastructure
+# (salad_live_check.CANCEL_CAUSE_CLASSES), never completion, deadline, budget or control's stop.
+RETRYABLE_CANCEL_CAUSES = frozenset(
+    {
+        "guardian_stop_cause",
+        "silence_bound",
+        "guardian_unavailable",
+        "control_stall",
+        "observe_timeout",
+    }
+)
+# Guardian final records that select a narrower class (or the stage's own failure).
+_OTHER_CLASS_RECORDS = (
+    "route_deadline",
+    "allocation_timeout",
+    "start_failure",
+    "container_log",
+    "retained_before_move",
+    "safety_stop_cause",
+    "never_allocated",
+)
+
+
+def not_passed_reason(detail: object) -> str | None:
+    """The receipt reason inside control's ``live receipt not passed`` detail, else None."""
+    text = str(detail or "").removeprefix("salad:")
+    if not text.startswith(NOT_PASSED_DETAIL):
+        return None
+    return text[len(NOT_PASSED_DETAIL) :].split(";", 1)[0].strip() or None
+
+
+def stopped_no_output_refusal(
+    connection: sqlite3.Connection,
+    attempt: Mapping[str, Any],
+    detail: object,
+) -> str | None:
+    """``None`` when the not-passed attempt may end as ``infra_salad_stopped_no_output``; else the
+    closed code of the first condition that keeps it ``salad_not_passed``. Pure read."""
+    if attempt.get("salad_verdict") != "failed":
+        return "verdict_not_failed"
+    reason = not_passed_reason(detail)
+    if reason is None:
+        return "not_a_confirmed_stop_detail"
+    if reason not in RETRYABLE_REASONS:
+        return "reason_not_retryable"
+    row = connection.execute(
+        """SELECT guardian_final_json, live_receipt_json, manifest_id
+        FROM campaign_salad_attempts WHERE attempt_id=?""",
+        (attempt.get("id"),),
+    ).fetchone()
+    if row is None:
+        return "no_salad_record"
+    refusal = _final_refusal(row["guardian_final_json"])
+    if refusal is not None:
+        return refusal
+    if row["manifest_id"] is not None or attempt.get("manifest_id") is not None:
+        return "output_collected"
+    grant_id = attempt.get("grant_id")
+    if grant_id is None:
+        return "no_grant"
+    for table in ("artifact_manifests", "artifacts"):
+        if (
+            connection.execute(
+                f"SELECT 1 FROM {table} WHERE grant_id=? LIMIT 1", (grant_id,)
+            ).fetchone()
+            is not None
+        ):
+            return "output_collected"
+    return _receipt_refusal(
+        row["live_receipt_json"], recorded_stop_cause(row["guardian_final_json"])
+    )
+
+
+def recorded_stop_cause(text: object) -> str | None:
+    """The guardian's first stop cause as control's recorded final keeps it (``stop_cause``),
+    else None (no cause recorded, a final recorded before the field existed, or unreadable)."""
+    from .campaign_store import _GuardianFinal
+
+    try:
+        return _GuardianFinal.model_validate_json(text).stop_cause if text is not None else None
+    except ValueError:
+        return None
+
+
+def _final_refusal(text: object) -> str | None:
+    from .campaign_store import _GuardianFinal
+    from .salad_guardian import RECONCILE_PROVIDER
+
+    if text is None:
+        return "no_guardian_final"
+    try:
+        final = _GuardianFinal.model_validate_json(text)
+    except ValueError:
+        return "guardian_final_unreadable"
+    if final.status != "stopped" and not (
+        final.status == "reconciled" and final.reason == RECONCILE_PROVIDER
+    ):
+        return "guardian_stop_not_confirmed"
+    if final.orphan or final.escalation_pending or final.budget_fenced or final.rate_unknown:
+        return "guardian_final_not_clean"
+    if any(getattr(final, name) is not None for name in _OTHER_CLASS_RECORDS):
+        return "guardian_final_names_other_class"
+    return None
+
+
+def _receipt_refusal(text: object, first_cause: str | None = None) -> str | None:
+    try:
+        receipt = json.loads(text or "null")
+    except (TypeError, ValueError):
+        return "live_receipt_unreadable"
+    if type(receipt) is not dict:
+        return "live_receipt_unreadable"
+    cancel = receipt.get("control_cancel")
+    if (
+        receipt.get("status") == "passed"
+        or receipt.get("outputs")
+        or receipt.get("output_sha256") is not None
+        or (type(cancel) is dict and cancel.get("output_retained") is True)
+    ):
+        return "output_retained"
+    # The guardian's first cause on control's recorded final wins; only a final without one
+    # (recorded before the field existed, or no cause at all) falls back to the receipt's.
+    cause = first_cause if first_cause is not None else receipt.get("guardian_stop_cause")
+    if cause is None:
+        # The receipt starts with no cause and keeps the last one the run read, so a missing
+        # cause may be a read made before the stop: it never says whose stop it was. The
+        # guardian keeps its first cause, so a recorded one is that first cause.
+        return "stop_cause_unrecorded"
+    if cause not in RETRYABLE_STOP_CAUSES:
+        return "stop_cause_not_retryable"
+    cancel_cause = receipt.get("cancel_cause")
+    if cancel_cause is not None and (
+        type(cancel_cause) is not dict or cancel_cause.get("class") not in RETRYABLE_CANCEL_CAUSES
+    ):
+        return "cancel_cause_not_retryable"
+    return None
+
+
+def retry_detail(detail: object) -> str:
+    """The attempt's detail under the retryable class (the original detail kept after it)."""
+    text = str(detail or "").removeprefix("salad:")
+    return (
+        f"{INFRA_SALAD_STOPPED_NO_OUTPUT}: the provider confirmed the exact group stopped and no "
+        f"output was kept; {text}"
+    )[:500]

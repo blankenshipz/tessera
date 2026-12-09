@@ -1,0 +1,14 @@
+{"run": "<run>", "seq": 1, "kind": "note", "step": 0, "note": "context"}
+{"run": "<run>", "seq": 2, "kind": "state", "step": 0, "state": "running"}
+{"run": "<run>", "seq": 3, "kind": "model_call", "step": 1, "output": "a58b4a14e0a58bc7fec76cfcab041e30ad2899820048c442712a6be20363196a", "tools": ["ask_owner"], "cost_cents": 1}
+{"run": "<run>", "seq": 4, "kind": "note", "step": 1, "note": "owner_question"}
+{"run": "<run>", "seq": 5, "kind": "tool_call", "step": 1, "tool": "ask_owner", "phase": "local", "input": "d3646312cb097d8ed561b02e95e40a98bf10223d36bfc35c6839db2220c72379", "output": "2a8012850a3b9c38f75e78497af9fbad49ecad4a472a341cfc40e474013a459b"}
+{"run": "<run>", "seq": 6, "kind": "state", "step": 1, "code": "ask_owner", "state": "waiting_owner"}
+{"run": "<run>", "seq": 7, "kind": "note", "step": 1, "note": "owner_answer"}
+{"run": "<run>", "seq": 8, "kind": "state", "step": 1, "state": "running"}
+{"run": "<run>", "seq": 9, "kind": "model_call", "step": 2, "output": "387924fc06b101ba9bc827857be5464806f67dc9430569881bfe5ecb7dfa7593", "tools": ["write_note"], "cost_cents": 1}
+{"run": "<run>", "seq": 10, "kind": "tool_call", "step": 2, "tool": "write_note", "phase": "preview", "input": "9e81196d353e6fb15686af8c076aa554ea26e5d771208224e5485bdeace2bb8c", "preview": "<preview#1>"}
+{"run": "<run>", "seq": 11, "kind": "tool_call", "step": 2, "tool": "write_note", "phase": "commit_intent", "input": "9e81196d353e6fb15686af8c076aa554ea26e5d771208224e5485bdeace2bb8c", "preview": "<preview#1>"}
+{"run": "<run>", "seq": 12, "kind": "tool_call", "step": 2, "tool": "write_note", "phase": "commit", "input": "9e81196d353e6fb15686af8c076aa554ea26e5d771208224e5485bdeace2bb8c", "output": "30a92ee87e2a62c654508e2a5aa653799666caee89c212cc004e2931b083d9f2", "preview": "<preview#1>"}
+{"run": "<run>", "seq": 13, "kind": "model_call", "step": 3, "output": "3420bcbd53d7b3a8001e13cda5a567a4fc54c3c9ddd1d3347edb2808b8300c08", "tools": [], "cost_cents": 1}
+{"run": "<run>", "seq": 14, "kind": "state", "step": 3, "state": "completed"}

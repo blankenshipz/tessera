@@ -1,0 +1,19 @@
+{"run": "<run>", "seq": 1, "kind": "note", "step": 0, "note": "context"}
+{"run": "<run>", "seq": 2, "kind": "state", "step": 0, "state": "running"}
+{"run": "<run>", "seq": 3, "kind": "model_call", "step": 1, "output": "a6fc6cb77a0bfc9191009da89ccfb33df03878c481a18576cc3e5452a7aa3f85", "tools": ["spawn_subtask"], "cost_cents": 1}
+{"run": "<run>", "seq": 4, "kind": "note", "step": 1, "note": "subtask_spawned", "child": "<subtask#1>"}
+{"run": "<run>", "seq": 5, "kind": "tool_call", "step": 1, "tool": "spawn_subtask", "phase": "local", "input": "87081cdc31a04aab3dac3c87885679a0d4cdc4b5966016ec5e22b18610e10b4c", "output": "4a6a92985617d82fe1a030bc5af4a6b498d798f0554d7e0174641d32833362b0", "cost_cents": 2}
+{"run": "<run>", "seq": 6, "kind": "model_call", "step": 2, "output": "9b6e69de1f2c69739be30e0475b895412069ee1ba22e0c91435cc765aa8a3e2f", "tools": ["write_note"], "cost_cents": 1}
+{"run": "<run>", "seq": 7, "kind": "tool_call", "step": 2, "tool": "write_note", "phase": "preview", "input": "aeab2aeed02f6dd4d9248504c5b3a16ae31b4a58ebf55be116e5ead615ffa431", "preview": "<preview#1>"}
+{"run": "<run>", "seq": 8, "kind": "tool_call", "step": 2, "tool": "write_note", "phase": "commit_intent", "input": "aeab2aeed02f6dd4d9248504c5b3a16ae31b4a58ebf55be116e5ead615ffa431", "preview": "<preview#1>"}
+{"run": "<run>", "seq": 9, "kind": "tool_call", "step": 2, "tool": "write_note", "phase": "commit", "input": "aeab2aeed02f6dd4d9248504c5b3a16ae31b4a58ebf55be116e5ead615ffa431", "output": "e4c2e865b42b866c940d02e542f3f2b0443d584e38d52be94e3c9ed8dad1777a", "preview": "<preview#1>"}
+{"run": "<run>", "seq": 10, "kind": "model_call", "step": 3, "output": "39c280aef0aae534b4da02184fd7fe1ca51517f6f290dbaa2366089d8d51cf75", "tools": ["stop"], "cost_cents": 1}
+{"run": "<run>", "seq": 11, "kind": "tool_call", "step": 3, "tool": "stop", "phase": "local", "input": "229e3da490265ffefe532ecb9a45962d8f9568f1fa8beabb56ffcf14f0741cc1", "output": "29865ee0f7e1d2d21d42a8a456f16df58f3e665bb5dbae7f25bcdcfafeab45e2"}
+{"run": "<run>", "seq": 12, "kind": "state", "step": 3, "state": "completed"}
+{"run": "<subtask#1>", "seq": 1, "kind": "note", "step": 0, "note": "context"}
+{"run": "<subtask#1>", "seq": 2, "kind": "state", "step": 0, "state": "running"}
+{"run": "<subtask#1>", "seq": 3, "kind": "model_call", "step": 1, "output": "61a4a6bd34be20b17a4bb5308baec51420f08195eafc8254275e183853eae188", "tools": ["eval_read_program_document"], "cost_cents": 1}
+{"run": "<subtask#1>", "seq": 4, "kind": "note", "step": 1, "note": "warning", "code": "cursor_unsupported"}
+{"run": "<subtask#1>", "seq": 5, "kind": "tool_call", "step": 1, "tool": "eval_read_program_document", "phase": "read", "input": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", "output": "ebc49f1bccb4d1f0f9ebb541682969b0498b0f36b9915a92b25f002e77f3af49"}
+{"run": "<subtask#1>", "seq": 6, "kind": "model_call", "step": 2, "output": "641a40f85fe6be35f309961690464bfc866d47d0cf89411ebe1d4cd0d8cc7ae9", "tools": [], "cost_cents": 1}
+{"run": "<subtask#1>", "seq": 7, "kind": "state", "step": 2, "state": "completed"}

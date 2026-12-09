@@ -12,7 +12,8 @@ a scientific verdict and never records a program go.
 
 ## What a session submits
 
-A spec (`version: 1`) with `name`, `budget_cap_cents` (0..5000, USD), `deadline_seconds`,
+A spec (`version: 1`) with `name`, `budget_cap_cents` (0..5000, USD; left out, it defaults to
+2500, i.e. $25, and the filled value is part of the spec digest), `deadline_seconds`,
 `worker_principal_id` and 1..32 `stages`. Each stage names its `image` (a pinned
 `name@sha256:` reference), `argv`, `output_paths`, `max_output_bytes`,
 `max_duration_seconds`, a per-attempt hold `max_exposure_cents`, `grant_ttl_seconds`,
@@ -146,6 +147,8 @@ revoking a delegation is a person's act; the MCP tools only read delegations and
 `tessera_delegated_approve_campaign`, `tessera_delegated_gate_decision`). Enroll an agent for it with
 `--allow-delegated-decisions`. Contract and limits:
 An agent reading delegations or their decisions through these tools never sees who signed or revoked a delegation (`created_by_principal_id`, `created_credential_id`, `revoked_by_principal_id`) or which person acted (`actor_principal_id`, shown only when it is the reading agent itself); a person reading them gets the full rows. [ADR 0122](decisions/0122-owner-signed-approval-delegations.md).
+
+**Launch plans (ADR 0272).** A delegation may carry an optional `launch_plan`: `items` of `{spec_digest, max_launches, starting_max_concurrent_stages?}` and a plan-wide `starting_max_concurrent_stages` (default 1). With one, a delegated approval covers only a listed digest (`launch_plan_digest_not_listed`) whose count of campaigns approved under the delegation, cancelled ones included, is below `max_launches` (`launch_plan_count_reached`); every other term still applies. The approval's own transaction sets the campaign's concurrency limit to the plan's value (never above the binding layer), recorded as the owner's limit, so the runner never reserves a stage before it. The owner's delegation read shows `usage.launch_plan` (`launched`, `max_launches` per digest). `tessera campaign launch --submit-header A --approve-header B --delegation-id D --project-id P --spec FILE` submits with one agent credential and asks for the delegated approval with a different one; it exits 78 if either is the root owner credential or a person's, or if both are the same.
 
 **Salad review stops under a delegation (ADR 0150).** A delegation may carry an optional
 `review_rule`: the review `kinds` it covers (`source_assessment`, `plan`, `source_use`),
@@ -506,6 +509,21 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
   (ADR 0216); past either the attempt stays `unknown` with `campaign.autoreconcile_stopped`
   (`kind: unclaimed`). The operator route `reconcile-unclaimed-salad` is unchanged and still
   human-only.
+- **Not-passed runs stopped with nothing kept (ADR 0278, opt-in).** A stage with
+  `retry.retry_salad_stopped_no_output: true` turns a `salad_not_passed` attempt into the
+  infrastructure class `infra_salad_stopped_no_output`, retried within `retry.infra_retries`,
+  only when control's verify step confirmed the exact group stopped, the receipt's reason is an
+  unresolved stop, reconnect or run, the guardian's final is a clean confirmed stop, nothing was
+  kept or collected, the receipt records a guardian stop cause that is a provider move or a
+  safety-plane cause (no recorded cause refuses), and the cancel cause is not completion, a
+  deadline, a budget or control's stop. Settlement is unchanged; off by default.
+- **Checkpoint interval and resume binding (ADR 0278).** A v2 stage that declares
+  `checkpoint.bin` and `runtime-diagnostic.log` may set `checkpoint_every_seconds` (60 to 3600):
+  the Salad runtime uploads its latest complete checkpoint at that interval. It must let eight
+  uploads span `max_duration_seconds`, and the Salad image must declare the runtime capability
+  `checkpoint_interval` in the profile's `image_capabilities` (else placement skips it). A retry resumes from a salvaged checkpoint only under the
+  same spec digest and stage image (else `campaign.checkpoint_resume_refused` and a clean start),
+  and the resuming attempt's receipt entry names it (`resumed_from_checkpoint`).
 - **Retryable-infrastructure reconcile (ADR 0216).** For an `unknown` Salad attempt whose
   guardian final shows the frame closed (stopped, or reconciled) with no orphan, escalation, or
   estimate or bill above the hold, and with no output kept, a person may run
@@ -619,6 +637,27 @@ refused when `not_before` is not before that expiry. A delegated approval makes 
 compares `not_before` with the delegation's own expiry: past either, it is not recorded (409 `outside_delegation`
 with `not_before_after_approval_expiry` and/or `not_before_after_delegation_expiry`), the campaign stays
 at its normal approval stop and the owner is asked. Recurring templates are a follow-up.
+
+## Preflight (ADR 0276)
+
+A v2 spec may carry `preflight: {seconds, budget_cap_cents, append_argv, split_by_argv}`
+(defaults 120, 50, `["--preflight"]`, false). It is then admitted (first approval, delegated
+approval or standing start) only after a preflight campaign derived from its exact stored spec
+succeeded in the same project; otherwise approval is refused with `preflight_not_passed`.
+`tessera campaign preflight-spec --campaign-id ID --out preflight.json` (or
+`GET /campaigns/{id}/preflight`) gives the derived spec; submit, approve and run it like any
+campaign, then approve the real one. Each distinct stage type (same candidates, image, code
+input and outputs, and argv and env equal up to their numbers, or exactly with `split_by_argv`)
+runs once, with `append_argv` after
+its argv, `max_duration_seconds` = `seconds`, no stop or completion rules and a small cap. The
+entrypoint should treat `--preflight` as "do a tiny bounded run that still reads every input and
+writes every declared output"; `docs/stage-entrypoint-tests.md` shows how to test that locally.
+Stages that are scored (evaluation, gate evidence), declare roles, read sealed data or build an
+image (and anything downstream) are never preflighted and are listed as `excluded`; a preflight
+spec cannot be scored, sealed, named as a predecessor or pinned as an artifact input, and may not
+mount a claimed holdout partition. A standing approval or approved submission cannot ask for a
+preflight yet. Its spend counts against the program
+budget like any campaign's.
 
 ## Window requirement
 
@@ -821,6 +860,24 @@ expires, is replaced or is revoked stops all starts.
   twice (its cap is already committed, so the program must still admit the existing
   commitment) and is refused when it no longer fits. Cleanup re-approvals are not checked.
   It never replaces the guardian or campaign caps.
+  An operator file looks like this (`monthly_cap_cents` is optional; `cap_cents` is the
+  lifetime cap, in cents):
+
+  ```json
+  {
+    "schema": "tessera.program-budget.v1",
+    "programs": [
+      {"id": "main", "cap_cents": 100000, "monthly_cap_cents": 30000}
+    ]
+  }
+  ```
+
+  With `monthly_cap_cents`, an admission must also fit the calendar month (UTC): what is
+  committed this month plus the new campaign's cap must stay at or under it, otherwise it is
+  refused as `program_monthly_budget_exhausted:<id>`. A campaign that is still open counts
+  its full cap whatever its age; a finished one counts what it held and settled if it was
+  last updated this month (so it may count again if touched later, never too little), and
+  nothing otherwise (ADR 0275).
 - A receipt gains an `unlock` section when admission was conditional, with one entry per
   requirement per admission (first approval and each forward re-approval), oldest first.
 
@@ -1103,7 +1160,9 @@ termination without reallocation, and records its outcome. A route directory und
 directory marks a route as attempted: it is never run twice. The executor never approves,
 starts a route, resolves a decision, records a charge or reconciles a grant.
 
-`max_concurrent_paid_routes` (an integer from 1 to 4, default 1; anything else, including a
+`max_concurrent_paid_routes` (an integer from 1 to `ROUTE_WIDTH_HARD_CAP`, 64, default 1, shown in
+the `--health-file`; ADR 0254, ADR 0275; keep it at 4 while the control database uses the rollback
+journal; anything else, including a
 boolean, a string or null, is refused when the config loads) bounds how many live-check
 children the executor drives at once. At 1 the executor is serial: each started route's child
 runs to completion inside the pass that started it. Above 1, a pass starts a child on its own
@@ -1237,6 +1296,7 @@ that acts under an owner delegation also names it with `--delegation-ref` or
 server refuses it without an automation label. Both are labels only and grant nothing. The decision
 event and the campaign receipt's `approval` record them (`automation_label`, `delegation_ref`).
 Scripts that call the API directly can build the headers with
-`tessera_control.owner_identity.owner_request_headers`. The dataset snapshot upload route fails
-closed: a bare owner credential with no label is refused (a `human_session` needs none), and the
-adoption event records credential kind, decision class, label and delegation reference.
+`tessera_control.owner_identity.owner_request_headers`. Access is decided by the credential,
+not by these headers (ADR 0202): a bare owner credential is admitted and recorded `owner_unlabelled`,
+and an agent or worker credential that sends either header is refused (`automation_label_not_owner`).
+The adoption event records credential kind, decision class, label and delegation reference.

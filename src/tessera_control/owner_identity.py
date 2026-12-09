@@ -4,7 +4,9 @@ A CLI or helper that holds the owner credential is automation, not a person at a
 on every request: ``X-Tessera-Automation`` (a label) and, when it acts under a named owner
 delegation, ``X-Tessera-Delegation`` (a reference). Both are labels: they grant nothing, they only
 make the control plane record the action as delegated automation instead of an unlabelled owner
-call. Nothing here reads, prints or stores a credential value.
+call. The server decides access from the credential (ADR 0202) and refuses these headers from any
+non-owner credential, so a helper pointed at an agent token fails visibly instead of being labelled.
+Nothing here reads, prints or stores a credential value.
 
 Label precedence: the ``--automation-label`` flag, then ``TESSERA_AUTOMATION_LABEL``, then
 ``tessera-cli:<command>``. The delegation reference comes only from ``--delegation-ref`` or

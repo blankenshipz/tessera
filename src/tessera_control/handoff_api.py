@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from .api import idempotency_key, principal
 from .handoff_models import ConfirmWorkspaceStop, HandBackWorkspace, RequestWorkspaceHandoff
 from .handoffs import WorkspaceHandoffStore
+from .route_access import declare_routes
 from .store import canonical_digest
 
 router = APIRouter()
@@ -69,3 +70,15 @@ def hand_back(
 ) -> JSONResponse:
     payload = body.model_dump(mode="json")
     return result(store.hand_back(actor, handoff_id, key, canonical_digest(payload), payload))
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/workspace-handoffs": "owner",
+        "GET /projects/{project_id}/workspace-handoffs": "read",
+        "GET /workspace-handoffs/{handoff_id}": "read",
+        "POST /workspace-handoffs/{handoff_id}/confirm-stop": "owner",
+        "POST /workspace-handoffs/{handoff_id}/handback": "owner",
+    },
+)

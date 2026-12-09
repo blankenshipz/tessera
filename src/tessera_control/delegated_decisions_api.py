@@ -3,7 +3,7 @@ owner-signed delegation. Authorization and every rule live in ``DelegatedDecisio
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
 
 from .api import idempotency_key
@@ -14,6 +14,7 @@ from .delegated_decisions import (
     DelegationRefused,
 )
 from .external_agent_api import Actor
+from .self_approval import RUN_HEADER, RUN_ROOT_HEADER, agent_run
 from .store import canonical_digest
 
 router = APIRouter()
@@ -41,13 +42,25 @@ def _refused(error: DelegationRefused) -> JSONResponse:
 
 @router.post("/campaigns/{campaign_id}/delegated-approval")
 def delegated_approval(
-    campaign_id: str, body: DelegatedApprove, actor: Actor, key: Key, store: Decisions
+    campaign_id: str,
+    body: DelegatedApprove,
+    actor: Actor,
+    key: Key,
+    store: Decisions,
+    run_id: Annotated[str | None, Header(alias=RUN_HEADER)] = None,
+    root_run_id: Annotated[str | None, Header(alias=RUN_ROOT_HEADER)] = None,
 ) -> JSONResponse:
-    """Approve a submitted campaign only if the named delegation's written rule is met."""
+    """Approve a submitted campaign only if the named delegation's written rule is met, and
+    never for the principal or agent-run tree that submitted it (``self_approval``)."""
     payload = body.model_dump(mode="json")
     try:
         status, content = store.delegated_approve(
-            actor, campaign_id, key, canonical_digest(payload), payload
+            actor,
+            campaign_id,
+            key,
+            canonical_digest(payload),
+            payload,
+            agent_run=agent_run(run_id, root_run_id),
         )
     except DelegationRefused as error:
         return _refused(error)

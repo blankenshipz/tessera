@@ -5,6 +5,16 @@ keep everything referenced by a live campaign, lineage or an unreleased hold. Th
 only runs them, lists the result first, applies only a plan whose digest the caller saw,
 and writes every action to a private receipt (size and digest of each thing removed).
 With no policy file, or no knob set, nothing is ever selected.
+
+Two explicit options narrow or extend a manual run, and both change the plan digest, so an
+apply must be given the same options as the plan it was listed from:
+
+* ``backups_only`` plans backups alone and never walks artifacts, large artifacts or test
+  scratch;
+* ``remove_unrestorable`` also lists, for deletion, control database backups that restore
+  definitely rejects. The run is refused unless at least two restorable control database
+  backups remain, and right before the first such removal two kept ones are re-hashed. Neither
+  the timer nor the HTTP routes ever pass it.
 """
 
 from __future__ import annotations
@@ -73,21 +83,57 @@ def _artifact_backend(state_dir: Path) -> Any:
     return FilesystemProjectArtifactBackend(_database_path(state_dir).parent / "project-artifacts")
 
 
-def build_plan(state_dir: Path, policy: RetentionPolicy | None, *, now: datetime | None = None):
+def verify_cache(state_dir: Path, policy: RetentionPolicy, now: datetime | None = None) -> Any:
+    """The remembered verifications; an entry is trusted for the policy's verify interval."""
+    from .storage_retention_verify_cache import VerifyCache
+
+    return VerifyCache.for_state(
+        receipt_dir(state_dir),
+        max_age_seconds=policy.backup_verify_interval_hours * 3600,
+        now=now or _now(),
+    )
+
+
+def build_plan(
+    state_dir: Path,
+    policy: RetentionPolicy | None,
+    *,
+    now: datetime | None = None,
+    backups_only: bool = False,
+    remove_unrestorable: bool = False,
+):
     """Dry-run listing of everything the policy would delete or keep, with reasons."""
     now = now or _now()
     policy = policy or RetentionPolicy()
     candidates: list[Candidate] = []
     skipped: list[dict[str, str]] = []
     if policy.backup_root is not None:
-        from .storage_retention_backups import plan_backups
+        from .storage_retention_backups import (
+            MIN_RESTORABLE_FOR_REMOVAL,
+            plan_backups,
+            plan_unrestorable,
+        )
 
         root = Path(policy.backup_root)
+        cache = verify_cache(state_dir, policy, now)
         found, bad = plan_backups(
-            root, policy, now=now, free_bytes=lambda: shutil.disk_usage(root).free
+            root,
+            policy,
+            now=now,
+            free_bytes=lambda: shutil.disk_usage(root).free,
+            cache=cache,
+            verify_all_bundles=remove_unrestorable,
+            min_restorable_main=MIN_RESTORABLE_FOR_REMOVAL if remove_unrestorable else 0,
         )
+        cache.save()
+        if remove_unrestorable:
+            removable, bad = plan_unrestorable(root, bad, now=now)
+            found += removable
         skipped += bad
         candidates += found
+    options = {"backups_only": backups_only, "remove_unrestorable": remove_unrestorable}
+    if backups_only:
+        return Plan(now.isoformat(), policy_digest(policy), candidates, skipped, **options)
     if policy.artifact_max_age_days is not None:
         from .storage_retention_artifacts import list_artifact_candidates
 
@@ -106,7 +152,7 @@ def build_plan(state_dir: Path, policy: RetentionPolicy | None, *, now: datetime
         found, bad = plan_test_scratch(policy, now=now)
         candidates += found
         skipped += bad
-    return Plan(now.isoformat(), policy_digest(policy), candidates, skipped)
+    return Plan(now.isoformat(), policy_digest(policy), candidates, skipped, **options)
 
 
 def _reason(error: Exception) -> str:
@@ -149,19 +195,31 @@ def run(
     delete_artifact: Callable[..., dict] | None = None,
     delete_large: Callable[..., dict] | None = None,
     delete_scratch: Callable[..., dict] | None = None,
+    backups_only: bool = False,
+    remove_unrestorable: bool = False,
 ) -> dict[str, Any]:
     """Plan, and in ``apply`` mode delete; every run leaves a receipt, rewritten per deletion.
 
     ``apply`` requires the digest of a plan the caller has seen (``expect_plan_digest``);
     if the fresh plan no longer matches, nothing is deleted. The timer passes the digest of
     its own fresh plan, which is allowed only when the policy sets ``auto_apply``.
+    ``backups_only`` and ``remove_unrestorable`` are described in the module docstring; the
+    latter is accepted only from a manual run.
     """
     if mode not in {"dry_run", "apply"} or trigger not in {"timer", "manual", "agent"}:
         raise RetentionError("mode is dry_run or apply; trigger is timer, manual or agent")
+    if remove_unrestorable and trigger != "manual":
+        raise RetentionError("removing unrestorable backups is a manual run only")
     policy = load_policy(state_dir)
     started = (now or _now()).isoformat()
     run_id = uuid.uuid4().hex
-    plan = build_plan(state_dir, policy, now=now)
+    plan = build_plan(
+        state_dir,
+        policy,
+        now=now,
+        backups_only=backups_only,
+        remove_unrestorable=remove_unrestorable,
+    )
     receipt: dict[str, Any] = {
         "run_id": run_id,
         "started_at": started,
@@ -175,10 +233,31 @@ def run(
         "failed": [],
         "bytes_freed": 0,
         "status": "started",
+        "scope": "backups" if backups_only else "all",
+        "remove_unrestorable": remove_unrestorable,
     }
     moment = (now or _now()).astimezone(UTC)
     name = f"{moment.strftime('%Y%m%dT%H%M%S%f')}Z-{run_id}.json"
     directory = receipt_dir(state_dir)
+    if remove_unrestorable:
+        from .storage_retention_backups import (
+            MIN_RESTORABLE_FOR_REMOVAL,
+            distinct_backups,
+            restorable_main_kept,
+        )
+
+        refusal = None
+        if policy is None or policy.backup_root is None:
+            refusal = "removing unrestorable backups needs a backup_root"
+        elif distinct_backups(restorable_main_kept(plan.candidates)) < MIN_RESTORABLE_FOR_REMOVAL:
+            refusal = (
+                f"removing unrestorable backups needs at least {MIN_RESTORABLE_FOR_REMOVAL} "
+                "restorable control database backups to remain"
+            )
+        if refusal is not None:
+            receipt.update(status="refused", reason=refusal, finished_at=_now().isoformat())
+            _write_receipt(directory, name, receipt)
+            raise RetentionError(refusal)
     if mode == "apply":
         refusal = None
         if policy is None:
@@ -216,11 +295,37 @@ def run(
                 receipt.update(status="refused", reason=reason, finished_at=_now().isoformat())
                 _write_receipt(directory, name, receipt)
                 raise RetentionError(reason) from None
+        if any(c.kind == "unrestorable_backup" for c in plan.deletions()):
+            # The standing rule, checked again with full hashes right before removal.
+            from .storage_retention_backups import (
+                MIN_RESTORABLE_FOR_REMOVAL,
+                require_restorable_main,
+            )
+
+            try:
+                assert policy is not None and policy.backup_root is not None
+                require_restorable_main(
+                    Path(policy.backup_root), plan.candidates, MIN_RESTORABLE_FOR_REMOVAL
+                )
+            except Exception as error:  # noqa: BLE001 - any failure refuses the whole apply
+                reason = f"unrestorable backups not removed: {_reason(error)}"
+                receipt.update(status="refused", reason=reason, finished_at=_now().isoformat())
+                _write_receipt(directory, name, receipt)
+                raise RetentionError(reason) from None
         for candidate in plan.deletions():
             try:
                 if candidate.kind == "backup":
                     assert policy is not None and policy.backup_root is not None
                     removed = remove_backup(Path(policy.backup_root), candidate)
+                elif candidate.kind == "unrestorable_backup":
+                    from .storage_retention_backups import delete_unrestorable
+
+                    if not remove_unrestorable:  # unreachable: only that plan lists them
+                        raise RetentionError("unrestorable backups are removed only on request")
+                    assert policy is not None and policy.backup_root is not None
+                    removed = delete_unrestorable(
+                        Path(policy.backup_root), candidate, now=now or _now()
+                    )
                 elif candidate.kind == "test_scratch":
                     from .storage_retention_test_scratch import (
                         delete_test_scratch,
@@ -236,9 +341,11 @@ def run(
 
                         remove_large = large_delete
                     removed = remove_large(state_dir, candidate, run_id=run_id)
-                else:
+                elif candidate.kind == "artifact":
                     backend = backend or _artifact_backend(state_dir)
                     removed = remove_artifact(state_dir, backend, candidate, run_id=run_id)
+                else:
+                    raise RetentionError("unknown candidate kind")
                 receipt["deleted"].append(
                     {
                         "kind": candidate.kind,
@@ -278,11 +385,15 @@ class TimerHandle:
         self.thread.join(timeout=5)
 
 
-def verify(state_dir: Path, *, trigger: str = "manual", now: datetime | None = None):
-    """Fully re-hash every backup with restore's validation and receipt the result.
+def verify(
+    state_dir: Path, *, trigger: str = "manual", now: datetime | None = None, full: bool = False
+):
+    """Verify every backup with restore's validation and receipt the result.
 
     A plan reads only the bundles whose verdict matters, so a young bundle that rotted would
-    never show there; this sweep is how it becomes visible (status reports it)."""
+    never show there; this sweep is how it becomes visible (status reports it). A bundle that
+    verified within the policy's verify interval and is unchanged on disk is not hashed again
+    unless ``full`` is set; the receipt counts how many were hashed and how many remembered."""
     from .storage_retention_backups import verify_all
 
     policy = load_policy(state_dir)
@@ -290,7 +401,17 @@ def verify(state_dir: Path, *, trigger: str = "manual", now: datetime | None = N
         raise RetentionError("no backup_root is configured")
     started = now or _now()
     run_id = uuid.uuid4().hex
-    result = verify_all(Path(policy.backup_root))
+    root = Path(policy.backup_root)
+    cache = verify_cache(state_dir, policy, started)
+    if full:
+        cache.clear()  # nothing is trusted; every success is remembered afresh
+    result = verify_all(root, cache)
+    try:
+        cache.keep_only(os.listdir(root))
+    except OSError:
+        pass
+    cache.save()
+    result.update(cache.stats(), full=full)
     receipt = {
         "run_id": run_id,
         "started_at": started.isoformat(),

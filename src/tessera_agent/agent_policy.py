@@ -1,0 +1,1004 @@
+"""Per-agent policy: spend caps, concurrency, delegated auto-approval and sealed scopes.
+
+A named agent (``chem-researcher``) runs under a policy file the operator owns
+(``/etc/tessera/agents/<agent>.policy.json``). The loop host loads it with ``load_policy``,
+which refuses a file (or directory) that is a symlink, writable by group or others, or owned by
+anyone but a trusted uid (root by default): the agent's own process cannot change its caps, and
+no tool writes the file.
+
+The caps are enforced at the loop's tool boundary, in the loop host, before a call reaches the
+control plane, and they only ever narrow. The platform's own checks (grant, project budget,
+paid-route admission, the model-spend ledger's per-call and daily caps, delegation and
+self-approval rules) all still run after them, unchanged:
+
+* model spend: ``AgentSpendLedger`` wraps the run's ``SpendLedger``; a reservation that would
+  take the agent's UTC-day model spend past ``model_cents_per_day`` is refused
+  ``agent_cap_model_day`` before the control plane is asked (the loop then trips the run
+  ``budget_exhausted`` with that code, a guard row in the run log).
+* compute: ``PolicyToolExecutor`` checks every ``tessera_submit_campaign`` preview and commit:
+  the campaign's cap (what the platform reserves for it) against ``compute_cents_per_campaign``
+  (``agent_cap_campaign``), and with the agent's other charged campaigns against
+  ``compute_cents_per_day`` (UTC day, ``agent_cap_compute_day``) and ``compute_cents_per_week``
+  (ISO week, UTC, ``agent_cap_compute_week``); a campaign without a readable cap is refused
+  ``agent_cap_campaign``.
+* concurrency, through the layered limits of ADR 0254 (``tessera_control.campaign_limits``):
+  - live campaigns: at most the lowest of the policy's ``max_live_campaigns`` and the project's
+    human-set ``max_concurrency`` layer (read through ``ConcurrencyLayers``) of the agent's
+    campaigns submitted, approved or running (``agent_cap_concurrency``, naming the binding
+    layer);
+  - campaign width: the policy's ``max_concurrent_stages`` is written as the campaign layer
+    (``max_concurrent_stages``, an agent-set limit) on every campaign the agent submits, and a
+    ``tessera_limit_campaign_concurrency`` call is checked against the policy and the campaign's
+    own layered view first: it may only lower (or keep) the campaign's limit, a first limit
+    only at or below the policy and the binding human/operator layer; any raise is refused
+    ``agent_cap_concurrency`` because a person raises limits (ADR 0281; the server refuses an
+    agent's raise again with the same code). No agent call touches the project, operator or
+    route layers, and none can raise them.
+* operations on the agent's own campaigns (ADR 0281, ``agent_ops``): pause, resume, cancel,
+  cancel one stage, the stage retry (``tessera_rerun_campaign`` of infrastructure-failed stages:
+  a new campaign under the compute caps, approved by a person) and the concurrency limit go
+  through ``AgentOps``: own campaign only (``not_own_campaign``), a plain-words reason, an
+  idempotency key, at most six per campaign per hour and no resume within five minutes of the
+  agent's own pause. Every attempt is audited on the campaign's proposal.
+* sealed scopes: a call to a holdout or scorer tool, a campaign that declares a holdout
+  (would open the sealed scorer), or any call whose arguments name a scope the policy lists as
+  sealed is refused ``sealed_partition`` (the platform's own code for sealed partitions), at
+  preview and at commit.
+* approval: the loop's own run never approves a campaign of this agent (``self_approval``,
+  also refused by the platform). ``approval_route`` says whether a submitted campaign may be
+  approved under the owner's delegation named in the policy (only within
+  ``auto_approve.max_campaign_cents``) or waits for the owner.
+
+Any failure to read the policy state is a refusal (``agent_policy_unavailable``): fail closed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from tessera_control.campaign_holdout import SEALED_PARTITION
+from tessera_control.tool_registry import Refusal
+from tessera_control.tool_registry_models import canonical_json_bytes, sha256_hex
+
+from .agent_ops import DONE, OPS_TOOLS, AgentOps, outcome_of
+from .agent_proposals import LIVE, ProposalLog, charged, describe_request, valid_agent_name
+from .model_spend_client import Reservation
+from .remote_reasoning_store import ReasoningStore, utc_day
+
+AGENT_CAP_MODEL_DAY = "agent_cap_model_day"
+AGENT_CAP_CAMPAIGN = "agent_cap_campaign"
+AGENT_CAP_COMPUTE_DAY = "agent_cap_compute_day"
+AGENT_CAP_COMPUTE_WEEK = "agent_cap_compute_week"
+AGENT_CAP_CONCURRENCY = "agent_cap_concurrency"
+AGENT_POLICY_UNAVAILABLE = "agent_policy_unavailable"
+AGENT_PROPOSAL_SUBMITTED = "agent_proposal_submitted"
+SELF_APPROVAL = "self_approval"
+OUTSIDE_DELEGATION = "outside_delegation"
+REFUSAL_CODES = (
+    AGENT_CAP_MODEL_DAY,
+    AGENT_CAP_CAMPAIGN,
+    AGENT_CAP_COMPUTE_DAY,
+    AGENT_CAP_COMPUTE_WEEK,
+    AGENT_CAP_CONCURRENCY,
+    AGENT_POLICY_UNAVAILABLE,
+    AGENT_PROPOSAL_SUBMITTED,
+    SEALED_PARTITION,
+    SELF_APPROVAL,
+    OUTSIDE_DELEGATION,
+)
+SUBMIT_TOOL = "tessera_submit_campaign"
+APPROVE_TOOL = "tessera_delegated_approve_campaign"
+# A tool that reads, opens or scores a holdout is the sealed scorer's surface: never an agent's.
+# ``score`` is matched as a word between non-letters, so ``tessera_score_x`` is caught too
+# (``\b`` does not separate ``_``) while ``scorecard`` or ``underscore`` are not.
+_SEALED_TOOL = re.compile(r"holdout|sealed|(?<![a-z])scor(?:e|er|es|ers|ing)(?![a-z])")
+_SCOPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+_DELEGATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+_CAPS = (
+    "model_cents_per_day",
+    "compute_cents_per_campaign",
+    "compute_cents_per_day",
+    "compute_cents_per_week",
+    "max_live_campaigns",
+    "max_concurrent_stages",
+)
+LIMIT_TOOL = "tessera_limit_campaign_concurrency"
+LIMITS_VIEW_TOOL = "tessera_campaign_concurrency_limits"
+SPEND_VIEW_TOOL = "tessera_project_spend"
+# ADR 0254 layer names; ``agent_policy`` is this module's own, set by the owner in the file.
+LAYER_AGENT_POLICY = "agent_policy"
+LAYER_PROJECT = "project"
+# The campaign layer's own bound (``campaign_steering.MAX_CONCURRENT_LIMIT``).
+MAX_CONCURRENT_STAGES = 64
+
+
+class PolicyError(ValueError):
+    """The policy file is missing, unsafe or invalid: the agent does not run."""
+
+
+@dataclass(frozen=True)
+class AutoApprove:
+    """Delegated approval within an owner-created delegation. Off unless a delegation is named;
+    never above the per-campaign compute cap."""
+
+    delegation_id: str | None = None
+    max_campaign_cents: int = 0
+
+
+@dataclass(frozen=True)
+class AgentPolicy:
+    agent: str
+    project_id: str
+    model_cents_per_day: int = 300
+    compute_cents_per_campaign: int = 100
+    compute_cents_per_day: int = 300
+    compute_cents_per_week: int = 1000
+    max_live_campaigns: int = 1
+    max_concurrent_stages: int = 1
+    auto_approve: AutoApprove = field(default_factory=AutoApprove)
+    sealed_scopes: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if not valid_agent_name(self.agent):
+            raise PolicyError("agent name is lower-case letters, digits, '-' or '_'")
+        if not isinstance(self.project_id, str) or not _SCOPE.fullmatch(self.project_id):
+            raise PolicyError("invalid project_id")
+        for name in _CAPS:
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise PolicyError(f"{name} must be a non-negative integer")
+        if not 1 <= self.max_concurrent_stages <= MAX_CONCURRENT_STAGES:
+            raise PolicyError(f"max_concurrent_stages must be 1 to {MAX_CONCURRENT_STAGES}")
+        if self.compute_cents_per_campaign > self.compute_cents_per_day:
+            raise PolicyError("compute_cents_per_campaign exceeds compute_cents_per_day")
+        if self.compute_cents_per_day > self.compute_cents_per_week:
+            raise PolicyError("compute_cents_per_day exceeds compute_cents_per_week")
+        auto = self.auto_approve
+        if auto.delegation_id is not None and not _DELEGATION.fullmatch(str(auto.delegation_id)):
+            raise PolicyError("invalid auto_approve.delegation_id")
+        if type(auto.max_campaign_cents) is not int or auto.max_campaign_cents < 0:
+            raise PolicyError("auto_approve.max_campaign_cents must be a non-negative integer")
+        if auto.max_campaign_cents > self.compute_cents_per_campaign:
+            raise PolicyError("auto_approve.max_campaign_cents exceeds the per-campaign cap")
+        for scope in self.sealed_scopes:
+            if not isinstance(scope, str) or not _SCOPE.fullmatch(scope):
+                raise PolicyError("invalid sealed scope")
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> AgentPolicy:
+        if not isinstance(raw, Mapping):
+            raise PolicyError("a policy is a JSON object")
+        known = {"version", "agent", "project_id", "caps", "auto_approve", "sealed_scopes"}
+        if set(raw) - known or raw.get("version") != 1:
+            raise PolicyError("unknown policy fields or version (expected version 1)")
+        caps = raw.get("caps", {})
+        if not isinstance(caps, Mapping) or set(caps) - set(_CAPS):
+            raise PolicyError("unknown cap")
+        auto = raw.get("auto_approve") or {}
+        if not isinstance(auto, Mapping) or set(auto) - {"delegation_id", "max_campaign_cents"}:
+            raise PolicyError("invalid auto_approve")
+        scopes = raw.get("sealed_scopes", [])
+        if not isinstance(scopes, list):
+            raise PolicyError("sealed_scopes is a list")
+        return cls(
+            agent=raw.get("agent"),
+            project_id=raw.get("project_id"),
+            **dict(caps),
+            auto_approve=AutoApprove(auto.get("delegation_id"), auto.get("max_campaign_cents", 0)),
+            sealed_scopes=tuple(sorted(set(scopes))),
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "agent": self.agent,
+            "project_id": self.project_id,
+            "caps": {name: getattr(self, name) for name in _CAPS},
+            "auto_approve": asdict(self.auto_approve),
+            "sealed_scopes": list(self.sealed_scopes),
+        }
+
+    @property
+    def digest(self) -> str:
+        return sha256_hex(canonical_json_bytes(self.as_dict()))
+
+
+def _owner_only(info: os.stat_result, what: str, trusted: frozenset[int]) -> None:
+    if info.st_mode & 0o022:
+        raise PolicyError(f"the policy {what} is writable by group or others")
+    if info.st_uid not in trusted:
+        raise PolicyError(f"the policy {what} is not owned by a trusted operator")
+
+
+def load_policy(path: str | Path, *, trusted_uids: Iterable[int] = (0,)) -> AgentPolicy:
+    """Read an owner-only policy file. ``trusted_uids``: who may own it (root by default)."""
+    trusted = frozenset(trusted_uids)
+    path = Path(path)
+    try:
+        parent = os.stat(path.parent)
+        info = os.lstat(path)
+    except OSError as error:
+        raise PolicyError("the policy file cannot be read") from error
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise PolicyError("the policy file must be a regular file, not a link")
+    _owner_only(parent, "directory", trusted)
+    _owner_only(info, "file", trusted)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            raw = json.loads(handle.read(65536))
+    except (OSError, ValueError) as error:
+        raise PolicyError("the policy file is not readable JSON") from error
+    return AgentPolicy.from_dict(raw)
+
+
+class ConcurrencyLayers:
+    """The ADR 0254 layers above the agent's own, read from the control plane with the run's
+    credential (never the owner's). Every method raises on anything it cannot read, so the
+    caller fails closed. ``executor`` is the run's unwrapped control executor and ``registry``
+    the platform registry holding the two read tools and the limit tool."""
+
+    def __init__(self, executor: Any, registry: Any):
+        self.executor, self.registry = executor, registry
+
+    def _call(self, name: str, arguments: Mapping[str, Any], key: str | None = None) -> Any:
+        outcome = self.executor.direct(
+            self.registry.spec(name), dict(arguments), idempotency_key=key, run_id=None
+        )
+        if outcome.refusal is not None:
+            raise LookupError(outcome.refusal.code)
+        return outcome.output
+
+    def project_layers(self) -> list[dict[str, Any]]:
+        """The project's human-set ``max_concurrency`` (absent when not configured: no grant
+        can then be issued at all, so it never needs to bind here)."""
+        found = self._call(SPEND_VIEW_TOOL, {})
+        limits = found.get("limits") if isinstance(found, Mapping) else None
+        if limits is None:
+            return []
+        value = limits.get("max_concurrency") if isinstance(limits, Mapping) else None
+        if type(value) is not int or value < 0:
+            raise ValueError("unreadable project concurrency layer")
+        return [{"layer": LAYER_PROJECT, "value": value, "set_by": "human"}]
+
+    def campaign_view(self, campaign_id: str) -> Mapping[str, Any]:
+        """``GET /campaigns/{id}/concurrency-limits`` (``campaign_limits.limits_view``)."""
+        found = self._call(LIMITS_VIEW_TOOL, {"campaign_id": campaign_id})
+        if not isinstance(found, Mapping) or not isinstance(found.get("layers"), list):
+            raise ValueError("unreadable campaign concurrency view")
+        return found
+
+    def stage_status(self, campaign_id: str) -> Mapping[str, Any]:
+        """``GET /campaigns/{id}/stage-status`` (codes, ages and counts only)."""
+        found = self._call("tessera_campaign_stage_status", {"campaign_id": campaign_id})
+        if not isinstance(found, Mapping) or not isinstance(found.get("stages"), list):
+            raise ValueError("unreadable stage status")
+        return found
+
+    def set_campaign_width(self, campaign_id: str, width: int, key: str) -> Any:
+        """Write the agent's width as the campaign layer (an agent-set limit, ADR 0254)."""
+        campaign = self._call("tessera_get_campaign", {"campaign_id": campaign_id})
+        revision = campaign.get("revision") if isinstance(campaign, Mapping) else None
+        if type(revision) is not int:
+            raise ValueError("unreadable campaign revision")
+        return self._call(
+            LIMIT_TOOL,
+            {
+                "campaign_id": campaign_id,
+                "expected_revision": revision,
+                "max_concurrent_stages": width,
+                "reason": "agent policy width",
+            },
+            key,
+        )
+
+
+def campaign_layer(view: Mapping[str, Any]) -> tuple[int | None, str | None]:
+    """(the campaign's own limit, who set it) from a limits view."""
+    for layer in view.get("layers") or ():
+        if isinstance(layer, Mapping) and layer.get("layer") == "campaign":
+            value = layer.get("value")
+            return (value if type(value) is int else None), layer.get("set_by")
+    return None, None
+
+
+def _walk(value: Any) -> Iterable[tuple[str, Any]]:
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            yield str(key), item
+            yield from _walk(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _walk(item)
+
+
+def sealed_refusal(policy: AgentPolicy, tool: str, arguments: Any) -> Refusal | None:
+    """``sealed_partition`` when the call touches the sealed scorer or a sealed scope."""
+    if _SEALED_TOOL.search(tool):
+        return Refusal(
+            SEALED_PARTITION, "Agents never read, open or score a holdout (the sealed scorer)."
+        )
+    sealed = set(policy.sealed_scopes)
+    for key, item in _walk(arguments):
+        if (
+            key in {"holdout", "evaluation"}
+            and isinstance(item, Mapping)
+            and (key == "holdout" or item.get("holdout") is not None)
+        ):
+            return Refusal(
+                SEALED_PARTITION,
+                "An agent campaign may not declare a holdout: the sealed scorer is off limits.",
+            )
+        if isinstance(item, str) and item in sealed:
+            return Refusal(
+                SEALED_PARTITION, "The call names a sealed held-out scope; it is off limits."
+            )
+        if key in sealed:
+            return Refusal(
+                SEALED_PARTITION, "The call names a sealed held-out scope; it is off limits."
+            )
+    return None
+
+
+def _week_start(day: str) -> str:
+    moment = datetime.fromisoformat(day)
+    return (moment - timedelta(days=moment.weekday())).date().isoformat()
+
+
+class AgentBudget:
+    """The agent's caps and what is left of them, read from the reasoning store."""
+
+    def __init__(
+        self,
+        policy: AgentPolicy,
+        store: ReasoningStore,
+        *,
+        clock: Callable[[], float],
+        layers: ConcurrencyLayers | None = None,
+    ):
+        """``layers``: the control plane's ADR 0254 layers. Without it only the policy's own
+        layer is checked (the platform's admission still holds every other layer)."""
+        self.policy, self.store, self.clock = policy, store, clock
+        self.proposals = ProposalLog(store)
+        self.layers = layers
+
+    # -- model spend ------------------------------------------------------------------------
+    def model_spent_today(self) -> float:
+        today = utc_day(self.clock())
+        rows = self.store.db.execute(
+            "SELECT run_id, seq, op, cents FROM agent_model_spend WHERE agent=? AND utc_day=?",
+            (self.policy.agent, today),
+        ).fetchall()
+        calls: dict[tuple[str, int], dict[str, float]] = {}
+        for row in rows:
+            calls.setdefault((row["run_id"], row["seq"]), {})[row["op"]] = float(row["cents"])
+        total = 0.0
+        for ops in calls.values():
+            if "settled" in ops:
+                total += ops["settled"]
+            elif "released" not in ops:
+                total += ops.get("reserved", 0.0)
+        return total
+
+    def record_model(self, run_id: str, seq: int, op: str, cents: float) -> None:
+        now = self.clock()
+        self.store.db.execute(
+            "INSERT OR IGNORE INTO agent_model_spend(agent,run_id,seq,op,cents,utc_day,"
+            "observed_at) VALUES (?,?,?,?,?,?,?)",
+            (self.policy.agent, run_id, seq, op, float(cents), utc_day(now), now),
+        )
+        self.store.db.commit()
+
+    def model_day_of(self, run_id: str, seq: int) -> bool:
+        return (
+            self.store.db.execute(
+                "SELECT 1 FROM agent_model_spend WHERE run_id=? AND seq=? AND op='reserved'",
+                (run_id, seq),
+            ).fetchone()
+            is not None
+        )
+
+    # -- compute ----------------------------------------------------------------------------
+    def _mine(self) -> list[dict]:
+        return [
+            p
+            for p in self.proposals.list(agent=self.policy.agent)
+            if p["project_id"] == self.policy.project_id
+        ]
+
+    def compute_charged(self, *, exclude: str | None = None) -> tuple[int, int]:
+        """Cents charged to (UTC day, ISO week) by the agent's submitted campaigns."""
+        today = utc_day(self.clock())
+        week = _week_start(today)
+        day_total = week_total = 0
+        for p in self._mine():
+            if p["proposal_id"] == exclude or not charged(p):
+                continue
+            at = p.get("submitted_at")
+            cost = p.get("est_cost_cents")
+            # Fail closed: a charged campaign with an unreadable cost counts as the whole cap.
+            cost = cost if type(cost) is int else self.policy.compute_cents_per_week
+            when = utc_day(at) if at is not None else today
+            if when == today:
+                day_total += cost
+            if _week_start(when) == week:
+                week_total += cost
+        return day_total, week_total
+
+    def live_campaigns(self, *, exclude: str | None = None) -> int:
+        return sum(1 for p in self._mine() if p["state"] in LIVE and p["proposal_id"] != exclude)
+
+    def concurrency_layers(self) -> list[dict[str, Any]]:
+        """Every layer bounding the agent's live campaigns, the owner's policy first."""
+        found = [
+            {
+                "layer": LAYER_AGENT_POLICY,
+                "value": self.policy.max_live_campaigns,
+                "set_by": "owner",
+            }
+        ]
+        if self.layers is not None:
+            for layer in self.layers.project_layers():
+                if type(layer.get("value")) is not int or layer["value"] < 0:
+                    raise ValueError("invalid concurrency layer")
+                found.append(dict(layer))
+        return found
+
+    def concurrency_binding(self) -> tuple[int, str]:
+        binding = min(self.concurrency_layers(), key=lambda layer: layer["value"])
+        return binding["value"], binding["layer"]
+
+    def concurrency_limit(self) -> int:
+        return self.concurrency_binding()[0]
+
+    def check_width(self, arguments: Any) -> Refusal | None:
+        """A ``tessera_limit_campaign_concurrency`` call against the agent's layer and the
+        campaign's own ADR 0254 view. Lower-only (ADR 0281): lowering or keeping the campaign's
+        limit is the agent's; any raise is refused ``agent_cap_concurrency`` (a person raises
+        limits), whoever set the current limit. A first limit (none set yet) stays at or below
+        the policy's width and the binding human/operator layer."""
+        args = arguments if isinstance(arguments, Mapping) else {}
+        campaign, wanted = args.get("campaign_id"), args.get("max_concurrent_stages")
+        if type(wanted) is not int or wanted < 1:
+            return Refusal(AGENT_CAP_CONCURRENCY, "max_concurrent_stages must be a positive int.")
+        if not campaign or not any(p.get("campaign_id") == campaign for p in self._mine()):
+            return Refusal(AGENT_CAP_CONCURRENCY, "An agent steers only its own campaigns.")
+        if wanted > self.policy.max_concurrent_stages:
+            return Refusal(
+                AGENT_CAP_CONCURRENCY,
+                f"{wanted} stages exceeds this agent's campaign width "
+                f"({self.policy.max_concurrent_stages}, layer {LAYER_AGENT_POLICY}).",
+            )
+        if self.layers is None:
+            return None
+        view = self.layers.campaign_view(campaign)
+        current, _set_by = campaign_layer(view)
+        if current is not None and wanted <= current:
+            return None  # lowering (or equal: the server answers 409) is always the agent's
+        if current is not None:
+            return Refusal(
+                AGENT_CAP_CONCURRENCY,
+                f"{wanted} stages would raise the campaign's limit of {current}; an agent only "
+                "lowers limits, a person raises them (ADR 0281).",
+            )
+        bounds = view.get("campaign_limit_bounds") or {}
+        maximum = bounds.get("maximum")
+        if type(maximum) is not int:
+            raise ValueError("unreadable raise ceiling")
+        if wanted > maximum:
+            return Refusal(
+                AGENT_CAP_CONCURRENCY,
+                f"{wanted} stages exceeds the binding layer "
+                f"({maximum}, layer {bounds.get('maximum_set_by')}).",
+            )
+        return None
+
+    def check_campaign(self, arguments: Any, *, exclude: str | None = None) -> Refusal | None:
+        policy = self.policy
+        sealed = sealed_refusal(policy, SUBMIT_TOOL, arguments)
+        if sealed is not None:
+            return sealed
+        cost = describe_request(arguments if isinstance(arguments, Mapping) else {})[
+            "est_cost_cents"
+        ]
+        if cost is None:
+            return Refusal(AGENT_CAP_CAMPAIGN, "The campaign declares no readable cost cap.")
+        if cost > policy.compute_cents_per_campaign:
+            return Refusal(
+                AGENT_CAP_CAMPAIGN,
+                f"The campaign cap ({cost} cents) exceeds this agent's per-campaign cap "
+                f"({policy.compute_cents_per_campaign} cents).",
+            )
+        live = self.live_campaigns(exclude=exclude)
+        limit, layer = self.concurrency_binding()
+        if live >= limit:
+            return Refusal(
+                AGENT_CAP_CONCURRENCY,
+                f"This agent already has {live} live campaign(s); its limit is {limit} "
+                f"(layer {layer}).",
+            )
+        day, week = self.compute_charged(exclude=exclude)
+        if day + cost > policy.compute_cents_per_day:
+            return Refusal(
+                AGENT_CAP_COMPUTE_DAY,
+                f"{day} cents charged today plus {cost} exceeds the daily compute cap "
+                f"({policy.compute_cents_per_day} cents).",
+            )
+        if week + cost > policy.compute_cents_per_week:
+            return Refusal(
+                AGENT_CAP_COMPUTE_WEEK,
+                f"{week} cents charged this week plus {cost} exceeds the weekly compute cap "
+                f"({policy.compute_cents_per_week} cents).",
+            )
+        return None
+
+    def apply_widths(self) -> list[dict]:
+        """Write the policy's width as the campaign layer (an agent-set limit, ADR 0254) on
+        each of the agent's running campaigns that does not have it yet; the outcome is
+        annotated on the proposal (a new code only, so a repeated failure is not re-logged).
+        Until then the campaign runs under the project, operator and route layers only."""
+        if self.layers is None:
+            return []
+        width = self.policy.max_concurrent_stages
+        done = []
+        for p in self._mine():
+            found = p.get("width") or {}
+            if p["state"] != "running" or not p.get("campaign_id") or found.get("applied"):
+                continue
+            try:
+                # ADR 0254: every set, a first one included, stays at or below the binding
+                # project/operator/route layer, so the agent writes min(policy, that layer).
+                wanted, bound_by = width, None
+                view = self.layers.campaign_view(p["campaign_id"])
+                for layer in view["layers"]:
+                    if not isinstance(layer, Mapping) or layer.get("layer") == "campaign":
+                        continue
+                    value = layer.get("value")
+                    if type(value) is int and value < wanted:
+                        wanted, bound_by = value, layer.get("layer")
+                if wanted < 1:
+                    raise LookupError("binding_layer_zero")
+                self.layers.set_campaign_width(
+                    p["campaign_id"], wanted, f"agent-width-{p['proposal_id']}"
+                )
+                result = {"max_concurrent_stages": wanted, "applied": True}
+                if bound_by is not None:
+                    result["policy_width"], result["bound_by"] = width, str(bound_by)[:64]
+            except Exception as error:  # noqa: BLE001 - recorded, never raised
+                code = error.args[0] if isinstance(error, LookupError) and error.args else "failed"
+                result = {"max_concurrent_stages": width, "applied": False, "code": str(code)[:64]}
+            if result != found:
+                done.append(
+                    self.proposals.annotate(p["proposal_id"], now=self.clock(), width=result)
+                )
+        return done
+
+    def approval_route(self, cost: int | None) -> dict[str, Any]:
+        """``delegation`` only within the owner's delegation and its per-campaign cap."""
+        auto = self.policy.auto_approve
+        if auto.delegation_id is not None and type(cost) is int and cost <= auto.max_campaign_cents:
+            return {"route": "delegation", "delegation_id": auto.delegation_id}
+        return {"route": "owner"}
+
+    def view(self) -> dict[str, Any]:
+        """What the ``read_agent_budget`` tool returns: caps and what is left today/this week."""
+        policy = self.policy
+        model = self.model_spent_today()
+        day, week = self.compute_charged()
+        live = self.live_campaigns()
+        layers = self.concurrency_layers()
+        binding = min(layers, key=lambda layer: layer["value"])
+        return {
+            "agent": policy.agent,
+            "policy_sha256": policy.digest,
+            "caps": {name: getattr(policy, name) for name in _CAPS},
+            "effective_max_live_campaigns": binding["value"],
+            "concurrency_layers": layers,
+            "binding_concurrency_layer": binding["layer"],
+            "campaign_width": {
+                "max_concurrent_stages": policy.max_concurrent_stages,
+                "rule": "lower only (a person raises limits); a first limit at or below this "
+                "and the binding project/operator/route layer (ADR 0254, ADR 0281)",
+            },
+            "auto_approve": {
+                "enabled": policy.auto_approve.delegation_id is not None,
+                "max_campaign_cents": policy.auto_approve.max_campaign_cents,
+            },
+            "model_cents_today": round(model, 6),
+            "model_cents_remaining_today": max(round(policy.model_cents_per_day - model, 6), 0),
+            "compute_cents_today": day,
+            "compute_cents_remaining_today": max(policy.compute_cents_per_day - day, 0),
+            "compute_cents_this_week": week,
+            "compute_cents_remaining_this_week": max(policy.compute_cents_per_week - week, 0),
+            "live_campaigns": live,
+            "sealed_scope_count": len(policy.sealed_scopes),
+            "note": "Caps narrow the platform's own limits; they never raise them.",
+        }
+
+
+class AgentSpendLedger:
+    """Wraps a run's ``SpendLedger``: the agent's daily model cap is checked first, then the
+    control plane's own reservation (with its per-call and daily caps) is asked as before."""
+
+    def __init__(self, inner: Any, budget: AgentBudget):
+        self.inner, self.budget = inner, budget
+
+    def reserve(self, run_id, seq, worst_cents, project_id=None, grant_id=None) -> Reservation:
+        try:
+            if not self.budget.model_day_of(run_id, seq):
+                spent = self.budget.model_spent_today()
+                if spent + float(worst_cents) > self.budget.policy.model_cents_per_day:
+                    return Reservation(False, code=AGENT_CAP_MODEL_DAY)
+        except Exception:  # noqa: BLE001 - fail closed
+            return Reservation(False, code=AGENT_POLICY_UNAVAILABLE)
+        if grant_id is None:
+            found = self.inner.reserve(run_id, seq, worst_cents, project_id)
+        else:
+            found = self.inner.reserve(run_id, seq, worst_cents, project_id, grant_id)
+        if found.allowed:
+            try:
+                self.budget.record_model(run_id, seq, "reserved", float(worst_cents))
+            except Exception:  # noqa: BLE001 - fail closed: give the reservation back
+                self.inner.release(found.call_id, run_id, seq)
+                return Reservation(False, code=AGENT_POLICY_UNAVAILABLE)
+        return found
+
+    def settle(self, call_id, run_id, seq, actual_cents, receipt_sha256):
+        found = self.inner.settle(call_id, run_id, seq, actual_cents, receipt_sha256)
+        self.budget.record_model(run_id, seq, "settled", float(actual_cents))
+        return found
+
+    def release(self, call_id, run_id, seq):
+        found = self.inner.release(call_id, run_id, seq)
+        if found:
+            self.budget.record_model(run_id, seq, "released", 0.0)
+        return found
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def _refusal(code: str, detail: str):
+    from .agent_loop import ToolOutcome
+
+    return ToolOutcome(refusal=Refusal(code, detail[:500]))
+
+
+class PolicyToolExecutor:
+    """The agent's tool boundary in the loop host: every remote call passes the policy first,
+    then goes to the wrapped executor (the control plane, which checks everything again)."""
+
+    def __init__(self, inner: Any, budget: AgentBudget):
+        self.inner, self.budget = inner, budget
+        self.policy, self.proposals = budget.policy, budget.proposals
+        self.ops = AgentOps(budget.policy, budget.proposals, budget.clock)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def _common(self, spec, arguments) -> Any:
+        try:
+            refusal = sealed_refusal(self.policy, spec.name, arguments)
+        except Exception:  # noqa: BLE001 - fail closed
+            return _refusal(AGENT_POLICY_UNAVAILABLE, "The agent policy could not be checked.")
+        return None if refusal is None else _refusal(refusal.code, refusal.detail)
+
+    def _record(self, run_id, state, arguments=None, pid=None, **fields):
+        return self.proposals.record(
+            agent=self.policy.agent,
+            project_id=self.policy.project_id,
+            run_id=run_id,
+            state=state,
+            now=self.budget.clock(),
+            request=arguments,
+            pid=pid,
+            **fields,
+        )
+
+    def _pid(self, run_id, arguments) -> str:
+        from .agent_proposals import proposal_id
+
+        return proposal_id(self.policy.agent, run_id, describe_request(arguments)["request_sha256"])
+
+    def _check(self, arguments, exclude=None):
+        try:
+            return self.budget.check_campaign(arguments, exclude=exclude)
+        except Exception:  # noqa: BLE001 - fail closed
+            return Refusal(AGENT_POLICY_UNAVAILABLE, "The agent's budget could not be read.")
+
+    def read(self, spec, arguments, **kw):
+        return self._common(spec, arguments) or self.inner.read(spec, arguments, **kw)
+
+    def _gate(self, spec, arguments, kw, phase):
+        """``(pid, found, outcome)``: ``outcome`` is a refusal to return now, or None to go on.
+        A proposal already submitted goes on unchecked only as a commit re-sent under the key
+        it was submitted with (after a crash): the server replays its first result. Any other
+        preview or commit of the same request in the same run would be a second campaign that
+        skips the caps and the log, so it is refused (fail closed) and the log is unchanged."""
+        refused = self._common(spec, arguments)
+        run_id = kw.get("run_id")
+        pid = self._pid(run_id, arguments)
+        found = self.proposals.show(pid)
+        if found is not None and found["state"] not in {"proposed", "refused"}:
+            key = kw.get("idempotency_key")
+            if refused is None and (
+                phase != "commit" or key is None or key != found.get("idempotency_key")
+            ):
+                refused = _refusal(
+                    AGENT_PROPOSAL_SUBMITTED,
+                    "This run already submitted this exact campaign; read its status instead "
+                    "of submitting it again.",
+                )
+            return pid, found, refused
+        refusal = refused.refusal if refused is not None else self._check(arguments, pid)
+        if refusal is not None:
+            self._record(run_id, "refused", arguments, code=refusal.code, phase=phase)
+            return pid, found, _refusal(refusal.code, refusal.detail)
+        return pid, found, None
+
+    def preview(self, spec, arguments, **kw):
+        if spec.name != SUBMIT_TOOL:
+            return self._common(spec, arguments) or self.inner.preview(spec, arguments, **kw)
+        pid, found, stop = self._gate(spec, arguments, kw, "preview")
+        if stop is not None:
+            return stop
+        outcome = self.inner.preview(spec, arguments, **kw)
+        if found is not None and found["state"] not in {"proposed", "refused"}:
+            return outcome
+        run_id = kw.get("run_id")
+        if outcome.refusal is not None:
+            self._record(run_id, "refused", arguments, code=outcome.refusal.code, phase="preview")
+        else:
+            self._record(run_id, "proposed", arguments, preview_digest=outcome.preview_digest)
+        return outcome
+
+    def commit(self, spec, arguments, **kw):
+        if spec.name != SUBMIT_TOOL:
+            return self._common(spec, arguments) or self.inner.commit(spec, arguments, **kw)
+        pid, found, stop = self._gate(spec, arguments, kw, "commit")
+        if stop is not None:
+            return stop
+        outcome = self.inner.commit(spec, arguments, **kw)
+        if found is not None and found["state"] not in {"proposed", "refused"}:
+            return outcome
+        run_id = kw.get("run_id")
+        if outcome.refusal is not None:
+            self._record(run_id, "refused", arguments, code=outcome.refusal.code, phase="commit")
+            return outcome
+        self._record(run_id, "proposed", arguments, preview_digest=kw.get("preview_digest"))
+        result = outcome.output if isinstance(outcome.output, Mapping) else {}
+        campaign = (
+            result.get("campaign_id")
+            or (result.get("campaign") or {}).get("id")
+            or result.get("id")
+        )
+        cost = describe_request(arguments)["est_cost_cents"]
+        self._record(
+            run_id,
+            "submitted",
+            # Steering applies to running campaigns only: ``AgentBudget.apply_widths`` writes
+            # the width once the owner (or a delegation) approved and the campaign runs.
+            width={
+                "max_concurrent_stages": self.policy.max_concurrent_stages,
+                "applied": False,
+                "code": "awaiting_running",
+            },
+            pid=pid,
+            campaign_id=campaign,
+            spec_digest=result.get("spec_digest"),
+            receipts=[r for r in (result.get("receipt_id"),) if r],
+            idempotency_key=kw.get("idempotency_key"),
+            approval=self.budget.approval_route(cost),
+        )
+        return outcome
+
+    def operate(self, spec, arguments, *, by: str = "agent", **kw):
+        """An operation on one of the agent's own campaigns (ADR 0281): the sealed check, then
+        ``AgentOps`` (own campaign, reason, key, rate), then the operation's own checks, then
+        the control plane (which checks again). Every attempt on an own campaign is audited on
+        its proposal; one naming another campaign is refused before the control plane."""
+        action = OPS_TOOLS[spec.name]
+        # The watchdog's own facts for its audit record (event ids, rule, digest), never sent.
+        note = {k: v for k, v in dict(kw.pop("audit_note", None) or {}).items() if v is not None}
+        run_id = kw.get("run_id")
+        sealed = self._common(spec, arguments)
+        try:
+            proposal, refusal = self.ops.check(
+                action,
+                arguments,
+                idempotency_key=kw.get("idempotency_key"),
+                now=self.budget.clock(),
+            )
+        except Exception:  # noqa: BLE001 - fail closed
+            return _refusal(AGENT_POLICY_UNAVAILABLE, "The proposal log could not be read.")
+        if sealed is not None:
+            refusal = sealed.refusal
+        retry: dict[str, Any] = {}
+        if refusal is None and action == "limit":
+            try:
+                refusal = self.budget.check_width(arguments)
+            except Exception:  # noqa: BLE001 - fail closed
+                refusal = Refusal(
+                    AGENT_POLICY_UNAVAILABLE, "The campaign's concurrency layers did not read."
+                )
+        if refusal is None and action == "retry":
+            refusal, retry = self._check_retry(arguments, proposal, kw.get("idempotency_key"))
+        if refusal is not None:
+            if proposal is not None:
+                self._audit(
+                    proposal, action, arguments, "refused", refusal.code, run_id, by, **note
+                )
+            return _refusal(refusal.code, refusal.detail)
+        outcome = self.inner.direct(spec, arguments, **kw)
+        kind, code = outcome_of(outcome)
+        extra: dict[str, Any] = dict(note)
+        if action == "limit" and isinstance(arguments, Mapping):
+            extra["max_concurrent_stages"] = arguments.get("max_concurrent_stages")
+        if action == "retry":
+            extra["stages"] = retry.get("stages")
+            extra["budget_cap_cents"] = retry.get("cap")
+        self._audit(proposal, action, arguments, kind, code, run_id, by, **extra)
+        if action == "retry" and kind == DONE and not retry.get("replay"):
+            self._record_retry(outcome, retry, run_id, kw.get("idempotency_key"))
+        return outcome
+
+    def _audit(self, proposal, action, arguments, outcome, code, run_id, by, **extra):
+        try:
+            self.ops.record(
+                proposal,
+                action,
+                arguments,
+                outcome=outcome,
+                code=code,
+                run_id=run_id,
+                by=by,
+                now=self.budget.clock(),
+                **extra,
+            )
+        except Exception:  # noqa: BLE001 - the call's answer stands; the run log keeps it
+            pass
+
+    def _check_retry(self, arguments, proposal, key) -> tuple[Refusal | None, dict]:
+        """A stage retry is a NEW campaign: ``failed_stages`` mode with an explicit cap, every
+        compute and live-campaign cap as for a submit, and (read with the run's credential)
+        only stages whose latest attempt failed for an infrastructure reason."""
+        from tessera_control.agent_campaign_ops import (
+            AGENT_RETRY_MODE,
+            AGENT_RETRY_NOT_INFRA,
+            retryable_failure,
+        )
+
+        args = arguments if isinstance(arguments, Mapping) else {}
+        cap = args.get("budget_cap_cents")
+        if args.get("mode", "failed_stages") != "failed_stages" or type(cap) is not int or cap < 0:
+            refusal = Refusal(
+                AGENT_RETRY_MODE,
+                "A retry re-runs only the failed stages and names its cap (budget_cap_cents).",
+            )
+            return refusal, {}
+        keys = args.get("stage_keys")
+        stages = sorted(str(k) for k in keys) if isinstance(keys, list) and keys else None
+        if self.budget.layers is not None:
+            try:
+                view = self.budget.layers.stage_status(args.get("campaign_id"))
+                found = {s["stage_key"]: s for s in view["stages"] if isinstance(s, Mapping)}
+            except Exception:  # noqa: BLE001 - fail closed
+                return Refusal(AGENT_POLICY_UNAVAILABLE, "The stage status did not read."), {}
+            wanted = stages or sorted(k for k, s in found.items() if s.get("status") != "succeeded")
+            for stage_key in wanted:
+                latest = (found.get(stage_key) or {}).get("latest_attempt")
+                status = (found.get(stage_key) or {}).get("status")
+                if latest is None and status in {"skipped", "cancelled"}:
+                    continue
+                if not isinstance(latest, Mapping) or not retryable_failure(
+                    latest.get("failure_class"), latest.get("exit_code")
+                ):
+                    return Refusal(
+                        AGENT_RETRY_NOT_INFRA,
+                        f"Stage {stage_key} did not end in an infrastructure failure; an agent "
+                        "never retries a scientific or verdict failure.",
+                    ), {}
+            stages = wanted
+        name = str((proposal or {}).get("hypothesis") or "campaign")
+        pseudo = {
+            "rerun_of": args.get("campaign_id"),
+            "spec": {
+                "name": f"Retry of {name}"[:200],
+                "budget_cap_cents": cap,
+                "stages": [{"key": k} for k in (stages or (proposal or {}).get("tests") or [])],
+            },
+        }
+        retry = {"cap": cap, "stages": stages, "request": pseudo}
+        pid = self._pid(None, pseudo)
+        found_retry = self.proposals.show(pid)
+        if found_retry is not None and found_retry["state"] not in {"proposed", "refused"}:
+            if key is not None and key == found_retry.get("idempotency_key"):
+                return None, {**retry, "replay": True}  # a crash re-send: the server replays
+            return Refusal(
+                AGENT_PROPOSAL_SUBMITTED,
+                "This retry was already submitted; read its status instead of asking again.",
+            ), retry
+        refusal = self._check(pseudo)
+        return refusal, retry
+
+    def _record_retry(self, outcome, retry, run_id, key) -> None:
+        result = outcome.output if isinstance(outcome.output, Mapping) else {}
+        campaign = result.get("campaign_id") or result.get("id")
+        pseudo = retry["request"]
+        pid = self._pid(None, pseudo)
+        try:
+            self._record(None, "proposed", pseudo, pid=pid, retry_of_run=run_id)
+            self._record(
+                None,
+                "submitted",
+                pid=pid,
+                campaign_id=campaign,
+                spec_digest=result.get("spec_digest"),
+                idempotency_key=key,
+                approval=self.budget.approval_route(retry["cap"]),
+                width={
+                    "max_concurrent_stages": self.policy.max_concurrent_stages,
+                    "applied": False,
+                    "code": "awaiting_running",
+                },
+            )
+        except Exception:  # noqa: BLE001 - the campaign exists; the next sync shows it
+            pass
+
+    def direct(self, spec, arguments, **kw):
+        if spec.name in OPS_TOOLS:
+            return self.operate(spec, arguments, **kw)
+        refused = self._common(spec, arguments)
+        if refused is not None:
+            return refused
+        if spec.name == APPROVE_TOOL:
+            campaign = arguments.get("campaign_id") if isinstance(arguments, Mapping) else None
+            try:
+                mine = campaign is not None and any(
+                    p.get("campaign_id") == campaign
+                    for p in self.proposals.list(agent=self.policy.agent)
+                )
+            except Exception:  # noqa: BLE001 - fail closed
+                return _refusal(AGENT_POLICY_UNAVAILABLE, "The proposal log could not be read.")
+            if mine:
+                return _refusal(
+                    SELF_APPROVAL,
+                    "An agent never approves its own campaign; the owner (or the owner's "
+                    "delegated approver) decides.",
+                )
+            delegation = self.policy.auto_approve.delegation_id
+            if delegation is None or arguments.get("delegation_id") != delegation:
+                return _refusal(
+                    OUTSIDE_DELEGATION, "This agent's policy names no such owner delegation."
+                )
+        return self.inner.direct(spec, arguments, **kw)
+
+
+__all__ = [
+    "AGENT_CAP_CAMPAIGN",
+    "AGENT_CAP_COMPUTE_DAY",
+    "AGENT_CAP_COMPUTE_WEEK",
+    "AGENT_CAP_CONCURRENCY",
+    "AGENT_CAP_MODEL_DAY",
+    "AGENT_POLICY_UNAVAILABLE",
+    "AGENT_PROPOSAL_SUBMITTED",
+    "REFUSAL_CODES",
+    "AgentBudget",
+    "ConcurrencyLayers",
+    "AgentPolicy",
+    "AgentSpendLedger",
+    "AutoApprove",
+    "PolicyError",
+    "PolicyToolExecutor",
+    "campaign_layer",
+    "load_policy",
+    "sealed_refusal",
+]

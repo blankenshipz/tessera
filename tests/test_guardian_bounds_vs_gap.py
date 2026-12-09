@@ -24,7 +24,7 @@ from tessera_control import salad_safety_service as guardian
 from tessera_control.exit_codes import CONFIG_REFUSED, OK
 from tessera_control.salad_safety_service import (
     LIVENESS_BOUND_MAX_SECONDS,
-    MAX_OPEN_BILLABLE_FRAMES_LIMIT,
+    ORIGINAL_MAX_OPEN_BILLABLE_FRAMES,
     SaladSafetyService,
     frame_tick_interval_seconds,
     liveness_bounds,
@@ -35,7 +35,9 @@ from tessera_control.salad_workload_jwt import SaladWorkloadJWT
 
 home = startup.home  # the config-check fixture: private state, credential and TLS files
 good_config, write_config = startup.good_config, startup.write_config
-FRAMES = list(range(1, MAX_OPEN_BILLABLE_FRAMES_LIMIT + 1))
+# The original range 1..4, whose bounds and ceiling are unchanged; larger counts have their own
+# ceiling (test_guardian_frame_limit_raised).
+FRAMES = list(range(1, ORIGINAL_MAX_OPEN_BILLABLE_FRAMES + 1))
 KEYS = {
     "heartbeat_silence_seconds": "heartbeat_silence_below_pass_gap",
     "missed_poll_seconds": "missed_poll_below_frame_interval",
@@ -139,7 +141,7 @@ def test_a_malformed_bound_is_refused(key, value):
 
 @pytest.mark.parametrize("key", sorted(KEYS))
 def test_the_ceiling_is_accepted_and_above_it_is_refused(key):
-    assert LIVENESS_BOUND_MAX_SECONDS >= unseen_run_gap_seconds(MAX_OPEN_BILLABLE_FRAMES_LIMIT)
+    assert LIVENESS_BOUND_MAX_SECONDS >= unseen_run_gap_seconds(FRAMES[-1])
     validate_service_parameters(**{key: LIVENESS_BOUND_MAX_SECONDS})
     with pytest.raises(ValueError, match="invalid_"):
         validate_service_parameters(**{key: LIVENESS_BOUND_MAX_SECONDS + 1})

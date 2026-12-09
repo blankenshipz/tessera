@@ -94,6 +94,10 @@ Canonical JSON (sorted keys, compact), at most 64 KiB:
 names; no label is all digits or starts with `0x`, so no IP-like form) exactly when the contract's `egress.redirect_hosts` is non-empty and
 equal to it, and bound by the argv `redirect-hosts:` token.
 
+`checkpoint_every_seconds` is optional: an integer from 60 to 3600 that sets how
+often the runtime uploads the latest complete checkpoint (default 120). An older
+runtime image refuses a manifest carrying it (fail closed).
+
 At most 128 fetches (about 45 wheels plus a model revision fit with headroom;
 the contract's `egress.fetches` has the same cap). Each fetch keeps its own
 `max_bytes` (at most 8 GiB); the runtime refuses a manifest whose caps sum
@@ -282,6 +286,14 @@ declared outputs well under 16 MiB until a live run has measured the uplink.
 8. After the last chunk the runtime does not exit: it waits up to 120 s for the
    guardian's stop (SIGTERM ends the wait) and exits 0 only at that bound, so
    Salad never sees an exited container and never places a replacement.
+
+Before any of these steps, when the reviewed environment sets `TESSERA_VERIFY_CPU_QUOTA=1`
+(only a Salad profile with `verify_cpu_quota` sets it), the runtime reads the container's cgroup
+CPU quota (v2 `cpu.max`, else v1 `cpu.cfs_quota_us` / `cpu.cfs_period_us`) and requires it to be
+exactly `TESSERA_DECLARED_VCPUS` whole CPUs. A missing, unlimited or unreadable quota fails with
+`cpu_quota_unreadable`, a different one with `cpu_quota_mismatch`, and a malformed declaration
+with `cpu_quota_declaration`; nothing is fetched or claimed. An image with this check is the one
+an operator may declare with the `cpu_quota_check` capability.
 
 Success prints `{"schema":"tessera.gpu-runtime-status.v1","status":"retained",
 "outputs":[{name, sha256, bytes}, ...]}`. Failures print only

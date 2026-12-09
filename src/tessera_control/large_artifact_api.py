@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from .api import idempotency_key, principal, worker_principal
 from .artifacts import EmptyUploadRequest
 from .large_artifacts import BeginLargeUpload, LargeArtifactStore, PutLargeChunk
+from .route_access import declare_routes
 from .store import canonical_digest
 
 router = APIRouter()
@@ -92,3 +93,15 @@ def reclaim_large_artifacts(
     payload = body.model_dump(mode="json")
     status, response = store.reclaim_for_human(actor, project_id, key, canonical_digest(payload))
     return JSONResponse(status_code=status, content=response)
+
+
+declare_routes(
+    router,
+    {
+        "POST /worker/leases/{lease_id}/large-artifact-uploads": "worker",
+        "POST /worker/leases/{lease_id}/large-artifact-uploads/{upload_id}/status": "worker",
+        "POST /worker/leases/{lease_id}/large-artifact-uploads/{upload_id}/chunks/{seq}": "worker",
+        "POST /worker/leases/{lease_id}/large-artifact-uploads/{upload_id}/complete": "worker",
+        "POST /projects/{project_id}/large-artifacts/reclaim": "owner",
+    },
+)

@@ -39,6 +39,7 @@ from .remote_workflows import (
 )
 from .result_acceptances import ResultAcceptanceRequest, ResultAcceptanceStore
 from .result_checkpoints import CommitExecutionResultCheckpoint, ResultCheckpointStore
+from .route_access import declare_routes
 from .runtime_packages import RuntimePackageStore
 from .snapshot_releases import ReleaseSnapshot, RevokeSnapshotRelease, SnapshotReleaseStore
 from .store import canonical_digest
@@ -670,3 +671,57 @@ def revoke_release(
             actor, release_id, key, canonical_digest(payload), body.expected_revision
         )
     )
+
+
+declare_routes(
+    router,
+    {
+        "PUT /projects/{project_id}/execution-limits": "owner",
+        "GET /projects/{project_id}/execution-limits": "read",
+        "POST /projects/{project_id}/execution-grants": "owner",
+        "GET /projects/{project_id}/execution-grants": "read",
+        "GET /projects/{project_id}/remote-workflows": "read",
+        "GET /remote-workflows/{operation_id}": "read",
+        "GET /execution-grants/{grant_id}": "read",
+        "GET /execution-grants/{grant_id}/recovery-reconciliations": "read",
+        "POST /execution-grants/{grant_id}/recovery-reconciliations": "owner",
+        "POST /execution-grants/{grant_id}/revoke": "owner",
+        "POST /execution-grants/{grant_id}/reconcile": "owner",
+        "POST /execution-grants/{grant_id}/reconcile-expired-unattempted": "owner",
+        "POST /execution-grants/{grant_id}/reconcile-expired-undispatched": "owner",
+        "POST /worker/execution-grants/{grant_id}/attest-never-submitted": "worker",
+        "POST /worker/execution-grants/{grant_id}/attest-never-claimed": "worker",
+        "POST /execution-grants/{grant_id}/reconcile-attested-never-claimed": "owner",
+        "POST /worker/execution-grants/{grant_id}/attest-preparation-not-submitted": "worker",
+        "POST /execution-grants/{grant_id}/never-claimed-maintenance": "owner",
+        "POST /execution-grants/{grant_id}/reconcile-maintenance-never-claimed": "owner",
+        "POST /execution-grants/{grant_id}/reconcile-attested-preparation-not-submitted": "owner",
+        "POST /execution-grants/{grant_id}/reconcile-attested-never-submitted": "owner",
+        "POST /execution-grants/{grant_id}/reconcile-owner-pre-manifest-no-start": "owner",
+        "POST /execution-grants/{grant_id}/result-checkpoint": "owner",
+        "GET /projects/{project_id}/result-checkpoints": "read",
+        "POST /result-checkpoints/{checkpoint_id}/acceptances": "owner",
+        "GET /result-checkpoints/{checkpoint_id}/acceptances": "read",
+        "POST /projects/{project_id}/workers": "owner",
+        "GET /projects/{project_id}/workers": "read",
+        "POST /workers/{worker_id}/retire-stale": "worker",
+        "POST /workers/{worker_id}/retire": "worker",
+        "POST /workers/{worker_id}/quarantine": "worker",
+        "POST /workers/{worker_id}/drain": "worker",
+        "POST /worker/leases": "worker",
+        "POST /worker/leases/renew": "worker",
+        "POST /worker/observations": "worker",
+        "POST /worker/external-operations/{operation_id}/receipt": "worker",
+        "POST /worker/heartbeat": "worker",
+        "POST /worker/remote-workflows/{operation_id}/heartbeat": "worker",
+        "POST /worker/remote-workflows/{operation_id}/checkpoints": "worker",
+        "POST /worker/remote-workflows/{operation_id}/reconnect": "worker",
+        "GET /worker/status": "worker",
+        "POST /worker/leases/{lease_id}/inputs": "worker",
+        "POST /worker/leases/{lease_id}/inputs/chunks/{seq}": "worker",
+        "POST /worker/leases/{lease_id}/package": "worker",
+        "POST /snapshots/{snapshot_id}/releases": "owner",
+        "GET /snapshots/{snapshot_id}/releases": "read",
+        "POST /snapshot-releases/{release_id}/revoke": "owner",
+    },
+)

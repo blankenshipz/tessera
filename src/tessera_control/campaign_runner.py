@@ -32,6 +32,7 @@ from pydantic import ValidationError
 from . import campaign_bookkeeping_hold as bookkeeping
 from . import campaign_class_fallback as class_fallback
 from . import campaign_heavy_guard as heavy_guard
+from . import campaign_held_reason as held_reasons
 from . import campaign_hold, campaign_reconciled_unknown, provider_trust
 from . import campaign_holdout as holdout
 from . import campaign_image_pull as image_pull
@@ -39,6 +40,7 @@ from . import campaign_placement as placement
 from . import campaign_salad_fallback as salad_fallback
 from . import campaign_salad_lease_cap as lease_cap
 from . import campaign_stage_isolation as isolation
+from . import campaign_startup_retry as startup_retry
 from . import execution_frames as frames
 from . import late_bound_inputs as late_bound
 from . import runner_faults as faults
@@ -54,8 +56,11 @@ from .campaign_autoreconcile import (
 from .campaign_checkpoint import (
     CHECKPOINT_EVENT,
     COMPOSED_EVENT,
+    REFUSED_EVENT,
     composed_checkpoint,
     ever_composed,
+    placed_image,
+    refused_checkpoint,
     retry_checkpoint,
     retry_checkpoint_from,
     salvaged_checkpoint,
@@ -77,6 +82,7 @@ from .campaign_infra_retry import (
     INFRA_CONTAINER_KILLED,
     INFRA_RECONCILED_RETRYABLE,
     INFRA_RESOURCE_LIMIT,
+    INFRA_SALAD_STOPPED_NO_OUTPUT,
     PLACEMENT_RETRY_CLASSES,
     REALLOCATED_PRECUSTODY,
     RESOURCE_LIMIT_CLASSES,
@@ -128,6 +134,7 @@ from .campaign_providers import (
     Waiting,
     provider_ids,
 )
+from .campaign_receipt_revisions import append_receipt_revision
 from .campaign_receipts import (
     CODE_GRANTED_EVENT,
     build_receipt,
@@ -144,6 +151,8 @@ from .campaign_release_scope import (
     idle_holders,
     release_waiters_ahead,
 )
+from .campaign_salad_stop_retry import NOT_PASSED_CLASS, stopped_no_output_refusal
+from .campaign_salad_stop_retry import retry_detail as stopped_no_output_detail
 from .campaign_settlement import (
     BASES,
     FrameSettlement,
@@ -267,6 +276,10 @@ _REPAIR_TARGET = {
 }
 # Past the exit: the statuses in which a passed attempt is verified (ADR 0237).
 VERIFIED_ATTEMPT = frozenset({"exited", "collected", "resolved", "measured", "reconciled"})
+# A parallel campaign's stage waiting for its ``max_parallel_stages`` bound, and the reason a
+# reservation waits while other stages' in-flight holds fill the campaign cap.
+PARALLEL_WAITING_EVENT = "campaign.stage_waiting_parallel"
+PARALLEL_BUDGET_WAIT = "sibling_holds_fill_cap"
 ACTIVE_ATTEMPT = frozenset(
     {
         "reserved",
@@ -1546,11 +1559,16 @@ class CampaignRunner:
     def bound_inputs(self, ctx: _Ctx, key: str) -> tuple[late_bound.ResolvedStageInput, ...]:
         """The stage-output inputs bound when the stage started (ADR 0140): only resolved
         digests, sizes, classes and labels, never a reference a provider must resolve."""
+        # The image the attempt runs now (the stage on its placed candidate and profile, which
+        # its grant pins), never the spec stage's; unknown refuses a recorded image's resume.
+        # Read before the transaction: the placed stage may read the recorded profile switches.
+        spec = getattr(ctx, "spec", None)
+        image = None if spec is None else self._spec_stage(ctx, key).image
         with self.store.runner_connection() as connection:
             bound = late_bound.bound_inputs(connection, ctx.campaign, key)
             # A retry of an interrupted attempt also gets that attempt's salvaged checkpoint,
             # bound by digest under its declared name; a stage with none starts clean.
-            checkpoint = retry_checkpoint(connection, ctx.campaign, key)
+            checkpoint = retry_checkpoint(connection, ctx.campaign, key, image=image)
         if checkpoint is None or any(item.name == checkpoint.name for item in bound):
             return bound
         return (*bound, checkpoint)
@@ -2665,22 +2683,40 @@ class CampaignRunner:
             # A recorded exit code is part of the outcome the campaign reports (ADR 0063).
             code = latest["exit_code"]
             suffix = "" if code is None else f":exit_code={code}"
+            failed_as = f"{latest['failure_class']}{suffix}"
+            # ADR 0270: an exit-1 crash with empty or already-seen output may be a startup
+            # failure, retried from the stage's startup pool; it is considered only after the
+            # alternate-profile hold below, which it never bypasses.
+            candidate = spec_stage.holdout is None and startup_retry.exit1_candidate(latest)
             # The stop event (if any) and the stage's state change commit in one transaction.
             with self.store.runner_connection() as connection:
                 fallback = self._salad_profile_fallback(
                     ctx, key, stage, latest, stopping, connection
                 )
-                if fallback.action == salad_fallback.HOLD:
+                held = fallback.action == salad_fallback.HOLD
+                if held:
                     # The strict rule (ADR 0169): no profile move after a possible start; the
                     # stage is held for an explicit retry decision with one stop event.
                     self._mark_stage_unknown(connection, ctx, key, fallback.outcome)
-                else:
-                    self._mark_stage_failed(
-                        connection, ctx, key, f"{latest['failure_class']}{suffix}"
-                    )
-            if fallback.action == salad_fallback.HOLD:
+                elif not candidate:
+                    self._mark_stage_failed(connection, ctx, key, failed_as)
+            if held:
                 self._actions.append(f"blocked:{key}")
                 return False
+            if candidate:
+                verdict = self._startup_exit1(
+                    ctx, key, spec_stage, stage, attempts, latest, stopping
+                )
+                if verdict == startup_retry.WAIT:
+                    return False
+                if verdict == startup_retry.RETRY:
+                    if self._lease_cap_waiting(ctx, key, spec_stage, latest):
+                        return False
+                    return self._place_and_reserve(ctx, key)
+                # Not a startup retry: the outcome is decided just as before (no stop event
+                # is written when the hold above does not apply).
+                with self.store.runner_connection() as connection:
+                    self._mark_stage_failed(connection, ctx, key, failed_as)
             return True
         if attempt_status == "refused_budget":
             return False
@@ -2703,19 +2739,23 @@ class CampaignRunner:
             # after a pre-start failure (ADR 0060 addendum).
             realloc_used = reallocation_attempts(attempts)
             moved = class_fallback.prestart_attempts(attempts)
+            exit1_ids = self._startup_exit1_ids(ctx, attempts)
             scientific = (
                 stage["attempts_used"]
                 - not_started_count(attempts)
                 - infra_attempts(attempts)
                 - realloc_used
+                - len(exit1_ids)
                 - moved
                 - lease_cap.capped_attempts(attempts)
             )
+            startup_used = startup_retry.startup_used(attempts, exit1_ids)
             if (
                 latest["failure_class"] == REALLOCATED_PRECUSTODY
-                and realloc_used > spec_stage.retry.max_reallocation_retries
+                and startup_used > spec_stage.retry.startup_pool
             ):
-                # ADR 0179: the bound on fresh attempts after a pre-custody reallocation.
+                # ADR 0179: the bound on fresh attempts after a pre-custody reallocation; since
+                # ADR 0270 one pool with the startup exit-1 retries and ``startup_retries``.
                 return self._stage_failed(ctx, key, f"{REALLOCATED_PRECUSTODY}_exhausted")
             # A sibling's failure ends scientific retries, not this stage's own 0 cent
             # infrastructure retries: those keep their approved bound (infra_retries was
@@ -2743,6 +2783,18 @@ class CampaignRunner:
                     # Never admitted: ended without a charge by the stop, not by a retry bound.
                     return self._stage_failed(ctx, key, f"{NOT_STARTED}_campaign_stopped")
                 return self._stage_failed(ctx, key, f"{latest['failure_class']}_exhausted")
+            if (
+                latest["failure_class"] == REALLOCATED_PRECUSTODY
+                and spec_stage.retry.startup_retries > 0
+                and not startup_retry.backoff_due(
+                    self._startup_ended_at(ctx, key, latest), startup_used, self.now()
+                )
+            ):
+                # ADR 0270: a stage that opted into startup retries backs off 1, 3, 10 minutes
+                # from the failure's recorded end (a spec without them keeps its approved
+                # immediate retry).
+                self._actions.append(f"startup_backoff:{key}:{latest['attempt']}")
+                return False
             if self._lease_cap_waiting(ctx, key, spec_stage, latest):
                 return False
             return self._place_and_reserve(ctx, key)
@@ -2758,6 +2810,137 @@ class CampaignRunner:
             return True
         except _Waiting:
             return False
+
+    def _startup_exit1_ids(self, ctx: _Ctx, attempts: list[dict[str, Any]]) -> set[str]:
+        """ADR 0270: ids of the stage's exit-1 attempts already retried as startup failures,
+        read from their recorded events (never re-decided from facts that may change later)."""
+        candidates = [a for a in attempts if startup_retry.exit1_candidate(a)]
+        if not candidates:
+            return set()
+        with self.store.runner_connection() as connection:
+            return {
+                a["id"]
+                for a in candidates
+                if self.emit_seen(
+                    connection, ctx, startup_retry.STARTUP_RETRY_EVENT, {"attempt_id": a["id"]}
+                )
+            }
+
+    def _startup_ended_at(self, ctx: _Ctx, key: str, latest: Mapping[str, Any]) -> datetime | None:
+        """ADR 0270: the startup failure's end, recorded once when the runner first reads it
+        (the row's ``updated_at`` as read then) and read back from that event afterwards, so a
+        later write to the row (settlement) never restarts the facts wait or the backoff."""
+        match = {"attempt_id": latest["id"]}
+        event = startup_retry.STARTUP_FAILURE_EVENT
+        with self.store.runner_connection() as connection:
+            if not self.emit_seen(connection, ctx, event, match):
+                now = self.now()
+                seen = startup_retry.parse_time(latest.get("updated_at"))
+                ended = now if seen is None or seen > now else seen
+                self._hold_lease(connection)
+                self._emit_once_in(
+                    connection,
+                    ctx,
+                    event,
+                    match,
+                    {
+                        "stage_key": key,
+                        "attempt": latest["attempt"],
+                        "failure_class": latest["failure_class"],
+                        "ended_at": ended.isoformat(),
+                    },
+                )
+            row = connection.execute(
+                """SELECT payload_json FROM events WHERE event_type=? AND org_id=?
+                AND project_id=? AND json_extract(payload_json,'$.campaign_id')=?
+                AND json_extract(payload_json,'$.attempt_id')=? ORDER BY cursor LIMIT 1""",
+                (
+                    event,
+                    ctx.campaign["org_id"],
+                    ctx.campaign["project_id"],
+                    ctx.campaign["id"],
+                    latest["id"],
+                ),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, ValueError):
+            return None
+        return startup_retry.parse_time(payload.get("ended_at")) if type(payload) is dict else None
+
+    def _startup_exit1(
+        self,
+        ctx: _Ctx,
+        key: str,
+        spec_stage: NormalStage,
+        stage: Mapping[str, Any],
+        attempts: list[dict[str, Any]],
+        latest: Mapping[str, Any],
+        stopping: bool,
+    ) -> str:
+        """ADR 0270: RETRY, WAIT or NO for the stage's latest attempt, a permanent failure.
+
+        RETRY only when the attempt is an exit-1 crash the recorded facts class as a startup
+        failure, the campaign is not stopping, the stage holds no sealed holdout, the exit-1
+        part of its startup pool (``startup_retries``), the pool itself and the attempt-number
+        cap have room, and the backoff has passed. The decision is recorded as one event
+        (match: attempt_id) only then, just before the successor is placed. A restart between
+        the two places it on the next tick and never re-decides it; a campaign that began
+        stopping in between records that the retry was cancelled."""
+        if spec_stage.holdout is not None or not startup_retry.exit1_candidate(latest):
+            # A sealed holdout keeps its single attempt (ADR 0068): never a startup retry.
+            return startup_retry.NO
+        exit1_ids = self._startup_exit1_ids(ctx, attempts)
+        match = {"attempt_id": latest["id"]}
+        if latest["id"] in exit1_ids:
+            if not stopping:
+                return startup_retry.RETRY
+            # Recorded, but the campaign began stopping before the successor was placed: the
+            # recorded retry never runs, and the audit trail says so.
+            with self.store.runner_connection() as connection:
+                self._hold_lease(connection)
+                self._emit_once_in(
+                    connection,
+                    ctx,
+                    startup_retry.STARTUP_RETRY_CANCELLED_EVENT,
+                    match,
+                    {"stage_key": key, "attempt": latest["attempt"], "reason": "campaign_stopping"},
+                )
+            return startup_retry.NO
+        if stopping or stage["attempts_used"] >= MAX_ATTEMPT_NUMBERS:
+            return startup_retry.NO
+        if not startup_retry.exit1_room(spec_stage.retry, attempts, exit1_ids):
+            return startup_retry.NO
+        ended_at = self._startup_ended_at(ctx, key, latest)
+        with self.store.runner_connection() as connection:
+            verdict = startup_retry.exit1_verdict(
+                connection, latest, ctx.campaign["org_id"], self.now(), ended_at
+            )
+        if verdict != startup_retry.RETRY:
+            return verdict
+        used = startup_retry.startup_used(attempts, exit1_ids) + 1
+        if not startup_retry.backoff_due(ended_at, used, self.now()):
+            self._actions.append(f"startup_backoff:{key}:{latest['attempt']}")
+            return startup_retry.WAIT
+        with self.store.runner_connection() as connection:
+            self._hold_lease(connection)
+            self._emit_once_in(
+                connection,
+                ctx,
+                startup_retry.STARTUP_RETRY_EVENT,
+                match,
+                {
+                    "stage_key": key,
+                    "attempt": latest["attempt"],
+                    "class": startup_retry.STARTUP_EXIT1,
+                    "startup_used": used,
+                    "startup_pool": spec_stage.retry.startup_pool,
+                    "exit1_limit": spec_stage.retry.startup_retries,
+                },
+            )
+        return startup_retry.RETRY
 
     def _verified_hold(
         self, ctx: _Ctx, key: str, spec_stage: NormalStage, number: int
@@ -2829,6 +3012,8 @@ class CampaignRunner:
             "attempt": attempt["attempt"],
             "held_class": held.held_class,
             "limit": bookkeeping.HELD_REPLAY_LIMIT,
+            # ADR 0262: why it is held, as a closed code and a bounded, redacted message.
+            **(held.reason or {}),
         }
         with self.store.runner_connection() as connection:
             self._hold_lease(connection)
@@ -2899,7 +3084,7 @@ class CampaignRunner:
             not base.has_candidates
             or (not base.alternates and not placement.reroute_due(base, attempts))
         ):
-            floor = self._single_provider_floor(base)
+            floor = self._single_provider_floor(ctx, base)
             if floor is not None:
                 # The one provider's executor image is below the stage's runtime floor: refused
                 # with the closed reason before anything is prepared or held (never retried).
@@ -2993,14 +3178,15 @@ class CampaignRunner:
             return self._stage_failed(ctx, key, image_pull.REFUSED_REASON)
         return None
 
-    def _single_provider_floor(self, base: NormalStage) -> placement.Skip | None:
+    def _single_provider_floor(self, ctx: _Ctx, base: NormalStage) -> placement.Skip | None:
         """The runtime image floor for a stage that is not placed: its own provider's image
-        must declare what the stage's pinned-fetch manifest needs (``runtime_floor_skip``)."""
+        must declare what the stage's pinned-fetch manifest needs (``runtime_floor_skip``), read
+        for the profile its attempt actually runs on (``placement.placed_stage``)."""
         try:
             provider = self._provider(base)
         except KeyError:
             return None  # the registry check upstream fails the stage with its own reason
-        return placement.runtime_floor_skip(provider, base)
+        return placement.runtime_floor_skip(provider, base, placement.placed_stage(self, ctx, base))
 
     def _single_provider_guard(self, ctx: _Ctx, key: str, base: NormalStage) -> str:
         """ADR 0107 for a stage that is not placed (one provider): a heavy stage on a local
@@ -3082,7 +3268,7 @@ class CampaignRunner:
     def _decide_placement(
         self, ctx: _Ctx, key: str, base: NormalStage, stage_row: Mapping[str, Any]
     ) -> placement.Decision:
-        free_retry = self._free_retry(ctx, key)
+        free_retry = self._narrow_exposure(ctx, key)
 
         def exposure_open(connection: sqlite3.Connection) -> bool:
             return any(
@@ -3252,16 +3438,17 @@ class CampaignRunner:
     # -- reservation ----------------------------------------------------------------
 
     def _reservation_held_back(self, ctx: _Ctx, key: str) -> bool:
-        """ADR 0061: an agent's or person's pause and per-campaign concurrency limit.
+        """ADR 0061: an agent's or person's pause and per-campaign concurrency limit, then the
+        spec's own ``max_parallel_stages`` when the campaign opted into parallel stages.
 
-        Both only delay NEW reservations of a stage; an attempt already running, its settlement,
+        All only delay NEW reservations of a stage; an attempt already running, its settlement,
         cancellation and the deadline are unaffected. Each wait is recorded once.
         """
         steering = self._one(
             "SELECT * FROM campaign_steering WHERE campaign_id=?", (ctx.campaign["id"],)
         )
         if steering is None:
-            return False
+            return ctx.spec.parallel and self._parallel_held_back(ctx, key)
         if steering["paused"]:
             self.emit_once(
                 ctx,
@@ -3272,23 +3459,45 @@ class CampaignRunner:
             return True
         limit = steering["max_concurrent_stages"]
         if limit is not None:
-            marks = ",".join("?" for _ in ACTIVE_ATTEMPT)
-            busy = self._one(
-                # ADR 0234: a held stage's unknown attempt may still be running on its
-                # provider, so it counts as busy until it settles.
-                f"""SELECT count(DISTINCT stage_key) AS n FROM campaign_stage_attempts
-                WHERE campaign_id=? AND stage_key<>? AND status IN ({marks}, 'unknown')""",
-                (ctx.campaign["id"], key, *sorted(ACTIVE_ATTEMPT)),
-            )
-            if busy["n"] >= limit:
+            busy = self._busy_stages(ctx, key)
+            if busy >= limit:
                 self.emit_once(
                     ctx,
                     "campaign.stage_waiting_concurrency",
                     {"stage_key": key, "limit": limit},
-                    {"running_stages": busy["n"]},
+                    {"running_stages": busy},
                 )
                 return True
-        return False
+        return ctx.spec.parallel and self._parallel_held_back(ctx, key)
+
+    def _busy_stages(self, ctx: _Ctx, key: str) -> int:
+        """Other stages of the campaign with an unfinished attempt."""
+        marks = ",".join("?" for _ in ACTIVE_ATTEMPT)
+        busy = self._one(
+            # ADR 0234: a held stage's unknown attempt may still be running on its
+            # provider, so it counts as busy until it settles.
+            f"""SELECT count(DISTINCT stage_key) AS n FROM campaign_stage_attempts
+            WHERE campaign_id=? AND stage_key<>? AND status IN ({marks}, 'unknown')""",
+            (ctx.campaign["id"], key, *sorted(ACTIVE_ATTEMPT)),
+        )
+        return int(busy["n"])
+
+    def _parallel_held_back(self, ctx: _Ctx, key: str) -> bool:
+        """The campaign's own ``max_parallel_stages`` bound (above 1 only): a stage waits while
+        that many other stages hold an unfinished attempt. Counted like the steering limit
+        (unknown attempts included), and the lower of the two binds. One event per wait."""
+        limit = ctx.spec.max_parallel_stages
+        busy = self._busy_stages(ctx, key)
+        if busy < limit:
+            return False
+        self.emit_once(
+            ctx,
+            PARALLEL_WAITING_EVENT,
+            {"stage_key": key, "limit": limit},
+            {"running_stages": busy},
+        )
+        self._actions.append(f"waiting:{key}:max_parallel_stages")
+        return True
 
     def _resource_limit_retry_blocked(
         self, ctx: _Ctx, key: str, attempts: list[dict[str, Any]], provider_id: str
@@ -3399,7 +3608,7 @@ class CampaignRunner:
             )
         try:
             return self._reserve_hold(
-                ctx, key, hold, spec_stage.provider, self._free_retry(ctx, key)
+                ctx, key, hold, spec_stage.provider, self._narrow_exposure(ctx, key)
             )
         except _ExposureBlocked:
             # An attempt with unresolved provider exposure blocks new positive holds. The stage
@@ -3461,6 +3670,14 @@ class CampaignRunner:
         except Conflict:
             return self._stage_failed(ctx, key, "input_not_admitted")
         return None
+
+    def _narrow_exposure(self, ctx: _Ctx, key: str) -> bool:
+        """Whether only unresolved provider exposure (a charge owed or unknown) holds the
+        stage's new positive hold back, not a sibling merely running inside its own hold: a
+        free retry (ADR 0208), or any stage of a campaign that opted into parallel stages.
+        Each running sibling's hold stays inside ``held_cents``, so the campaign cap still
+        covers it; a provider without the narrow probe keeps the whole gate (fail closed)."""
+        return ctx.spec.parallel or self._free_retry(ctx, key)
 
     def _free_retry(self, ctx: _Ctx, key: str) -> bool:
         """True when the stage's next attempt is a retry of a failure that cost nothing: the
@@ -3532,6 +3749,8 @@ class CampaignRunner:
             # unknown attempt when the cap would be over (its settlement may free the room).
             # ``refused_budget`` stays for a real overrun, with every outcome known.
             waiting_on = self._reservation_unknown(connection, ctx, campaign, stage, over)
+            if waiting_on is None and over and self._siblings_may_free(ctx, campaign):
+                waiting_on = PARALLEL_BUDGET_WAIT
             if waiting_on is not None:
                 self._reserve_waiting.setdefault(campaign["id"], set()).add(key)
                 self._emit_once_in(
@@ -3599,6 +3818,15 @@ class CampaignRunner:
                 self._open_frame(connection, attempt_id)
         self._actions.append(f"{'refused' if refused_event else 'reserved'}:{key}:{number}")
         return not refused_event
+
+    @staticmethod
+    def _siblings_may_free(ctx: _Ctx, campaign: Mapping[str, Any]) -> bool:
+        """A parallel campaign's reservation that the cap refuses only because other stages'
+        in-flight holds fill it waits instead of being refused: each sibling settles at or
+        below its hold, which may make room. Nothing is reserved past the cap; with no other
+        hold left, the same refusal as always is recorded. Off for a campaign that did not opt
+        in, so its refusal is exactly today's."""
+        return ctx.spec.parallel and int(campaign["held_cents"]) > 0
 
     def _reservation_unknown(
         self,
@@ -4550,10 +4778,24 @@ class CampaignRunner:
         if not custody:
             return stage
         with self.store.runner_connection() as connection:
-            found = retry_checkpoint_from(connection, ctx.campaign, key)
+            found = retry_checkpoint_from(connection, ctx.campaign, key, image=spec_stage.image)
+            refused = (
+                None
+                if found is not None
+                else refused_checkpoint(connection, ctx.campaign, key, spec_stage.image)
+            )
             composed_before = ever_composed(connection, ctx.campaign, key)
             bound = late_bound.bound_inputs(connection, ctx.campaign, key)
         checkpoint = None if found is None else found[0]
+        if refused is not None:
+            with self.store.runner_connection() as connection:
+                self._emit_once_in(
+                    connection,
+                    ctx,
+                    REFUSED_EVENT,
+                    {"stage_key": key, "attempt": attempt["attempt"]},
+                    {"reason": refused[0], "digest": refused[1], "from_attempt": refused[2]},
+                )
         if checkpoint is None and not composed_before:
             return stage
         pinned = {(item.name, item.path): item.digest for item in bound}
@@ -4587,6 +4829,8 @@ class CampaignRunner:
                         "snapshot_id": snapshot_id,
                         "snapshot_digest": digest,
                         "input": checkpoint.to_json(),
+                        "from_attempt": found[1],
+                        "checkpoint_digest": checkpoint.digest,
                     },
                 )
             self._touch(
@@ -5056,13 +5300,27 @@ class CampaignRunner:
                     detail = holder_refusal(connection, active, ctx.campaign["org_id"])
                 raise StepFailed("release_snapshot", "step_refused", detail)
         elif active is not None:
+            # A release that already reaches as far as a new one could (the approval or a
+            # credential caps both) is reused: revoking it would buy no time and would pull it
+            # from under a parallel sibling stage that shares the snapshot and worker.
+            reach = self._release_reach(ctx, worker, _parse_utc(attempt["updated_at"]))
             if (
-                _parse_utc(active["expires_at"]) >= need_until
+                _parse_utc(active["expires_at"]) >= min(need_until, reach)
                 and active["classification"] == classification
                 and active["digest"] == stage["input_snapshot_digest"]
             ):
                 self._set_attempt(attempt["id"], release_id=active["id"])
                 return True
+            if self._release_held_elsewhere(ctx, active["id"], attempt):
+                # Never revoke a release a sibling's unfinished attempt or a live grant holds:
+                # wait for it to be given back, then replace it on a later pass.
+                self.emit_once(
+                    ctx,
+                    "campaign.stage_waiting_release",
+                    {"stage_key": key},
+                    {"attempt": attempt["attempt"], "release_id": active["id"]},
+                )
+                raise _Waiting
             self._step(
                 ctx,
                 key,
@@ -5072,20 +5330,7 @@ class CampaignRunner:
                 lambda: ({"release_id": active["id"]}, {"expected_revision": active["revision"]}),
             )
             return True
-        anchor = _parse_utc(attempt["updated_at"])
-        caps = [
-            _parse_utc(row["expires_at"])
-            for row in self._rows(
-                """SELECT expires_at FROM credentials WHERE revoked_at IS NULL
-                AND expires_at IS NOT NULL AND principal_id IN (?, ?)""",
-                (ctx.approval["approving_principal_id"], worker),
-            )
-        ]
-        expiry = min(
-            anchor + timedelta(seconds=RELEASE_MAX_SECONDS),
-            _parse_utc(ctx.approval["expires_at"]),
-            *caps,
-        )
+        expiry = self._release_reach(ctx, worker, _parse_utc(attempt["updated_at"]))
         result = self._step(
             ctx,
             key,
@@ -5357,18 +5602,8 @@ class CampaignRunner:
         if self._release_ordinal(ctx, key, attempt):
             return False  # already renewed once for this attempt; never loop
         request = self._provider(spec_stage).grant_request(self, ctx, spec_stage)
-        assert ctx.approval is not None
-        reachable = min(
-            _parse_utc(attempt["updated_at"]) + timedelta(seconds=RELEASE_MAX_SECONDS),
-            _parse_utc(ctx.approval["expires_at"]),
-            *[
-                _parse_utc(row["expires_at"])
-                for row in self._rows(
-                    """SELECT expires_at FROM credentials WHERE revoked_at IS NULL
-                    AND expires_at IS NOT NULL AND principal_id IN (?, ?)""",
-                    (ctx.approval["approving_principal_id"], request.worker_principal_id),
-                )
-            ],
+        reachable = self._release_reach(
+            ctx, request.worker_principal_id, _parse_utc(attempt["updated_at"])
         )
         if reachable <= _parse_utc(release["expires_at"]):
             return False  # a new release would end no later: the approval window is the cap
@@ -5392,6 +5627,13 @@ class CampaignRunner:
                 {"attempt": attempt["attempt"], "release_id": release["id"]},
             )
             raise _Waiting
+        if self._release_held_elsewhere(ctx, release["id"], attempt, grants=False):
+            # A parallel sibling stage that has not been granted yet shares this release.
+            # Renewing it would revoke it under the sibling, and two such siblings waiting on
+            # each other would never move: the grant is issued within the release when the
+            # stage still fits, else the attempt fails closed before any grant (never a grant
+            # cut short).
+            return self._shared_release_too_short(ctx, key, spec_stage, attempt, release)
         self._step(
             ctx,
             key,
@@ -5402,6 +5644,83 @@ class CampaignRunner:
         )
         self._set_attempt(attempt["id"], release_id=None)
         return True
+
+    def _release_reach(self, ctx: _Ctx, worker: str, anchor: datetime) -> datetime:
+        """The latest a new release for ``worker`` could end: ``RELEASE_MAX_SECONDS`` after
+        ``anchor``, capped by the approval and the approver's and worker's credentials.
+
+        Whole seconds, as a release's ``expires_at`` is recorded, so a release made under the
+        same caps compares equal (never a sub-second "later" that would renew it for nothing)."""
+        assert ctx.approval is not None
+        caps = [
+            _parse_utc(row["expires_at"])
+            for row in self._rows(
+                """SELECT expires_at FROM credentials WHERE revoked_at IS NULL
+                AND expires_at IS NOT NULL AND principal_id IN (?, ?)""",
+                (ctx.approval["approving_principal_id"], worker),
+            )
+        ]
+        reach = min(
+            anchor + timedelta(seconds=RELEASE_MAX_SECONDS),
+            _parse_utc(ctx.approval["expires_at"]),
+            *caps,
+        )
+        return reach.replace(microsecond=0)
+
+    def _shared_release_too_short(
+        self,
+        ctx: _Ctx,
+        key: str,
+        spec_stage: NormalStage,
+        attempt: dict[str, Any],
+        release: dict[str, Any],
+    ) -> bool:
+        """A release a sibling holds cannot be renewed: False when the grant capped at it still
+        holds the stage, else the attempt and stage fail closed with ``deadline_too_short``
+        (True), before any grant, hold of the provider or spend."""
+        remaining = int((_parse_utc(release["expires_at"]) - self.now()).total_seconds())
+        required = int(spec_stage.max_duration_seconds) + SETTLE_MARGIN_SECONDS
+        if remaining >= required:
+            return False
+        detail = (
+            f"the input release shared with a parallel stage ends in {remaining}s, shorter than "
+            f"the required {required}s (max_duration {int(spec_stage.max_duration_seconds)}s + "
+            f"settle margin {SETTLE_MARGIN_SECONDS}s), and it cannot be renewed while the "
+            "other stage holds it"
+        )
+        self._attempt_failed(ctx, key, attempt, "deadline_too_short", detail)
+        self.emit_once(
+            ctx,
+            "campaign.stage_deadline_too_short",
+            {"stage_key": key},
+            {"remaining_seconds": remaining, "required_seconds": required, "reason": detail},
+        )
+        return self._stage_failed(ctx, key, "deadline_too_short")
+
+    def _release_held_elsewhere(
+        self, ctx: _Ctx, release_id: str, attempt: dict[str, Any], *, grants: bool = True
+    ) -> bool:
+        """True while another unfinished attempt of this campaign that still needs the release
+        for its grant (a parallel sibling stage past ``release_snapshot`` with no grant yet) or,
+        unless ``grants`` is False, an active / cancel_requested grant uses the release.
+
+        A sibling whose grant has ended no longer needs it, as before parallel stages."""
+        marks = ",".join("?" for _ in TERMINAL_ATTEMPT)
+        sibling = self._one(
+            f"""SELECT 1 FROM campaign_stage_attempts WHERE campaign_id=? AND release_id=?
+            AND id<>? AND grant_id IS NULL AND status NOT IN ({marks}) LIMIT 1""",
+            (ctx.campaign["id"], release_id, attempt["id"], *sorted(TERMINAL_ATTEMPT)),
+        )
+        if sibling is not None:
+            return True
+        return grants and (
+            self._one(
+                """SELECT 1 FROM execution_grants WHERE snapshot_release_id=?
+                AND status IN ('active','cancel_requested') LIMIT 1""",
+                (release_id,),
+            )
+            is not None
+        )
 
     def _release_ordinal(self, ctx: _Ctx, key: str, attempt: dict[str, Any]) -> int:
         """The step slot for this attempt's release: fresh once it was renewed.
@@ -5851,11 +6170,27 @@ class CampaignRunner:
                                 "json_pointer": m.json_pointer,
                             },
                         ),
+                        hold=self._verified_hold(ctx, key, spec_stage, attempt["attempt"]),
                     )
                     entry["id"] = result.response["id"]
                     entry["value"] = result.response["value"]["number"]
-                except StepFailed:
+                except StepHeld:
+                    raise  # ADR 0253: retryable bookkeeping hold, never "not recorded"
+                except StepFailed as error:
+                    log.warning(
+                        "derive_measurement failed: class=%s message=%s metric=%s",
+                        error.error_class,
+                        # ADR 0262: bounded and redacted; never SQL or a traceback.
+                        held_reasons.redacted_message(error.detail or str(error)),
+                        metric.name,
+                    )
                     entry["value"] = None  # recorded as not_recorded, never inferred
+                    entry["derive_error_class"] = error.error_class
+                    # ADR 0259: why a replay could not change it (a late or ineligible
+                    # output, a missing value), as a closed code; never the message itself.
+                    code = bookkeeping.derive_refusal_code(error.detail)
+                    if code is not None:
+                        entry["derive_refusal"] = code
                 gate_names = (
                     {m.name for m in spec_stage.gate_evidence.metrics}
                     if spec_stage.gate_evidence is not None
@@ -6065,6 +6400,22 @@ class CampaignRunner:
         if status == "unknown":
             failure_class = "observed_unknown"
         detail = observed.detail[:500] or None
+        not_passed_detail = None  # set only when the opt-in admits the stopped-no-output retry
+        if (
+            failure_class == NOT_PASSED_CLASS
+            and status == "failed_permanent"
+            and spec_stage.retry.retry_salad_stopped_no_output
+        ):
+            # ADR 0278 (opt-in): a not-passed run the provider confirmed stopped, with nothing
+            # kept and a stop that was not the stage's own, is infrastructure retried below
+            # within ``retry.infra_retries``; any unmet condition keeps ``salad_not_passed``.
+            with self.store.runner_connection() as connection:
+                refusal = stopped_no_output_refusal(connection, attempt, detail)
+            if refusal is None:
+                not_passed_detail = detail
+                status = "failed_transient"
+                failure_class = INFRA_SALAD_STOPPED_NO_OUTPUT
+                detail = stopped_no_output_detail(detail)
         infra = self._infra_failure(
             ctx,
             stage["stage_key"],
@@ -6112,6 +6463,23 @@ class CampaignRunner:
             status, detail = self._placement_failure(
                 ctx, stage["stage_key"], spec_stage, attempt, detail
             )
+        if failure_class == INFRA_SALAD_STOPPED_NO_OUTPUT and not_passed_detail is not None:
+            # The refusal is read again in the transaction that writes the attempt (AGENTS.md):
+            # if anything it reads changed since, the attempt keeps ``salad_not_passed``.
+            with self.store.runner_connection() as connection:
+                if stopped_no_output_refusal(connection, attempt, not_passed_detail) is not None:
+                    status, failure_class = "failed_permanent", NOT_PASSED_CLASS
+                    detail = not_passed_detail
+                self._touch(
+                    connection,
+                    "campaign_stage_attempts",
+                    "id=?",
+                    (attempt["id"],),
+                    status=status,
+                    failure_class=failure_class,
+                    failure_detail=detail,
+                )
+            return True
         self._set_attempt(
             attempt["id"], status=status, failure_class=failure_class, failure_detail=detail
         )
@@ -6126,6 +6494,9 @@ class CampaignRunner:
             found = salvaged_checkpoint(connection, ctx.campaign, spec_stage, attempt)
             if found is None:
                 return
+            # The image the interrupted attempt was placed with (its grant), never the spec
+            # stage's: None (unknown) is kept as such and refuses any resume (fail closed).
+            image = placed_image(connection, ctx.campaign, attempt)
             self._emit_once_in(
                 connection,
                 ctx,
@@ -6133,6 +6504,8 @@ class CampaignRunner:
                 {"stage_key": key, "attempt": attempt["attempt"]},
                 {
                     "outcome": "interrupted_checkpointed",
+                    "spec_digest": ctx.campaign["spec_digest"],
+                    "image": image,
                     "digest": found.digest,
                     "bytes": found.bytes,
                     "input": found.to_json(),
@@ -7714,8 +8087,15 @@ class CampaignRunner:
             """SELECT json_extract(payload_json,'$.stage_key') AS stage_key,
             json_extract(payload_json,'$.reason') AS reason FROM events
             WHERE project_id=? AND event_type=? AND json_extract(payload_json,'$.campaign_id')=?
+            AND EXISTS (SELECT 1 FROM campaign_stages s WHERE s.campaign_id=?
+                AND s.stage_key=json_extract(payload_json,'$.stage_key') AND s.status='failed')
             ORDER BY cursor LIMIT 1""",
-            (ctx.campaign["project_id"], isolation.STAGE_FAILED_EVENT, ctx.campaign["id"]),
+            (
+                ctx.campaign["project_id"],
+                isolation.STAGE_FAILED_EVENT,
+                ctx.campaign["id"],
+                ctx.campaign["id"],
+            ),
         )
         if row is None or row["stage_key"] is None:
             return ""
@@ -7744,16 +8124,38 @@ class CampaignRunner:
             # ADR 0068: a claim the campaign never scored stays claimed, as spent.
             holdout.spend_open_claims(connection, campaign["id"], stamp)
             receipt, digest = build_receipt(connection, current, status)
-            connection.execute(
-                "INSERT INTO campaign_receipts (campaign_id, receipt_json, receipt_digest, "
-                "created_at) VALUES (?,?,?,?)",
-                (
+            receipt_json = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+            revised = connection.execute(
+                "SELECT 1 FROM campaign_receipts WHERE campaign_id=?", (campaign["id"],)
+            ).fetchone()
+            if revised is None:
+                connection.execute(
+                    "INSERT INTO campaign_receipts (campaign_id, receipt_json, receipt_digest, "
+                    "created_at) VALUES (?,?,?,?)",
+                    (campaign["id"], receipt_json, digest, stamp),
+                )
+            else:
+                # ADR 0253: an owner re-measure reopened a campaign that already had its
+                # original receipt; the new terminal outcome is an append-only revision.
+                approval = connection.execute(
+                    """SELECT approving_principal_id FROM campaign_approvals
+                    WHERE campaign_id=? ORDER BY (status='active') DESC, approved_at DESC,
+                    id DESC LIMIT 1""",
+                    (campaign["id"],),
+                ).fetchone()
+                append_receipt_revision(
+                    connection,
                     campaign["id"],
-                    json.dumps(receipt, sort_keys=True, separators=(",", ":")),
+                    receipt_json,
                     digest,
-                    stamp,
-                ),
-            )
+                    reason=f"campaign {status} after re-measure",
+                    created_at=stamp,
+                    created_by_principal_id=(
+                        approval["approving_principal_id"]
+                        if approval is not None
+                        else current["submitted_by_principal_id"]
+                    ),
+                )
             self.store.record_runner_event(
                 connection,
                 dict(current),

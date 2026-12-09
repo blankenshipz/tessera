@@ -16,6 +16,7 @@ import re
 import stat
 import subprocess
 import sys
+import threading
 import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from tessera_control import artifact_limits as artifact_limits_module
+from tessera_control import stage_output_diagnostic as stage_output_module
 
 from . import scratch_limits as limits
 from .egress_proxy import journal_sha256, summarize_journal
@@ -285,8 +287,8 @@ RunCommand = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
 
 def _docker(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    # Inspect/create/kill have bounded small responses; experiment logs are not
-    # captured here. They need a separate bounded artifact collection path.
+    # Inspect/create/kill have bounded small responses; experiment logs are read separately,
+    # byte-bounded, by DockerCpuAdapter.stage_output (a diagnostic, never evidence).
     try:
         result = subprocess.run(
             ["docker", *arguments],
@@ -300,6 +302,70 @@ def _docker(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
     if len(result.stdout.encode()) + len(result.stderr.encode()) > MAX_CAPTURE_BYTES:
         raise CpuError("Docker response exceeded its bound.")
     return result
+
+
+# A stage's log is read as a bounded diagnostic only: the last STAGE_LOG_TAIL_LINES lines, of
+# which at most STAGE_LOG_KEEP_BYTES per stream are kept (the diagnostic module keeps 64 KiB).
+STAGE_LOG_TAIL_LINES = 2000
+STAGE_LOG_KEEP_BYTES = 128 * 1024
+
+
+@dataclass(frozen=True)
+class LogReply:
+    """One ``docker logs`` answer: stdout and stderr kept apart, each only its newest bytes."""
+
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+    stdout_seen: int
+    stderr_seen: int
+
+
+LogReader = Callable[[Sequence[str]], LogReply]
+
+
+def _docker_logs(arguments: Sequence[str]) -> LogReply:
+    """Run ``docker <arguments>`` keeping only the newest bytes of each stream (30 s limit)."""
+    try:
+        process = subprocess.Popen(
+            ["docker", *arguments],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as error:
+        raise CpuError("Docker reply unavailable.") from error
+    kept = {"out": bytearray(), "err": bytearray()}
+    seen = {"out": 0, "err": 0}
+
+    def drain(name: str, stream: Any) -> None:
+        buffer = kept[name]
+        try:
+            while chunk := stream.read(65536):
+                seen[name] += len(chunk)
+                buffer += chunk
+                if len(buffer) > STAGE_LOG_KEEP_BYTES:
+                    del buffer[: len(buffer) - STAGE_LOG_KEEP_BYTES]
+        except (OSError, ValueError):
+            pass
+
+    threads = [
+        threading.Thread(target=drain, args=("out", process.stdout), daemon=True),
+        threading.Thread(target=drain, args=("err", process.stderr), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        process.wait(timeout=30)
+    except subprocess.TimeoutExpired as error:
+        process.kill()
+        process.wait()
+        raise CpuError("Docker log read timed out.") from error
+    for thread in threads:
+        thread.join(timeout=5)
+    return LogReply(
+        process.returncode, bytes(kept["out"]), bytes(kept["err"]), seen["out"], seen["err"]
+    )
 
 
 class DockerCpuAdapter:
@@ -327,7 +393,9 @@ class DockerCpuAdapter:
         max_input_bytes: int | None = None,
         max_scratch_bytes: int | None = None,
         public_root: Path | None = None,
+        read_logs: LogReader = _docker_logs,
     ):
+        self.read_logs = read_logs
         # Private 0700 custody for supervisor-fetched public files (ADR 0097); None refuses them.
         self.public_root = Path(public_root) if public_root is not None else None
         # Operator-owned subnet pool for Tessera-created networks; None keeps Docker's
@@ -910,6 +978,39 @@ class DockerCpuAdapter:
             return CpuObservation("unknown", info["Id"])
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             return CpuObservation("unknown")
+
+    def stage_output(self, operation: CpuOperation) -> list[dict[str, Any]]:
+        """Diagnostic records of the stopped container's stdout and stderr tails; never raises.
+
+        The records are never evidence and never an output (see ``stage_output_diagnostic``). The
+        caller reads them after exit is observed and before any removal. This path has no
+        sealed or holdout notion: a CpuOperation carries no data class."""
+        source = "local_container"
+        try:
+            reply = self.read_logs(
+                ["logs", "--tail", str(STAGE_LOG_TAIL_LINES), operation.container_name]
+            )
+            if reply.returncode:
+                text = reply.stderr.decode("utf-8", "replace")
+                gone = "No such container" in text or "No such object" in text
+                reason = "container_gone" if gone else "read_failed"
+                return [
+                    stage_output_module.unavailable_record(source, stream, reason)
+                    for stream in ("stdout", "stderr")
+                ]
+            return [
+                stage_output_module.diagnostic_record(
+                    source, "stdout", reply.stdout, bytes_seen=reply.stdout_seen
+                ),
+                stage_output_module.diagnostic_record(
+                    source, "stderr", reply.stderr, bytes_seen=reply.stderr_seen
+                ),
+            ]
+        except Exception:
+            return [
+                stage_output_module.unavailable_record(source, stream, "read_failed")
+                for stream in ("stdout", "stderr")
+            ]
 
     def prepare(self, operation: CpuOperation) -> CpuObservation:
         arguments = self.create_arguments(operation)

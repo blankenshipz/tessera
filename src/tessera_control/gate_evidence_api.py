@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from .api import idempotency_key, principal
 from .gate_evidence import GateEvidenceStore
 from .gate_evidence_models import BindAttemptSplit, CreateCrossSetLeakageAudit, CreateSplitLock
+from .route_access import declare_routes
 from .store import canonical_digest
 
 router = APIRouter()
@@ -64,3 +65,15 @@ def bind_attempt_split(
 @router.get("/experiment-attempts/{attempt_id}/split-binding")
 def get_attempt_split_binding(attempt_id: str, actor: Actor, store: Evidence) -> dict[str, Any]:
     return store.get_attempt_split_binding(actor, attempt_id)
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/split-locks": "decide_delegated",
+        "GET /split-locks/{lock_id}": "read",
+        "POST /split-locks/{lock_id}/leakage-audits": "owner",
+        "POST /experiment-attempts/{attempt_id}/split-binding": "decide_delegated",
+        "GET /experiment-attempts/{attempt_id}/split-binding": "read",
+    },
+)

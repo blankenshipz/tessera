@@ -25,7 +25,22 @@ from .remote_execution_models import (
     TargetPolicy,
     route_window_limit,
 )
-from .store import Conflict, Forbidden, NotFound, _connect, _parse_utc, canonical_digest, utc_now
+from .route_propose_checks import (
+    TASK_ROUTE_LIMIT,
+    ProposeScan,
+    propose_counts,
+    scan_before_propose,
+)
+from .store import (
+    Conflict,
+    Forbidden,
+    NotFound,
+    _connect,
+    _parse_utc,
+    canonical_digest,
+    idempotency_stub,
+    utc_now,
+)
 
 
 class RouteRevisionChanged(Conflict):
@@ -51,14 +66,81 @@ def _admit_workload(db, project_id, selection, worker_principal_id=None, *, crea
 # The budget scales with the approved window so a slow pull cannot exhaust it, but stays
 # bounded: max_seconds is capped at 7200 by the model, so the effective maximum is 752.
 # Storage cost: each effect plus its receipt is ~0.7 KB of route state, and every save
-# appends the whole state as a new event row, so history grows with the square of the
-# effect count (~100 MB per route at 382 effects, ~400 MB at 752). Accepted until the
-# execution-frame model (ADR 0041) replaces route-state history; create/start/stop/delete
-# remain one attempt each and observes consume the remainder.
+# appends the whole state as a new event row. Unchanged consecutive observes are folded into
+# one effect and receipt (``_collapse_unchanged_poll``), so a quiet running route's state
+# stays small and its history grows linearly; only polls whose answer changes still add
+# entries, and history grows with the square of THOSE. Accepted until the execution-frame
+# model (ADR 0041) replaces route-state history; create/start/stop/delete remain one
+# attempt each and observes, folded or not, consume the remainder (``effects_spent``).
 MIN_OBSERVE_INTERVAL_SECONDS = 10  # The live driver never observes faster than this.
 EFFECT_BUDGET_FLOOR = 128
 EFFECT_BUDGET_CEILING = 1024
 EFFECT_BUDGET_SLACK = 32  # create/start/stop/delete plus stop-confirmation observes.
+
+
+def digest_only(_status, response):
+    """Idempotency record for a server-made one-use key: a digest, never the full state.
+
+    ``begin``, the proxy claim and its recheck, the cleanup audit and the claim refusal mint
+    their key with ``uuid4`` inside the store call and never return it, so no caller can
+    send the same key again and the row can never be replayed. Storing the whole route
+    state there only copied it (the route state is already kept as a
+    ``remote_execution.state`` event); a digest stub keeps the row, its one-transaction
+    write and its key uniqueness, and a replay of it would fail closed.
+    """
+    return idempotency_stub(response)
+
+
+# Receipt fields that differ on every read of an unchanged resource: which effect it
+# answers, when, and the provider's per-request id. Everything else must be equal for two
+# consecutive observe receipts to be one unchanged run (``_collapse_unchanged_poll``).
+_POLL_VOLATILE_FIELDS = frozenset(
+    {"effect_id", "observed_at", "request_id", "polls", "first_observed_at"}
+)
+
+
+def _poll_key(receipt):
+    return {k: v for k, v in receipt.items() if k not in _POLL_VOLATILE_FIELDS}
+
+
+def effects_spent(state):
+    """Effects counted against the budget, including observes folded into a later one."""
+    return len(state["effects"]) + state.get("effects_collapsed", 0)
+
+
+def _collapse_unchanged_poll(state, receipt):
+    """Fold the previous observe into this one when the provider reported nothing new.
+
+    Only when this receipt answers an ``observe``, the effect before it is an ``observe``
+    whose receipt is the newest one, neither carries evidence, and the two receipts are
+    equal except for ``_POLL_VOLATILE_FIELDS``. Then that previous observe effect and its
+    receipt leave the current state (they stay in the earlier state events, which are never
+    rewritten), the new receipt records how many polls it stands for (``polls``) and when
+    the run began (``first_observed_at``), and ``effects_collapsed`` keeps the effect budget
+    exact. Create/start/stop/delete effects, any receipt that changed anything, and the
+    newest effect are never removed, so the route's current state grows only when the
+    provider's answer changes. Returns the receipt to append.
+    """
+    effects, receipts = state["effects"], state["receipts"]
+    if (
+        len(effects) < 2
+        or effects[-1]["action"] != "observe"
+        or effects[-2]["action"] != "observe"
+        or not receipts
+        or receipts[-1]["effect_id"] != effects[-2]["id"]
+        or receipts[-1].get("evidence")
+        or receipt.get("evidence")
+        or _poll_key(receipts[-1]) != _poll_key(receipt)
+    ):
+        return receipt
+    previous = receipts.pop()
+    effects.pop(-2)
+    state["effects_collapsed"] = state.get("effects_collapsed", 0) + 1
+    return dict(
+        receipt,
+        polls=previous.get("polls", 1) + 1,
+        first_observed_at=previous.get("first_observed_at", previous["observed_at"]),
+    )
 
 
 def effect_budget(max_seconds):
@@ -307,34 +389,59 @@ class RemoteExecutionStore(CapabilityStore):
             },
         )
 
+    def _scan_before_propose(self, actor, task_id, body) -> ProposeScan | None:
+        """The proposal's event-log checks, walked before the writer lock (ADR 0258).
+
+        Only a head start: ``propose_counts`` uses it inside the transaction for the
+        authenticated org, task and operation alone and re-reads every newer event, so a
+        foreign, stale or missing scan costs time, never authority. Any failure: no scan."""
+        org_id = actor.get("org_id") if isinstance(actor, dict) else None
+        operation_id = body["operation_id"]
+        if not all(isinstance(value, str) for value in (org_id, task_id, operation_id)):
+            return None
+        try:
+            hooks = hooks_for(body["selection"]["target"])
+            with closing(_connect(self.database_path)) as db:
+                return scan_before_propose(
+                    db,
+                    org_id,
+                    task_id,
+                    operation_id,
+                    group_reserved=lambda c, low, high: hooks.group_reserved(
+                        c, body["selection"], low, high
+                    ),
+                )
+        except Exception:  # noqa: BLE001 - no scan only means the whole log is read in the lock
+            return None
+
     def propose(self, actor, task_id, key, payload):
         body = self._body(RemoteProposal, payload)
+        scan = self._scan_before_propose(actor, task_id, body)
 
         def command(db, live):
             task = self._task(db, live, task_id)
             op, _ = self._operation(db, live, body)
             if op["task_id"] != task_id or task["current_plan_digest"] != body["plan_digest"]:
                 raise Conflict("Task plan mismatch.")
-            count = db.execute(
-                "SELECT count(*) FROM events WHERE org_id=? AND task_id=? "
-                "AND event_type='remote_execution.state' AND resource_revision=1",
-                (live["org_id"], task_id),
-            ).fetchone()[0]
-            if count >= 32:
+            # Both event-log checks: newer events only when the pre-lock scan matches (ADR 0258).
+            count, routed = propose_counts(db, live["org_id"], task_id, body["operation_id"], scan)
+            if count >= TASK_ROUTE_LIMIT:
                 raise Conflict("Task remote proposal limit reached.")
             hooks_for(body["selection"]["target"]).on_propose(
-                db, op, body["selection"], _admit_workload
+                db,
+                op,
+                body["selection"],
+                _admit_workload,
+                reserved_through=None
+                if scan is None
+                else scan.reserved_through(live["org_id"], task_id, body["operation_id"]),
             )
             if (
                 db.execute(
                     "SELECT 1 FROM kubernetes_dispatches WHERE operation_id=?",
                     (body["operation_id"],),
                 ).fetchone()
-                or db.execute(
-                    "SELECT 1 FROM events WHERE org_id=? AND event_type='remote_execution.state' "
-                    "AND json_extract(payload_json,'$.proposal.operation_id')=?",
-                    (live["org_id"], body["operation_id"]),
-                ).fetchone()
+                or routed
             ):
                 raise Conflict("Operation already has a route; never retarget or retry it.")
             routing_package = RemoteExecutionPackage(
@@ -515,7 +622,7 @@ class RemoteExecutionStore(CapabilityStore):
                 raise Conflict(
                     "Kubernetes route uses the claimed dispatch outbox, not route effects."
                 )
-            if len(state["effects"]) >= effect_budget(
+            if effects_spent(state) >= effect_budget(
                 state["proposal"]["selection"]["resources"]["max_seconds"]
             ):
                 raise Conflict(
@@ -578,6 +685,7 @@ class RemoteExecutionStore(CapabilityStore):
             canonical_digest([action, preflight_digest]),
             command,
             audience="worker",
+            stub_response=digest_only,
         )[1]
 
     def record(self, worker, ident, effect_id, readback):
@@ -636,14 +744,13 @@ class RemoteExecutionStore(CapabilityStore):
                     if state["termination_confirmed"]
                     else ("pending" if body["response_status"] == 202 else "unknown")
                 )
-            state["receipts"].append(
-                dict(
-                    effect_id=effect_id,
-                    target=state["proposal"]["selection"]["target"],
-                    route_digest=state["proposal_digest"],
-                    **body,
-                )
+            receipt = dict(
+                effect_id=effect_id,
+                target=state["proposal"]["selection"]["target"],
+                route_digest=state["proposal_digest"],
+                **body,
             )
+            state["receipts"].append(_collapse_unchanged_poll(state, receipt))
             return 200, self._save(db, live, state)
 
         return self._mutate(
@@ -654,7 +761,32 @@ class RemoteExecutionStore(CapabilityStore):
             canonical_digest(body),
             command,
             audience="worker",
+            # A retried receipt (same effect id and body) is answered from the exact state
+            # event this receipt saved, checked against the digest kept here.
+            stub_response=lambda _status, state: idempotency_stub(
+                state, route_id=state["id"], revision=state["revision"]
+            ),
+            replay_stub=lambda db, live, stub: self._saved_state(db, live, ident, stub),
         )[1]
+
+    def _saved_state(self, db, actor, ident, stub):
+        """The route state event a receipt saved, for an idempotent replay of that receipt.
+
+        Read in the replay's own transaction, scoped to the caller's organization, like the
+        stored response it replaces. Anything missing or different refuses the retry; the
+        caller then reads the route instead.
+        """
+        if stub.get("route_id") != ident or not isinstance(stub.get("revision"), int):
+            raise Conflict("Receipt replay record does not name this route.")
+        row = db.execute(
+            "SELECT payload_json FROM events WHERE org_id=? "
+            "AND event_type='remote_execution.state' AND resource_revision=? "
+            "AND json_extract(payload_json,'$.id')=? ORDER BY cursor DESC LIMIT 1",
+            (actor["org_id"], stub["revision"], ident),
+        ).fetchone()
+        if row is None:
+            raise Conflict("Receipt replay state is no longer available; read the route.")
+        return json.loads(row[0])
 
     def route_snapshots(self, worker):
         """Read-only latest states of the routes THIS worker may act on (cleanup input).
@@ -722,6 +854,7 @@ class RemoteExecutionStore(CapabilityStore):
             canonical_digest(audit),
             command,
             audience="worker",
+            stub_response=digest_only,
         )[1]
 
     def _provider_receipt_allowed(self, db, worker, state, effect_id, body=None):
@@ -784,6 +917,7 @@ class RemoteExecutionStore(CapabilityStore):
             canonical_digest([ident, effect_id]),
             command,
             audience="worker",
+            stub_response=digest_only,
         )[1]
 
     def claim_salad_proxy(self, worker, ident, effect_id, policy, preflight, *, recheck=False):

@@ -14,11 +14,14 @@ from .api import idempotency_key
 from .campaign_bookkeeping_hold import ReplayBookkeeping
 from .campaign_completion_cancel import ReconcileCompletionCancels
 from .campaign_gate_models import RecordGateDecision
+from .campaign_late_outputs import RejudgeLateOutputs
 from .campaign_models import ApproveCampaign, CancelCampaign, SubmitCampaign, approve_payload
+from .campaign_remeasure import RemeasureCampaign
 from .campaign_rerun import RerunCampaign
 from .campaign_standing import CreateStandingApproval, RevokeStandingApproval
 from .campaign_steering import (
     CancelCampaignStage,
+    EndHungLiveCheck,
     LimitCampaignConcurrency,
     PauseCampaign,
     ReduceCampaignBudget,
@@ -29,6 +32,7 @@ from .campaign_steering import (
 from .campaign_store import CampaignStore
 from .campaign_unclaimed_recovery import ReconcileUnclaimedAttempts
 from .external_agent_api import Actor as external_actor_dep
+from .route_access import declare_routes
 from .store import canonical_digest
 
 router = APIRouter()
@@ -83,6 +87,12 @@ def get_campaign(campaign_id: str, actor: Actor, store: Campaigns) -> dict[str, 
     return store.get_campaign(actor, campaign_id)
 
 
+@router.get("/campaigns/{campaign_id}/preflight")
+def get_campaign_preflight(campaign_id: str, actor: Actor, store: Campaigns) -> dict[str, Any]:
+    """The derived preflight spec of a campaign and whether it has passed (ADR 0276)."""
+    return store.get_campaign_preflight(actor, campaign_id)
+
+
 @router.post("/campaigns/{campaign_id}/approve")
 def approve_campaign(
     campaign_id: str, body: ApproveCampaign, actor: Actor, key: Key, store: Campaigns
@@ -122,6 +132,23 @@ def reconcile_completion_cancels(
     )
 
 
+@router.get("/campaigns/{campaign_id}/late-outputs")
+def list_late_outputs(campaign_id: str, actor: Actor, store: Campaigns) -> dict[str, Any]:
+    """Dry run: what the completion-output rule would re-judge on time; changes nothing."""
+    return store.list_late_outputs(actor, campaign_id)
+
+
+@router.post("/campaigns/{campaign_id}/rejudge-late-outputs")
+def rejudge_late_outputs(
+    campaign_id: str, body: RejudgeLateOutputs, actor: Actor, key: Key, store: Campaigns
+) -> JSONResponse:
+    """Owner-only, audited re-judge of late Salad outputs; grants, leases and settles nothing."""
+    payload = body.model_dump(mode="json")
+    return result(
+        store.rejudge_late_outputs(actor, campaign_id, key, canonical_digest(payload), payload)
+    )
+
+
 @router.get("/campaigns/{campaign_id}/unclaimed-attempts")
 def list_unclaimed_attempts(campaign_id: str, actor: Actor, store: Campaigns) -> dict[str, Any]:
     """Dry run (ADR 0205 amendment): each unknown attempt's unclaimed recovery verdict."""
@@ -150,6 +177,18 @@ def replay_bookkeeping(
     payload = body.model_dump(mode="json")
     return result(
         store.replay_bookkeeping(actor, campaign_id, key, canonical_digest(payload), payload)
+    )
+
+
+@router.post("/campaigns/{campaign_id}/re-measure")
+def remeasure_campaign(
+    campaign_id: str, body: RemeasureCampaign, actor: Actor, key: Key, store: Campaigns
+) -> JSONResponse:
+    """ADR 0253: re-derive a settled metrics_incomplete attempt from its retained file;
+    audited, idempotent, grants nothing new, spend unchanged."""
+    payload = body.model_dump(mode="json")
+    return result(
+        store.remeasure_campaign(actor, campaign_id, key, canonical_digest(payload), payload)
     )
 
 
@@ -205,13 +244,21 @@ def resume_campaign(
 def limit_campaign_concurrency(
     campaign_id: str, body: LimitCampaignConcurrency, actor: Actor, key: Key, store: Campaigns
 ) -> JSONResponse:
-    """ADR 0061: lower-only cap on stages with an unfinished attempt."""
+    """ADR 0061/0254: cap on stages with an unfinished attempt, raised or lowered. A raise above
+    the binding layer is 422; a limit a person set is raised only by a person (403)."""
     payload = body.model_dump(mode="json")
     return result(
         store.limit_campaign_concurrency(
             actor, campaign_id, key, canonical_digest(payload), payload
         )
     )
+
+
+@router.get("/campaigns/{campaign_id}/concurrency-limits")
+def campaign_concurrency_limits(campaign_id: str, actor: Actor, store: Campaigns) -> dict[str, Any]:
+    """ADR 0254: every concurrency layer (campaign, project, operator ceiling, Salad route
+    width, executor and guardian limits), which one binds, and what is in flight. Read-only."""
+    return store.campaign_concurrency_limits(actor, campaign_id)
 
 
 @router.post("/campaigns/{campaign_id}/stages/{stage_key}/cancel")
@@ -226,6 +273,24 @@ def cancel_campaign_stage(
     payload = body.model_dump(mode="json")
     return result(
         store.cancel_campaign_stage(
+            actor, campaign_id, stage_key, key, canonical_digest(payload), payload
+        )
+    )
+
+
+@router.post("/campaigns/{campaign_id}/stages/{stage_key}/end-hung-live-check")
+def end_hung_live_check(
+    campaign_id: str,
+    stage_key: str,
+    body: EndHungLiveCheck,
+    actor: Actor,
+    key: Key,
+    store: Campaigns,
+) -> JSONResponse:
+    """ADR 0281: end a fenced live check that outlived its route window by 30 minutes."""
+    payload = body.model_dump(mode="json")
+    return result(
+        store.end_hung_live_check(
             actor, campaign_id, stage_key, key, canonical_digest(payload), payload
         )
     )
@@ -391,3 +456,52 @@ def revoke_standing_approval(
             actor, project_id, standing_id, key, canonical_digest(payload), payload
         )
     )
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/campaigns": "propose",
+        "GET /projects/{project_id}/campaigns": "read",
+        "GET /campaigns/{campaign_id}": "read",
+        # The derived preflight spec and whether it passed (ADR 0276), like the campaign read.
+        "GET /campaigns/{campaign_id}/preflight": "read",
+        "POST /campaigns/{campaign_id}/approve": "decide_delegated",
+        "POST /campaigns/{campaign_id}/cancel": "propose",
+        "POST /projects/{project_id}/campaign-specs/validate": "propose",
+        "POST /campaigns/{campaign_id}/rerun": "propose",
+        "POST /campaigns/{campaign_id}/budget-reduction": "propose",
+        "POST /campaigns/{campaign_id}/pause": "propose",
+        "POST /campaigns/{campaign_id}/resume": "propose",
+        "POST /campaigns/{campaign_id}/concurrency-limit": "propose",
+        "GET /campaigns/{campaign_id}/concurrency-limits": "read",
+        "POST /campaigns/{campaign_id}/stages/{stage_key}/cancel": "propose",
+        "POST /campaigns/{campaign_id}/stages/{stage_key}/end-hung-live-check": "propose",
+        "POST /campaigns/{campaign_id}/placement-steering": "propose",
+        "POST /campaigns/{campaign_id}/releases/{release_id}/revoke": "propose",
+        "POST /campaigns/{campaign_id}/gate-decision": "owner",
+        "GET /campaigns/{campaign_id}/gate-decisions": "read",
+        "GET /campaigns/{campaign_id}/report": "read",
+        "GET /projects/{project_id}/campaign-report": "read",
+        "GET /campaigns/{campaign_id}/receipt": "read",
+        "GET /campaigns/{campaign_id}/comparison": "read",
+        "POST /projects/{project_id}/standing-approvals": "owner",
+        "GET /projects/{project_id}/standing-approvals": "owner",
+        "GET /projects/{project_id}/standing-approvals/{standing_id}": "owner",
+        "POST /projects/{project_id}/standing-approvals/{standing_id}/revoke": "owner",
+        # Read-only Salad slot ledger (ADR 0241); the store applies project scope.
+        "GET /projects/{project_id}/salad-slots": "read",
+        # Operator recovery (ADR 0075/0205 amendments, ADR 0237): the stores already require a
+        # human control credential, dry runs included; the table makes them owner-only.
+        "GET /campaigns/{campaign_id}/completion-cancels": "owner",
+        "POST /campaigns/{campaign_id}/reconcile-completion-cancels": "owner",
+        "GET /campaigns/{campaign_id}/unclaimed-attempts": "owner",
+        "POST /campaigns/{campaign_id}/reconcile-unclaimed-attempts": "owner",
+        "POST /campaigns/{campaign_id}/replay-bookkeeping": "owner",
+        # Re-measure (ADR 0253) and late-output rejudging (ADR 0260) are operator recovery too:
+        # owner-only, the dry-run read included.
+        "POST /campaigns/{campaign_id}/re-measure": "owner",
+        "GET /campaigns/{campaign_id}/late-outputs": "owner",
+        "POST /campaigns/{campaign_id}/rejudge-late-outputs": "owner",
+    },
+)

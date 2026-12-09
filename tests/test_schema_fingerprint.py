@@ -37,6 +37,9 @@ FRESH_SCHEMA_FINGERPRINTS: dict[int, str] = {
     92: "483fa9531c143b634bb244d92f0cc01cce52a3d56500edc83939adcf5cd89fe5",
     # Schema 93 widens a CHECK only; the shapes compared here do not include CHECK text.
     93: "483fa9531c143b634bb244d92f0cc01cce52a3d56500edc83939adcf5cd89fe5",
+    94: "6875cb7ca38547f995006500287e31d80e3cc4b7aa4bf58af615d6fd199d24d3",
+    95: "2c71fdad298d7e6458a4868f3bfa5634eff2cb0b5271566639e0b7ae70da0f90",
+    96: "c6343bde2b09545403f58e8d75252dad271747a57a163650f54f63b7c91fa066",
 }
 
 

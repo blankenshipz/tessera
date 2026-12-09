@@ -33,6 +33,13 @@ def create_project_artifact_retention_schema(connection: sqlite3.Connection) -> 
     )
 
 
+EVIDENCE_ARTIFACT_NOT_IN_PROJECT = "Experiment evidence artifact is not in this project."
+PROJECT_ARTIFACT_RESERVED = "Project artifact is reserved for deletion and cannot be referenced."
+# A degraded object has an open storage incident that can be repaired (it is not on its way to
+# deletion): refused with its own message so a derive of it is held, not recorded as missing.
+PROJECT_ARTIFACT_DEGRADED = "Project artifact retention is degraded until its incident is resolved."
+
+
 def require_project_artifact_reference_admissible(
     connection: sqlite3.Connection, project_id: str, artifact_id: str
 ) -> None:
@@ -44,7 +51,7 @@ def require_project_artifact_reference_admissible(
     if row is None or row["project_id"] != project_id:
         raise Conflict("Project artifact retention metadata is unavailable.")
     if row["state"] != "active":
-        raise Conflict("Project artifact is reserved for deletion and cannot be referenced.")
+        raise Conflict(PROJECT_ARTIFACT_RESERVED)
 
 
 def validate_experiment_artifact_evidence_reference(
@@ -63,7 +70,7 @@ def validate_experiment_artifact_evidence_reference(
         "SELECT project_id FROM artifacts WHERE id=?", (artifact_id,)
     ).fetchone()
     if artifact is None or artifact["project_id"] != project_id:
-        raise Conflict("Experiment evidence artifact is not in this project.")
+        raise Conflict(EVIDENCE_ARTIFACT_NOT_IN_PROJECT)
     retention = connection.execute(
         "SELECT project_id,state FROM project_artifact_retention WHERE artifact_id=?",
         (artifact_id,),
@@ -75,8 +82,12 @@ def validate_experiment_artifact_evidence_reference(
         ).fetchone()
         if placement is not None:
             raise Conflict("Project artifact retention metadata is unavailable.")
-    elif retention["project_id"] != project_id or retention["state"] != "active":
-        raise Conflict("Project artifact is reserved for deletion and cannot be referenced.")
+    elif retention["project_id"] != project_id:
+        raise Conflict(PROJECT_ARTIFACT_RESERVED)
+    elif retention["state"] == "degraded":
+        raise Conflict(PROJECT_ARTIFACT_DEGRADED)
+    elif retention["state"] != "active":
+        raise Conflict(PROJECT_ARTIFACT_RESERVED)
     return None
 
 

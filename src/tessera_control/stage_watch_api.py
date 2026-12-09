@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
 from .api import idempotency_key, worker_principal
+from .route_access import declare_routes
 from .stage_watch import KEY_CONFLICT_DETAIL, StageWatchStore, WatchRefused
 from .stage_watch_decisions import record_watch_decision
 from .stage_watch_decisions_models import RecordWatchDecision
@@ -71,3 +72,12 @@ def record_stage_watch_decision(
     except StoreError as error:
         return _refusal(error)
     return JSONResponse(response, status_code=status)
+
+
+declare_routes(
+    router,
+    {
+        "POST /worker/operations/{operation_id}/watch-reports": "worker",
+        "POST /worker/operations/{operation_id}/watch-decisions": "worker",
+    },
+)

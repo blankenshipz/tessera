@@ -10,12 +10,8 @@ from tessera_agent import research_factory
 from tessera_agent.research_consumer_store import ConsumerBlocked
 
 
-@pytest.mark.parametrize("consumer_setup", ["planner"], indirect=True)
-def test_factory_reaches_actual_observer_boundary_before_stdio_or_session_effects(
-    consumer_setup,  # noqa: F811
-    tmp_path,
-    monkeypatch,
-):
+def _synthetic_factory_world(consumer_setup, monkeypatch, me):  # noqa: F811
+    """Synthetic installed files and endpoints; control answers ``GET /me`` with ``me``."""
     constructor, *_ = consumer_setup
     binding, capture = constructor["harness_binding"], dict(constructor["capture_binding"])
     capture.update(
@@ -89,10 +85,31 @@ def test_factory_reaches_actual_observer_boundary_before_stdio_or_session_effect
             opened.append(self)
             self.closed = False
 
+        def call(self, method, path, body=None):
+            # Only the start guard's whoami reads reach the endpoint here (ADR 0202).
+            assert method == "GET" and path in {"/me", "/external-agent/status"}
+            whoami.append((self.origin, path))
+            if isinstance(me, Exception):
+                raise me
+            return me
+
         def close(self):
             self.closed = True
 
+    whoami = []
     monkeypatch.setattr(research_factory, "ResearchEndpoint", Endpoint)
+    return config, opened, observed, whoami
+
+
+@pytest.mark.parametrize("consumer_setup", ["planner"], indirect=True)
+def test_factory_reaches_actual_observer_boundary_before_stdio_or_session_effects(
+    consumer_setup,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    config, opened, observed, whoami = _synthetic_factory_world(
+        consumer_setup, monkeypatch, {"kind": "agent", "role": "agent"}
+    )
 
     def observe(*args):
         observed.append(args)
@@ -107,6 +124,43 @@ def test_factory_reaches_actual_observer_boundary_before_stdio_or_session_effect
         research_factory.ProductionResearchFactory(ports).construct(config, tmp_path / "private")
     assert len(observed) == 1 and len(opened) == 2 and all(e.closed for e in opened)
     assert not (tmp_path / "private").exists()  # No run/session journal or inference effects.
+    assert whoami == [(config.control_origin, "/me")]  # The agent-token check ran first.
+
+
+@pytest.mark.parametrize("consumer_setup", ["planner"], indirect=True)
+@pytest.mark.parametrize(
+    ("me", "code"),
+    [
+        ({"kind": "local_owner", "role": "human"}, "owner_credential_refused"),
+        ({"kind": "human_session", "role": "human"}, "owner_credential_refused"),
+        ({"kind": "agent", "role": "human"}, "owner_credential_refused"),
+        (ConsumerBlocked("research_endpoint_unavailable_or_denied"), "agent_token_unverified"),
+    ],
+    ids=["local_owner", "human_session", "role_human", "unreadable"],
+)
+def test_factory_refuses_an_owner_role_token_before_observer_or_state(
+    consumer_setup,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+    me,
+    code,
+):
+    from tessera_control.agent_credential_guard import AgentCredentialRefused
+
+    config, opened, observed, whoami = _synthetic_factory_world(consumer_setup, monkeypatch, me)
+
+    def observe(*args):
+        observed.append(args)
+        raise AssertionError("an owner credential never reaches the observer")
+
+    ports = research_factory.InstalledResearchPorts(observe, None, None, None, None, None, None)
+    with pytest.raises(AgentCredentialRefused) as refused:
+        research_factory.ProductionResearchFactory(ports).construct(config, tmp_path / "private")
+    assert refused.value.code == code
+    assert [origin for origin, _ in whoami] == [config.control_origin] * len(whoami)
+    assert whoami[0][1] == "/me" and observed == []
+    assert all(e.closed for e in opened)  # Every endpoint opened so far is closed again.
+    assert not (tmp_path / "private").exists()  # No state lease, journal, MCP child or write.
 
 
 def test_only_exact_pinned_skill_permission_is_accepted_by_research_profile():

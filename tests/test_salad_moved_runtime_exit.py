@@ -16,6 +16,7 @@ from tessera_control.campaign_infra_retry import INFRA_SALAD_REALLOCATED, infra_
 from tessera_control.campaign_models import DEFAULT_INFRA_EXIT_CODES
 from tessera_control.campaign_provider_salad import (
     RUNTIME_EXIT_SIGNAL,
+    TAIL_UNREADABLE_SIGNAL,
     SaladRouteProvider,
     _runtime_exit_on_moved_frame,
 )
@@ -109,19 +110,20 @@ def test_any_entry_line_keeps_it_permanent_even_beside_a_custody_line():
         assert permanent(observe(dict(MOVED, container_log=tail(*lines))))
 
 
-@pytest.mark.parametrize(
-    "log", [None, unavailable("read_failed"), unavailable("not_read"), tail("no status here")]
-)
-def test_an_unknown_cause_with_custody_begun_stays_permanent(log):
+@pytest.mark.parametrize("log", [None, unavailable("read_failed"), unavailable("not_read")])
+def test_an_unreadable_tail_with_custody_begun_on_a_moved_frame_is_retryable(log):
+    # ADR 0264 (reverses the earlier fail-closed rule): no record names the stage's code.
     final = dict(MOVED) if log is None else dict(MOVED, container_log=log)
-    assert permanent(observe(final, CUSTODY_BEGAN))
+    observation = observe(final, CUSTODY_BEGAN)
+    assert retryable(observation)
+    assert f"signal={TAIL_UNREADABLE_SIGNAL}" in observation.detail
 
 
 @pytest.mark.parametrize(
     "receipt", [CUSTODY_BEGAN, dict(CUSTODY_BEGAN, custody_work_begun=None), None]
 )
-def test_custody_must_be_known_never_begun_to_retry_without_a_status_line(receipt):
-    assert permanent(observe(dict(MOVED, container_log=unavailable("read_failed")), receipt))
+def test_a_readable_tail_without_a_status_line_stays_permanent(receipt):
+    assert permanent(observe(dict(MOVED, container_log=tail("no status here")), receipt))
 
 
 @pytest.mark.parametrize(
@@ -139,16 +141,26 @@ def test_a_stage_side_runtime_reason_stays_permanent_even_before_custody(reason)
     assert permanent(observe(dict(MOVED, container_log=tail(status_line(reason))), NOT_BEGUN))
 
 
+ONE_MACHINE = dict(EXIT_1, machines=1)
+
+
 @pytest.mark.parametrize(
     "final",
     [
-        NOT_MOVED,
-        dict(MOVED, allocation_uncertain=False),
-        dict(MOVED, reason="deadline"),
-        dict(RECONCILED, reason="operator_attested"),
+        dict(NOT_MOVED, start_events=ONE_MACHINE),
+        dict(
+            MOVED, allocation_uncertain=False, reason="stop_only_recovery", start_events=ONE_MACHINE
+        ),
+        dict(MOVED, allocation_uncertain=False, reason="deadline", start_events=ONE_MACHINE),
+        dict(
+            RECONCILED,
+            allocation_uncertain=False,
+            reason="operator_attested",
+            start_events=ONE_MACHINE,
+        ),
     ],
 )
-def test_without_the_guardians_own_move_record_it_stays_permanent(final):
+def test_without_any_guardian_move_evidence_it_stays_permanent(final):
     assert permanent(observe(dict(final, container_log=tail(status_line("custody"))), NOT_BEGUN))
 
 

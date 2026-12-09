@@ -46,18 +46,24 @@ admin `input_ticket` are refused.
 refuses any reservation whose per-run cap, added to every other reservation's
 committed estimate, would exceed it (see below). Omitted means no total cap.
 
-`max_open_billable_frames` is optional: an integer from 1 (the default) to 4. The service
-refuses to start with anything else (0, 5, a bool, a string, a float or null). With more than
+`max_open_billable_frames` is optional: an integer from 1 (the default) to 16. The service
+refuses to start with anything else (0, 17, a bool, a string, a float or null). With more than
 one frame allowed, every per-frame rule below holds for each frame and the total cap holds in
 aggregate (see **Open billable frames**); the unseen-run gap each admission charges grows with
-the setting (ADR 0041 section 7.2, resolved question 4b).
+the setting (ADR 0041 section 7.2, resolved question 4b). Settings 1 to 4 behave exactly as
+before. Above 4 (ADR 0275) the liveness ceiling is twice the pass gap for that count (600 seconds
+at 16) instead of 216, and admission, backdated accrual and begin-once charge the whole interval
+between two checks of one frame (twice the pass gap: 248 seconds at 5, 600 at 16), not one pass
+gap, so a stop noticed late is still inside what admission counted. A hold sized for one 60-second
+gap is therefore refused on a wide guardian (`budget_insufficient`): size holds for the charge.
 
 The configuration is a closed set. Required: `state_directory`, `credential_directory`,
 `credential_reference`, `credential_version`, `organization_ids`, `destination`, `listen_host`,
 `listen_port`, `tls_certificate`, `tls_key`, `admin_token_file`. Optional: `total_cap_cents`,
 `allocation_deadline_seconds`, `provisioning_deadline_seconds`, `control_origin`,
 `max_open_billable_frames`, `max_prestart_rebinds`, `prestart_read_deadline_seconds`,
-`unix_socket` and `proxy_uid` (given together). Any other key (a misspelt `total_cap_cent`, say),
+`unix_socket` and `proxy_uid` (given together), and `group_label` (see **Several guardians on
+one organization**). Any other key (a misspelt `total_cap_cent`, say),
 a missing required key or a value of the wrong type (a JSON boolean is not an integer) refuses the
 whole file before anything is fetched or opened; the message names the key, never its value
 (an unknown key's name is cut to 64 characters). A real start and `--check-config` call the same
@@ -340,6 +346,11 @@ With `max_open_billable_frames` above 1 the guardian keeps these rules:
   two ticks can be a gap plus a pass apart. A pass over the admitted gap can still make the
   guardian stop a healthy frame as `missed_poll`, or deny it a read retry because the pass's
   shared retry window is spent. Both stop the frame, so they cost a run, never money.
+- *Hold sizing.* Control's adapted Salad hold estimate charges this guardian's admission gap
+  when the operator records the frame count in control's providers file
+  (`salad_guardian_max_open_billable_frames`, default 1). Keep it equal to
+  `max_open_billable_frames`: a lower value makes holds sized to the estimate refused here
+  (`budget_insufficient`), and a higher one only holds more.
 
 Before new work/arming/begin, the service independently reads the selected GPU's
 fresh official high-priority published hourly rate through `gpu_class`. Its
@@ -735,7 +746,7 @@ writers and stops the exact group through the ordinary stop-only path; the provi
 still confirms the stop. A kill that came first (`[137, 1]`) keeps today's handling. Once the
 watch recorded the events, the post-stop events read is not sent again. Control classifies the
 attempt `failed_permanent` / `salad_container_exited_nonzero` with the exit code in its detail,
-whatever stop cause the guardian recorded, so it never spends `retry.infra_retries`. The one exception is an exit on a frame the provider moved whose runtime status line names a custody or input refusal (or, with no status line, custody never began): that is `failed_transient` / `infra_salad_reallocated` and spends one (ADR 0224). Two more exits are retried as infrastructure (ADR 0227): one where the service's own status records `workload_read_failures` of at least 1 (authenticated input reads refused because its fresh provider read failed or timed out), the last call it refused was such a read (`last_refusal_read_failure`), and the runtime's last failed status line names `input_fetch` or `input_unavailable` (`infra_salad_provider_read_failed`; a `custody` or upload exit stays permanent), and one after a safety-plane stop such as `provider_unavailable` whose status line names `input_fetch`, `input_unavailable` or `custody` (`infra_salad_safety_stop`); an `entry` line, any other reason or no status line stays permanent. A group
+whatever stop cause the guardian recorded, so it never spends `retry.infra_retries`. The one exception is an exit on a frame the provider moved whose runtime status line names a custody or input refusal (or, with no status line, custody never began): that is `failed_transient` / `infra_salad_reallocated` and spends one (ADR 0224). Since ADR 0264, an exit whose log tail could not be read at all (unavailable, empty or not recorded) is also `infra_salad_reallocated` (signal `tail_unreadable_reallocated`) when the guardian's final shows that move record, two or more machines in its system-events read, or an `allocation_changed` stop reason; a readable tail is classified as before, and no move evidence stays permanent. Two more exits are retried as infrastructure (ADR 0227): one where the service's own status records `workload_read_failures` of at least 1 (authenticated input reads refused because its fresh provider read failed or timed out), the last call it refused was such a read (`last_refusal_read_failure`), and the runtime's last failed status line names `input_fetch` or `input_unavailable` (`infra_salad_provider_read_failed`; a `custody` or upload exit stays permanent), and one after a safety-plane stop such as `provider_unavailable` whose status line names `input_fetch`, `input_unavailable` or `custody` (`infra_salad_safety_stop`); an `entry` line, any other reason or no status line stays permanent. A group
 whose guardian already stopped (a reported workload failure included) is not watched.
 
 After a recorded non-zero exit (from the watch or the post-stop read) the service sends one
@@ -831,3 +842,28 @@ refused as `unsafe_socket` with a closed detail:
 
 The refusal is written to stderr and to the health file as `stopped` with `alert:
 "unsafe_socket"`.
+
+## Several guardians on one organization (ADR 0280)
+
+Several executor/guardian pairs may share one Salad organization and project. Each guardian has
+its own state directory (custody database), listen port, unix socket, admin token and
+`total_cap_cents`, and a distinct `group_label` (`[a-z0-9][a-z0-9-]{0,31}`, for example
+`pair-a`). The label names the guardian only: group names stay `attempt-<operation id>`, and
+ownership comes from the guardian's own custody records (exact name plus bound provider id). A
+duplicate label is caught only when deploy-check or control's `salad_guardian_reads` sees both
+guardians. A guardian only ever stops, deletes, binds or charges groups of its own reservations;
+other pairs' groups in the project list are ignored except that they count towards Salad's
+100-group list page (a fuller project makes absence proofs `partial`, so lost creates wait for
+an operator). Keep settled-group cleanup on so the project stays under 100 groups; with 40
+routes and the one-hour minimum age before deletion, stages shorter than about 40 minutes pass
+100 groups anyway (ADR 0280). Control reads a frame only when every guardian answers `holds`,
+so one unreachable guardian stalls control's reads and settled-group cleanup for every pair
+until it answers again (fail closed).
+
+The admin question `{"operation": "holds", "reservation": "<64 hex>"}` answers
+`{"reservation", "held", "group_label"}` from the guardian's own rows only (no provider call, no
+write); control uses it to pick the guardian that holds a frame (`salad_guardian_reads` in
+`docs/campaign-providers.md`). Split the program budget across the guardians' `total_cap_cents`
+(for example 4500 cents each for five guardians under a 22500-cent program); deploy-check
+refuses labels that are missing or repeated and caps that sum above the program budget.
+

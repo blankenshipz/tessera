@@ -24,7 +24,7 @@ def test_a_recorded_route_width_is_accepted():
     assert parsed.salad_max_concurrent_routes == 2
 
 
-@pytest.mark.parametrize("width", [1, 4])
+@pytest.mark.parametrize("width", [1, 4, 64])
 def test_the_route_width_bounds_are_inclusive(width):
     parsed = ProvidersFile.model_validate(_document(salad_max_concurrent_routes=width))
     assert parsed.salad_max_concurrent_routes == width
@@ -41,7 +41,7 @@ def test_the_worker_section_validator_accepts_the_route_width():
         section.validate(_document(salad_max_concurrent_routes=2))
 
 
-@pytest.mark.parametrize("bad", [True, False, 0, 5, -1, "2", 2.0])
+@pytest.mark.parametrize("bad", [True, False, 0, 65, -1, "2", 2.0])
 def test_a_route_width_the_salad_module_refuses_is_refused_by_the_file(bad):
     with pytest.raises(ValidationError, match="salad_max_concurrent_routes"):
         ProvidersFile.model_validate(_document(salad_max_concurrent_routes=bad))

@@ -579,6 +579,12 @@ def _attempt(runner, standing_id: str, trigger_key: tuple[str, str] | None, now)
                 connection, row["project_id"], row["per_start_budget_cap_cents"]
             )
         if reason is None:
+            # ADR 0276: a standing start of a spec that asks for a preflight waits for a passed
+            # one (a temporary refusal: the standing approval retries).
+            from .campaign_preflight import admission_refusal
+
+            reason = admission_refusal(connection, row, spec)
+        if reason is None:
             try:
                 requirements = parse_unlock_json(row["unlock_json"])
             except ValueError:

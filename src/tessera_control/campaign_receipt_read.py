@@ -1,8 +1,10 @@
 """Read a stored campaign receipt only after its digest verifies.
 
 A campaign receipt is written once, with ``receipt_digest = canonical_digest(receipt)`` over the
-receipt object (the digest is not part of its own input). Every reader of ``campaign_receipts``
-loads the row through :func:`load_verified_receipt`, which recomputes that digest over the
+receipt object (the digest is not part of its own input). Every reader of a campaign receipt
+loads the latest verified revision through
+:func:`load_verified_receipt` (the original ``campaign_receipts`` row, or a later append-only
+row in ``campaign_receipt_revisions``; ADR 0253). The function recomputes the digest over the
 stored ``receipt_json`` and refuses on any mismatch: no partial data, and an error that carries
 a stable code and nothing from the stored body.
 """
@@ -65,11 +67,20 @@ def load_verified_receipt(
     project; this reads only the receipt row. Raises :class:`ReceiptDigestMismatch` when the
     stored body does not hash to the stored digest.
     """
-    row = connection.execute(
-        "SELECT receipt_json, receipt_digest, created_at FROM campaign_receipts "
-        "WHERE campaign_id=?",
+    latest = connection.execute(
+        """SELECT receipt_json, receipt_digest, created_at
+        FROM campaign_receipt_revisions WHERE campaign_id=?
+        ORDER BY revision DESC LIMIT 1""",
         (campaign_id,),
     ).fetchone()
+    row = (
+        latest
+        or connection.execute(
+            "SELECT receipt_json, receipt_digest, created_at FROM campaign_receipts "
+            "WHERE campaign_id=?",
+            (campaign_id,),
+        ).fetchone()
+    )
     if row is None:
         return None
     receipt = verify_receipt_row(row["receipt_json"], row["receipt_digest"])

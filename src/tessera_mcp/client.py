@@ -143,6 +143,10 @@ class ControlClient:
     async def status(self):
         return await self._request("GET", "/external-agent/status")
 
+    async def me(self):
+        """Who the configured token is (``GET /me``), read by the agent start guard (ADR 0202)."""
+        return await self._request("GET", "/me")
+
     async def contexts(self, offset=0, limit=20):
         result = await self._request(
             "GET",
@@ -392,6 +396,8 @@ class ControlClient:
             "retries",
             "holdout",
             "stage-status",
+            "watch-facts",
+            "concurrency-limits",
         }:
             raise ControlError("Unknown campaign view")
         return await self._request("GET", f"/campaigns/{segment(campaign_id)}/{view}")
@@ -493,6 +499,12 @@ class ControlClient:
         body = {"expected_revision": expected_revision, "reason": reason}
         return await self._steer(
             campaign_id, f"stages/{segment(stage_key)}/cancel", body, idempotency_key
+        )
+
+    async def end_hung_live_check(self, campaign_id, stage_key, attempt, reason, idempotency_key):
+        body = {"attempt": attempt, "reason": reason}
+        return await self._steer(
+            campaign_id, f"stages/{segment(stage_key)}/end-hung-live-check", body, idempotency_key
         )
 
     async def steer_campaign_placement(

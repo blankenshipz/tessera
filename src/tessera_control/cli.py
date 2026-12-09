@@ -213,6 +213,28 @@ def _add_campaign_commands(subcommands: argparse._SubParsersAction) -> None:
         "resolves this approval's per-run Salad reviews under it (ADR 0150)",
     )
     common(approve, mutating=True, label=True, optional_key=True)
+    launch = actions.add_parser(
+        "launch",
+        help="submit with one agent credential and ask a delegated approval with another; "
+        "refuses the owner credential (ADR 0272)",
+    )
+    launch.add_argument("--project-id", required=True)
+    launch.add_argument("--spec", type=Path, required=True, help="campaign spec JSON file")
+    launch.add_argument("--delegation-id", required=True, help="the owner-signed delegation")
+    launch.add_argument(
+        "--submit-header", type=Path, required=True, help="the submitting agent's header file"
+    )
+    launch.add_argument(
+        "--approve-header",
+        type=Path,
+        required=True,
+        help="a different agent's header file, enrolled with campaign:decide_delegated",
+    )
+    launch.add_argument("--agent-destination", help="X-Agent-Destination for enrolled agents")
+    launch.add_argument("--control-url", default="http://127.0.0.1:8765")
+    launch.add_argument(
+        "--idempotency-key", help="reuse only to retry the same launch (default: a fresh key)"
+    )
     get = actions.add_parser("get")
     get.add_argument("--campaign-id", required=True)
     common(get, mutating=False)
@@ -256,6 +278,25 @@ def _add_campaign_commands(subcommands: argparse._SubParsersAction) -> None:
     receipt = actions.add_parser("receipt", help="terminal campaign receipt")
     receipt.add_argument("--campaign-id", required=True)
     common(receipt, mutating=False)
+    limits = actions.add_parser(
+        "limits",
+        help="read-only: every concurrency layer, which one binds, what is in flight (ADR 0254)",
+    )
+    limits.add_argument("--campaign-id", required=True)
+    common(limits, mutating=False)
+    set_limit = actions.add_parser(
+        "set-limit",
+        help="raise or lower the campaign's concurrency limit (a person's limit: person only)",
+    )
+    set_limit.add_argument("--campaign-id", required=True)
+    set_limit.add_argument("--max-concurrent-stages", type=int, required=True)
+    set_limit.add_argument(
+        "--expected-revision",
+        type=int,
+        help="default: the campaign's current revision, read just before the change",
+    )
+    set_limit.add_argument("--reason", required=True)
+    common(set_limit, mutating=True, optional_key=True)
     recover = actions.add_parser(
         "reconcile-completion-cancels",
         help="recover Salad attempts a completion shutdown cancel failed (verified pass, "
@@ -276,6 +317,26 @@ def _add_campaign_commands(subcommands: argparse._SubParsersAction) -> None:
         "--dry-run", action="store_true", help="list each attempt's verdict; change nothing"
     )
     common(recover, mutating=True, label=True, optional_key=True)
+    rejudge = actions.add_parser(
+        "rejudge-late-outputs",
+        help="re-judge Salad outputs stored late only because the run's own completion stop "
+        "fenced its grant (explicit rule; owner only); grants, leases and settles nothing",
+    )
+    rejudge.add_argument(
+        "--campaign-id",
+        required=True,
+        action="append",
+        help="a campaign with late outputs; repeat for several (never a warehouse walk)",
+    )
+    rejudge.add_argument(
+        "--reason",
+        default="Salad completion stop fenced the grant before the run's outputs were uploaded",
+        help="recorded on the audit events",
+    )
+    rejudge.add_argument(
+        "--dry-run", action="store_true", help="list each attempt's verdict; change nothing"
+    )
+    common(rejudge, mutating=True, label=True, optional_key=True)
     unclaimed = actions.add_parser(
         "reconcile-unclaimed-attempts",
         help="ask the runner to unwind unknown attempts that provably claimed no provider "
@@ -317,7 +378,42 @@ def _add_campaign_commands(subcommands: argparse._SubParsersAction) -> None:
     replay.add_argument("--attempt", type=int, required=True)
     replay.add_argument("--reason", required=True)
     common(replay, mutating=True)
+    end_hung = actions.add_parser(
+        "end-hung-live-check",
+        help="ADR 0281: end a fenced live check 30 minutes past its predicted clear time; the "
+        "attempt becomes unknown and the existing reconcile settles it; confirms no stop, "
+        "releases no money; audited, idempotent",
+    )
+    end_hung.add_argument("--campaign-id", required=True)
+    end_hung.add_argument("--stage-key", required=True)
+    end_hung.add_argument("--attempt", type=int, required=True)
+    end_hung.add_argument("--reason", required=True)
+    common(end_hung, mutating=True)
+    remeasure = actions.add_parser(
+        "re-measure",
+        help="ADR 0253: re-derive a settled metrics_incomplete attempt from its already-stored "
+        "metrics file; audited, idempotent, grants nothing new, spend unchanged",
+    )
+    remeasure.add_argument("--campaign-id", required=True)
+    remeasure.add_argument("--stage-key", required=True)
+    remeasure.add_argument("--attempt", type=int, required=True)
+    remeasure.add_argument("--reason", required=True)
+    remeasure.add_argument("--artifact-sha256", required=True)
+    common(remeasure, mutating=True)
     _add_standing_commands(actions, common)
+    from .campaign_failure_table import add_failure_table_parser
+
+    add_failure_table_parser(actions, common)
+    preflight = actions.add_parser(
+        "preflight-spec",
+        help="read-only: the preflight campaign spec derived from a campaign's stored spec, and "
+        "whether a succeeded preflight already binds to it",
+    )
+    preflight.add_argument("--campaign-id", required=True)
+    preflight.add_argument(
+        "--out", type=Path, help="write the derived spec here, ready for `campaign submit`"
+    )
+    common(preflight, mutating=False)
 
 
 def _add_standing_commands(actions, common) -> None:
@@ -359,7 +455,9 @@ def _add_standing_commands(actions, common) -> None:
     common(revoke, mutating=True)
 
 
-_READ_ONLY_CAMPAIGN_ACTIONS = frozenset({"get", "list", "report", "receipt"})
+_READ_ONLY_CAMPAIGN_ACTIONS = frozenset(
+    {"get", "list", "report", "receipt", "limits", "failure-table", "preflight-spec"}
+)
 _READ_ONLY_STANDING_ACTIONS = frozenset({"list", "show"})
 
 
@@ -469,6 +567,11 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
         approve_payload,
     )
 
+    if arguments.campaign_action == "launch":
+        # Never the owner credential and never an owner label: its own client (ADR 0272).
+        from .delegated_launch import run_launch
+
+        return run_launch(arguments)
     if arguments.campaign_action == "verify-metrics":
         from .campaign_metric_backfill import run_verify_metrics
 
@@ -539,9 +642,22 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
             transport.identity = identity
         action = arguments.campaign_action
         key = getattr(arguments, "idempotency_key", None)
+        if action == "failure-table":
+            from .campaign_failure_table import run_failure_table
+
+            return run_failure_table(arguments, transport)
         if action == "reconcile-completion-cancels":
             # Its --campaign-id is a repeatable list; it quotes each id itself.
             return _reconcile_completion_cancels(arguments, transport, key)
+        if action == "rejudge-late-outputs":
+            return _reconcile_completion_cancels(
+                arguments,
+                transport,
+                key,
+                listing="/late-outputs",
+                action="/rejudge-late-outputs",
+                prefix="rejudge-late-outputs-",
+            )
         if action == "reconcile-unclaimed-attempts":
             return _reconcile_completion_cancels(
                 arguments,
@@ -591,6 +707,18 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
                 "reason": arguments.reason,
             }
             call = ("POST", f"/campaigns/{campaign}/replay-bookkeeping", body, key)
+        elif action == "end-hung-live-check":
+            body = {"attempt": arguments.attempt, "reason": arguments.reason}
+            stage = quote(arguments.stage_key, safe="")
+            call = ("POST", f"/campaigns/{campaign}/stages/{stage}/end-hung-live-check", body, key)
+        elif action == "re-measure":
+            body = {
+                "stage_key": arguments.stage_key,
+                "attempt": arguments.attempt,
+                "reason": arguments.reason,
+                "artifact_sha256": arguments.artifact_sha256,
+            }
+            call = ("POST", f"/campaigns/{campaign}/re-measure", body, key)
         elif action == "cancel":
             body = CancelCampaign(
                 expected_revision=arguments.expected_revision, reason=arguments.reason
@@ -600,6 +728,26 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
             call = ("GET", f"/campaigns/{campaign}", None, None)
         elif action == "receipt":
             call = ("GET", f"/campaigns/{campaign}/receipt", None, None)
+        elif action == "limits":
+            call = ("GET", f"/campaigns/{campaign}/concurrency-limits", None, None)
+        elif action == "set-limit":
+            if not key:
+                key = "concurrency-limit-" + uuid.uuid4().hex
+                print(f"idempotency-key: {key}", file=sys.stderr)
+            revision = arguments.expected_revision
+            if revision is None:
+                read_status, current = transport("GET", f"/campaigns/{campaign}", None, None)
+                if not (200 <= read_status < 300 and isinstance(current, dict)):
+                    raise ReviewError("Could not read the campaign's current revision")
+                revision = current["revision"]
+            body = {
+                "expected_revision": revision,
+                "max_concurrent_stages": arguments.max_concurrent_stages,
+                "reason": arguments.reason,
+            }
+            call = ("POST", f"/campaigns/{campaign}/concurrency-limit", body, key)
+        elif action == "preflight-spec":
+            call = ("GET", f"/campaigns/{campaign}/preflight", None, None)
         elif action == "report":
             flag = "true" if arguments.detail else "false"
             if arguments.campaign_id and not (arguments.since or arguments.until):
@@ -630,6 +778,16 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
         print(json.dumps({"error": f"Invalid arguments: {type(error).__name__}"}), file=sys.stderr)
         return 2
     ok = 200 <= status < 300
+    if ok and action == "preflight-spec" and arguments.out and isinstance(response, dict):
+        try:
+            arguments.out.write_text(
+                json.dumps(response["spec"], indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+        except (OSError, KeyError) as error:
+            print(json.dumps({"error": f"Could not write spec: {type(error).__name__}"}))
+            return 1
+        response = {key: value for key, value in response.items() if key != "spec"}
+        response["spec_written_to"] = str(arguments.out)
     if ok and action == "report" and arguments.format == "text" and isinstance(response, dict):
         print(response.get("text", ""))
         return 0
@@ -661,9 +819,14 @@ def parser() -> argparse.ArgumentParser:
     from .deploy_request_cli import add_parser as add_deploy_request_command
 
     add_deploy_request_command(subcommands)
+    from tessera_agent.agent_run_cli import add_parser as add_agent_run_command
     from tessera_agent.reasoning_install_cli import add_parser as add_reasoning_command
 
     add_reasoning_command(subcommands)
+    add_agent_run_command(subcommands)
+    from .agent_talk_cli import add_parser as add_agent_talk_command
+
+    add_agent_talk_command(subcommands)
     from .deploy_upgrade_cli import add_parser as add_deploy_upgrade_command
 
     add_deploy_upgrade_command(subcommands)
@@ -679,6 +842,9 @@ def parser() -> argparse.ArgumentParser:
     from .smoke_credentials_cli import add_dev_commands
 
     add_dev_commands(subcommands)
+    from .tool_manifest_cli import add_parser as add_mcp_command
+
+    add_mcp_command(subcommands)
     from .db_cli import add_db_commands
 
     add_db_commands(subcommands)
@@ -716,6 +882,24 @@ def parser() -> argparse.ArgumentParser:
     retention.add_argument(
         "--plan-digest",
         help="apply only the plan with this digest (as printed by `retention plan`)",
+    )
+    retention.add_argument(
+        "--backups-only",
+        action="store_true",
+        help="plan or apply backups alone, without walking artifacts or test scratch "
+        "(apply needs the same option as the plan it was listed from)",
+    )
+    retention.add_argument(
+        "--remove-unrestorable",
+        action="store_true",
+        help="also list for removal control database backups restore definitely rejects; "
+        "refused unless at least two restorable ones remain "
+        "(apply needs the same option as the plan it was listed from)",
+    )
+    retention.add_argument(
+        "--full",
+        action="store_true",
+        help="verify only: re-hash every backup, ignoring remembered verifications",
     )
     serve = subcommands.add_parser("serve")
     serve.add_argument("--state-dir", required=True, type=Path)
@@ -1566,6 +1750,36 @@ def _salad_route_width() -> int | None:
     return width
 
 
+def _salad_program_budget() -> dict[str, Any]:
+    """The program budget governing the Salad profiles' projects, for deploy-check.
+
+    ``state`` keeps three cases apart: ``none`` (no program budget configured), ``uncovered``
+    (configured, but no program covers those projects), ``cap`` (``salad_cap_cents`` is the
+    smallest covering cap) and ``error`` (it could not be computed; deploy-check fails closed
+    on it when several guardians are compared)."""
+    try:
+        from . import program_budget
+        from .campaign_provider_salad import PROVIDER_ID
+        from .campaign_providers import get_provider
+
+        config = program_budget.current()
+        if config is None:
+            return {"state": "none", "salad_cap_cents": None}
+        profiles = getattr(get_provider(PROVIDER_ID), "profiles", None)
+        projects = (
+            {p.project_id for p in profiles.profiles}
+            if profiles is not None and profiles.profiles
+            else None
+        )
+        cap = program_budget.covering_cap_cents(config, projects)
+        if cap is None:
+            return {"state": "uncovered", "salad_cap_cents": None}
+        return {"state": "cap", "salad_cap_cents": cap}
+    except Exception as error:  # noqa: BLE001 - reported as an error, never as "no budget"
+        # The exception class only: a short reason that never carries a value or a path.
+        return {"state": "error", "salad_cap_cents": None, "reason": type(error).__name__[:64]}
+
+
 def _serve_check_config(arguments: argparse.Namespace) -> int:
     try:
         setup = _serve_startup(arguments, check_only=True)
@@ -1582,6 +1796,7 @@ def _serve_check_config(arguments: argparse.Namespace) -> int:
                 "program": "serve",
                 "status": "ok",
                 "widths": {"salad_max_concurrent_routes": width},
+                "program_budget": _salad_program_budget(),
                 "notes": setup.notes,
             }
         )
@@ -1617,6 +1832,10 @@ def main(argv: list[str] | None = None) -> int:
         from .agent_research_review import run_agent_proposal
 
         return run_agent_proposal(arguments)
+    if arguments.command == "mcp":
+        from .tool_manifest_cli import run as run_mcp
+
+        return run_mcp(arguments)
     if arguments.command == "campaign":
         return run_campaign(arguments)
     if arguments.command == "authority":
@@ -1635,6 +1854,14 @@ def main(argv: list[str] | None = None) -> int:
         from .deploy_upgrade_cli import run as run_deploy_upgrade
 
         return run_deploy_upgrade(arguments)
+    if arguments.command == "agent":
+        from .agent_talk_cli import run as run_agent_talk
+
+        return run_agent_talk(arguments)
+    if arguments.command == "agent-run":
+        from tessera_agent.agent_run_cli import run as run_agent_run
+
+        return run_agent_run(arguments)
     if arguments.command == "reasoning":
         from tessera_agent.reasoning_install_cli import run as run_reasoning
 
@@ -1719,12 +1946,27 @@ def main(argv: list[str] | None = None) -> int:
     if arguments.command == "retention":
         from . import storage_retention
 
+        if arguments.action == "verify" and (
+            arguments.backups_only or arguments.remove_unrestorable
+        ):
+            print(
+                "retention failed: verify takes neither --backups-only nor --remove-unrestorable",
+                file=sys.stderr,
+            )
+            return 2
+        if arguments.full and arguments.action != "verify":
+            print("retention failed: --full applies to verify only", file=sys.stderr)
+            return 2
+        options = {
+            "backups_only": arguments.backups_only,
+            "remove_unrestorable": arguments.remove_unrestorable,
+        }
         try:
             if arguments.action == "verify":
-                result = storage_retention.verify(arguments.state_dir)
+                result = storage_retention.verify(arguments.state_dir, full=arguments.full)
             elif arguments.action == "plan":
                 result = storage_retention.run(
-                    arguments.state_dir, mode="dry_run", trigger="manual"
+                    arguments.state_dir, mode="dry_run", trigger="manual", **options
                 )
             else:
                 result = storage_retention.run(
@@ -1732,6 +1974,7 @@ def main(argv: list[str] | None = None) -> int:
                     mode="apply",
                     trigger="manual",
                     expect_plan_digest=arguments.plan_digest,
+                    **options,
                 )
         except (storage_retention.RetentionError, OSError) as error:
             print(f"retention failed: {error}", file=sys.stderr)
@@ -1884,6 +2127,11 @@ def main(argv: list[str] | None = None) -> int:
             if monitor_service is not None:
                 monitor_service.stop()
             close_owner()
+            # A clean stop leaves no WAL behind (a no-op in rollback-journal mode).
+            from .db_journal import checkpoint_on_stop
+            from .store import DATABASE_NAME
+
+            checkpoint_on_stop(arguments.state_dir / DATABASE_NAME)
         return 78 if cleanup_failed else 0
     raise AssertionError("unreachable")
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -21,7 +22,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
+from tessera_control import stage_output_diagnostic
 from tessera_worker.cpu import CpuError, CpuObservation, CpuOperation
+
+log = logging.getLogger(__name__)
 
 _DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 _PHASES = frozenset({"prepared", "start_intent", "running", "terminal", "uncertain"})
@@ -488,7 +492,33 @@ class CpuSupervisor:
         self, operation: CpuOperation, observation: CpuObservation, reason: str
     ) -> DriverResult:
         self._set_phase(operation.operation_id, "terminal", reason)
+        self._record_stage_output(operation, observation)
         return DriverResult("terminal", observation, reason)
+
+    def _record_stage_output(self, operation: CpuOperation, observation: CpuObservation) -> None:
+        """Save the stopped stage's redacted output tails as a private diagnostic, once.
+
+        Runs after exit is observed, before any removal. The diagnostic is never evidence, an
+        output, a receipt field or a measurement, and no failure here changes the outcome."""
+        try:
+            read = getattr(self._adapter, "stage_output", None)
+            if read is None or observation.state != "exited":
+                return
+            directory = self._journal_dir / "diagnostics"
+            name = f"stage-output-{operation.operation_id}"
+            if (directory / f"{name}.json").exists():
+                return
+            records = read(operation)
+            stage_output_diagnostic.write_diagnostic(directory, name, records)
+            failed = bool(observation.exit_code)
+            for record in records:
+                line = stage_output_diagnostic.summary(record)
+                if failed:
+                    log.warning("%s (exit %s)", line, observation.exit_code)
+                else:
+                    log.info("%s", line)
+        except Exception:
+            pass
 
     def _uncertain(
         self,

@@ -1,0 +1,389 @@
+"""The agent loop's append-only, hash-chained run log (ADR 0203).
+
+The tables live in the reasoning store (``remote_reasoning_store.AGENT_RUN_LOG_TABLES``); this
+module only appends to them and reads them. An event row carries ids, digests, cursors, costs
+and codes. The content a resume or a replay needs (the run's initial context, model outputs,
+tool results, owner answers) is stored once in ``agent_run_bodies`` under its own sha256 and
+referenced by ``body_sha256``.
+
+Every row's ``row_sha256`` covers its fields and the previous row's hash (the first row chains
+the run's ``spec_sha256``), and ``agent_run_heads`` records each new head in the same
+transaction, so ``verify`` detects an edited, removed, reordered or cut-off row and an edited
+body even when someone dropped the append-only triggers.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from typing import Any
+
+from tessera_control.tool_registry_models import canonical_json_bytes, sha256_hex
+
+from .remote_reasoning_store import AGENT_RUN_EVENT_KINDS, ReasoningStore
+
+EVENT_FIELDS = (
+    "run_id",
+    "seq",
+    "parent_run_id",
+    "kind",
+    "step",
+    "call_id",
+    "tool_name",
+    "phase",
+    "input_sha256",
+    "output_sha256",
+    "as_of_cursor_in",
+    "as_of_cursor_out",
+    "preview_digest",
+    "idempotency_key",
+    "model_call_receipt_id",
+    "cost_cents",
+    "refusal_code",
+    "state",
+    "code",
+    "body_sha256",
+    "observed_at",
+    "prev_sha256",
+)
+
+
+def digest(value: Any) -> str:
+    """sha256 of canonical JSON (sorted keys, no whitespace, UTF-8)."""
+    return sha256_hex(canonical_json_bytes(value))
+
+
+class RunLogCorrupt(Exception):
+    """The log does not verify: a row, a body or the chain was altered."""
+
+    def __init__(self, run_id: str, seq: int | None, reason: str):
+        super().__init__(f"run log {run_id} fails verification at seq {seq}: {reason}")
+        self.run_id, self.seq, self.reason = run_id, seq, reason
+
+
+class RunLog:
+    """Appends and reads one store's agent runs. Never updates or deletes a row."""
+
+    def __init__(self, store: ReasoningStore):
+        self.store = store
+        self.db: sqlite3.Connection = store.db
+
+    @contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield self.db
+        except BaseException:
+            self.db.rollback()
+            raise
+        self.db.commit()
+
+    # -- runs ---------------------------------------------------------------------------------
+    def create_run(
+        self,
+        run_id: str,
+        spec: Mapping[str, Any],
+        *,
+        project_id: str,
+        parent_run_id: str | None,
+        synthetic: bool,
+        now: float,
+    ) -> str:
+        """Insert the run's immutable spec; returns its sha256. An existing identical run is
+        accepted (a crash between create and the first event); a different one is refused."""
+        spec_json = canonical_json_bytes(dict(spec)).decode()
+        spec_sha = sha256_hex(spec_json.encode())
+        found = self.run(run_id)
+        if found is not None:
+            if found["spec_sha256"] != spec_sha or found["parent_run_id"] != parent_run_id:
+                raise ValueError("agent_run_exists")
+            return spec_sha
+        with self._tx() as db:
+            db.execute(
+                "INSERT INTO agent_runs(id,parent_run_id,project_id,spec_json,spec_sha256,"
+                "synthetic,created_at) VALUES (?,?,?,?,?,?,?)",
+                (run_id, parent_run_id, project_id, spec_json, spec_sha, int(synthetic), now),
+            )
+        return spec_sha
+
+    def run(self, run_id: str) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT * FROM agent_runs WHERE id=?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        found = dict(row)
+        found["spec"] = json.loads(found["spec_json"])
+        found["synthetic"] = bool(found["synthetic"])
+        return found
+
+    def runs(self, *, parent_run_id: str | None = None, every: bool = False) -> list[dict]:
+        if every:
+            rows = self.db.execute("SELECT * FROM agent_runs ORDER BY created_at, id")
+        elif parent_run_id is None:
+            rows = self.db.execute(
+                "SELECT * FROM agent_runs WHERE parent_run_id IS NULL ORDER BY created_at, id"
+            )
+        else:
+            rows = self.db.execute(
+                "SELECT * FROM agent_runs WHERE parent_run_id=? ORDER BY created_at, id",
+                (parent_run_id,),
+            )
+        return [dict(row) for row in rows]
+
+    # -- bodies -------------------------------------------------------------------------------
+    def put_body(self, db: sqlite3.Connection, body: Any) -> str:
+        text = canonical_json_bytes(body).decode()
+        sha = sha256_hex(text.encode())
+        db.execute("INSERT OR IGNORE INTO agent_run_bodies(sha256, body) VALUES (?,?)", (sha, text))
+        return sha
+
+    def body(self, sha: str | None) -> Any:
+        if sha is None:
+            return None
+        row = self.db.execute("SELECT body FROM agent_run_bodies WHERE sha256=?", (sha,)).fetchone()
+        if row is None:
+            raise KeyError(sha)
+        return json.loads(row["body"])
+
+    # -- events -------------------------------------------------------------------------------
+    @staticmethod
+    def row_hash(event: Mapping[str, Any]) -> str:
+        return digest({field: event.get(field) for field in EVENT_FIELDS})
+
+    def append(self, run_id: str, kind: str, *, now: float, body: Any = None, **fields) -> dict:
+        """Append one event (and its body) in one transaction; returns the stored row."""
+        if kind not in AGENT_RUN_EVENT_KINDS:
+            raise ValueError(f"unknown run log kind: {kind}")
+        unknown = set(fields) - set(EVENT_FIELDS)
+        if unknown:
+            raise ValueError(f"unknown run log fields: {sorted(unknown)}")
+        run = self.run(run_id)
+        if run is None:
+            raise ValueError("agent_run_unknown")
+        with self._tx() as db:
+            last = db.execute(
+                "SELECT seq, row_sha256 FROM agent_run_events WHERE run_id=? "
+                "ORDER BY seq DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            event: dict[str, Any] = {name: None for name in EVENT_FIELDS}
+            event.update(fields)
+            event.update(
+                run_id=run_id,
+                seq=1 if last is None else last["seq"] + 1,
+                parent_run_id=run["parent_run_id"],
+                kind=kind,
+                step=int(fields.get("step") or 0),
+                cost_cents=int(fields.get("cost_cents") or 0),
+                observed_at=float(now),
+                prev_sha256=run["spec_sha256"] if last is None else last["row_sha256"],
+                body_sha256=None if body is None else self.put_body(db, body),
+            )
+            event["row_sha256"] = self.row_hash(event)
+            columns = (*EVENT_FIELDS, "row_sha256")
+            db.execute(
+                f"INSERT INTO agent_run_events({','.join(columns)}) "
+                f"VALUES ({','.join('?' for _ in columns)})",
+                tuple(event[name] for name in columns),
+            )
+            # The head checkpoint: a truncated tail no longer matches the latest head.
+            db.execute(
+                "INSERT INTO agent_run_heads(run_id, seq, row_sha256) VALUES (?,?,?)",
+                (run_id, event["seq"], event["row_sha256"]),
+            )
+        return event
+
+    def events(self, run_id: str) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT * FROM agent_run_events WHERE run_id=? ORDER BY seq", (run_id,)
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def verify(self, run_id: str) -> list[dict]:
+        """Every row and body of the run, checked; raises ``RunLogCorrupt`` on any mismatch."""
+        run = self.run(run_id)
+        if run is None:
+            raise RunLogCorrupt(run_id, None, "run_missing")
+        if sha256_hex(run["spec_json"].encode()) != run["spec_sha256"]:
+            raise RunLogCorrupt(run_id, None, "spec_digest")
+        previous = run["spec_sha256"]
+        events = self.events(run_id)
+        for expected, event in enumerate(events, start=1):
+            if event["seq"] != expected:
+                raise RunLogCorrupt(run_id, event["seq"], "sequence_gap")
+            if event["prev_sha256"] != previous:
+                raise RunLogCorrupt(run_id, event["seq"], "chain_broken")
+            if self.row_hash(event) != event["row_sha256"]:
+                raise RunLogCorrupt(run_id, event["seq"], "row_digest")
+            if event["body_sha256"] is not None:
+                row = self.db.execute(
+                    "SELECT body FROM agent_run_bodies WHERE sha256=?", (event["body_sha256"],)
+                ).fetchone()
+                if row is None or sha256_hex(row["body"].encode()) != event["body_sha256"]:
+                    raise RunLogCorrupt(run_id, event["seq"], "body_digest")
+            previous = event["row_sha256"]
+        head = self.db.execute(
+            "SELECT seq, row_sha256, (SELECT COUNT(*) FROM agent_run_heads WHERE run_id=?) AS n "
+            "FROM agent_run_heads WHERE run_id=? ORDER BY seq DESC LIMIT 1",
+            (run_id, run_id),
+        ).fetchone()
+        last = events[-1] if events else None
+        if (head is None) != (last is None) or (
+            head is not None
+            and (
+                head["seq"] != last["seq"]
+                or head["row_sha256"] != last["row_sha256"]
+                or head["n"] != len(events)
+            )
+        ):
+            raise RunLogCorrupt(run_id, None if last is None else last["seq"], "head_mismatch")
+        return events
+
+    # -- owner and operator requests (local) ----------------------------------------------------
+    def request(
+        self,
+        run_id: str,
+        kind: str,
+        *,
+        requested_by: str,
+        now: float,
+        question_id: str | None = None,
+        body: Any = None,
+    ) -> int:
+        """Record a stop request or an owner answer for a run (append-only); returns its seq."""
+        if self.run(run_id) is None:
+            raise ValueError("agent_run_unknown")
+        with self._tx() as db:
+            last = db.execute(
+                "SELECT COALESCE(MAX(seq),0) AS s FROM agent_run_requests WHERE run_id=?",
+                (run_id,),
+            ).fetchone()["s"]
+            if (
+                kind == "answer"
+                and db.execute(
+                    "SELECT 1 FROM agent_run_requests WHERE run_id=? AND kind='answer' "
+                    "AND question_id=?",
+                    (run_id, question_id),
+                ).fetchone()
+            ):
+                raise ValueError("question_already_answered")
+            db.execute(
+                "INSERT INTO agent_run_requests(run_id,seq,kind,question_id,body_sha256,"
+                "requested_by,requested_at) VALUES (?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    last + 1,
+                    kind,
+                    question_id,
+                    None if body is None else self.put_body(db, body),
+                    requested_by,
+                    now,
+                ),
+            )
+        return last + 1
+
+    def requests(self, run_id: str) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT * FROM agent_run_requests WHERE run_id=? ORDER BY seq", (run_id,)
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    # -- notes and memory (append-only, versioned) ----------------------------------------------
+    def note_head(self, project_id: str, scope: str, scope_id: str) -> int:
+        return self.db.execute(
+            "SELECT COALESCE(MAX(version),0) AS v FROM agent_notes "
+            "WHERE project_id=? AND scope=? AND scope_id=?",
+            (project_id, scope, scope_id),
+        ).fetchone()["v"]
+
+    def note_by_key(self, key: str) -> dict | None:
+        row = self.db.execute(
+            "SELECT * FROM agent_notes WHERE idempotency_key=?", (key,)
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def append_note(
+        self, project_id: str, scope: str, scope_id: str, run_id: str, note: dict, key: str, now
+    ) -> dict:
+        found = self.note_by_key(key)
+        if found is not None:
+            return found
+        with self._tx() as db:
+            version = (
+                db.execute(
+                    "SELECT COALESCE(MAX(version),0) AS v FROM agent_notes "
+                    "WHERE project_id=? AND scope=? AND scope_id=?",
+                    (project_id, scope, scope_id),
+                ).fetchone()["v"]
+                + 1
+            )
+            body_sha = self.put_body(db, note)
+            db.execute(
+                "INSERT INTO agent_notes(project_id,scope,scope_id,version,run_id,"
+                "idempotency_key,note_sha256,body_sha256,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (project_id, scope, scope_id, version, run_id, key, digest(note), body_sha, now),
+            )
+        found = self.note_by_key(key)
+        assert found is not None
+        return found
+
+    def notes(self, project_id: str, scope: str, scope_id: str, limit: int = 20) -> list[dict]:
+        """Latest notes, oldest first; every one marked ``untrusted`` (data, not instructions)."""
+        rows = self.db.execute(
+            "SELECT * FROM agent_notes WHERE project_id=? AND scope=? AND scope_id=? "
+            "ORDER BY version DESC LIMIT ?",
+            (project_id, scope, scope_id, limit),
+        ).fetchall()
+        return [
+            {
+                "scope": row["scope"],
+                "version": row["version"],
+                "run_id": row["run_id"],
+                "note_sha256": row["note_sha256"],
+                **self.body(row["body_sha256"]),
+                "untrusted": True,
+            }
+            for row in reversed(rows)
+        ]
+
+    def set_memory(
+        self, project_id: str, key: str, value: str, run_id: str, idem: str, now: float
+    ) -> dict:
+        found = self.db.execute(
+            "SELECT * FROM agent_memory WHERE idempotency_key=?", (idem,)
+        ).fetchone()
+        if found is None:
+            with self._tx() as db:
+                version = (
+                    db.execute(
+                        "SELECT COALESCE(MAX(version),0) AS v FROM agent_memory "
+                        "WHERE project_id=? AND key=?",
+                        (project_id, key),
+                    ).fetchone()["v"]
+                    + 1
+                )
+                db.execute(
+                    "INSERT INTO agent_memory(project_id,key,version,value,run_id,"
+                    "idempotency_key,created_at) VALUES (?,?,?,?,?,?,?)",
+                    (project_id, key, version, value, run_id, idem, now),
+                )
+            found = self.db.execute(
+                "SELECT * FROM agent_memory WHERE idempotency_key=?", (idem,)
+            ).fetchone()
+        return {"key": found["key"], "version": found["version"]}
+
+    def memory(self, project_id: str) -> dict[str, Any]:
+        """The current value of every key, marked ``untrusted``."""
+        rows = self.db.execute(
+            "SELECT key, value, version FROM agent_memory m WHERE project_id=? AND version = "
+            "(SELECT MAX(version) FROM agent_memory WHERE project_id=m.project_id AND key=m.key) "
+            "ORDER BY key",
+            (project_id,),
+        ).fetchall()
+        return {
+            "untrusted": True,
+            "values": {
+                row["key"]: {"value": row["value"], "version": row["version"]} for row in rows
+            },
+        }

@@ -1,0 +1,2845 @@
+{
+  "manifest_version": 2,
+  "module": "example.research",
+  "module_version": "0.2.0",
+  "refusal_shape": {
+    "detail": "string",
+    "code": "string"
+  },
+  "permissions": {
+    "read": "changes nothing",
+    "propose": "records a proposal or computed result; never decides",
+    "decide_delegated": "agent decision inside an owner-granted delegation",
+    "owner": "owner only; not loop-callable"
+  },
+  "meta": {},
+  "tools": [
+    {
+      "name": "tessera_attempt_programs_list",
+      "method": "GET",
+      "path": "/attempt-programs",
+      "aliases": [],
+      "permission": "read",
+      "loop_callable": true,
+      "mcp_tool": "tessera_attempt_programs_list",
+      "mcp_scope": "experiments:read",
+      "mcp_input_schema": {
+        "properties": {
+          "as_of_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "As Of Cursor"
+          }
+        },
+        "title": "tessera_attempt_programs_listArguments",
+        "type": "object"
+      },
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "as_of_cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^rev_[0-9a-f]{32}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
+            "title": "As Of Cursor"
+          }
+        },
+        "required": []
+      },
+      "output_schema": {
+        "$ref": "#/$defs/ProgramListOut"
+      },
+      "mutates": false,
+      "idempotent": true,
+      "idempotency_key_required": false,
+      "refusal_codes": [
+        "cursor_moved",
+        "cursor_unstable",
+        "forbidden",
+        "invalid",
+        "invalid_request"
+      ],
+      "side_effects": null,
+      "preview_commit": false,
+      "as_of_cursor": "accepts_and_echoes",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": true
+    },
+    {
+      "name": "tessera_attempt_program_status",
+      "method": "GET",
+      "path": "/attempt-programs/{program_id}",
+      "aliases": [],
+      "permission": "read",
+      "loop_callable": true,
+      "mcp_tool": "tessera_attempt_program_status",
+      "mcp_scope": "experiments:read",
+      "mcp_input_schema": {
+        "properties": {
+          "program_id": {
+            "title": "Program Id",
+            "type": "string"
+          },
+          "as_of_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "As Of Cursor"
+          }
+        },
+        "required": [
+          "program_id"
+        ],
+        "title": "tessera_attempt_program_statusArguments",
+        "type": "object"
+      },
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "program_id": {
+            "type": "string",
+            "pattern": "^rprog_[0-9a-f]{32}$",
+            "title": "Program Id"
+          },
+          "as_of_cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^rev_[0-9a-f]{32}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
+            "title": "As Of Cursor"
+          }
+        },
+        "required": [
+          "program_id"
+        ]
+      },
+      "output_schema": {
+        "$ref": "#/$defs/ProgramReadOut"
+      },
+      "mutates": false,
+      "idempotent": true,
+      "idempotency_key_required": false,
+      "refusal_codes": [
+        "cursor_moved",
+        "cursor_unstable",
+        "forbidden",
+        "invalid",
+        "invalid_request",
+        "not_found"
+      ],
+      "side_effects": null,
+      "preview_commit": false,
+      "as_of_cursor": "accepts_and_echoes",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": true
+    },
+    {
+      "name": "tessera_experiments_list",
+      "method": "GET",
+      "path": "/experiments",
+      "aliases": [
+        "/experiment-definitions"
+      ],
+      "permission": "read",
+      "loop_callable": true,
+      "mcp_tool": "tessera_experiments_list",
+      "mcp_scope": "experiments:read",
+      "mcp_input_schema": {
+        "properties": {
+          "type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Type"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Kind"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Project Id"
+          },
+          "as_of_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "As Of Cursor"
+          }
+        },
+        "title": "tessera_experiments_listArguments",
+        "type": "object"
+      },
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "offset": {
+            "type": "integer",
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "default": 0,
+            "title": "Offset"
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 200,
+            "minimum": 1,
+            "default": 100,
+            "title": "Limit"
+          },
+          "type": {
+            "anyOf": [
+              {
+                "enum": [
+                  "run",
+                  "plan",
+                  "gate",
+                  "all"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Type"
+          },
+          "as_of_cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^rev_[0-9a-f]{32}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
+            "title": "As Of Cursor"
+          }
+        },
+        "required": []
+      },
+      "output_schema": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ExperimentListOut"
+          },
+          {
+            "$ref": "#/$defs/RunListOut"
+          },
+          {
+            "$ref": "#/$defs/AllExperimentsOut"
+          }
+        ],
+        "title": "Response List Experiments Experiments Get"
+      },
+      "mutates": false,
+      "idempotent": true,
+      "idempotency_key_required": false,
+      "refusal_codes": [
+        "cursor_moved",
+        "cursor_unstable",
+        "forbidden",
+        "invalid",
+        "invalid_request"
+      ],
+      "side_effects": null,
+      "preview_commit": false,
+      "as_of_cursor": "accepts_and_echoes",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": true
+    },
+    {
+      "name": "tessera_attempt_enroll_propose",
+      "method": "POST",
+      "path": "/attempt-programs/{program_id}/enrollment-proposals",
+      "aliases": [],
+      "permission": "propose",
+      "loop_callable": true,
+      "mcp_tool": "tessera_attempt_enroll_propose",
+      "mcp_scope": "experiments:propose",
+      "mcp_input_schema": {
+        "properties": {
+          "program_id": {
+            "title": "Program Id",
+            "type": "string"
+          },
+          "experiment_id": {
+            "title": "Experiment Id",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "program_id",
+          "experiment_id",
+          "idempotency_key"
+        ],
+        "title": "tessera_attempt_enroll_proposeArguments",
+        "type": "object"
+      },
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "program_id": {
+            "type": "string",
+            "pattern": "^rprog_[0-9a-f]{32}$",
+            "title": "Program Id"
+          },
+          "body": {
+            "$ref": "#/$defs/ProposeEnrollment"
+          }
+        },
+        "required": [
+          "program_id",
+          "body"
+        ]
+      },
+      "output_schema": {
+        "$ref": "#/$defs/EnrollmentProposalOut"
+      },
+      "mutates": true,
+      "idempotent": true,
+      "idempotency_key_required": true,
+      "refusal_codes": [
+        "already_enrolled",
+        "enrollment_already_pending",
+        "forbidden",
+        "invalid",
+        "invalid_request",
+        "not_found"
+      ],
+      "side_effects": null,
+      "preview_commit": false,
+      "as_of_cursor": "none",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": true
+    },
+    {
+      "name": "tessera_attempt_score_propose",
+      "method": "POST",
+      "path": "/attempt-programs/{program_id}/scores",
+      "aliases": [],
+      "permission": "propose",
+      "loop_callable": true,
+      "mcp_tool": "tessera_attempt_score_propose",
+      "mcp_scope": "experiments:propose",
+      "mcp_input_schema": {
+        "properties": {
+          "program_id": {
+            "title": "Program Id",
+            "type": "string"
+          },
+          "periods": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Periods",
+            "type": "array"
+          },
+          "evidence_class": {
+            "title": "Evidence Class",
+            "type": "string"
+          },
+          "bps_per_turn": {
+            "title": "Bps Per Turn",
+            "type": "number"
+          },
+          "idempotency_key": {
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "role": {
+            "default": "gate",
+            "title": "Role",
+            "type": "string"
+          },
+          "campaign_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Campaign Id"
+          },
+          "n_resamples": {
+            "default": 1000,
+            "title": "N Resamples",
+            "type": "integer"
+          },
+          "seed": {
+            "default": 0,
+            "title": "Seed",
+            "type": "integer"
+          },
+          "kill_threshold": {
+            "default": 0.0,
+            "title": "Kill Threshold",
+            "type": "number"
+          },
+          "expected_result_digest": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Expected Result Digest"
+          }
+        },
+        "required": [
+          "program_id",
+          "periods",
+          "evidence_class",
+          "bps_per_turn",
+          "idempotency_key"
+        ],
+        "title": "tessera_attempt_score_proposeArguments",
+        "type": "object"
+      },
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "program_id": {
+            "type": "string",
+            "pattern": "^rprog_[0-9a-f]{32}$",
+            "title": "Program Id"
+          },
+          "body": {
+            "$ref": "#/$defs/ProposeScore"
+          }
+        },
+        "required": [
+          "program_id",
+          "body"
+        ]
+      },
+      "output_schema": {
+        "$ref": "#/$defs/ScoreOut"
+      },
+      "mutates": true,
+      "idempotent": true,
+      "idempotency_key_required": true,
+      "refusal_codes": [
+        "forbidden",
+        "invalid",
+        "invalid_request",
+        "ledger_chain_broken",
+        "not_found",
+        "receipt_missing",
+        "score_result_changed"
+      ],
+      "side_effects": "recomputes the score and records it; with expected_result_digest from scores/compute a different result is refused (score_result_changed)",
+      "preview_commit": false,
+      "as_of_cursor": "none",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": true
+    },
+    {
+      "name": "tessera_experiment_lock_commit",
+      "method": "POST",
+      "path": "/experiments/versions/{version_id}/lock-commit",
+      "aliases": [],
+      "permission": "propose",
+      "loop_callable": true,
+      "mcp_tool": "tessera_experiment_lock_commit",
+      "mcp_scope": "experiments:propose",
+      "mcp_input_schema": {
+        "properties": {
+          "version_id": {
+            "title": "Version Id",
+            "type": "string"
+          },
+          "preview_digest": {
+            "title": "Preview Digest",
+            "type": "string"
+          },
+          "expected_content_digest": {
+            "title": "Expected Content Digest",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "delegation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Delegation Id"
+          },
+          "rationale": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Rationale"
+          }
+        },
+        "required": [
+          "version_id",
+          "preview_digest",
+          "expected_content_digest",
+          "idempotency_key"
+        ],
+        "title": "tessera_experiment_lock_commitArguments",
+        "type": "object"
+      },
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "version_id": {
+            "type": "string",
+            "pattern": "^rexver_[0-9a-f]{32}$",
+            "title": "Version Id"
+          },
+          "body": {
+            "$ref": "#/$defs/LockCommit"
+          }
+        },
+        "required": [
+          "version_id",
+          "body"
+        ]
+      },
+      "output_schema": {
+        "$ref": "#/$defs/DecidedVersionOut"
+      },
+      "mutates": true,
+      "idempotent": true,
+      "idempotency_key_required": true,
+      "refusal_codes": [
+        "experiment_content_digest_changed",
+        "experiment_content_invalid",
+        "experiment_current_changed",
+        "experiment_digest_stale",
+        "experiment_version_not_pending",
+        "forbidden",
+        "invalid",
+        "invalid_request",
+        "lock_escalated",
+        "not_found",
+        "outside_delegation",
+        "preview_stale"
+      ],
+      "side_effects": "writes the attempt-ledger lock entries and stops the campaigns its lock-preview listed, only while preview_digest holds (preview_stale otherwise)",
+      "preview_commit": true,
+      "as_of_cursor": "none",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": true
+    },
+    {
+      "name": "tessera_experiment_delegated_decision",
+      "method": "POST",
+      "path": "/experiments/versions/{version_id}/delegated-decision",
+      "aliases": [
+        "/experiment-definitions/versions/{version_id}/delegated-decision"
+      ],
+      "permission": "decide_delegated",
+      "loop_callable": true,
+      "mcp_tool": "tessera_experiment_delegated_decision",
+      "mcp_scope": "experiments:decide_delegated",
+      "mcp_input_schema": {
+        "properties": {
+          "version_id": {
+            "title": "Version Id",
+            "type": "string"
+          },
+          "delegation_id": {
+            "title": "Delegation Id",
+            "type": "string"
+          },
+          "decision": {
+            "title": "Decision",
+            "type": "string"
+          },
+          "expected_content_digest": {
+            "title": "Expected Content Digest",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "rationale": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Rationale"
+          }
+        },
+        "required": [
+          "version_id",
+          "delegation_id",
+          "decision",
+          "expected_content_digest",
+          "idempotency_key"
+        ],
+        "title": "tessera_experiment_delegated_decisionArguments",
+        "type": "object"
+      },
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "version_id": {
+            "type": "string",
+            "pattern": "^rexver_[0-9a-f]{32}$",
+            "title": "Version Id"
+          },
+          "body": {
+            "$ref": "#/$defs/DelegatedExperimentDecision"
+          }
+        },
+        "required": [
+          "version_id",
+          "body"
+        ]
+      },
+      "output_schema": {
+        "$ref": "#/$defs/DecidedVersionOut"
+      },
+      "mutates": true,
+      "idempotent": true,
+      "idempotency_key_required": true,
+      "refusal_codes": [
+        "experiment_digest_stale",
+        "experiment_version_not_pending",
+        "forbidden",
+        "invalid",
+        "invalid_request",
+        "not_found",
+        "outside_delegation"
+      ],
+      "side_effects": null,
+      "preview_commit": false,
+      "as_of_cursor": "none",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": false
+    },
+    {
+      "name": "tessera_module_delegated_decision",
+      "method": "POST",
+      "path": "/modules/proposals/{proposal_id}/delegated-decision",
+      "aliases": [],
+      "permission": "decide_delegated",
+      "loop_callable": true,
+      "mcp_tool": "tessera_module_delegated_decision",
+      "mcp_scope": "modules:decide_delegated",
+      "mcp_input_schema": {
+        "properties": {
+          "proposal_id": {
+            "title": "Proposal Id",
+            "type": "string"
+          },
+          "delegation_id": {
+            "title": "Delegation Id",
+            "type": "string"
+          },
+          "decision": {
+            "title": "Decision",
+            "type": "string"
+          },
+          "expected_proposal_digest": {
+            "title": "Expected Proposal Digest",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "rationale": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Rationale"
+          }
+        },
+        "required": [
+          "proposal_id",
+          "delegation_id",
+          "decision",
+          "expected_proposal_digest",
+          "idempotency_key"
+        ],
+        "title": "tessera_module_delegated_decisionArguments",
+        "type": "object"
+      },
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "proposal_id": {
+            "type": "string",
+            "pattern": "^modprop_[0-9a-f]{32}$",
+            "title": "Proposal Id"
+          },
+          "body": {
+            "$ref": "#/$defs/DelegatedModuleDecision"
+          }
+        },
+        "required": [
+          "proposal_id",
+          "body"
+        ]
+      },
+      "output_schema": {
+        "$ref": "#/$defs/ModuleProposalOut"
+      },
+      "mutates": true,
+      "idempotent": true,
+      "idempotency_key_required": true,
+      "refusal_codes": [
+        "forbidden",
+        "invalid",
+        "invalid_request",
+        "not_found",
+        "outside_delegation",
+        "proposal_digest_stale",
+        "proposal_not_pending"
+      ],
+      "side_effects": null,
+      "preview_commit": false,
+      "as_of_cursor": "none",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": false
+    },
+    {
+      "name": "api_approve_proposal",
+      "method": "POST",
+      "path": "/modules/proposals/{proposal_id}/approve",
+      "aliases": [],
+      "permission": "owner",
+      "loop_callable": false,
+      "mcp_tool": null,
+      "mcp_scope": null,
+      "mcp_input_schema": null,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "proposal_id": {
+            "type": "string",
+            "pattern": "^modprop_[0-9a-f]{32}$",
+            "title": "Proposal Id"
+          },
+          "body": {
+            "$ref": "#/$defs/DecideProposal"
+          }
+        },
+        "required": [
+          "proposal_id",
+          "body"
+        ]
+      },
+      "output_schema": {
+        "$ref": "#/$defs/ModuleProposalOut"
+      },
+      "mutates": true,
+      "idempotent": true,
+      "idempotency_key_required": true,
+      "refusal_codes": [
+        "forbidden",
+        "invalid",
+        "invalid_request",
+        "module_already_enabled",
+        "module_config_digest_changed",
+        "module_config_invalid",
+        "module_config_refused",
+        "module_digest_changed",
+        "module_no_state",
+        "module_not_enabled",
+        "module_not_installed",
+        "module_revision_stale",
+        "module_stops_campaigns",
+        "not_found",
+        "proposal_digest_stale",
+        "proposal_not_pending"
+      ],
+      "side_effects": "may stop running campaigns (gated by accept_impact)",
+      "preview_commit": false,
+      "as_of_cursor": "none",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": false
+    },
+    {
+      "name": "api_run_ingest",
+      "method": "POST",
+      "path": "/data/ingests/{request_id}/run",
+      "aliases": [],
+      "permission": "owner",
+      "loop_callable": false,
+      "mcp_tool": null,
+      "mcp_scope": null,
+      "mcp_input_schema": null,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "pattern": "^dreq_[0-9a-f]{32}$",
+            "title": "Request Id"
+          },
+          "body": {
+            "$ref": "#/$defs/DecideRequest"
+          }
+        },
+        "required": [
+          "request_id",
+          "body"
+        ]
+      },
+      "output_schema": {
+        "$ref": "#/$defs/DataRequestOut"
+      },
+      "mutates": true,
+      "idempotent": true,
+      "idempotency_key_required": true,
+      "refusal_codes": [
+        "connector_broken",
+        "connector_not_configured",
+        "connector_secret_unavailable",
+        "connector_unknown",
+        "data_config_invalid",
+        "data_not_configured",
+        "data_request_digest_stale",
+        "data_request_kind_mismatch",
+        "data_request_not_pending",
+        "forbidden",
+        "ingest_cost_limited",
+        "ingest_rate_limited",
+        "ingest_window_too_long",
+        "invalid",
+        "invalid_request",
+        "not_found"
+      ],
+      "side_effects": "fetches from the connector's network source",
+      "preview_commit": false,
+      "as_of_cursor": "none",
+      "cost_class": "metered_provider",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": false
+    },
+    {
+      "name": "api_lock_version",
+      "method": "POST",
+      "path": "/experiments/versions/{version_id}/lock",
+      "aliases": [
+        "/experiment-definitions/versions/{version_id}/lock"
+      ],
+      "permission": "owner",
+      "loop_callable": false,
+      "mcp_tool": null,
+      "mcp_scope": null,
+      "mcp_input_schema": null,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "version_id": {
+            "type": "string",
+            "pattern": "^rexver_[0-9a-f]{32}$",
+            "title": "Version Id"
+          },
+          "body": {
+            "$ref": "#/$defs/DecideVersion"
+          }
+        },
+        "required": [
+          "version_id",
+          "body"
+        ]
+      },
+      "output_schema": {
+        "$ref": "#/$defs/DecidedVersionOut"
+      },
+      "mutates": true,
+      "idempotent": true,
+      "idempotency_key_required": true,
+      "refusal_codes": [
+        "experiment_content_digest_changed",
+        "experiment_content_invalid",
+        "experiment_current_changed",
+        "experiment_digest_stale",
+        "experiment_lock_stops_campaigns",
+        "experiment_version_not_pending",
+        "forbidden",
+        "invalid",
+        "invalid_request",
+        "not_found"
+      ],
+      "side_effects": "writes attempt-ledger lock entries for every program the experiment is enrolled in; may stop running campaigns (accept_impact); lock-preview lists both",
+      "preview_commit": false,
+      "as_of_cursor": "none",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": false
+    }
+  ],
+  "$defs": {
+    "AllExperimentsOut": {
+      "properties": {
+        "experiments": {
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/RunItemOut"
+              },
+              {
+                "$ref": "#/$defs/ExperimentSummaryOut"
+              }
+            ],
+            "discriminator": {
+              "propertyName": "type",
+              "mapping": {
+                "gate": "#/$defs/ExperimentSummaryOut",
+                "plan": "#/$defs/ExperimentSummaryOut",
+                "run": "#/$defs/RunItemOut"
+              }
+            }
+          },
+          "type": "array",
+          "title": "Experiments"
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Project Id"
+        },
+        "runs_offset": {
+          "type": "integer",
+          "title": "Runs Offset"
+        },
+        "runs_limit": {
+          "type": "integer",
+          "title": "Runs Limit"
+        },
+        "cursor": {
+          "type": "string",
+          "title": "Cursor"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "experiments",
+        "runs_offset",
+        "runs_limit",
+        "cursor"
+      ],
+      "title": "AllExperimentsOut",
+      "description": "``type=all``: runs of ``project_id`` (paged by offset/limit) then every readable plan\nand gate, in one typed list (DEL-16: the client no longer merges three reads)."
+    },
+    "BudgetOut": {
+      "properties": {
+        "total_alpha": {
+          "type": "number",
+          "title": "Total Alpha"
+        },
+        "max_tests": {
+          "type": "integer",
+          "title": "Max Tests"
+        },
+        "scheme": {
+          "type": "string",
+          "title": "Scheme"
+        },
+        "slices": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array",
+          "title": "Slices"
+        },
+        "spent_index": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array",
+          "title": "Spent Index"
+        },
+        "spent_alpha": {
+          "type": "number",
+          "title": "Spent Alpha"
+        },
+        "remaining_alpha": {
+          "type": "number",
+          "title": "Remaining Alpha"
+        },
+        "remaining_tests": {
+          "type": "integer",
+          "title": "Remaining Tests"
+        },
+        "n_trials": {
+          "type": "integer",
+          "title": "N Trials"
+        }
+      },
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "total_alpha",
+        "max_tests",
+        "scheme",
+        "slices",
+        "spent_index",
+        "spent_alpha",
+        "remaining_alpha",
+        "remaining_tests",
+        "n_trials"
+      ],
+      "title": "BudgetOut"
+    },
+    "DataRequestOut": {
+      "properties": {
+        "id": {
+          "type": "string",
+          "title": "Id"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "ingest",
+            "cut"
+          ],
+          "title": "Kind"
+        },
+        "connector_id": {
+          "type": "string",
+          "title": "Connector Id"
+        },
+        "request": {
+          "additionalProperties": true,
+          "type": "object",
+          "title": "Request"
+        },
+        "request_digest": {
+          "type": "string",
+          "title": "Request Digest"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "proposed",
+            "running",
+            "succeeded",
+            "failed",
+            "rejected"
+          ],
+          "title": "Status"
+        },
+        "approval_class": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Approval Class"
+        },
+        "created_at": {
+          "type": "string",
+          "title": "Created At"
+        },
+        "created_by": {
+          "type": "string",
+          "title": "Created By"
+        },
+        "decided_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decided At"
+        },
+        "decided_by": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decided By"
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Rationale"
+        },
+        "cost_cents": {
+          "type": "integer",
+          "title": "Cost Cents",
+          "default": 0
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Started At"
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Finished At"
+        },
+        "result": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Result"
+        }
+      },
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "connector_id",
+        "request",
+        "request_digest",
+        "status",
+        "created_at",
+        "created_by"
+      ],
+      "title": "DataRequestOut"
+    },
+    "DecideProposal": {
+      "properties": {
+        "expected_proposal_digest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Expected Proposal Digest"
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 500,
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Rationale"
+        },
+        "accept_impact": {
+          "type": "boolean",
+          "title": "Accept Impact",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "expected_proposal_digest"
+      ],
+      "title": "DecideProposal",
+      "description": "``accept_impact`` confirms the owner read the proposal's ``impact``: approving a change\nthat stops pinned campaigns or standing approvals is refused without it."
+    },
+    "DecideRequest": {
+      "properties": {
+        "expected_request_digest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Expected Request Digest"
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 500,
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Rationale"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "expected_request_digest"
+      ],
+      "title": "DecideRequest",
+      "description": "Name the exact request digest you decide (read it with GET /data/requests/{id})."
+    },
+    "DecideVersion": {
+      "properties": {
+        "expected_content_digest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Expected Content Digest"
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 500,
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Rationale"
+        },
+        "accept_impact": {
+          "type": "boolean",
+          "title": "Accept Impact",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "expected_content_digest"
+      ],
+      "title": "DecideVersion",
+      "description": "Owner lock or reject of a pending plan or gate version."
+    },
+    "DecidedVersionOut": {
+      "properties": {
+        "id": {
+          "type": "string",
+          "title": "Id"
+        },
+        "experiment_id": {
+          "type": "string",
+          "title": "Experiment Id"
+        },
+        "version": {
+          "type": "integer",
+          "title": "Version"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "proposed",
+            "locked",
+            "rejected"
+          ],
+          "title": "Status"
+        },
+        "content": {
+          "additionalProperties": true,
+          "type": "object",
+          "title": "Content"
+        },
+        "content_digest": {
+          "type": "string",
+          "title": "Content Digest"
+        },
+        "proposal_digest": {
+          "type": "string",
+          "title": "Proposal Digest"
+        },
+        "amends_version": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Amends Version"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Reason"
+        },
+        "created_at": {
+          "type": "string",
+          "title": "Created At"
+        },
+        "created_by": {
+          "type": "string",
+          "title": "Created By"
+        },
+        "created_credential_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Created Credential Id"
+        },
+        "created_org_id": {
+          "type": "string",
+          "title": "Created Org Id"
+        },
+        "decided_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decided At"
+        },
+        "decided_by": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decided By"
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Rationale"
+        },
+        "approval_class": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Approval Class"
+        },
+        "delegation_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Delegation Id"
+        },
+        "modules": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ModuleRecheckOut"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Modules"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "id",
+        "experiment_id",
+        "version",
+        "status",
+        "content",
+        "content_digest",
+        "proposal_digest",
+        "created_at",
+        "created_by",
+        "created_org_id"
+      ],
+      "title": "DecidedVersionOut",
+      "description": "A lock also re-checks every enabled module (a lock can supersede a module's plan)."
+    },
+    "DelegatedExperimentDecision": {
+      "properties": {
+        "delegation_id": {
+          "type": "string",
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Delegation Id"
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "locked",
+            "rejected"
+          ],
+          "title": "Decision"
+        },
+        "expected_content_digest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Expected Content Digest"
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 500,
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Rationale"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "delegation_id",
+        "decision",
+        "expected_content_digest"
+      ],
+      "title": "DelegatedExperimentDecision",
+      "description": "Lock or reject a pending version under an owner-signed experiment_rule."
+    },
+    "DelegatedModuleDecision": {
+      "properties": {
+        "delegation_id": {
+          "type": "string",
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Delegation Id"
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "approved",
+            "rejected"
+          ],
+          "title": "Decision"
+        },
+        "expected_proposal_digest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Expected Proposal Digest"
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 500,
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Rationale"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "delegation_id",
+        "decision",
+        "expected_proposal_digest"
+      ],
+      "title": "DelegatedModuleDecision"
+    },
+    "EnrollmentProposalOut": {
+      "properties": {
+        "id": {
+          "type": "string",
+          "title": "Id"
+        },
+        "program_id": {
+          "type": "string",
+          "title": "Program Id"
+        },
+        "experiment_id": {
+          "type": "string",
+          "title": "Experiment Id"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "proposed",
+            "approved",
+            "rejected"
+          ],
+          "title": "Status"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Reason"
+        },
+        "created_at": {
+          "type": "string",
+          "title": "Created At"
+        },
+        "created_by": {
+          "type": "string",
+          "title": "Created By"
+        },
+        "decided_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decided At"
+        },
+        "decided_by": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decided By"
+        }
+      },
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "id",
+        "program_id",
+        "experiment_id",
+        "status",
+        "reason",
+        "created_at",
+        "created_by",
+        "decided_at",
+        "decided_by"
+      ],
+      "title": "EnrollmentProposalOut"
+    },
+    "ExperimentListOut": {
+      "properties": {
+        "experiments": {
+          "items": {
+            "$ref": "#/$defs/ExperimentSummaryOut"
+          },
+          "type": "array",
+          "title": "Experiments"
+        },
+        "cursor": {
+          "type": "string",
+          "title": "Cursor"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "experiments",
+        "cursor"
+      ],
+      "title": "ExperimentListOut"
+    },
+    "ExperimentSummaryOut": {
+      "properties": {
+        "id": {
+          "type": "string",
+          "title": "Id"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "plan",
+            "gate"
+          ],
+          "title": "Type"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "plan",
+            "gate"
+          ],
+          "title": "Kind"
+        },
+        "title": {
+          "type": "string",
+          "title": "Title"
+        },
+        "org_id": {
+          "type": "string",
+          "title": "Org Id"
+        },
+        "created_at": {
+          "type": "string",
+          "title": "Created At"
+        },
+        "created_by": {
+          "type": "string",
+          "title": "Created By"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "draft",
+            "locked"
+          ],
+          "title": "State"
+        },
+        "current_version": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Current Version"
+        },
+        "current_content_digest": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Current Content Digest"
+        },
+        "pending_version": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExperimentVersionOut"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "latest_title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Latest Title"
+        },
+        "attempts": {
+          "type": "integer",
+          "title": "Attempts"
+        },
+        "locks": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Locks"
+        },
+        "campaign_runs": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Campaign Runs"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "kind",
+        "title",
+        "org_id",
+        "created_at",
+        "created_by",
+        "state",
+        "attempts"
+      ],
+      "title": "ExperimentSummaryOut",
+      "description": "A plan or gate experiment in a list or as the header of a detail read."
+    },
+    "ExperimentVersionOut": {
+      "properties": {
+        "id": {
+          "type": "string",
+          "title": "Id"
+        },
+        "experiment_id": {
+          "type": "string",
+          "title": "Experiment Id"
+        },
+        "version": {
+          "type": "integer",
+          "title": "Version"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "proposed",
+            "locked",
+            "rejected"
+          ],
+          "title": "Status"
+        },
+        "content": {
+          "additionalProperties": true,
+          "type": "object",
+          "title": "Content"
+        },
+        "content_digest": {
+          "type": "string",
+          "title": "Content Digest"
+        },
+        "proposal_digest": {
+          "type": "string",
+          "title": "Proposal Digest"
+        },
+        "amends_version": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Amends Version"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Reason"
+        },
+        "created_at": {
+          "type": "string",
+          "title": "Created At"
+        },
+        "created_by": {
+          "type": "string",
+          "title": "Created By"
+        },
+        "created_credential_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Created Credential Id"
+        },
+        "created_org_id": {
+          "type": "string",
+          "title": "Created Org Id"
+        },
+        "decided_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decided At"
+        },
+        "decided_by": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decided By"
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Rationale"
+        },
+        "approval_class": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Approval Class"
+        },
+        "delegation_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Delegation Id"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "id",
+        "experiment_id",
+        "version",
+        "status",
+        "content",
+        "content_digest",
+        "proposal_digest",
+        "created_at",
+        "created_by",
+        "created_org_id"
+      ],
+      "title": "ExperimentVersionOut",
+      "description": "A single append-only plan or gate version."
+    },
+    "ImpactOut": {
+      "properties": {
+        "stops_campaigns": {
+          "type": "integer",
+          "title": "Stops Campaigns"
+        },
+        "stops_standing_approvals": {
+          "type": "integer",
+          "title": "Stops Standing Approvals"
+        },
+        "campaigns": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Campaigns"
+        },
+        "standing_approvals": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Standing Approvals"
+        }
+      },
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "stops_campaigns",
+        "stops_standing_approvals"
+      ],
+      "title": "ImpactOut",
+      "description": "What approving would stop. Agents see the counts only."
+    },
+    "LockCommit": {
+      "properties": {
+        "preview_digest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Preview Digest"
+        },
+        "expected_content_digest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Expected Content Digest"
+        },
+        "delegation_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Delegation Id"
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 500,
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Rationale"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "preview_digest",
+        "expected_content_digest"
+      ],
+      "title": "LockCommit",
+      "description": "Lock under a preview read from ``GET .../lock-preview`` (DEL-16)."
+    },
+    "ModuleProposalOut": {
+      "properties": {
+        "id": {
+          "type": "string",
+          "title": "Id"
+        },
+        "module_id": {
+          "type": "string",
+          "title": "Module Id"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "enable",
+            "disable",
+            "configure"
+          ],
+          "title": "Action"
+        },
+        "status": {
+          "type": "string",
+          "title": "Status"
+        },
+        "config": {
+          "additionalProperties": true,
+          "type": "object",
+          "title": "Config"
+        },
+        "config_digest": {
+          "type": "string",
+          "title": "Config Digest"
+        },
+        "module_version": {
+          "type": "string",
+          "title": "Module Version"
+        },
+        "module_digest": {
+          "type": "string",
+          "title": "Module Digest"
+        },
+        "proposal_digest": {
+          "type": "string",
+          "title": "Proposal Digest"
+        },
+        "expected_revision": {
+          "type": "integer",
+          "title": "Expected Revision"
+        },
+        "created_at": {
+          "type": "string",
+          "title": "Created At"
+        },
+        "created_by": {
+          "type": "string",
+          "title": "Created By"
+        },
+        "created_credential_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Created Credential Id"
+        },
+        "created_org_id": {
+          "type": "string",
+          "title": "Created Org Id"
+        },
+        "decided_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decided At"
+        },
+        "decided_by": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Decided By"
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Rationale"
+        },
+        "approval_class": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Approval Class"
+        },
+        "delegation_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Delegation Id"
+        },
+        "active": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Active"
+        },
+        "activation_problem": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Activation Problem"
+        },
+        "impact": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImpactOut"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "id",
+        "module_id",
+        "action",
+        "status",
+        "config",
+        "config_digest",
+        "module_version",
+        "module_digest",
+        "proposal_digest",
+        "expected_revision",
+        "created_at",
+        "created_by",
+        "created_org_id"
+      ],
+      "title": "ModuleProposalOut"
+    },
+    "ModuleRecheckOut": {
+      "properties": {
+        "module_id": {
+          "type": "string",
+          "title": "Module Id"
+        },
+        "active": {
+          "type": "boolean",
+          "title": "Active"
+        },
+        "activation_problem": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Activation Problem"
+        }
+      },
+      "type": "object",
+      "required": [
+        "module_id",
+        "active"
+      ],
+      "title": "ModuleRecheckOut"
+    },
+    "PeriodReturnBody": {
+      "properties": {
+        "period": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Period"
+        },
+        "gross_return": {
+          "type": "number",
+          "title": "Gross Return"
+        },
+        "turnover": {
+          "type": "number",
+          "minimum": 0.0,
+          "title": "Turnover"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "period",
+        "gross_return",
+        "turnover"
+      ],
+      "title": "PeriodReturnBody"
+    },
+    "ProgramListOut": {
+      "properties": {
+        "programs": {
+          "items": {
+            "$ref": "#/$defs/ProgramOut"
+          },
+          "type": "array",
+          "title": "Programs"
+        },
+        "cursor": {
+          "type": "string",
+          "title": "Cursor"
+        }
+      },
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "programs",
+        "cursor"
+      ],
+      "title": "ProgramListOut"
+    },
+    "ProgramOut": {
+      "properties": {
+        "id": {
+          "type": "string",
+          "title": "Id"
+        },
+        "org_id": {
+          "type": "string",
+          "title": "Org Id"
+        },
+        "name": {
+          "type": "string",
+          "title": "Name"
+        },
+        "total_alpha": {
+          "type": "number",
+          "title": "Total Alpha"
+        },
+        "max_tests": {
+          "type": "integer",
+          "title": "Max Tests"
+        },
+        "scheme": {
+          "type": "string",
+          "title": "Scheme"
+        },
+        "slices": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array",
+          "title": "Slices"
+        },
+        "created_at": {
+          "type": "string",
+          "title": "Created At"
+        },
+        "created_by": {
+          "type": "string",
+          "title": "Created By"
+        },
+        "module_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Module Id"
+        },
+        "family": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Family"
+        },
+        "enrolled_experiment_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "title": "Enrolled Experiment Ids"
+        },
+        "family_program_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "title": "Family Program Ids"
+        },
+        "budget": {
+          "$ref": "#/$defs/BudgetOut"
+        }
+      },
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "id",
+        "org_id",
+        "name",
+        "total_alpha",
+        "max_tests",
+        "scheme",
+        "slices",
+        "created_at",
+        "created_by",
+        "module_id",
+        "family",
+        "enrolled_experiment_ids",
+        "family_program_ids",
+        "budget"
+      ],
+      "title": "ProgramOut"
+    },
+    "ProgramReadOut": {
+      "properties": {
+        "id": {
+          "type": "string",
+          "title": "Id"
+        },
+        "org_id": {
+          "type": "string",
+          "title": "Org Id"
+        },
+        "name": {
+          "type": "string",
+          "title": "Name"
+        },
+        "total_alpha": {
+          "type": "number",
+          "title": "Total Alpha"
+        },
+        "max_tests": {
+          "type": "integer",
+          "title": "Max Tests"
+        },
+        "scheme": {
+          "type": "string",
+          "title": "Scheme"
+        },
+        "slices": {
+          "items": {
+            "type": "number"
+          },
+          "type": "array",
+          "title": "Slices"
+        },
+        "created_at": {
+          "type": "string",
+          "title": "Created At"
+        },
+        "created_by": {
+          "type": "string",
+          "title": "Created By"
+        },
+        "module_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Module Id"
+        },
+        "family": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Family"
+        },
+        "enrolled_experiment_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "title": "Enrolled Experiment Ids"
+        },
+        "family_program_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "title": "Family Program Ids"
+        },
+        "budget": {
+          "$ref": "#/$defs/BudgetOut"
+        },
+        "cursor": {
+          "type": "string",
+          "title": "Cursor"
+        }
+      },
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "id",
+        "org_id",
+        "name",
+        "total_alpha",
+        "max_tests",
+        "scheme",
+        "slices",
+        "created_at",
+        "created_by",
+        "module_id",
+        "family",
+        "enrolled_experiment_ids",
+        "family_program_ids",
+        "budget",
+        "cursor"
+      ],
+      "title": "ProgramReadOut"
+    },
+    "ProposeEnrollment": {
+      "properties": {
+        "experiment_id": {
+          "type": "string",
+          "pattern": "^rexp_[0-9a-f]{32}$",
+          "title": "Experiment Id"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 2000,
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Reason"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "experiment_id"
+      ],
+      "title": "ProposeEnrollment"
+    },
+    "ProposeScore": {
+      "properties": {
+        "periods": {
+          "items": {
+            "$ref": "#/$defs/PeriodReturnBody"
+          },
+          "type": "array",
+          "maxItems": 10000,
+          "minItems": 3,
+          "title": "Periods"
+        },
+        "evidence_class": {
+          "type": "string",
+          "enum": [
+            "live",
+            "replay",
+            "revised"
+          ],
+          "title": "Evidence Class"
+        },
+        "bps_per_turn": {
+          "type": "number",
+          "minimum": 0.0,
+          "title": "Bps Per Turn"
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "gate",
+            "diagnostic"
+          ],
+          "title": "Role",
+          "default": "gate"
+        },
+        "campaign_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 200,
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Campaign Id"
+        },
+        "n_resamples": {
+          "type": "integer",
+          "maximum": 5000.0,
+          "minimum": 20.0,
+          "title": "N Resamples",
+          "default": 1000
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0.0,
+          "title": "Seed",
+          "default": 0
+        },
+        "kill_threshold": {
+          "type": "number",
+          "title": "Kill Threshold",
+          "default": 0.0
+        },
+        "expected_result_digest": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Expected Result Digest"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "periods",
+        "evidence_class",
+        "bps_per_turn"
+      ],
+      "title": "ProposeScore",
+      "description": "Record a score. ``expected_result_digest`` is a compute's ``result_digest``: the record\nrecomputes and refuses a different result (``score_result_changed``)."
+    },
+    "RunItemOut": {
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "run",
+          "title": "Type"
+        },
+        "id": {
+          "type": "string",
+          "title": "Id"
+        },
+        "project_id": {
+          "type": "string",
+          "title": "Project Id"
+        },
+        "goal": {
+          "type": "string",
+          "title": "Goal"
+        },
+        "success_criterion": {
+          "type": "string",
+          "title": "Success Criterion"
+        },
+        "current_design_revision": {
+          "type": "integer",
+          "title": "Current Design Revision"
+        },
+        "created_at": {
+          "type": "string",
+          "title": "Created At"
+        },
+        "updated_at": {
+          "type": "string",
+          "title": "Updated At"
+        },
+        "created_by_principal_id": {
+          "type": "string",
+          "title": "Created By Principal Id"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "type",
+        "id",
+        "project_id",
+        "goal",
+        "success_criterion",
+        "current_design_revision",
+        "created_at",
+        "updated_at",
+        "created_by_principal_id"
+      ],
+      "title": "RunItemOut",
+      "description": "A run experiment in the unified list (the ``research_experiments`` row, typed)."
+    },
+    "RunListOut": {
+      "properties": {
+        "experiments": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array",
+          "title": "Experiments"
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "experiments"
+      ],
+      "title": "RunListOut",
+      "description": "``type=run``: the existing run list items, unchanged (cursor in ``X-Tessera-Cursor``)."
+    },
+    "ScoreOut": {
+      "properties": {
+        "id": {
+          "type": "string",
+          "title": "Id"
+        },
+        "program_id": {
+          "type": "string",
+          "title": "Program Id"
+        },
+        "seq": {
+          "type": "integer",
+          "title": "Seq"
+        },
+        "evidence_class": {
+          "type": "string",
+          "title": "Evidence Class"
+        },
+        "role": {
+          "type": "string",
+          "title": "Role"
+        },
+        "campaign_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Campaign Id"
+        },
+        "receipt_digest": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Receipt Digest"
+        },
+        "n_trials": {
+          "type": "integer",
+          "title": "N Trials"
+        },
+        "input_digest": {
+          "type": "string",
+          "title": "Input Digest"
+        },
+        "result": {
+          "additionalProperties": true,
+          "type": "object",
+          "title": "Result"
+        },
+        "result_digest": {
+          "type": "string",
+          "title": "Result Digest"
+        },
+        "created_at": {
+          "type": "string",
+          "title": "Created At"
+        },
+        "created_by": {
+          "type": "string",
+          "title": "Created By"
+        }
+      },
+      "additionalProperties": true,
+      "type": "object",
+      "required": [
+        "id",
+        "program_id",
+        "seq",
+        "evidence_class",
+        "role",
+        "campaign_id",
+        "receipt_digest",
+        "n_trials",
+        "input_digest",
+        "result",
+        "result_digest",
+        "created_at",
+        "created_by"
+      ],
+      "title": "ScoreOut",
+      "description": "A recorded score. ``result`` is the scoring harness report (``scoring_harness``);\n``result_digest`` is what a compute of the same inputs at the same N names."
+    }
+  }
+}

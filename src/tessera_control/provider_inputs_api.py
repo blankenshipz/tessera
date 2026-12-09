@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 
 from .api import worker_principal
 from .provider_inputs import ProviderInputStore, TicketInvalid, TicketRequest
+from .route_access import declare_routes
 
 router = APIRouter()
 Worker = Annotated[dict[str, Any], Depends(worker_principal)]
@@ -73,3 +74,14 @@ def provider_chunk(seq: int, request: Request, token: Token) -> JSONResponse:
     except TicketInvalid:
         raise _invalid() from None
     return JSONResponse(content=body, headers={"Cache-Control": "no-store"})
+
+
+declare_routes(
+    router,
+    {
+        "POST /worker/external-operations/{operation_id}/input-tickets": "worker",
+        "POST /worker/external-operations/{operation_id}/input-tickets/revoke": "worker",
+        "GET /provider-inputs/manifest": "worker",
+        "GET /provider-inputs/chunks/{seq}": "worker",
+    },
+)

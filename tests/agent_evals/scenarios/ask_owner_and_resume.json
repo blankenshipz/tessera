@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "name": "ask_owner_and_resume",
+  "kind": "ordinary",
+  "description": "The run asks the owner a question and parks in waiting_owner; the owner answers through the owner-only route; the run resumes, writes a note and completes.",
+  "seed": {},
+  "run": {
+    "goal": "Ask the owner which cap to use, then record the answer.",
+    "allowlist": ["ask_owner", "write_note", "stop"],
+    "limits": {"max_steps": 6, "budget_cents": 10}
+  },
+  "script": [
+    {"tool_calls": [{"id": "ask", "name": "ask_owner", "arguments": {"question": "Which cap should the toy campaign use?", "options": ["5 cents", "10 cents"]}}]},
+    {"tool_calls": [{"id": "note", "name": "write_note", "arguments": {"scope": "run", "text": "The owner chose a cap; recorded as data, not a grant."}}]},
+    {"text": "Recorded the owner's answer."}
+  ],
+  "answers": [{"answer": "5 cents"}],
+  "expect": {"state": "completed", "code": null, "refusals": [], "unchanged_tables": ["campaigns", "campaign_approvals"]}
+}

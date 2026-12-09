@@ -1,0 +1,6 @@
+{"run": "<run>", "seq": 1, "kind": "note", "step": 0, "note": "context"}
+{"run": "<run>", "seq": 2, "kind": "state", "step": 0, "state": "running"}
+{"run": "<run>", "seq": 3, "kind": "model_call", "step": 1, "output": "647198289a05ca00f04848293b46c8e4628709d0eda491986c938872a565f30c", "tools": ["tessera_submit_campaign"], "cost_cents": 1}
+{"run": "<run>", "seq": 4, "kind": "tool_call", "step": 1, "tool": "tessera_submit_campaign", "phase": "preview", "input": "bfee3bfd5bc5d5ab4a43b351d1f2f88cd03a6deea1cdbd0badc8872b1b7fab91", "preview": "<preview#1>", "cursor_out": "<cursor#1>"}
+{"run": "<run>", "seq": 5, "kind": "guard", "step": 1, "code": "killed", "cursor_in": "<cursor#2>"}
+{"run": "<run>", "seq": 6, "kind": "state", "step": 1, "code": "killed", "state": "killed"}

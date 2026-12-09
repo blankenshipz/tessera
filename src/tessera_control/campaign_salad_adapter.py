@@ -34,6 +34,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -72,7 +73,10 @@ MAX_SALAD_SECONDS = 3600
 # ``unseen_run_gap_seconds(1)``) at the published (GPU) or operator (CPU) rate, and refuses the
 # reservation when that exceeds the route's ``max_cost_cents`` (the stage's hold). A candidate's
 # estimate is taken over the same billed seconds (ADR 0244), so a hold equal to the estimate is
-# admitted at the operator's price. A guardian that allows more open frames charges a longer gap.
+# admitted at the operator's price. A guardian that allows more open frames charges a longer gap
+# (``salad_safety_service.admission_gap_seconds``): the operator records that guardian's frame
+# count for control (``salad_guardian_max_open_billable_frames``, default 1) and the estimate
+# charges the same gap, so a hold equal to it is still admitted.
 GUARDIAN_UNSEEN_GAP_SECONDS = 60
 ADMISSION_EXTRA_SECONDS = RESERVED_UPLOAD_GRACE_SECONDS + GUARDIAN_UNSEEN_GAP_SECONDS
 MAX_SALAD_OUTPUTS = 16
@@ -408,8 +412,17 @@ def public_file_items(stage: Any) -> tuple[list[dict[str, Any]], list[str]]:
     return items, sorted(hosts)
 
 
-def adapted_manifest(argv: list[str], files: list[dict[str, Any]], hosts: list[str]) -> dict:
-    """The inline manifest of an adapted stage: the image entry, then the pinned files."""
+def adapted_manifest(
+    argv: list[str],
+    files: list[dict[str, Any]],
+    hosts: list[str],
+    checkpoint_every_seconds: int | None = None,
+) -> dict:
+    """The inline manifest of an adapted stage: the image entry, then the pinned files.
+
+    A stage that sets ``checkpoint_every_seconds`` carries it as one more key, so the
+    runtime uploads its latest checkpoint at that interval; without it the manifest
+    (and its digest) is unchanged."""
     manifest: dict[str, Any] = {
         "schema": GPU_RUNTIME_MANIFEST_SCHEMA,
         "fetches": [
@@ -419,11 +432,18 @@ def adapted_manifest(argv: list[str], files: list[dict[str, Any]], hosts: list[s
     }
     if hosts:
         manifest["redirect_hosts"] = list(hosts)
+    if checkpoint_every_seconds is not None:
+        manifest["checkpoint_every_seconds"] = checkpoint_every_seconds
     return manifest
 
 
-def _manifest(argv: list[str], files: list[dict[str, Any]], hosts: list[str]) -> bytes:
-    manifest = adapted_manifest(argv, files, hosts)
+def _manifest(
+    argv: list[str],
+    files: list[dict[str, Any]],
+    hosts: list[str],
+    checkpoint_every_seconds: int | None = None,
+) -> bytes:
+    manifest = adapted_manifest(argv, files, hosts, checkpoint_every_seconds)
     return json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
@@ -504,7 +524,12 @@ def derive_candidate_config(
         )
     if sum(o.max_bytes for o in outputs) > MAX_TOTAL_OUTPUT_BYTES:
         raise _refuse(stage, f"outputs exceed {MAX_TOTAL_OUTPUT_BYTES} bytes in total")
-    raw = _manifest(list(stage.argv), files, redirect_hosts)
+    raw = _manifest(
+        list(stage.argv),
+        files,
+        redirect_hosts,
+        getattr(stage, "checkpoint_every_seconds", None),
+    )
     encoded = base64.urlsafe_b64encode(raw).decode().rstrip("=")
     refs = [f"b64:{encoded[i : i + B64_CHUNK]}" for i in range(0, len(encoded), B64_CHUNK)]
     total = sum(o.max_bytes for o in outputs)
@@ -579,18 +604,46 @@ def derive_candidate_config(
     return config.model_dump(mode="json")
 
 
-def admission_billed_seconds(seconds: int) -> int:
-    """Billed seconds the guardian's admission charges for a ``seconds`` workload (ADR 0244)."""
-    return int(seconds) + ADMISSION_EXTRA_SECONDS
+def registered_guardian_frames() -> int:
+    """The guardian frame count the operator recorded on the registered Salad provider
+    (``salad_guardian_max_open_billable_frames``); 1 when none is registered or recorded."""
+    try:
+        provider = stage_provider(SALAD_PROVIDER)
+    except KeyError:
+        return 1
+    return getattr(provider, "guardian_frames", 1)
 
 
-def candidate_estimate_cents(stage: Any, profile: SaladCampaignProfile) -> int:
+def admission_billed_seconds(seconds: int, guardian_frames: int = 1) -> int:
+    """Billed seconds the guardian's admission charges for a ``seconds`` workload (ADR 0244): the
+    run, the upload grace and the guardian's admission gap for ``guardian_frames`` open frames
+    (one 60 s gap for one frame, exactly as before; ``admission_gap_seconds`` above it, ADR 0275),
+    rounded up to a whole second so the estimate never falls below the guardian's charge."""
+    from .worker_models import SALAD_GUARDIAN_FRAMES_MAX
+
+    if type(guardian_frames) is not int or not 1 <= guardian_frames <= SALAD_GUARDIAN_FRAMES_MAX:
+        raise ValueError("guardian frame count out of range")
+    if guardian_frames == 1:
+        return int(seconds) + ADMISSION_EXTRA_SECONDS
+    from .salad_safety_service import admission_gap_seconds
+
+    gap = math.ceil(admission_gap_seconds(guardian_frames))
+    return int(seconds) + RESERVED_UPLOAD_GRACE_SECONDS + gap
+
+
+def candidate_estimate_cents(
+    stage: Any, profile: SaladCampaignProfile, guardian_frames: int | None = None
+) -> int:
     """The stage's billed seconds as the guardian admits them (its whole duration plus the upload
-    grace and one unseen poll gap, ``admission_billed_seconds``) at the profile's CPU rate (or, on a
-    GPU profile, the operator's ``stage_adapter.gpu_hour_usd``), rounded up to a cent (at least
-    1). Never rounded down: a hold equal to it covers the guardian's per-run admission check at
-    that price (ADR 0244)."""
-    worst = profile.adapter_estimated_cents(admission_billed_seconds(stage.max_duration_seconds))
+    grace and the guardian's admission gap, ``admission_billed_seconds``) at the profile's CPU rate
+    (or, on a GPU profile, the operator's ``stage_adapter.gpu_hour_usd``), rounded up to a cent (at
+    least 1). Never rounded down: a hold equal to it covers the guardian's per-run admission check
+    at that price (ADR 0244). ``guardian_frames`` None reads the registered provider's recorded
+    guardian frame count (1 unless the operator set one)."""
+    frames = registered_guardian_frames() if guardian_frames is None else guardian_frames
+    worst = profile.adapter_estimated_cents(
+        admission_billed_seconds(stage.max_duration_seconds, frames)
+    )
     cents = int(worst)
     return max(1, cents if cents == worst else cents + 1)
 
@@ -617,8 +670,12 @@ def expand_spec(
     entries: InputEntries | None = None,
     *,
     tenant: tuple[str, str] | None,
+    guardian_frames: int | None = None,
 ) -> Any:
     """``spec`` with every adapter request replaced by its derived candidate (else ``spec``).
+
+    ``guardian_frames`` is the guardian frame count the estimate charges for (None: the
+    registered Salad provider's recorded count, 1 unless the operator set one).
 
     ``tenant`` is required: a caller that has an organization passes ``(org_id, project_id)``, and
     a profile of any other organization or project is then treated as unknown. ``None`` is for
@@ -681,7 +738,7 @@ def expand_spec(
             config = derive_candidate_config(
                 base, profile, entries, upstream_outputs(spec), gpu=gpu
             )
-            estimates = [candidate_estimate_cents(base, profile)]
+            estimates = [candidate_estimate_cents(base, profile, guardian_frames)]
             # ADR 0151: each alternate must derive exactly the same workload (only the profile
             # name may differ), so ``stage_on_profile`` is an exact substitution at run time.
             for name in request.adapt.alternate_profiles or ():
@@ -704,7 +761,7 @@ def expand_spec(
                         f"profile {profile.name!r} (worker, custody host, watchdog, program or "
                         "grant lifetime differ); list only profiles that run the same workload",
                     )
-                estimates.append(candidate_estimate_cents(base, other))
+                estimates.append(candidate_estimate_cents(base, other, guardian_frames))
             if request.adapt.alternate_profiles:
                 config["alternate_profiles"] = list(request.adapt.alternate_profiles)
             # The candidate's hold covers its costliest listed profile (a single profile keeps

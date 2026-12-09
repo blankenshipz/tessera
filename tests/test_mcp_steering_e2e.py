@@ -333,7 +333,7 @@ def test_an_agent_pauses_limits_and_cancels_a_stage_over_mcp_only(tmp_path):
     def attempts():
         return world.attempts(c)
 
-    # Lower-only concurrency: one stage at a time; raising it is refused.
+    # Concurrency: one stage at a time; a raise above the binding layer is refused (ADR 0254).
     steer(
         "tessera_limit_campaign_concurrency",
         campaign_id=c,
@@ -347,7 +347,7 @@ def test_an_agent_pauses_limits_and_cancels_a_stage_over_mcp_only(tmp_path):
             "tessera_limit_campaign_concurrency",
             campaign_id=c,
             expected_revision=steer.revision(c),
-            max_concurrent_stages=2,
+            max_concurrent_stages=64,
             reason="raise",
             idempotency_key="limit-2",
         )

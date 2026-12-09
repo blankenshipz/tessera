@@ -89,6 +89,7 @@ def test_tools_are_opt_in_and_approval_is_not_exposed(tmp_path):
         "tessera_campaign_logs",
         "tessera_campaign_stage_watch",
         "tessera_campaign_stage_status",
+        "tessera_campaign_watch_facts",
         "tessera_campaign_budget",
         "tessera_campaign_retries",
         "tessera_campaign_standing_status",
@@ -105,10 +106,11 @@ def test_tools_are_opt_in_and_approval_is_not_exposed(tmp_path):
         "tessera_campaign_grants",
         "tessera_reduce_campaign_budget",
         "tessera_revoke_campaign_release",
-        # ADR 0061: pause/resume, lower-only concurrency limit, single-stage cancel.
+        # ADR 0061/0254: pause/resume, concurrency limit (and its layers), single-stage cancel.
         "tessera_pause_campaign",
         "tessera_resume_campaign",
         "tessera_limit_campaign_concurrency",
+        "tessera_campaign_concurrency_limits",
         "tessera_cancel_campaign_stage",
         # ADR 0069: re-run a finished campaign as a new submission (a person approves it).
         "tessera_rerun_campaign",

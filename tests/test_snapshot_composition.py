@@ -394,14 +394,15 @@ def test_staging_does_not_widen_who_may_compose_chunk_stored_sources(tmp_path, m
             return db.execute("SELECT count(*) FROM snapshot_chunk_uploads").fetchone()[0]
 
     before = uploads()
-    unlabelled = {k: v for k, v in owner.items() if k != AUTOMATION_KEY}
-    with pytest.raises(Forbidden, match="human_session"):
-        store.compose(unlabelled, project_id, "c2", digest, again)
     # A claimed delegation that its approval and intent do not back is refused before any copy.
     forged = dict(owner) | {CAMPAIGN_DELEGATION_KEY: {"campaign_id": "x", "intent_id": "y"}}
     with pytest.raises(Forbidden):
         store.compose(forged, project_id, "c3", digest, again)
     assert uploads() == before
+    # ADR 0202: the owner decides by principal; an unlabelled owner composes (was refused).
+    unlabelled = {k: v for k, v in owner.items() if k != AUTOMATION_KEY}
+    status, _ = store.compose(unlabelled, project_id, "c2", digest, again)
+    assert status == 201
 
 
 def test_another_campaigns_delegation_cannot_stage_this_campaigns_chunk_source(

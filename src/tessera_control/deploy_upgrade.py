@@ -46,7 +46,7 @@ from . import deploy_check, deploy_check_cli, deploy_services, deploy_state, rec
 from . import deploy_config as config_fixes
 from .migrations import LATEST_SCHEMA_VERSION
 from .startup_checks import StartupCheck
-from .store import DATABASE_NAME, _parse_utc
+from .store import DATABASE_NAME, StoreError, _parse_utc
 
 RECEIPT_SCHEMA = "tessera.deploy-receipt.v1"
 # Fixes this command makes itself; every other failing check blocks the upgrade.
@@ -67,6 +67,11 @@ def take_backup(state_dir: Path, output: Path, *, max_bytes: int | None = None) 
     a manifest that records its schema version and digest. It is restored by stopping the services
     and putting ``snapshot.sqlite3`` back as the database with the release that wrote it, not with
     ``tessera restore``."""
+    # The services are stopped: a WAL still holding frames (or a hot journal) means one is not,
+    # or one did not stop cleanly, and the copy would be of a moving target.
+    from .db_journal import require_no_live_wal
+
+    require_no_live_wal(state_dir / DATABASE_NAME)
     current = deploy_state._read_schema_version(state_dir)
     if current == LATEST_SCHEMA_VERSION:
         manifest = recovery.backup_state(state_dir, output, max_bytes=max_bytes)
@@ -177,8 +182,13 @@ def _paths(values: list[str]) -> list[Path]:
     return [Path(value) for value in values]
 
 
-def preflight(plan: Any, *, smoke: bool) -> tuple[list[deploy_check.Finding], list[str]]:
-    """The deploy-check findings and the ids that block this command from going on."""
+def preflight(
+    plan: Any, *, smoke: bool, startup: bool = True
+) -> tuple[list[deploy_check.Finding], list[str]]:
+    """The deploy-check findings and the ids that block this command from going on.
+
+    ``startup=False`` leaves out the services' own ``--check-config`` runs (a resume before the
+    venv reinstall, whose venvs may be half installed; the smoke runs them afterwards)."""
     findings = deploy_check_cli.gather(
         state_dir=Path(plan.state_dir),
         executor_configs=_paths(plan.executor_configs),
@@ -191,7 +201,7 @@ def preflight(plan: Any, *, smoke: bool) -> tuple[list[deploy_check.Finding], li
         startup_checks=[
             StartupCheck(s.config_check.program, tuple(s.config_check.args))
             for s in getattr(plan, "services", ())
-            if s.config_check
+            if s.config_check and startup
         ],
     )
     # The pin is refreshed only with the plan's commit; without one a stale pin blocks.
@@ -458,9 +468,23 @@ class _Run:
         return self.document
 
 
+_FAILURE_MESSAGE_CHARS = 160
+_ABSOLUTE_PATH = re.compile(r"(?<![\w.~-])/\S*")
+
+
 def _failure(code: str, error: BaseException) -> str:
-    """A stable code and the exception type only: never the message, which can carry a path."""
-    return f"{code} ({type(error).__name__})"
+    """A stable code and the exception type; a StoreError also adds its message.
+
+    StoreError messages are fixed operator sentences (recovery, store), so one is safe and
+    says which bound refused (ADR 0265): it is put on one line, any absolute path is
+    replaced by ``<path>`` and it is cut to 160 characters. Any other exception's message
+    can carry a path or secret, so it records the type only."""
+    name = type(error).__name__
+    if not isinstance(error, StoreError):
+        return f"{code} ({name})"
+    message = " ".join(str(error).split())
+    message = _ABSOLUTE_PATH.sub("<path>", message)[:_FAILURE_MESSAGE_CHARS]
+    return f"{code} ({name}: {message})" if message else f"{code} ({name})"
 
 
 def _not_stopped(plan: Any) -> list[str]:
@@ -739,6 +763,8 @@ def run_upgrade(
                 f"service.{name} (no stop_argv: it may still write the database; add a "
                 "stop_argv or declare writes_state false)"
             )
+    # Deploy only from main at the target commit (ADR 0261); a dry run reports it too.
+    blocking.extend(main_only_refusals(plan))
     if plan.focused_tests:
         # After the writable-directory proofs and before any service is stopped.
         finding, run.document["focused_tests"] = focused_preflight(
@@ -789,6 +815,11 @@ def run_upgrade(
         )
         return run.finish()
 
+    effects = _Effects(runner, probe, sleep, clock)
+    # Which units were already failing before anything was touched (ADR 0261): a minor unit
+    # recorded unhealthy here only warns if it is still unhealthy after the start.
+    run.document["pre_deploy_health"] = pre_deploy_health(plan, probe)
+    run.document["core_services"] = sorted(CORE_SERVICES)
     services = list(plan.services)
     pending = before.get("current") != before.get("latest")
     stopped = deploy_services.stop_services(services, runner, clock=clock)
@@ -816,11 +847,13 @@ def run_upgrade(
                 "previous release (or re-run this command)",
             )
             return
+        tolerated = tolerated_failures(plan, run.document.get("pre_deploy_health"))
         results = deploy_services.start_services(
-            services, runner, probe=probe, sleep=sleep, clock=clock
+            services, runner, probe=probe, sleep=sleep, clock=clock, tolerate=tolerated
         )
         run.document["services"].extend(_service_rows(results))
-        run.step("restore-services", all(r.ok for r in results), reason)
+        restored = all(r.ok or (r.step == "health" and r.name in tolerated) for r in results)
+        run.step("restore-services", restored, reason)
 
     # -- backup -------------------------------------------------------------------------
     began = clock()
@@ -938,37 +971,83 @@ def run_upgrade(
         if extra_after.status != "ok":
             return run.finish()
 
+    tolerated = tolerated_failures(plan, run.document.get("pre_deploy_health"))
+    return _continue_from(run, plan, "config-fixes", effects, backup_name=name, tolerated=tolerated)
+
+
+@dataclass
+class _Effects:
+    """The injectable side effects one run uses (fakes in tests)."""
+
+    runner: deploy_services.Runner
+    probe: Callable[..., tuple[bool, str]]
+    sleep: Callable[[float], None]
+    clock: Callable[[], float]
+
+
+def _continue_from(
+    run: _Run,
+    plan: Any,
+    point: str,
+    effects: _Effects,
+    *,
+    backup_name: str,
+    tolerated: frozenset[str],
+    reuse_config_backups: list[dict[str, Any]] | None = None,
+    resumed_not_before: float | None = None,
+) -> dict[str, Any]:
+    """Everything after the migrate, from ``point`` on: config fixes, service venvs, the
+    ordered start and the smoke. A fresh run enters at ``config-fixes``; a resumed run
+    (ADR 0261) enters at its recorded step. Every step from ``point`` on runs; none is skipped.
+    """
+    runner, probe, clock = effects.runner, effects.probe, effects.clock
+    services = list(plan.services)
+    name = backup_name
+    receipt_dir = Path(plan.receipt_dir)
+    order = ["config-fixes", "install-venvs", "start", "smoke"]
+    stage = point.split(":", 1)[0]
+    stage = "start" if stage in {"restart", "health"} else stage
+    entry = order.index(stage)
+
     # Config fixes run only after a successful migrate, so a failed migrate leaves the configs
     # (and the old release's keys) as they were. The originals are copied beside the backup
     # first so a rollback can put them back.
-    began = clock()
-    try:
-        config_backups = _backup_configs(plan, Path(plan.backup_dir) / (name + "-configs"))
-        run.document["backup"]["config_backups"] = config_backups
-        for path in _paths([*plan.executor_configs, *plan.live_configs]):
-            receipt = config_fixes.apply_drop_removed_keys(path, receipt_dir)
-            if receipt is not None:
-                run.document["fixes"].append(
-                    {"fix": receipt["fix"], "receipt_sha256": receipt["receipt_sha256"]}
+    if entry <= order.index("config-fixes"):
+        began = clock()
+        try:
+            if reuse_config_backups is not None:
+                # A resumed run keeps the copies of the originals the interrupted run made.
+                config_backups = reuse_config_backups
+            else:
+                config_backups = _backup_configs(plan, Path(plan.backup_dir) / (name + "-configs"))
+            if run.document["backup"] is not None:
+                run.document["backup"]["config_backups"] = config_backups
+            for path in _paths([*plan.executor_configs, *plan.live_configs]):
+                receipt = config_fixes.apply_drop_removed_keys(path, receipt_dir)
+                if receipt is not None:
+                    run.document["fixes"].append(
+                        {"fix": receipt["fix"], "receipt_sha256": receipt["receipt_sha256"]}
+                    )
+            for path in _paths(plan.executor_configs) if plan.source_revision is not None else []:
+                receipt = config_fixes.apply_refresh_source_pin(
+                    path, receipt_dir, plan.source_revision
                 )
-        for path in _paths(plan.executor_configs) if plan.source_revision is not None else []:
-            receipt = config_fixes.apply_refresh_source_pin(path, receipt_dir, plan.source_revision)
-            if receipt is not None:
-                run.document["fixes"].append(
-                    {"fix": receipt["fix"], "receipt_sha256": receipt["receipt_sha256"]}
-                )
-    except (ValueError, OSError) as error:
-        run.step(
-            "config-fixes",
-            False,
-            f"{_failure('config_fix_failed', error)}; services left stopped, backup {name}",
-            began,
-        )
-        return run.finish()
-    run.step("config-fixes", True, f"{len(run.document['fixes'])} applied", began)
+                if receipt is not None:
+                    run.document["fixes"].append(
+                        {"fix": receipt["fix"], "receipt_sha256": receipt["receipt_sha256"]}
+                    )
+        except (ValueError, OSError) as error:
+            run.step(
+                "config-fixes",
+                False,
+                f"{_failure('config_fix_failed', error)}; services left stopped, backup {name}",
+                began,
+            )
+            return run.finish()
+        run.step("config-fixes", True, f"{len(run.document['fixes'])} applied", began)
 
     # -- reinstall the release into each registered service venv (services are stopped) -------
-    if plan.venvs:
+    if plan.venvs and entry <= order.index("install-venvs"):
         began = clock()
         installed = deploy_services.install_service_venvs(
             services,
@@ -1016,17 +1095,57 @@ def run_upgrade(
             return run.finish()
 
     # -- start in order, wait for health ------------------------------------------------------
-    started = deploy_services.start_services(
-        services, runner, probe=probe, sleep=sleep, clock=clock
-    )
-    run.document["services"].extend(_service_rows(started))
-    expected = {(s.name, step) for s in services for step in ("restart", "health")}
-    seen = {(r.name, r.step) for r in started if r.ok}
-    for result in started:
-        run.step(f"{result.step}:{result.name}", result.ok, result.detail, seconds=result.seconds)
-    if seen != expected:
-        run.step("start", False, "a service did not restart or did not become healthy")
-        return run.finish()
+    if entry <= order.index("start"):
+        first = 0
+        skip_first_restart = False
+        if ":" in point:
+            kind, service_name = point.split(":", 1)
+            first = [s.name for s in services].index(service_name)
+            skip_first_restart = kind == "health"
+            # Services before the resume point were started and healthy in the interrupted
+            # run; they are checked (not restarted) so a resume never passes a dead one. Their
+            # health file must be written after the resume began: a live process keeps writing
+            # it, a killed old process's file does not count.
+            for service in services[:first]:
+                waited = deploy_services.wait_healthy(
+                    service,
+                    probe=probe,
+                    sleep=effects.sleep,
+                    clock=clock,
+                    not_before=resumed_not_before,
+                )
+                healthy, reason = waited.ok, waited.detail
+                if not healthy and service.name in tolerated:
+                    _warn(run, service.name, reason)
+                    run.step(
+                        f"health:{service.name}",
+                        True,
+                        f"warning: {reason} (already failing before the deploy)",
+                        seconds=waited.seconds,
+                        warning=True,
+                    )
+                    continue
+                run.step(
+                    f"health:{service.name}",
+                    bool(healthy),
+                    f"still {reason} (started by the interrupted run)"
+                    if healthy
+                    else f"{reason}; started by the interrupted run and no longer healthy",
+                    seconds=waited.seconds,
+                )
+                if not healthy:
+                    run.step("start", False, "a service started before the resume point is down")
+                    return run.finish()
+        if not _start_and_record(
+            run,
+            services[first:],
+            effects,
+            tolerated=tolerated,
+            skip_first_restart=skip_first_restart,
+            first_not_before=resumed_not_before,
+        ):
+            run.step("start", False, "a service did not restart or did not become healthy")
+            return run.finish()
 
     # -- the fixed cheap smoke set ------------------------------------------------------------
     began = clock()
@@ -1045,6 +1164,400 @@ def run_upgrade(
         began,
     )
     return run.finish()
+
+
+def _warn(run: _Run, name: str, reason: str) -> None:
+    run.document.setdefault("warnings", []).append(
+        f"health:{name}: {reason}; a minor unit already failing before the deploy "
+        "(not a core unit), so the deploy went on"
+    )
+
+
+def _start_and_record(
+    run: _Run,
+    services: list[Any],
+    effects: _Effects,
+    *,
+    tolerated: frozenset[str],
+    skip_first_restart: bool = False,
+    first_not_before: float | None = None,
+) -> bool:
+    """Start ``services`` in order and record each step; True when every service restarted
+    and every one not tolerated became healthy. A tolerated failing health check is recorded
+    as a warning step (ok) and in the receipt's warnings (ADR 0261)."""
+    started = deploy_services.start_services(
+        services,
+        effects.runner,
+        probe=effects.probe,
+        sleep=effects.sleep,
+        clock=effects.clock,
+        tolerate=tolerated,
+        skip_first_restart=skip_first_restart,
+        first_not_before=first_not_before,
+    )
+    rows = _service_rows(started)
+    for result, row in zip(started, rows, strict=True):
+        if result.step == "health" and not result.ok and result.name in tolerated:
+            row["tolerated"] = True
+    run.document["services"].extend(rows)
+    expected = {(s.name, "health") for s in services}
+    expected |= {
+        (s.name, "restart") for i, s in enumerate(services) if not (skip_first_restart and i == 0)
+    }
+    seen = set()
+    for result in started:
+        label = f"{result.step}:{result.name}"
+        if result.step == "health" and not result.ok and result.name in tolerated:
+            _warn(run, result.name, result.detail)
+            run.step(
+                label,
+                True,
+                f"warning: {result.detail} (already failing before the deploy)",
+                seconds=result.seconds,
+                warning=True,
+            )
+            seen.add((result.name, result.step))
+            continue
+        run.step(label, result.ok, result.detail, seconds=result.seconds)
+        if result.ok:
+            seen.add((result.name, result.step))
+    return seen == expected
+
+
+# -- pre-deploy health and the core units (ADR 0261) ----------------------------------------
+
+# Units whose failing health check always halts a deploy. Every other plan service is a minor
+# unit: if its health check was already failing in the pre-deploy snapshot, still failing after
+# the start is a warning in the receipt, not a halt. A minor unit healthy before and failing
+# after still halts.
+CORE_SERVICES = frozenset({"control", "salad-executor", "salad-safety"})
+
+
+def pre_deploy_health(
+    plan: Any, probe: Callable[..., tuple[bool, str]]
+) -> dict[str, dict[str, Any]]:
+    """Each plan service's health right before the stop: ``{name: {healthy, reason}}``. The
+    reason is the probe's short reason, never file or response content."""
+    rows: dict[str, dict[str, Any]] = {}
+    for service in plan.services:
+        try:
+            healthy, reason = probe(service.health)
+        except Exception as error:  # a probe must not stop the snapshot; unknown is unhealthy
+            healthy, reason = False, f"probe failed ({type(error).__name__})"
+        rows[service.name] = {"healthy": bool(healthy), "reason": str(reason)}
+    return rows
+
+
+def tolerated_failures(plan: Any, before: Any) -> frozenset[str]:
+    """The minor (non-core) units recorded unhealthy in the pre-deploy snapshot."""
+    if not isinstance(before, dict):
+        return frozenset()
+    return frozenset(
+        s.name
+        for s in plan.services
+        if s.name not in CORE_SERVICES
+        and isinstance(before.get(s.name), dict)
+        and before[s.name].get("healthy") is False
+    )
+
+
+# -- main only (ADR 0261) -------------------------------------------------------------------
+
+MAIN_BRANCH = "main"
+
+
+def source_checkout(root: Path) -> tuple[str | None, str | None]:
+    """The branch checked out at ``root`` (None when detached or unknown) and its HEAD."""
+    try:
+        done = subprocess.run(
+            ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        branch = done.stdout.strip() if done.returncode == 0 else None
+        head = checkout_head(root)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    return branch or None, head
+
+
+def main_only_refusals(plan: Any) -> list[str]:
+    """Why this deploy may not run from its source checkout (empty when it may): the checkout
+    at the plan's ``repo_root`` (default: the working directory) must be on ``main`` with HEAD
+    equal to the plan's ``source_revision``."""
+    if plan.source_revision is None:
+        return [
+            "source.main_only (the plan names no source_revision: a deploy runs only from main "
+            "at the target commit)"
+        ]
+    root = Path(plan.repo_root) if plan.repo_root is not None else Path.cwd()
+    branch, head = source_checkout(root)
+    if branch != MAIN_BRANCH:
+        where = f"branch {branch}" if branch else "a detached HEAD (or no git checkout)"
+        return [
+            f"source.main_only (the source checkout is on {where}, not {MAIN_BRANCH}; deploy "
+            f"only from {MAIN_BRANCH}: check out {MAIN_BRANCH} at the target commit)"
+        ]
+    if head != plan.source_revision:
+        return [
+            f"source.main_only ({MAIN_BRANCH} is at {(head or 'an unknown commit')[:12]}, not "
+            f"the target {plan.source_revision[:12]}; update {MAIN_BRANCH} to the target or "
+            "set the plan's source_revision to it)"
+        ]
+    return []
+
+
+# -- resume from a recorded step (ADR 0261) ---------------------------------------------------
+
+
+class ResumeRefused(ValueError):
+    """A resume was refused before anything changed; the message names no path or secret."""
+
+
+def plan_steps(plan: Any) -> list[str]:
+    """The step names an execute run of ``plan`` records, in order."""
+    names = ["preflight"]
+    names += [f"stop:{s.name}" for s in reversed(list(plan.services)) if s.stop_argv]
+    names += ["backup", "migrate"]
+    for index in range(len(plan.extra_state_dirs)):
+        names += [f"backup:{index}", f"migrate:{index}"]
+    names.append("config-fixes")
+    if plan.venvs:
+        names.append("install-venvs")
+    for service in plan.services:
+        names += [f"restart:{service.name}", f"health:{service.name}"]
+    names.append("smoke")
+    return names
+
+
+def resumable_steps(plan: Any) -> list[str]:
+    """The steps a run can be resumed from: every idempotent step after the migrate."""
+    steps = plan_steps(plan)
+    return steps[steps.index("config-fixes") :]
+
+
+def _resume_point(failed_step: str | None) -> str | None:
+    """The step a run that failed at ``failed_step`` resumes from (None when not resumable)."""
+    if failed_step is None:
+        return None
+    if failed_step.startswith("install-venv:"):
+        return "install-venvs"  # every venv is reinstalled: the group is the idempotent step
+    return failed_step
+
+
+def _verified_receipt(path: Path, refuse: type[ValueError]) -> dict[str, Any]:
+    try:
+        raw = path.read_bytes()
+        document = json.loads(raw)
+    except (OSError, ValueError):
+        raise refuse("the receipt cannot be read as JSON") from None
+    if not isinstance(document, dict) or document.get("schema") != RECEIPT_SCHEMA:
+        raise refuse("not a deploy-upgrade receipt")
+    claimed = document.pop("receipt_sha256", None)
+    recomputed = deploy_check.sha256_hex(json.dumps(document, sort_keys=True).encode())
+    if claimed != recomputed:
+        raise refuse("the receipt digest does not match its content")
+    document["receipt_sha256"] = claimed
+    return document
+
+
+def resume_upgrade(
+    plan: Any,
+    receipt_path: Path,
+    from_step: str,
+    *,
+    runner: deploy_services.Runner = deploy_services.default_runner,
+    probe: Callable[..., tuple[bool, str]] = deploy_services.probe_health,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    wall: Callable[[], float] = time.time,
+) -> dict[str, Any]:
+    """Continue an interrupted execute run from ``from_step`` (ADR 0261).
+
+    The stored receipt must be an execute receipt in the plan's receipt directory with an intact
+    digest, for the same target commit and package version, that failed exactly at
+    ``from_step`` (an earlier step was already passed, a later one would be skipped). The stored
+    schema must be the latest and equal what the receipt recorded after its migrate. Only the
+    idempotent steps after the migrate resume; every step from ``from_step`` on runs again and
+    the new receipt records the resume. Raises :class:`ResumeRefused` before anything changes.
+    """
+    # Every resumed health wait (and the check of a unit started before the resume point)
+    # needs a health file written after this resume began, never an old process's file.
+    resumed_at = wall()
+    resumable = resumable_steps(plan)
+    if from_step not in resumable:
+        raise ResumeRefused(
+            f"{from_step!r} is not a resumable step of this plan; resumable steps: "
+            + ", ".join(resumable)
+            + " (earlier steps are not idempotent: run the full upgrade again)"
+        )
+    receipt_path = Path(receipt_path)
+    try:
+        inside = receipt_path.resolve().parent == Path(plan.receipt_dir).resolve()
+    except OSError:
+        inside = False
+    if not receipt_path.is_absolute() or not inside:
+        raise ResumeRefused("the receipt must be an absolute path in the plan's receipt directory")
+    stored = _verified_receipt(receipt_path, ResumeRefused)
+    if stored.get("mode") != "execute":
+        raise ResumeRefused("the receipt is not from an execute run")
+    if stored.get("result") == "ok":
+        raise ResumeRefused("the recorded run finished; there is nothing to resume")
+    if stored.get("source_revision") is None or stored["source_revision"] != plan.source_revision:
+        raise ResumeRefused("the receipt's target commit differs from the plan's source_revision")
+    if stored.get("package_version") != package_version():
+        raise ResumeRefused("the receipt was written by a different installed release")
+    point = _resume_point(stored.get("failed_step"))
+    if point not in resumable:
+        raise ResumeRefused(
+            f"the recorded run failed at {stored.get('failed_step')!r}, which is not resumable "
+            "(nothing after the migrate was reached): run the full upgrade again"
+        )
+    if from_step != point:
+        steps = plan_steps(plan)
+        if steps.index(from_step) < steps.index(point):
+            why = "is a step the recorded run already passed"
+        else:
+            why = "would skip the step the recorded run failed at"
+        raise ResumeRefused(
+            f"{from_step!r} {why}; the recorded run failed at {stored.get('failed_step')!r}, "
+            f"resume from {point!r}"
+        )
+    backup = stored.get("backup")
+    if not isinstance(backup, dict) or not isinstance(backup.get("name"), str):
+        raise ResumeRefused("the receipt records no backup")
+    if not _BACKUP_NAME.match(backup["name"]):
+        raise ResumeRefused("the receipt's backup name is not one this command writes")
+    recorded = stored.get("schema_version") or {}
+    now_schema = deploy_state.check_schema(Path(plan.state_dir))
+    current = now_schema.detail.get("current")
+    if (
+        now_schema.status != "ok"
+        or recorded.get("after") is None
+        or recorded.get("after") != current
+        or current != LATEST_SCHEMA_VERSION
+    ):
+        raise ResumeRefused(
+            "the stored schema does not match the receipt (recorded after the migrate: "
+            f"{recorded.get('after')}, now: {current}, latest: {LATEST_SCHEMA_VERSION})"
+        )
+    for index, extra in enumerate(plan.extra_state_dirs):
+        if deploy_state.check_schema(Path(extra)).status != "ok":
+            raise ResumeRefused(f"extra state directory {index} is not at the latest schema")
+    if _already_resumed(Path(plan.receipt_dir), stored["receipt_sha256"]):
+        raise ResumeRefused(
+            "this receipt was already resumed; resume from the latest receipt of that resume "
+            "(or run the full upgrade again)"
+        )
+    # Every service the resume will restart (or, at config-fixes/install-venvs, rewrite the
+    # configs and venvs of) must be stopped: the resume runs no lease or executing-Salad guard,
+    # so it never restarts a stoppable service someone started by hand after the halt.
+    for service in _restarted_by(plan, point):
+        if service.stop_argv and probe(service.health)[0]:
+            raise ResumeRefused(
+                f"service {service.name} reports healthy; a resume at {point} restarts it and "
+                "needs it stopped (stop it first, or run the full upgrade with its guards)"
+            )
+    reuse = None
+    if point == "config-fixes":
+        copies = Path(plan.backup_dir) / (backup["name"] + "-configs")
+        if isinstance(backup.get("config_backups"), list):
+            reuse = backup["config_backups"]
+        elif copies.exists() or copies.is_symlink():
+            # The copy of the originals started but was not recorded: they may be partial.
+            raise ResumeRefused(
+                "the config copies of the recorded run are incomplete; restore from the backup "
+                "or run the full upgrade again"
+            )
+
+    effects = _Effects(runner, probe, sleep, clock)
+    run = _Run(plan, True, clock)
+    began = clock()
+    run.document["resume"] = {
+        "resumed_at": _stamp(datetime.fromtimestamp(resumed_at, UTC)),
+        "from_step": from_step,
+        "receipt_sha256": stored["receipt_sha256"],
+        "receipt_started_at": stored.get("started_at"),
+        "receipt_failed_step": stored.get("failed_step"),
+        "steps_before": "completed by the recorded run",
+    }
+    run.document["backup"] = dict(backup)
+    run.document["schema_version"] = {
+        "before": recorded.get("before"),
+        "latest": LATEST_SCHEMA_VERSION,
+        "after": current,
+    }
+    health_before = stored.get("pre_deploy_health")
+    run.document["pre_deploy_health"] = health_before
+    tolerated = tolerated_failures(plan, health_before)
+    _findings, blocking = preflight(
+        plan, smoke=False, startup=point not in {"config-fixes", "install-venvs"}
+    )
+    blocking.extend(main_only_refusals(plan))
+    try:
+        deploy_check.require_writable_directory(Path(plan.receipt_dir), "receipt directory")
+    except ValueError as error:
+        blocking.append(f"plan.receipt_dir ({error})")
+    run.document["preflight"] = {"blocking": blocking}
+    run.step(
+        "resume-check",
+        not blocking,
+        "blocked by: " + ", ".join(blocking)
+        if blocking
+        else f"resuming at {from_step}; earlier steps were completed by the recorded run",
+        began,
+    )
+    if blocking:
+        return run.finish()
+    return _continue_from(
+        run,
+        plan,
+        from_step,
+        effects,
+        backup_name=backup["name"],
+        tolerated=tolerated,
+        reuse_config_backups=reuse,
+        resumed_not_before=resumed_at,
+    )
+
+
+def _restarted_by(plan: Any, point: str) -> list[Any]:
+    """The plan services a resume at ``point`` restarts (all of them before the start)."""
+    services = list(plan.services)
+    if point in {"config-fixes", "install-venvs"}:
+        return services
+    if ":" not in point:
+        return []  # smoke restarts nothing
+    kind, name = point.split(":", 1)
+    first = [s.name for s in services].index(name)
+    return services[first + (1 if kind == "health" else 0) :]
+
+
+def _already_resumed(receipt_dir: Path, digest: str) -> bool:
+    """True when a deploy receipt in ``receipt_dir`` records a resume of the receipt with
+    ``digest`` that got past its resume check (a blocked resume changed nothing and may be
+    retried). An unreadable deploy receipt refuses: it could be that resume (fail closed)."""
+    for path in sorted(receipt_dir.glob("deploy-*.json")):
+        try:
+            document = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            raise ResumeRefused(
+                "a deploy receipt in the receipt directory cannot be read, so an earlier resume "
+                "of this receipt cannot be ruled out"
+            ) from None
+        if not isinstance(document, dict) or document.get("schema") != RECEIPT_SCHEMA:
+            continue
+        resume = document.get("resume")
+        if (
+            isinstance(resume, dict)
+            and resume.get("receipt_sha256") == digest
+            and document.get("failed_step") != "resume-check"
+        ):
+            return True
+    return False
 
 
 def _verify_backup(made: dict[str, Any], output: Path) -> None:
@@ -1173,18 +1686,7 @@ class RollbackRefused(ValueError):
 
 
 def _load_deploy_receipt(path: Path) -> dict[str, Any]:
-    try:
-        raw = path.read_bytes()
-        document = json.loads(raw)
-    except (OSError, ValueError):
-        raise RollbackRefused("the receipt cannot be read as JSON") from None
-    if not isinstance(document, dict) or document.get("schema") != RECEIPT_SCHEMA:
-        raise RollbackRefused("not a deploy-upgrade receipt")
-    claimed = document.pop("receipt_sha256", None)
-    recomputed = deploy_check.sha256_hex(json.dumps(document, sort_keys=True).encode())
-    if claimed != recomputed:
-        raise RollbackRefused("the receipt digest does not match its content")
-    document["receipt_sha256"] = claimed
+    document = _verified_receipt(path, RollbackRefused)
     if document.get("mode") != "execute" or not isinstance(document.get("backup"), dict):
         raise RollbackRefused("the receipt records no backup to roll back to")
     return document

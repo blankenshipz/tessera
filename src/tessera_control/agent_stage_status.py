@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from .campaign_bookkeeping_hold import held_intents
 from .campaign_placement import placements
 from .campaign_salad_fallback import OUTCOMES, STOP_EVENT, SWITCH_EVENT
 from .salad_alternate_profiles import SOURCE_OPERATOR, SOURCE_SPEC, SOURCES
@@ -260,7 +261,38 @@ def _lease(
     }
 
 
-def _attempt_view(connection: sqlite3.Connection, row: Mapping[str, Any], now: datetime):
+def _held_view(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The attempt's post-verification bookkeeping steps the runner holds (ADR 0237/0253).
+
+    Codes and counts only: the step, the refusal class, the held tries and whether the runner
+    has stopped its automatic replays (the owner's ``replay-bookkeeping`` is then the exit)."""
+    return [
+        {
+            "step": _code(e["step"]),
+            "slot": e["slot"],
+            "held_class": _code(str(e["held_class"]).lower()),
+            "held_tries": e["held_tries"],
+            "needs_operator": e["needs_operator"],
+        }
+        for e in entries[:_PER_STAGE_CAP]
+    ]
+
+
+def _held_reason(entries: list[dict[str, Any]]) -> str | None:
+    """A short waiting code for a held attempt: past the bound it waits for the owner."""
+    if not entries:
+        return None
+    first = next((e for e in entries if e["needs_operator"]), entries[0])
+    prefix = "bookkeeping_needs_operator" if first["needs_operator"] else "bookkeeping_held"
+    return f"{prefix}:{first['step']}"
+
+
+def _attempt_view(
+    connection: sqlite3.Connection,
+    row: Mapping[str, Any],
+    now: datetime,
+    held: list[dict[str, Any]] | None = None,
+):
     grant = None
     if row["grant_id"]:
         g = connection.execute(
@@ -282,7 +314,9 @@ def _attempt_view(connection: sqlite3.Connection, row: Mapping[str, Any], now: d
         "settled_cents": row["settled_cents"],
         "updated_at": row["updated_at"],
         "age_seconds": _age(row["updated_at"], now),
-        "waiting_reason": _code(row["waiting_reason"]),
+        # A held bookkeeping step is why a finished attempt is not settling (ADR 0237/0253).
+        "waiting_reason": _code(row["waiting_reason"] or _held_reason(held or [])),
+        "bookkeeping_held": _held_view(held or []),
         "grant": grant,
         "lease": lease,
         "executor": executor,
@@ -305,6 +339,9 @@ def stage_status(connection: sqlite3.Connection, campaign: Mapping[str, Any]) ->
         (cid,),
     ).fetchall()
     listed_profiles = _spec_profiles(campaign)
+    held_by_attempt: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for entry in held_intents(connection, cid):
+        held_by_attempt.setdefault((entry["stage_key"], entry["attempt"]), []).append(entry)
     for stage in rows:
         key = stage["stage_key"]
         mine = [p for p in recorded if p.get("stage_key") == key]
@@ -387,7 +424,9 @@ def stage_status(connection: sqlite3.Connection, campaign: Mapping[str, Any]) ->
                 ],
                 "latest_attempt": None
                 if latest is None
-                else _attempt_view(connection, latest, now),
+                else _attempt_view(
+                    connection, latest, now, held_by_attempt.get((key, latest["attempt"]))
+                ),
                 "rejections": {"latest": latest_rejection, "counts": counts},
                 "failure_counts": failure_counts,
             }

@@ -76,12 +76,25 @@ DIAGNOSTIC_SCHEMA = "tessera.gpu-runtime-diagnostic.v1"
 DIAGNOSTIC_TAIL_BYTES = 64 * 1024
 MAX_CHECKPOINT_UPLOADS = 10  # custody's superseding-upload allowance; one is the final upload
 CHECKPOINT_UPLOAD_INTERVAL_SECONDS = 120
+# A manifest may set its own upload interval (``checkpoint_every_seconds``) within these bounds.
+MIN_CHECKPOINT_EVERY = 60
+MAX_CHECKPOINT_EVERY = 3600
 ENTRY_POLL_SECONDS = 5
 ENTRY_TERM_GRACE_SECONDS = 20  # SIGTERM this long before the entry's hard SIGKILL
 SOFT_DEADLINE_ENV = "TESSERA_ENTRY_SOFT_DEADLINE_SECONDS"  # seconds from entry start to SIGTERM
 HARD_DEADLINE_ENV = "TESSERA_ENTRY_HARD_DEADLINE_SECONDS"  # seconds from entry start to SIGKILL
 LINGER_SECONDS = 120  # after the last chunk or a failure report: wait for the guardian's stop
 FAILED_PATH = "/v1/workload/failed"
+# The operator's opt-in CPU quota check (a Salad profile with ``verify_cpu_quota``): with the
+# switch at "1" the run first reads the container's own cgroup CPU quota and fails before it
+# fetches, claims or runs anything when the quota cannot be read (``cpu_quota_unreadable``), the
+# declared count is malformed (``cpu_quota_declaration``) or they differ (``cpu_quota_mismatch``).
+# These are pre-claim failures: the stage's own, never an infrastructure retry.
+DECLARED_VCPUS_ENV = "TESSERA_DECLARED_VCPUS"
+VERIFY_CPU_QUOTA_ENV = "TESSERA_VERIFY_CPU_QUOTA"
+CGROUP_ROOT = "/sys/fs/cgroup"
+_WHOLE = re.compile(r"[1-9][0-9]{0,3}")
+_QUOTA_NUMBER = re.compile(r"[0-9]{1,15}")
 FAILURE_REASONS = (
     "entry", "entry_timeout", "output", "output_plan", "custody", "deadline", "input", "fetch",
     "install", "manifest", "internal",
@@ -185,6 +198,59 @@ def failure_reason(code):
     if code == "argv":
         return "manifest"
     return "internal"
+
+
+def _small_text(path):
+    """A short cgroup file's text, or None when it cannot be read."""
+    try:
+        with open(path, encoding="ascii") as handle:
+            return handle.read(256)
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def cgroup_cpu_quota(root=None):
+    """(quota, period) in microseconds of this container's CPU limit, or None when there is no
+    readable limit. cgroup v2 ``cpu.max`` first, then the cgroup v1 CFS files; "max" or -1 (no
+    limit), a missing file or anything malformed is None."""
+    root = CGROUP_ROOT if root is None else root
+    text = _small_text(os.path.join(root, "cpu.max"))
+    if text is not None:
+        parts = text.split()
+        if len(parts) != 2 or not all(_QUOTA_NUMBER.fullmatch(p) for p in parts):
+            return None
+        quota, period = int(parts[0]), int(parts[1])
+        return (quota, period) if quota > 0 and period > 0 else None
+    for folder in ("cpu", "cpu,cpuacct", ""):
+        quota = _small_text(os.path.join(root, folder, "cpu.cfs_quota_us"))
+        period = _small_text(os.path.join(root, folder, "cpu.cfs_period_us"))
+        if quota is None or period is None:
+            continue
+        quota, period = quota.strip(), period.strip()
+        if not (_QUOTA_NUMBER.fullmatch(quota) and _QUOTA_NUMBER.fullmatch(period)):
+            return None
+        quota, period = int(quota), int(period)
+        return (quota, period) if quota > 0 and period > 0 else None
+    return None
+
+
+def check_cpu_quota(environ=None, root=None):
+    """The opt-in CPU quota check (see VERIFY_CPU_QUOTA_ENV). Nothing happens unless the switch
+    is exactly "1". The quota must be exactly the declared whole vCPUs (quota equal to that many
+    periods); otherwise a closed, detail-free Failure."""
+    environ = os.environ if environ is None else environ
+    if environ.get(VERIFY_CPU_QUOTA_ENV) != "1":
+        return None
+    declared = environ.get(DECLARED_VCPUS_ENV, "")
+    if not _WHOLE.fullmatch(declared):
+        raise Failure("cpu_quota_declaration")
+    found = cgroup_cpu_quota(root)
+    if found is None:
+        raise Failure("cpu_quota_unreadable")
+    quota, period = found
+    if quota != int(declared) * period:
+        raise Failure("cpu_quota_mismatch")
+    return int(declared)
 
 
 def encode(value):
@@ -434,12 +500,16 @@ def _validate_input_item(item):
 def validate_manifest(manifest):
     if (
         not isinstance(manifest, dict)
-        or set(manifest) - {"redirect_hosts"} != {"schema", "fetches"}
+        or set(manifest) - {"redirect_hosts", "checkpoint_every_seconds"} != {"schema", "fetches"}
         or manifest["schema"] != MANIFEST_SCHEMA
         or not isinstance(manifest["fetches"], list)
         or not 1 <= len(manifest["fetches"]) <= MAX_FETCHES
     ):
         raise Failure("manifest")
+    if "checkpoint_every_seconds" in manifest:
+        every = manifest["checkpoint_every_seconds"]
+        if type(every) is not int or not MIN_CHECKPOINT_EVERY <= every <= MAX_CHECKPOINT_EVERY:
+            raise Failure("manifest")
     if "redirect_hosts" in manifest:
         hosts = manifest["redirect_hosts"]
         if (
@@ -1998,6 +2068,9 @@ def execute(
     installer=install_wheels,
     entry_runner=run_entry,
 ):
+    # Before any fetch, claim or entry: a container whose CPU quota is not the declared one
+    # never starts the stage (an opt-in check; nothing happens without its switch).
+    check_cpu_quota()
     from_input = request.get("manifest_in_input") is not None
     expected_input = request.get("input")
     if from_input and expected_input is None:
@@ -2073,6 +2146,8 @@ def _run_claimed(
             manifest = load_input_manifest(request, input_root)
             paths, fetched = fetch_all(manifest, work, deadline, opener)
             site = installer(paths["wheel"], work, deadline)
+    if manifest is not None and "checkpoint_every_seconds" in manifest:
+        supervisor.interval = manifest["checkpoint_every_seconds"]
     image = image_items(manifest)
     extra = {"supervisor": supervisor} if _accepts(entry_runner, "supervisor") else {}
     failure = None

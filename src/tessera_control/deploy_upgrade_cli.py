@@ -43,6 +43,22 @@ def add_parser(subcommands: argparse._SubParsersAction) -> None:
             "default: refuse)"
         ),
     )
+    command.add_argument(
+        "--resume-from",
+        metavar="STEP",
+        help=(
+            "continue an interrupted --execute run from the step it failed at (a step name "
+            "from the plan: config-fixes, install-venvs, restart:<service>, health:<service> "
+            "or smoke); needs --execute and --receipt. Refused when the receipt's target "
+            "commit, release or schema does not match, or the step was already passed or "
+            "would skip the failed one"
+        ),
+    )
+    command.add_argument(
+        "--receipt",
+        type=Path,
+        help="with --resume-from: the interrupted run's receipt (in the plan's receipt_dir)",
+    )
 
 
 def add_rollback_parser(subcommands: argparse._SubParsersAction) -> None:
@@ -103,13 +119,24 @@ def run(arguments: argparse.Namespace) -> int:
     except PlanError as error:
         print(f"deploy-upgrade: {error}", file=sys.stderr)
         return 2
+    resume_from = getattr(arguments, "resume_from", None)
+    receipt = getattr(arguments, "receipt", None)
+    if resume_from is not None and (not arguments.execute or receipt is None):
+        print("deploy-upgrade: --resume-from needs --execute and --receipt.", file=sys.stderr)
+        return 2
+    if resume_from is None and receipt is not None:
+        print("deploy-upgrade: --receipt is used only with --resume-from.", file=sys.stderr)
+        return 2
     try:
-        document = deploy_upgrade.run_upgrade(
-            plan,
-            execute=arguments.execute,
-            allow_executing_salad=getattr(arguments, "allow_executing_salad", False),
-            allow_lease_lapse=getattr(arguments, "allow_lease_lapse", False),
-        )
+        if resume_from is not None:
+            document = deploy_upgrade.resume_upgrade(plan, receipt, resume_from)
+        else:
+            document = deploy_upgrade.run_upgrade(
+                plan,
+                execute=arguments.execute,
+                allow_executing_salad=getattr(arguments, "allow_executing_salad", False),
+                allow_lease_lapse=getattr(arguments, "allow_lease_lapse", False),
+            )
         if arguments.execute:
             deploy_upgrade.write_receipt(plan, document)
         if arguments.report_file is not None:

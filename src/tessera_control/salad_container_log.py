@@ -80,12 +80,20 @@ def _jwt_like(text: str) -> bool:
     return len(text) >= 16 and all(len(part) >= 4 for part in text.split("."))
 
 
+def redact_text(text: str) -> str:
+    """``text`` with every secret-, identity-, host- and home-path-shaped span redacted.
+
+    No length cap or character filter: callers bound and filter first (``sanitize_line`` here,
+    ``stage_output_diagnostic`` for the longer diagnostic tail)."""
+    for pattern, repl in _RULES:
+        text = pattern.sub(repl, text)
+    return text
+
+
 def sanitize_line(line: str) -> str:
     """One log line reduced to bounded printable ASCII with sensitive shapes redacted."""
     text = "".join(c if " " <= c <= "~" else "?" for c in line[:2000])
-    for pattern, repl in _RULES:
-        text = pattern.sub(repl, text)
-    return text.strip()[:MAX_LINE_CHARS]
+    return redact_text(text).strip()[:MAX_LINE_CHARS]
 
 
 # The GPU runtime's own last line (workloads/gpu_runtime_v1): one compact JSON object. Only these
@@ -159,6 +167,23 @@ def _texts(entry: Any) -> list[str]:
         else:
             found.extend(v for v in body.values() if isinstance(v, str))
     return found
+
+
+def container_output_diagnostic(items: Any) -> dict[str, Any]:
+    """The redacted, 64 KiB-bounded diagnostic record of one page of log entries (answered
+    newest first): every text line in order, not just the receipt's 20-line tail. Never
+    evidence (``stage_output_diagnostic``); a malformed page is ``empty`` or ``read_failed``."""
+    from .stage_output_diagnostic import diagnostic_record, unavailable_record
+
+    source = "salad_container_log"
+    try:
+        if not isinstance(items, list):
+            return unavailable_record(source, "combined", "malformed_response")
+        texts = [t for entry in reversed(items[:MAX_ITEMS]) for t in _texts(entry)]
+        joined = "\n".join(texts)
+        return diagnostic_record(source, "combined", joined, bytes_seen=len(joined.encode()))
+    except Exception:
+        return unavailable_record(source, "combined", "read_failed")
 
 
 def _digest(lines: list[str]) -> str:

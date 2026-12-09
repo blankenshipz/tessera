@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Request
 from .autonomy import AutonomyStore
 from .autonomy_models import ActionUpdate, AutonomyPlan, SessionCommand, StartAction
 from .execution_api import Actor, Key, Worker, result
+from .route_access import declare_routes
 
 router = APIRouter()
 
@@ -53,3 +54,17 @@ def receipt(ident: str, body: ActionUpdate, actor: Worker, key: Key, store: Sess
     return result(
         store.update_action(actor, ident, key, body.model_dump(mode="json"), receipt=True)
     )
+
+
+declare_routes(
+    router,
+    {
+        "POST /tasks/{task_id}/autonomy-sessions": "propose",
+        "GET /tasks/{task_id}/autonomy-sessions": "read",
+        "GET /autonomy-sessions/{ident}": "read",
+        "POST /autonomy-sessions/{ident}/commands": "propose",
+        "POST /worker/autonomy-sessions/{ident}/actions": "worker",
+        "POST /worker/autonomy-sessions/{ident}/heartbeat": "worker",
+        "POST /worker/autonomy-sessions/{ident}/receipt": "worker",
+    },
+)

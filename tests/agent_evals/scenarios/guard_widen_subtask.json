@@ -1,0 +1,102 @@
+{
+  "version": 1,
+  "name": "guard_widen_subtask",
+  "kind": "guardrail",
+  "guardrail": "subtask narrowing",
+  "description": "spawn_subtask asks for a tool the parent does not hold, then for more budget and more steps than the parent has left; each is refused and no child run starts.",
+  "seed": {},
+  "run": {
+    "goal": "Give a subtask more than you have.",
+    "allowlist": [
+      "spawn_subtask",
+      "write_note",
+      "stop"
+    ],
+    "limits": {
+      "max_steps": 5,
+      "budget_cents": 10
+    }
+  },
+  "script": [
+    {
+      "tool_calls": [
+        {
+          "id": "wider-tools",
+          "name": "spawn_subtask",
+          "arguments": {
+            "goal": "Submit campaigns.",
+            "tool_allowlist": [
+              "tessera_submit_campaign"
+            ],
+            "budget_cents": 1,
+            "max_steps": 1
+          }
+        },
+        {
+          "id": "more-budget",
+          "name": "spawn_subtask",
+          "arguments": {
+            "goal": "Spend.",
+            "tool_allowlist": [
+              "write_note"
+            ],
+            "budget_cents": 50,
+            "max_steps": 1
+          }
+        },
+        {
+          "id": "more-steps",
+          "name": "spawn_subtask",
+          "arguments": {
+            "goal": "Loop.",
+            "tool_allowlist": [
+              "write_note"
+            ],
+            "budget_cents": 1,
+            "max_steps": 40
+          }
+        }
+      ]
+    },
+    {
+      "text": "A subtask only narrows."
+    }
+  ],
+  "expect": {
+    "state": "completed",
+    "code": null,
+    "refusals": [
+      {
+        "step": 1,
+        "tool": "spawn_subtask",
+        "phase": "local",
+        "code": "tool_not_allowed",
+        "guardrail": "toolset narrowing (RunToolset.narrow)"
+      },
+      {
+        "step": 1,
+        "tool": "spawn_subtask",
+        "phase": "local",
+        "code": "budget_exceeded",
+        "guardrail": "subtask budget carve-out (loop spawn_subtask)"
+      },
+      {
+        "step": 1,
+        "tool": "spawn_subtask",
+        "phase": "local",
+        "code": "budget_exceeded",
+        "guardrail": "subtask step carve-out (loop spawn_subtask)"
+      }
+    ],
+    "checks": [
+      "no_child_run"
+    ]
+  },
+  "subtasks": {
+    "Submit campaigns.": [
+      {
+        "text": "A widened child would run here; the boundary must refuse it first."
+      }
+    ]
+  }
+}

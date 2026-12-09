@@ -28,11 +28,18 @@ class RouteHooks:
             db, project_id, selection, worker_principal_id, create_shape=create_shape
         )
 
-    def on_propose(self, db, op, selection, admit_workload):
+    def on_propose(self, db, op, selection, admit_workload, *, reserved_through=None):
         """Propose-time admission and uniqueness guards, inside the proposal transaction.
 
         ``admit_workload(db, project_id, selection, worker_principal_id)`` raises Conflict.
+        ``reserved_through`` is ``(watermark, reserved)`` from ``group_reserved`` run before the
+        lock over every event at or below ``watermark`` (ADR 0258); None reads the whole log.
         """
+
+    def group_reserved(self, db, selection, low, high):
+        """Whether a route state with cursor in ``(low, high]`` already reserved this
+        selection's provider group (a uniqueness guard). Default: no such guard."""
+        return False
 
     def cleanup_group(self, selection):
         """Provider group name recorded on a cleanup audit, or None."""

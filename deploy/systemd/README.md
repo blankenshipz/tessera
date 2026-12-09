@@ -14,6 +14,7 @@ generic placeholder: `/etc/tessera` (configuration), `/var/lib/tessera` (state),
 | `tessera-reasoning.service` | not here: it lives in `deploy/remote-agent-platform/` (manual start only, admission marker required, no `[Install]`) |
 | `tessera-stuck-loop.service` | `tessera-stuck-loop`: offers stuck-campaign findings to a standing loop; reads findings only unless `ack_on_offer` is on (disabled by default, manual start, not in the target) |
 | `tessera-research-review-runner.service` | `python -m tessera_control.research_review_runner`: runs queued research review jobs (plan, dataset and technique scouting, pre-gate review; never code review) through the model-spend ledger (manual start, admission marker required, not in the target) |
+| `tessera-salad-executor@.service`, `tessera-salad-guardian@.service` | one more executor/guardian pair per instance (see "Several executor/guardian pairs") |
 | `tessera.target` | groups the four services |
 | `tessera-health-check@.service` + `tessera-health-check-*.timer` | optional freshness probes |
 
@@ -45,6 +46,66 @@ host where one family hangs needs no resolver change. To pin a preference, set
 `Environment=TESSERA_PROVIDER_ADDRESS_FAMILY=prefer_ipv4` (or `ipv4_only`,
 `ipv6_only`; default `auto`) in a drop-in for control, the Salad executor and the
 Salad guardian. The guardian refuses to start on an unknown value.
+
+## Executor memory
+
+`tessera-salad-executor.service` bounds its cgroup with `MemoryMax=1G` and `MemorySwapMax=256M`:
+at most 1 GiB of RAM and 256 MiB of swap ([ADR 0282](../../docs/decisions/0282-executor-streamed-output-upload.md)).
+The cgroup holds the executor and every route's live-check child, because `KillMode=process`
+keeps children in the unit. The executor never needs more than one output file of at most
+16 MiB in memory for an upload. The default leaves headroom for four concurrent routes, but it
+is a judgment, not a measurement of your host. After a deploy, check what the unit really uses:
+
+```sh
+systemctl show -p MemoryCurrent,MemoryPeak,MemorySwapCurrent,MemorySwapPeak tessera-salad-executor.service
+```
+
+`MemoryPeak` also counts reclaimable file cache. If the peaks come near the bound, raise it only
+in a drop-in (`systemctl edit tessera-salad-executor.service`), for example:
+
+```ini
+[Service]
+MemoryMax=1536M
+MemorySwapMax=512M
+```
+
+`MemoryMax=infinity` and `MemorySwapMax=infinity` remove the bound.
+
+The unit deliberately sets no `MemoryHigh=`. Above `MemoryHigh` the kernel throttles every
+process in the cgroup. That includes the live-check children, which send the guardian's
+heartbeats at most 10 s apart. A throttled child could miss the guardian's silence bound, and
+the guardian would then stop a paid group that was running fine. If you add `MemoryHigh=` in a
+drop-in, keep it well below `MemoryMax` and watch for `heartbeat_silence` stops.
+
+The swap bound is what makes the cap real. Without `MemorySwapMax=`, memory over `MemoryMax`
+goes to swap without limit: the live executor once reached about 2.2 GB of swap. A small
+allowance (256 MiB) still lets the kernel move idle pages out rather than kill at once.
+`MemorySwapMax=0` makes the 1 GiB a strict RAM-only bound, at the price of an earlier kill.
+
+When the unit reaches the bound, the kernel first drops file cache and uses the swap allowance.
+If that is not enough, it OOM-kills the largest process in the unit; `OOMPolicy=continue` keeps
+the rest of the unit running. What happens next depends on which process was killed:
+
+- If the executor is killed, `Restart=on-failure` starts it again after 10 s. On start it
+  re-adopts each still-running live-check child from its marker and waits for it, without
+  relaunching it (ADR 0242). For a route whose receipt is on disk but whose outputs were not
+  yet recorded, it re-runs the import and upload. Every upload step is idempotent (the same
+  request and key as before replays), so no file is stored twice. A route with neither a child
+  nor a receipt is reported lost only after two terminal guardian reads 120 s apart. It is then
+  retried as `infra_salad_executor_lost` if no output was retained; otherwise it is held for an
+  operator (fail closed).
+- If a route's live-check child is killed, that route's run is lost. The executor sees the
+  child exit without a receipt and reports `live_check_no_receipt`. Control keeps the attempt
+  executing, and the runner decides from the route's claims: unclaimed, or the existing wait
+  and then `unknown`.
+
+  The kernel picks the largest process. The executor stays small now that uploads are bounded,
+  so a child that grew is the likely victim. Making the executor the preferred victim
+  (`oom_score_adj`) was considered and not done: if a child were the one growing, the executor
+  would be killed again after every restart while the child kept growing.
+- Either way, the guardian is a separate service with its own memory. It keeps custody, and it
+  stops the provider group on its own heartbeat-silence, deadline and budget rules, whatever
+  happens to the executor.
 
 ## Install
 
@@ -85,6 +146,37 @@ stale file means a stuck loop. Its authenticated endpoint (see
 covers crashes. Exit code 2 means the operator's own configuration was refused
 and is not retried (`RestartPreventExitStatus=2`); every other fatal error
 (including a JWKS fetch that failed at boot) exits 1 and is restarted.
+
+## Several executor/guardian pairs (ADR 0280)
+
+`tessera-salad-executor@.service` and `tessera-salad-guardian@.service` are templates for more
+pairs on the same Salad organization; the instance name is the pair name (`pair-a`, ...). Each
+reads `/etc/tessera/pairs/<pair>/salad-executor.json` and `.../salad-guardian.json` (optional
+`.env` files beside them), works in `/var/lib/tessera/pairs/<pair>/{executor,guardian}` and writes
+`/var/lib/tessera/health/salad-{executor,guardian}-<pair>.json`. The executor instance starts
+after its own guardian instance. Hardening, restart and kill rules are the single units'; the
+single `tessera-salad-executor.service` and `tessera-salad-guardian.service` are unchanged and
+can stay as the first pair.
+
+To add a pair through the usual deploy path:
+
+1. Enroll its executor: `scripts/executor_enrollment.py enroll --provider salad
+   --existing-project PROJECT_ID --executor-dir NEW ...` (the owner only), then list the printed
+   `worker_principal_id` under `salad` in the provider trust file and reload
+   (`docs/provider-trust.md`, Stable executor).
+2. Give the pair its own Salad profiles naming that `worker_principal_id` (a profile belongs to
+   exactly one worker, so a stage runs on the pair whose profile it names).
+3. Write the guardian config with its own `state_directory` (for example
+   `/var/lib/tessera/pairs/<pair>/guardian`), `listen_port`, `unix_socket`, admin token, TLS
+   files, a unique `group_label` and its own `total_cap_cents`; the executor config names that
+   guardian's socket and its own `state_dir`, `work_directory` and worker credential.
+4. Add a guardian-read config for the new guardian and list every guardian's file in the
+   providers file's `salad_guardian_reads` (upgrade every guardian first).
+5. Run `tessera deploy-check` with one `--executor-args`/`--guardian-args` per pair and
+   `--serve-args`: it refuses missing or repeated labels, guardian caps that sum above the
+   program budget, and widths where control exceeds the summed executors or guardians.
+6. `systemctl enable --now tessera-salad-guardian@<pair>.service
+   tessera-salad-executor@<pair>.service`.
 
 ## Submit runner (starts with the target, only if admitted)
 

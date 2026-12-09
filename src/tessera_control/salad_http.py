@@ -22,7 +22,7 @@ from uuid import UUID
 from . import salad_presend
 from .address_family import connect_within
 from .remote_execution_models import ExecutionSelection
-from .salad_container_log import summarize_container_log
+from .salad_container_log import container_output_diagnostic, summarize_container_log
 from .salad_events import summarize_events
 from .salad_proxy_contract import ProxyResult
 from .salad_resources import check_salad_resources
@@ -471,6 +471,9 @@ class SaladHTTPTransport:
                 _uuid(r.gpu_class)
             except _Failure:
                 raise ValueError("exact Salad GPU class UUID required") from None
+        # The reviewed Salad priority: ``high`` unless the selection names ``batch`` (a GPU
+        # route only; the selection model refuses it on a CPU-only route).
+        self._priority = p.priority or "high"
         self._factory = connection_factory
         self._digest = canonical_digest(s.model_dump(mode="json"))
         self._org = f"{PREFIX}/organizations/{p.organization}"
@@ -494,7 +497,7 @@ class SaladHTTPTransport:
                 command=[p.execution.command, *p.execution.argv],
                 environment_variables=dict(p.execution.env),
                 resources=self._resources,
-                priority="high",
+                priority=self._priority,
             ),
         )
 
@@ -770,7 +773,7 @@ class SaladHTTPTransport:
             # accepts the sent value, ``batch`` or no value. Any other level is drift.
             if data.get("priority") not in (None, "high", "batch"):
                 raise _mismatch("priority")
-        elif data["priority"] != "high":
+        elif data["priority"] != self._priority:
             raise _mismatch("priority")
         if type(data["pending_change"]) is not bool:
             raise _mismatch("pending_change")
@@ -931,10 +934,11 @@ class SaladHTTPTransport:
         prices = selected["prices"]
         if type(prices) is not list or not 1 <= len(prices) <= 100:
             raise _Failure("malformed_response")
-        high_prices = [price for price in prices if price["priority"] == "high"]
-        if len(high_prices) != 1:
+        # The published rate of the route's own priority (``high`` unless it names ``batch``).
+        matching = [price for price in prices if price["priority"] == self._priority]
+        if len(matching) != 1:
             raise _Failure("malformed_response")
-        raw_price = high_prices[0]["price"]
+        raw_price = matching[0]["price"]
         if (
             type(raw_price) is not str
             or len(raw_price) > 20
@@ -956,7 +960,8 @@ class SaladHTTPTransport:
         )
 
     def gpu_class(self, selection, secret):
-        """One bounded read of current class compatibility and published high rate.
+        """One bounded read of current class compatibility and the published rate of the
+        route's priority (``high`` unless the reviewed selection names ``batch``).
 
         No caller/env price input, cache, or implicit retry. A guardian may use this
         rate for conservative exposure estimates, not actual invoiced usage.
@@ -1246,7 +1251,12 @@ class SaladHTTPTransport:
         if type(items) is not list:
             raise _Failure("malformed_response", field="items")
         return self._result(
-            dict(provider_id=provider_id, container_log=summarize_container_log(items))
+            dict(
+                provider_id=provider_id,
+                container_log=summarize_container_log(items),
+                # ADR 0262: the longer redacted diagnostic of the same page; never evidence.
+                container_output=container_output_diagnostic(items),
+            )
         )
 
     def send(self, operation, selection, provider_id, secret):

@@ -94,23 +94,20 @@ Caller model is attested, not cryptographically verified model provenance.
 ## Approval trust and the automation label
 
 The root `local_owner` credential (the `owner.header` written by `tessera init`)
-sits on disk, so any local script can use it. It therefore cannot silently make
-human decisions. These endpoints refuse a bare `local_owner` credential with 403:
-task-plan approval (`/tasks/{id}/approve`), execution-grant issuance, agent-authority
-grant issuance, experiment attempt admission, experiment budget
-authorization/charges/bounds, remote route `approve`/`start`, autonomy session
-`approve`/`resume`, credential-access lease create/renew, snapshot release,
-capability approval, conclusion review, program/source review approval
-(`/interaction/decisions/resolve`) and dataset-ingestion approval.
-Use a separately issued interactive `human_session` credential
-(`POST /credentials`, `kind: human_session`) for these.
+sits on disk, so any local script that can read it is the owner. Access is therefore
+decided by the authenticated credential, never by a header
+([ADR 0202](decisions/0202-owner-access-from-principal.md)): owner routes admit the
+root owner or an enrolled person's `human_session`, and refuse agent, worker,
+external-agent and smoke-approver credentials with 403 `owner_route_denied`.
+Decisions such as task-plan approval, execution-grant issuance, agent-authority grant
+issuance and attempt admission are admitted for the root owner with or without a label.
 
-Owner-operated automation may still use the owner credential if the request carries
-`X-Tessera-Automation: <label>` (non-empty, printable, no surrounding whitespace,
-at most 128 characters; an invalid value is rejected). The header only labels the
-caller: it never grants authority, and agent and worker credentials gain nothing
-from it (every role check still applies). The label is not a secret and is not
-proof of identity.
+Owner-operated automation labels its requests with `X-Tessera-Automation: <label>`
+(non-empty, printable, no surrounding whitespace, at most 128 characters; an invalid
+value is rejected). The header only labels the caller: it never grants authority. A
+root owner decision without a label is recorded `owner_unlabelled`. A non-owner
+credential that sends the header is refused with 403 `automation_label_not_owner`.
+The label is not a secret and is not proof of identity.
 
 ### Gated and ungated actions
 
@@ -138,7 +135,7 @@ label was sent), `automation_label` when present, and `decision_class`:
 | `human_session` | A separately issued interactive `human_session` credential. The only class that points at a person's credential. |
 | `owner_automation_unverified` | Root `local_owner` credential labelled `desktop-owner`. |
 | `owner_automation_labelled` | Root `local_owner` credential with any other label (for example `salad-live-setup`). |
-| `owner_unlabelled` | Root `local_owner` credential without a label; only possible on ungated reduce-only actions. |
+| `owner_unlabelled` | Root `local_owner` credential without a label (admitted by principal, ADR 0202). |
 | `other_credential` | Any other credential kind. |
 
 `desktop-owner` is unverified. The desktop app sends it when connected with the

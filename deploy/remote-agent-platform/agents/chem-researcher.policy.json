@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "agent": "chem-researcher",
+  "project_id": "PROJECT_ID",
+  "caps": {
+    "model_cents_per_day": 300,
+    "compute_cents_per_campaign": 100,
+    "compute_cents_per_day": 300,
+    "compute_cents_per_week": 1000,
+    "max_live_campaigns": 1,
+    "max_concurrent_stages": 1
+  },
+  "auto_approve": {"delegation_id": null, "max_campaign_cents": 0},
+  "sealed_scopes": []
+}

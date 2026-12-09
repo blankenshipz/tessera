@@ -6,6 +6,7 @@ from fastapi.responses import JSONResponse
 from .agent_sandbox import AgentSandboxStore
 from .agent_sandbox_models import SandboxCleanup, SandboxCommand
 from .execution_api import Actor, Key, Worker
+from .route_access import declare_routes
 
 router = APIRouter()
 
@@ -92,3 +93,21 @@ def worker_egress_journal(
     return response(
         store(request).egress_journal(actor, operation_id, key, body.model_dump(mode="json"))
     )
+
+
+declare_routes(
+    router,
+    {
+        "POST /worker/agent-sandbox/leases/{lease_id}": "worker",
+        "POST /worker/agent-sandboxes/{operation_id}/run": "worker",
+        "POST /worker/agent-sandboxes/{operation_id}/release": "worker",
+        "POST /worker/agent-sandboxes/{operation_id}/observe": "worker",
+        "POST /agent-sandboxes/{operation_id}/observe": "owner",
+        "GET /agent-sandboxes/{operation_id}": "owner",
+        "POST /agent-sandboxes/{operation_id}/stop": "owner",
+        "POST /agent-sandboxes/{operation_id}/cleanup": "owner",
+        "POST /agent-sandboxes/{operation_id}/collection-handoff": "owner",
+        "POST /worker/agent-sandboxes/{operation_id}/collection-handoff": "worker",
+        "POST /worker/agent-sandboxes/{operation_id}/egress-journal": "worker",
+    },
+)

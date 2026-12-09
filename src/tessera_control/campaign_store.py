@@ -51,6 +51,7 @@ from .campaign_io import (
     resolve_image_refs,
     resolve_receipt_refs,
 )
+from .campaign_late_outputs import LateOutputRejudge
 from .campaign_models import (
     GRANT_SETTLE_MARGIN_SECONDS,
     TERMINAL_CAMPAIGN,
@@ -70,6 +71,7 @@ from .campaign_models import (
 from .campaign_pending_approval import pending_human_approval
 from .campaign_read_scope import may_read, own_clause, reads_every_campaign
 from .campaign_receipt_read import load_verified_receipt
+from .campaign_remeasure import CampaignRemeasure
 from .campaign_rerun import (
     RERUN_EVENT,
     RerunCampaign,
@@ -96,7 +98,7 @@ from .execution import ExecutionStore
 from .external_agents import ExternalAgentStore
 from .receipt_agent_view import agent_receipt_response
 from .snapshots import SnapshotStore
-from .sqlite_diagnostics import log_if_slow
+from .sqlite_diagnostics import caller_site, log_if_slow
 from .store import (
     Conflict,
     Forbidden,
@@ -125,6 +127,20 @@ REAPPROVABLE_STATUSES = ("submitted", "paused_delegation_lapsed", "cancel_reques
 FORWARD_APPROVAL_STATUSES = ("submitted", "paused_delegation_lapsed")
 
 
+def _runner_hold_detail(started: float, marks: dict[str, float], changes: int) -> str:
+    """Timings, row count and code site of a slow runner transaction; never SQL or data."""
+
+    def ms(start: float | None, end: float | None) -> str:
+        return "-" if start is None or end is None else f"{(end - start) * 1000:.0f}"
+
+    locked, commit, done = marks.get("locked"), marks.get("commit"), marks.get("done")
+    return (
+        f"wait_ms={ms(started, locked)} body_ms={ms(locked, commit)} "
+        f"commit_ms={ms(commit, done)} changes={changes} "
+        f"site={caller_site(('campaign_store.py',))}"
+    )
+
+
 def _invalid(error: ValidationError) -> StoreError:
     first = error.errors()[0] if error.errors() else {}
     location = ".".join(str(part) for part in first.get("loc", ()))[:200]
@@ -137,7 +153,7 @@ def infra_retry_policy(spec: Any) -> list[dict[str, Any]]:
     The stored spec omits the policy fields at their defaults, so "off" would be invisible in
     it; this states every stage's bound, the exit codes that count, the providers a retry may
     move to, the pre-custody reallocation retries (ADR 0179) and the attempts its holds are
-    counted over, always."""
+    counted over, always, and the startup retries (ADR 0270) when the spec has them."""
     return [
         {
             "stage_key": stage.key,
@@ -147,6 +163,13 @@ def infra_retry_policy(spec: Any) -> list[dict[str, Any]]:
             # ADR 0179: shown even at its default (2), which the stored spec omits.
             "max_reallocation_retries": stage.retry.max_reallocation_retries,
             "worst_case_attempts": stage.retry.hold_attempts,
+            # ADR 0270: present only when the spec has startup retries, so an approver sees why
+            # the worst case is higher (and that exit-1 retries are limited to this number).
+            **(
+                {"startup_retries": stage.retry.startup_retries}
+                if stage.retry.startup_retries
+                else {}
+            ),
             # ADR 0060 addendum: present only when the spec enables class fallbacks.
             **(
                 {"max_class_fallbacks": stage.retry.max_class_fallbacks}
@@ -230,8 +253,10 @@ def _verified_spec_stages(spec_json: str, stored_digest: str) -> list | None:
 
 class CampaignStore(
     CompletionCancelRecovery,
+    LateOutputRejudge,
     UnclaimedRecovery,
     BookkeepingReplay,
+    CampaignRemeasure,
     CampaignGateCommands,
     CampaignSteeringCommands,
     StandingApprovalCommands,
@@ -779,6 +804,18 @@ class CampaignStore(
     ):
         if raw is not None:
             refuse_submitted_lineage(raw, allow_image_lineage=rerun)
+        # ADR 0276: a preflight campaign's outputs are never another campaign's inputs (they
+        # are short probe runs and can never be scored).
+        for name, ident in sorted(predecessors.items()):
+            row = connection.execute(
+                "SELECT spec_json FROM campaigns WHERE id=? AND org_id=? AND project_id=?",
+                (ident, live["org_id"], project_id),
+            ).fetchone()
+            if row is not None and json.loads(row["spec_json"]).get("preflight_of") is not None:
+                raise Conflict(
+                    f"Predecessor {name!r} is a preflight campaign: its outputs cannot be used "
+                    "by another campaign."
+                )
         value = spec.model_dump(mode="json")
         resolved = resolve_receipt_refs(
             connection, {"org_id": live["org_id"], "project_id": project_id}, value, predecessors
@@ -801,8 +838,19 @@ class CampaignStore(
             raise _invalid(error) from None
 
     def submit_campaign(
-        self, principal, project_id, key, digest, payload, *, lineage=None
+        self,
+        principal,
+        project_id,
+        key,
+        digest,
+        payload,
+        *,
+        lineage=None,
+        agent_run=None,
+        agent_recheck=None,
     ) -> tuple[int, dict]:
+        """``agent_run``: the submitting run's ``{run_id, root_run_id}`` when the agent loop
+        commits the submit; recorded on the ``campaign.submitted`` event (``self_approval``)."""
         try:
             body = SubmitCampaign.model_validate(payload)
         except ValidationError as error:
@@ -842,6 +890,14 @@ class CampaignStore(
                 used_predecessors,
                 rerun=lineage is not None,
             )
+            # ADR 0276: a preflight campaign's outputs never feed another campaign.
+            from .campaign_preflight import preflight_sources
+
+            if preflight_sources(connection, live["org_id"], spec):
+                raise Conflict(
+                    "An input pins an output of a preflight campaign: preflight outputs never "
+                    "feed another campaign."
+                )
             # ADR 0141: the operator's remote candidate for heavy stages, before the digest.
             spec = heavy_remote.apply(
                 self,
@@ -870,6 +926,11 @@ class CampaignStore(
                         f"re-run's cap of {spec.budget_cap_cents} cents: another re-run was "
                         "submitted since it was planned."
                     )
+                if agent_recheck is not None:
+                    # A loop agent's retry limits (the exit-1 rerun count, the tree's agent
+                    # retry budget, the rate guard) are counted again under the write lock, so
+                    # two concurrent re-runs cannot both pass them (ADR 0281).
+                    agent_recheck(connection, live)
             now, ident = utc_now(), "campaign_" + uuid.uuid4().hex
             campaign = {
                 "id": ident,
@@ -920,6 +981,7 @@ class CampaignStore(
                     "campaign_id": ident,
                     "spec_digest": spec_hash,
                     "stage_keys": [stage.key for stage in spec.stages],
+                    **({} if agent_run is None else {"agent_run": dict(agent_run)}),
                 },
             )
             if lineage is not None:
@@ -960,6 +1022,7 @@ class CampaignStore(
                 # Reusing outputs hands the caller their digests (in the pins and the receipt):
                 # the same scope the offline retry tool needs to read them.
                 self._require_action(connection, actor, "artifact:read")
+            retry_rule = None
             old = self._readable_campaign(connection, actor, campaign_id)
             project_id = old["project_id"]
             request_digest = canonical_digest(payload)
@@ -968,6 +1031,14 @@ class CampaignStore(
                 AND org_id=? AND idempotency_key=? AND method='POST' AND path=?""",
                 (actor["id"], actor["org_id"], key, f"/projects/{project_id}/campaigns"),
             ).fetchone()
+            if stored is None:
+                from . import agent_campaign_ops as agent_ops
+
+                # ADR 0281: a loop agent retries only its own campaign's infrastructure
+                # failures, within the stages' own retry budget, with a plain-words reason
+                # (read here for the good message; the submit below counts them again, with
+                # the tree's budget, under its write lock). A replay answers from the record.
+                retry_rule = agent_ops.check_retry(connection, actor, old, request)
             source = None if stored is not None else load_source(connection, old)
         finally:
             connection.close()
@@ -1003,13 +1074,38 @@ class CampaignStore(
         except RerunRefused as error:
             raise Conflict(str(error)) from None
         plan["lineage"]["request_digest"] = request_digest
+        if request.reason is not None:
+            plan["lineage"]["reason"] = request.reason
+        if stored is None and retry_rule == "exit1_identical":
+            # Recorded on the lineage event so the per-campaign exit-1 rerun count survives.
+            plan["lineage"]["agent_rule"] = retry_rule
         try:
             body = SubmitCampaign.model_validate({"spec": plan["spec"]}).model_dump(mode="json")
         except ValidationError as error:
             raise Conflict("The re-run spec is not valid: " + str(_invalid(error))) from None
+        agent_recheck = None
+        if stored is None and retry_rule:
+            from . import agent_campaign_ops as agent_ops
+
+            def agent_recheck(connection, live):
+                current = connection.execute(
+                    "SELECT * FROM campaigns WHERE id=?", (campaign_id,)
+                ).fetchone()
+                if current is None:
+                    raise Conflict("The campaign to re-run is gone.")
+                again = agent_ops.check_retry(connection, live, current, request)
+                if (again == agent_ops.EXIT1_RULE) != (retry_rule == agent_ops.EXIT1_RULE):
+                    raise Conflict("The re-run's retry rule changed since it was planned.")
+
         # Digested as the submit route digests its body, so a replay and a plain submit agree.
         return self.submit_campaign(
-            principal, project_id, key, canonical_digest(body), body, lineage=plan["lineage"]
+            principal,
+            project_id,
+            key,
+            canonical_digest(body),
+            body,
+            lineage=plan["lineage"],
+            agent_recheck=agent_recheck,
         )
 
     def approve_campaign(self, principal, campaign_id, key, digest, payload) -> tuple[int, dict]:
@@ -1084,6 +1180,12 @@ class CampaignStore(
                     campaign["project_id"],
                     campaign["budget_cap_cents"] if first_admission else 0,
                 )
+                if refusal is None:
+                    # ADR 0276: a campaign that asks for a preflight needs a passed one for its
+                    # exact stored spec; a preflight never mounts a claimed holdout partition.
+                    from .campaign_preflight import admission_refusal
+
+                    refusal = admission_refusal(connection, campaign, spec)
                 if refusal is None and requirements:
                     refusal, unlock_evaluations = evaluate_unlock(
                         connection, campaign["org_id"], campaign["project_id"], requirements
@@ -1371,7 +1473,11 @@ class CampaignStore(
             raise _invalid(error) from None
 
         def command(connection, live):
+            from . import agent_campaign_ops as agent_ops
+
             campaign = self._readable_campaign(connection, live, campaign_id)
+            # ADR 0281: a loop agent's own-campaign, reason and rate checks come first.
+            guarded = agent_ops.guard(connection, live, campaign, "cancel", body.reason)
             if self._external_scope(connection, live):
                 self._scope(connection, live, "campaign:cancel")
                 if campaign["submitted_by_principal_id"] != live["id"]:
@@ -1379,6 +1485,9 @@ class CampaignStore(
             elif live["role"] != "human":
                 raise Forbidden("A human must cancel a campaign.")
             if campaign["status"] in TERMINAL_CAMPAIGN:
+                if guarded:
+                    # A second cancel is a no-op answer for an agent, not an error it loops on.
+                    return 200, {**_summary(campaign), "already_finished": True}
                 raise Conflict("Campaign is already finished.")
             if campaign["status"] == "cancel_requested":
                 return 200, _summary(campaign)
@@ -1662,6 +1771,23 @@ class CampaignStore(
         finally:
             connection.close()
 
+    def get_campaign_preflight(self, principal, campaign_id) -> dict:
+        """The preflight spec derived from a campaign's stored spec, and whether a succeeded
+        preflight campaign binds to it (ADR 0276). Read-only (campaign:read)."""
+        from .campaign_preflight import PreflightError, preflight_view
+
+        connection = _connect(self.database_path)
+        try:
+            actor = self._read_actor(connection, principal)
+            campaign = self._readable_campaign(connection, actor, campaign_id)
+            try:
+                spec = parse_spec_json(campaign["spec_json"])
+                return preflight_view(connection, campaign, spec, actor)
+            except (PreflightError, ValidationError) as error:
+                raise Conflict(f"No preflight can be derived: {error}") from None
+        finally:
+            connection.close()
+
     def get_campaign_window_report(
         self, principal, project_id, since, until, *, detail: bool = False, limit: int = 100
     ) -> dict:
@@ -1699,22 +1825,36 @@ class CampaignStore(
         """One IMMEDIATE transaction for the runner; refuses while restore state is held."""
         connection = _connect(self.database_path)
         started = time.monotonic()
+        # Split of a slow line (ADR 0267): wait_ms waiting for the write lock, body_ms the
+        # caller's work, commit_ms the COMMIT (in rollback-journal mode it waits for readers to
+        # leave and then writes; readers are locked out meanwhile), changes the rows changed.
+        marks: dict[str, float] = {}
+        changes_before = connection.total_changes
         try:
             connection.execute("BEGIN IMMEDIATE")
+            marks["locked"] = time.monotonic()
             recovery = connection.execute(
                 "SELECT state FROM control_recovery WHERE singleton=1"
             ).fetchone()
             if recovery is None or recovery["state"] != "active":
                 raise Forbidden("Control state is held after restore; mutations are disabled.")
             yield connection
+            marks["commit"] = time.monotonic()
+            changes = connection.total_changes - changes_before
             connection.execute("COMMIT")
+            marks["done"] = time.monotonic()
         except BaseException:
+            changes = connection.total_changes - changes_before
             if connection.in_transaction:
                 connection.execute("ROLLBACK")
             raise
         finally:
             connection.close()
-            log_if_slow("runner_connection", started)
+            log_if_slow(
+                "runner_connection",
+                started,
+                detail=lambda: _runner_hold_detail(started, marks, changes),
+            )
 
     def runnable_campaigns(self, connection: sqlite3.Connection) -> list[dict]:
         marks = ",".join("?" for _ in RUNNABLE_STATUSES)

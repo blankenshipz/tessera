@@ -17,13 +17,17 @@ from test_salad_never_allocated import step
 from test_salad_never_allocated import world as guardian_world  # noqa: F401
 
 from tessera_control.campaign_infra_retry import (
+    EVENTS_NOTHING_READ,
     INFRA_SALAD_NEVER_ALLOCATED,
     PLACEMENT_RETRY_CLASSES,
+    events_contradict_never_allocated,
     is_infra_class,
+    never_allocated_marked,
 )
 from tessera_control.campaign_salad import SaladStageDriver, _never_allocated, _never_marked
 from tessera_control.campaign_salad_commands import _GuardianFinal
 from tessera_control.campaign_salad_executor import project_guardian_final
+from tessera_control.salad_events import OUTCOMES, empty_record
 from tessera_control.salad_guardian import NEVER_ALLOCATED_CAUSES, RECONCILE_PROVIDER
 from tessera_control.salad_safety_service import SaladSafetyService
 
@@ -314,3 +318,211 @@ def test_any_reservation_sighting_drops_the_marker(sighting):
     )
     assert SaladSafetyService._sighted(clear) is False
     assert SaladSafetyService._sighted(dict(clear, **sighting)) is True
+
+
+# -- an events read that read nothing no longer contradicts the marker (ADR 0225 amendment) -----
+
+
+def _events(outcome="empty", events=(), exit_codes=(), machines=0, **extra):
+    return dict(
+        outcome=outcome,
+        events=list(events),
+        exit_codes=list(exit_codes),
+        machines=machines,
+        **extra,
+    )
+
+
+def test_the_nothing_read_outcomes_are_closed_outcomes_other_than_read():
+    assert EVENTS_NOTHING_READ < OUTCOMES and "read" not in EVENTS_NOTHING_READ
+    assert EVENTS_NOTHING_READ == OUTCOMES - {"read"}
+
+
+@pytest.mark.parametrize("outcome", sorted(EVENTS_NOTHING_READ))
+def test_a_read_of_nothing_does_not_contradict(outcome):
+    assert not events_contradict_never_allocated(empty_record(outcome))
+    assert not events_contradict_never_allocated(None)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        _events("read"),  # a successful read is never "nothing read", even with no events
+        _events("empty", events=["instance_allocated"]),
+        _events("unavailable", events=["other"]),
+        _events("empty", exit_codes=[0]),
+        _events("unavailable", exit_codes=[137]),
+        _events("empty", machines=1),
+        _events("log_quota_exhausted", machines=2),
+        _events("read", events=["instance_started"], machines=1),
+    ],
+)
+def test_a_read_that_shows_anything_still_contradicts(record):
+    assert events_contradict_never_allocated(record)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"outcome": "empty"},  # keys missing
+        _events("empty", note="x"),  # a key outside the closed shape
+        _events("nothing"),  # an outcome outside the closed set
+        _events("empty", machines=-1),
+        _events("empty", machines="0"),
+        _events("empty", events="none"),
+        _events("empty", exit_codes=[300]),
+        "empty",
+        [],
+    ],
+)
+def test_a_malformed_record_still_contradicts(record):
+    assert events_contradict_never_allocated(record)
+
+
+def _stored(**over):
+    return {"guardian_final_json": json.dumps(_final(**over))}
+
+
+@pytest.mark.parametrize(
+    ("over", "marked"),
+    [
+        ({}, True),
+        ({"start_events": empty_record("empty")}, True),
+        ({"start_events": empty_record("unavailable")}, True),
+        ({"start_events": empty_record("log_quota_exhausted")}, True),
+        ({"start_events": _events("read")}, False),
+        ({"start_events": _events("empty", machines=1)}, False),
+        ({"start_events": _events("empty", exit_codes=[1])}, False),
+        ({"start_events": _events("unavailable", events=["image_pull"])}, False),
+        ({"start_events": {"outcome": "empty"}}, False),
+        ({"start_events": empty_record("empty"), "never_allocated": None}, False),
+        ({"start_events": empty_record("empty"), "status": "armed"}, False),
+        ({"start_events": empty_record("empty"), "start_failure": {"machines": 3}}, False),
+        (
+            {
+                "start_events": empty_record("empty"),
+                "allocation_timeout": {"elapsed_seconds": 9, "deadline_seconds": 9},
+            },
+            False,
+        ),
+        (
+            {
+                "start_events": empty_record("empty"),
+                "route_deadline": {"running_seconds": 900, "limit": "route_deadline"},
+            },
+            False,
+        ),
+    ],
+)
+def test_classification_and_settlement_read_one_predicate(over, marked):
+    """The class (the provider's observation), the settlement widening (``_never_marked``) and the
+    never-ran settlement path (``_never_allocated``) agree on every marked final."""
+    from tessera_control.campaign_provider_salad import SaladRouteProvider
+
+    row = _stored(**over)
+    final = json.loads(row["guardian_final_json"])
+
+    class Rt:
+        def _one(self, *_):
+            return row
+
+    assert never_allocated_marked(final) is marked
+    assert SaladRouteProvider._guardian_never_allocated(Rt(), {"id": "a1"}) is marked
+    assert _never_marked(row) is marked
+    if "allocation_timeout" not in over and "route_deadline" not in over:
+        # (an allocation timeout or a provisioning overrun has its own never-ran record)
+        assert _never_allocated(row) is marked
+
+
+@pytest.mark.parametrize("outcome", ["empty", "unavailable"])
+def test_settlement_agrees_with_the_class_for_an_empty_read(outcome):
+    marked = dict(estimated_exposure_cents="1.42", never_allocated=True)
+    marked["start_events"] = empty_record(outcome)
+    assert _bounded(marked, INFRA_SALAD_NEVER_ALLOCATED) == 2  # the estimate, not the hold
+    closed = dict(PROVIDER_CLOSED, never_allocated=True, start_events=empty_record(outcome))
+    assert _bounded(closed, INFRA_SALAD_NEVER_ALLOCATED) == 2
+    seen = dict(marked, start_events=_events(outcome, machines=1))
+    assert _bounded(seen, "salad_not_passed") == 5  # contradicted: the whole hold, as today
+
+
+@pytest.mark.parametrize("outcome", ["empty", "unavailable"])
+def test_an_empty_or_unavailable_read_is_retried_as_never_allocated(tmp_path, outcome):
+    world = _control(tmp_path, infra_retries=1)
+    run(world, _final(start_events=empty_record(outcome)), passed=False)
+    world.tick_until(lambda: len(_attempts(world)) >= 2)
+    first = world.row("SELECT * FROM campaign_stage_attempts WHERE attempt=1")
+    assert (first["status"], first["failure_class"]) == (
+        "failed_transient",
+        INFRA_SALAD_NEVER_ALLOCATED,
+    )
+    assert first["settled_cents"] == 2 and 2 < HOLD  # settled like any never-allocated frame
+    assert first["settlement_basis"] == "guardian_bounded_hold"
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        _events("read", events=["instance_started"], machines=1),
+        _events("empty", exit_codes=[1]),
+        _events("unavailable", machines=1),
+    ],
+)
+def test_a_read_that_shows_something_keeps_today_s_failure(tmp_path, record):
+    """(A malformed stored record contradicts too: see the unit cases above. The executor never
+    records one, and settlement refuses to parse such a final at all, holding the attempt.)"""
+    world = _control(tmp_path, infra_retries=1)
+    run(world, _final(start_events=record), passed=False)
+    world.tick_until(lambda: world.status() == "failed")
+    attempt = world.attempt()
+    assert attempt["failure_class"] != INFRA_SALAD_NEVER_ALLOCATED
+    assert attempt["settled_cents"] in (None, HOLD)
+    assert len(_attempts(world)) == 1
+
+
+def test_an_unmarked_final_with_an_empty_read_is_unchanged():
+    row = {"guardian_final_json": json.dumps(dict(project_guardian_final(CLEAN)))}
+    stored = json.loads(row["guardian_final_json"])
+    stored["start_events"] = empty_record("empty")
+    row = {"guardian_final_json": json.dumps(stored)}
+    assert not _never_marked(row) and not _never_allocated(row)
+
+
+# -- the campaign receipt shows the recorded marker and first stop cause ------------------------
+
+
+def _receipt_attempt(world):
+    from tessera_control.campaign_receipts import build_receipt
+
+    campaign = dict(world.row("SELECT * FROM campaigns WHERE id=?", world.campaign_id))
+    with world.runner.store.runner_connection() as connection:
+        receipt, _ = build_receipt(connection, campaign, campaign["status"])
+    (stage,) = [s for s in receipt["stages"] if s["stage_key"] == "g1"]
+    return stage["attempts"][0]
+
+
+def test_the_receipt_carries_the_recorded_marker_and_first_stop_cause(tmp_path):
+    world = _control(tmp_path, infra_retries=0)
+    final = project_guardian_final(
+        dict(
+            MARKED,
+            stop_cause="deadline",
+            estimated_exposure_cents="1.42",
+            start_events=empty_record("unavailable"),
+        )
+    )
+    assert final["stop_cause"] == "deadline" and final["never_allocated"] is True
+    run(world, final, passed=False)
+    world.tick_until(lambda: world.status() == "failed")
+    entry = _receipt_attempt(world)
+    assert entry["guardian_never_allocated"] is True
+    assert entry["guardian_first_stop_cause"] == "deadline"
+    assert entry["guardian_start_events"] == empty_record("unavailable")
+
+
+def test_a_receipt_without_them_keeps_its_shape(tmp_path):
+    world = _control(tmp_path, infra_retries=0)
+    run(world, dict(CLEAN, reason="allocation_changed"), passed=False)
+    world.tick_until(lambda: world.status() == "failed")
+    entry = _receipt_attempt(world)
+    assert "guardian_never_allocated" not in entry
+    assert "guardian_first_stop_cause" not in entry

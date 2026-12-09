@@ -53,11 +53,14 @@ class RetentionPolicy(BaseModel):
 class Candidate:
     """One thing the policy would delete (or must keep), with why."""
 
-    kind: Literal["backup", "artifact", "large_artifact", "test_scratch"]
-    ref: str  # backup id, or artifact id
+    # unrestorable_backup: only listed under the explicit remove-unrestorable flag
+    kind: Literal["backup", "unrestorable_backup", "artifact", "large_artifact", "test_scratch"]
+    ref: str  # backup id, or artifact id (an unrestorable backup: its directory name)
     path: str  # backup directory (relative to backup_root) or object key; no absolute paths
     size_bytes: int
-    sha256: str  # backup: manifest snapshot digest; artifact: object digest
+    # backup: manifest snapshot digest; artifact: object digest; unrestorable backup: the
+    # directory's identity fingerprint (apply refuses if it changed)
+    sha256: str
     created_at: str  # ISO-8601 UTC
     decision: Literal["delete", "keep"]
     reasons: list[str] = field(
@@ -75,16 +78,26 @@ class Plan:
     policy_digest: str
     candidates: list[Candidate]
     skipped: list[dict[str, str]] = field(default_factory=list)  # unreadable/unverified items
+    backups_only: bool = False
+    remove_unrestorable: bool = False
 
     def deletions(self) -> list[Candidate]:
         return [c for c in self.candidates if c.decision == "delete"]
 
     def digest(self) -> str:
-        """Stable digest of exactly what would be deleted; apply must present it."""
+        """Stable digest of exactly what would be deleted, under which policy and options;
+        apply must present it. It does not cover what is kept: the rules about survivors (the
+        keep floor, two restorable backups before an unrestorable one is removed) are enforced
+        by full re-hashes right before the first deletion, not by this digest."""
         import hashlib
 
         body = json.dumps(
-            [(c.kind, c.ref, c.size_bytes, c.sha256) for c in self.deletions()],
+            {
+                "policy_digest": self.policy_digest,
+                "backups_only": self.backups_only,
+                "remove_unrestorable": self.remove_unrestorable,
+                "deletions": [(c.kind, c.ref, c.size_bytes, c.sha256) for c in self.deletions()],
+            },
             sort_keys=True,
             separators=(",", ":"),
         )
@@ -95,6 +108,8 @@ class Plan:
             "generated_at": self.generated_at,
             "policy_digest": self.policy_digest,
             "plan_digest": self.digest(),
+            "backups_only": self.backups_only,
+            "remove_unrestorable": self.remove_unrestorable,
             "candidates": [c.as_dict() for c in self.candidates],
             "skipped": self.skipped,
         }

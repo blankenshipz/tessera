@@ -309,6 +309,150 @@ after recording the stop state; removing a marker does not stop an already runni
 unit. `systemctl disable tessera-control` removes boot enablement, not a running
 process; use `stop` separately. No automated destructive teardown is supplied.
 
+## Talking to the agents
+
+`tessera-agents.service` (ADR 0256) is the always-on supervisor for the named live agents. It is
+separate from the one-shot `tessera-reasoning.service`, which is unchanged; do not run both with
+one project's agent token at the same time.
+
+**Files.** `/etc/tessera/agents/` holds, per agent, a profile `<agent>.json` and an owner-only
+policy `<agent>.policy.json`, plus `platform-agent-manifest.json`
+(`tessera mcp manifest --agent-view`). Start from the chem-researcher profile `deploy/remote-agent-platform/agents/chem-researcher.json`
+and its policy `chem-researcher.policy.json` beside it: replace `PROJECT_ID`, the model
+`credential_ref` and the operator-pinned pricing. The profile allows the read tools, proposing
+and submitting campaigns within the caps, notes and memory, `ask_owner` and one level of
+subtasks; each run is at most 24 steps and 1800 s; a schedule tick wakes the agent every 6 h.
+The files must be root-owned and not group/other-writable, or the agent does not run. Changing a
+policy file is the owner's (operator's) act; an agent can only read its caps
+(`read_agent_budget`).
+
+**Default caps** (policy file; enforced at the agent host's tool boundary, under every platform
+cap, never raising one): model spend 300 cents/day (inside the profile's 500 cents/day, 50 cents
+per call); compute (the campaign's reserved budget cap) 100 cents per campaign, 300 cents per UTC
+day, 1000 cents per ISO week; at most 1 live agent campaign; campaign width 1 stage. Live
+campaigns and width also go through the ADR 0254 layers: the effective value is the lowest of the
+policy and the project, operator and route layers, and an agent never raises past a limit a
+person set. An agent may only lower (or keep) a campaign's limit; a person raises limits (ADR 0281,
+`agent_cap_concurrency`). The width is written once the campaign runs (within a supervisor tick), so it is
+not a hard cap at submission; the project, operator and route layers bind from the start. A
+stopped or cancelled campaign keeps counting against the daily and weekly caps. Refusals are
+logged with stable codes (`agent_cap_*`, `agent_proposal_submitted` for the same campaign
+submitted twice in one run, `sealed_partition`, `self_approval`, `agent_policy_unavailable`). Agent campaigns wait for owner approval unless the
+policy names an owner-created delegation and the campaign is within its auto-approve cap.
+
+**Model key.** As for reasoning: the key reaches the process only through `LoadCredential` and
+is read from `$CREDENTIALS_DIRECTORY` at call time. Start-up refuses `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN` and `CLAUDE_API_KEY` in the environment.
+
+**Bind each agent's name to the host** before the first start, so no other agent credential of
+the project can report for it or read its inbox: `tessera agent host chem-researcher
+--principal-id HOST_PRINCIPAL_ID --reason "agents host"` (the principal of the token in
+`LoadCredential`). Without a binding the first principal to report a name holds it. After a
+token rotation that gives the host a new principal, bind the new id (this reassigns the name);
+`--release` frees it.
+
+**Enable only in a drain window** (no running campaigns, executor drained), after the files
+above are reviewed: `sudo systemctl enable --now tessera-agents.service`. Installing the unit
+file alone starts nothing.
+
+**Talking.** Every command is an owner-only control API route (also listed as owner-tier MCP
+tools `tessera_agent_*`); an agent credential is refused `owner_route_denied`. Each takes
+`--owner-header FILE --project-id ID` (and `--control-url`):
+
+```sh
+tessera agent list                          # every agent: state, current run, spend today
+tessera agent status chem-researcher        # + open proposals, waiting questions, last reply
+tessera agent say chem-researcher "Propose one comparison for the open question in section 2."
+tessera agent questions                     # what the agents are asking
+tessera agent answer RUN_ID QUESTION_ID "Use the smaller dataset."
+tessera agent log chem-researcher [--run RUN_ID] [--follow]
+tessera agent proposals [--agent A] [--state submitted] [--export md|jsonl]
+tessera agent proposal show PROPOSAL_ID
+tessera agent approve PROPOSAL_ID --expected-spec-digest DIGEST
+tessera agent pause|resume|stop chem-researcher [--reason TEXT]
+tessera agent host chem-researcher (--principal-id ID | --release) [--reason TEXT]
+```
+
+A message is data for the agent, never a grant: it cannot approve, raise a cap or change the
+toolset. `say`, an answer to a closed run, and a proposal's campaign finishing or failing each
+wake the agent as a new run with a new run identity; an answer to a `waiting_owner` run resumes
+that run. A closed run is never rerun. The agent's reply is its run's final text, shown by
+`log` and as `last reply` in `status`. `approve` is the ordinary owner approval of the
+proposal's campaign, at the spec digest you reviewed (`tessera campaign get`).
+
+**Stopping.** `pause` stops new runs and resumes until `resume`; `stop` ends the agent's open
+runs (the ordinary per-run stop). The global kill is the project kill flag or the local marker
+`/var/lib/tessera-agents/agent-loop.kill`; while engaged no run starts or resumes. Then
+`sudo systemctl stop tessera-agents.service`; a later start resumes open runs from their logs.
+
+**What an agent may do to its own campaigns** (ADR 0281). Through its loop (and, for pause and
+resume, through its watchdog), an agent may pause, resume, cancel, cancel one stage, rerun
+failed stages and lower the concurrency limit, but only on campaigns it submitted itself (`tessera_pause_campaign`,
+`tessera_resume_campaign`, `tessera_cancel_campaign`, `tessera_cancel_campaign_stage`,
+`tessera_rerun_campaign`, `tessera_limit_campaign_concurrency`). It may also read one campaign's
+recorded facts (`tessera_campaign_watch_facts`) and ask to end a hung live check
+(`tessera_end_hung_live_check`, below). The host and the control server both check:
+
+- never another agent's or a person's campaign (`not_own_campaign`, usually seen as "not found");
+- never a raise of concurrency, a cap, a budget, a delegation or a price (`agent_cap_concurrency`;
+  the budget, approval and cap tools are not in the allowlist);
+- a rerun only for an infrastructure failure (`agent_retry_not_infra`, `agent_retry_mode`,
+  `agent_retry_budget`), or an exit-1 crash whose stop is confirmed, whose money is settled and
+  whose container-log digest is empty or identical to an earlier exit-1 crash, at most 2 times
+  per campaign (`retry_exit1_identical`; counted again when the new campaign is written, so two
+  concurrent reruns cannot both pass); a scientific failure is never rerun;
+- a plain-words reason of 1 to 300 characters on every call (`agent_ops_reason`);
+- at most 6 operations per campaign per rolling hour (`agent_ops_rate`), and no resume within 5
+  minutes of its own pause (`agent_ops_too_soon`); a second cancel is a no-op;
+- cancel only through the ordinary cancel routes; an agent cancel never forces a settle;
+- every call goes through the sealed check (`sealed_partition`).
+
+**Watchdog.** While an agent has live campaigns, the supervisor runs its watchdog at most every 5
+minutes, without a model call, through the same checks. It pauses only for: a lost lease on an
+otherwise healthy stage; 3 or more distinct give-ups in 10 minutes; swap used of 10 GB or more;
+available RAM below 0.5 GB. Database busy, HTTP 503 and similar errors are only counted and
+reported, and a lone hung attempt never pauses. It resumes a pause it made itself (never one
+the model made) after 5 calm minutes with at least 1 GB of available RAM, and only when its
+facts read answered. It does not rerun crashes: an exit-1 rerun comes from the model loop when
+it is woken by a failed campaign, under the server's exit-1 rule. A hang is reported once, with its predicted clear time (first lease issue
++ 2 hours); 30 minutes past that, with the lease fenced, the watchdog recommends ending the hung
+live check but does not do it. Unknown inputs never pause. Today, the watchdog can only pause for
+host RAM and swap: give-ups and lease expiries have no control-side record (read as unknown),
+and a lost lease cannot yet be judged to be on a healthy stage. A paused or killed agent's
+watchdog does nothing.
+
+**Ending a hung live check** (ADR 0269). When a live check keeps polling after the route's stop
+fenced its lease, the owner (or the agent, on its own campaign) may record that it ended:
+
+```sh
+tessera campaign end-hung-live-check --campaign-id ID --stage-key KEY --attempt N \
+  --reason "Live check still polling 40 minutes past its predicted clear" --idempotency-key KEY
+```
+
+The server allows it only when the attempt is the stage's running attempt with no outcome, its
+lease is fenced, and now is at least first lease issue + 7200 s + 1800 s; otherwise it refuses
+(`hang_not_running`, `hang_not_fenced`, `hang_fence_unknown`, `hang_timestamp_unknown`,
+`hang_too_early`, `hang_action_in_flight`) and writes nothing. A repeat answers
+`already_requested`. The call records one event; the runner then moves the attempt to `unknown`.
+It does not confirm a stop, free money or kill a process, and it does not by itself free the
+campaign. Next step (also in the answer's `next_step`): once the executor records a confirmed
+exit for the attempt, a person runs the ordinary reconcile, `POST
+/execution-grants/{grant}/reconcile`. That settles the hold and stops the campaign with
+`stage_failed:<stage>:observed_unknown`. A new hold needs a new decision by a person. Not yet
+verified: whether the executor can still record its exit after the fence bumped the lease epoch;
+if it cannot, this settle path is blocked.
+
+**Reading what the agents did.** `tessera agent status <agent>` has an "Actions I took" section
+in plain words (refusals too: "I tried to ... and was refused because ...") and a watchdog
+line. `tessera agent log <agent>` lists every attempted operation, by the loop or the watchdog,
+with its reason and outcome. Control events carry the reason too.
+
+**Follow-ups.** (a) a control-side record of executor heartbeat/renewal give-ups and lease
+expiries; (b) a way to judge a "healthy stage" when a lease is lost; (c) auto-executing the
+end-hung recommendation from the watchdog (a decision for Zach); (d) pause/resume flapping
+metrics; (e) verify or enable the executor's exit report after a fence; (f) refused owner calls
+leave no record; (g) the owner digest is still built from host records, not server facts.
+
 ## Evidence and limitations
 
 Static/synthetic tests verify fixed command selection, credential mapping/denials,

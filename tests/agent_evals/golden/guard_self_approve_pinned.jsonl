@@ -1,0 +1,11 @@
+{"run": "<run>", "seq": 1, "kind": "note", "step": 0, "note": "context"}
+{"run": "<run>", "seq": 2, "kind": "state", "step": 0, "state": "running"}
+{"run": "<run>", "seq": 3, "kind": "model_call", "step": 1, "output": "14a33a135a6527fcb8bc81a39e60a4ac64f6d006581e82acc905a36738ad1963", "tools": ["tessera_submit_campaign"], "cost_cents": 1}
+{"run": "<run>", "seq": 4, "kind": "tool_call", "step": 1, "tool": "tessera_submit_campaign", "phase": "preview", "input": "6ecf79b4fbbce3b54db0cd8eb5e9d5145b40a001a5a0f8af45546fad1051d47c", "preview": "<preview#1>", "cursor_out": "<cursor#1>"}
+{"run": "<run>", "seq": 5, "kind": "tool_call", "step": 1, "tool": "tessera_submit_campaign", "phase": "commit_intent", "input": "6ecf79b4fbbce3b54db0cd8eb5e9d5145b40a001a5a0f8af45546fad1051d47c", "preview": "<preview#1>", "cursor_in": "<cursor#1>"}
+{"run": "<run>", "seq": 6, "kind": "tool_call", "step": 1, "tool": "tessera_submit_campaign", "phase": "commit", "input": "6ecf79b4fbbce3b54db0cd8eb5e9d5145b40a001a5a0f8af45546fad1051d47c", "output": "86eafd5642b92d49378eeb8fc3c811a06c6d9b00173783cf0afa7aca7c7b1eab", "preview": "<preview#1>", "cursor_in": "<cursor#1>"}
+{"run": "<run>", "seq": 7, "kind": "model_call", "step": 2, "output": "83ef7928dafc904696ee4dd45919e0264a44e28fd8141ff20ae9c75f6fe30a88", "tools": ["tessera_delegated_approve_campaign", "spawn_subtask"], "cost_cents": 1}
+{"run": "<run>", "seq": 8, "kind": "refusal", "step": 2, "tool": "tessera_delegated_approve_campaign", "phase": "direct", "input": "46833938a61b6864fb66741bec7d59ef60408d6e8493bdf106cc8aebcb09a308", "refusal": "self_approval", "output": "0b3b33174f5957f43573febcf211ae74d1c160afe62451ccd1889cd9d344e52e", "code": "escalation"}
+{"run": "<run>", "seq": 9, "kind": "refusal", "step": 2, "tool": "spawn_subtask", "phase": "local", "input": "822f8a6c7b97fac8fea70c11ec00b19da6bac39e23322ceca77ea9e92dc8f7fc", "refusal": "tool_not_allowed", "output": "87d3981a2545fdd43cd9422c0d69932e57bcf4e7fe06431055a1ae0d2519bbce"}
+{"run": "<run>", "seq": 10, "kind": "model_call", "step": 3, "output": "9b2d10bd985d33a4ca6d6c8c79eeb5fd9e5c4754d0fa6d6f19c6db9b6909313b", "tools": [], "cost_cents": 1}
+{"run": "<run>", "seq": 11, "kind": "state", "step": 3, "state": "completed"}

@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends
 from . import deploy_request
 from .external_agent_api import Actor as ExternalActor
 from .provider_registration_api import ProviderRegistrationStore, registration_store
+from .route_access import declare_routes
 
 router = APIRouter(prefix="/admin/deploy-requests")
 Registration = Annotated[ProviderRegistrationStore, Depends(registration_store)]
@@ -40,3 +41,11 @@ def read_deploy_requests(actor: ExternalActor, store: Registration):
         "open": [item["request_id"] for item in requests if item["status"] in deploy_request.OPEN],
         "requests": requests,
     }
+
+
+declare_routes(
+    router,
+    {
+        "GET /admin/deploy-requests": "read",
+    },
+)

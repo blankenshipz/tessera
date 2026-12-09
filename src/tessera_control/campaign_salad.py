@@ -38,6 +38,7 @@ from .campaign_infra_retry import (
     RECONCILED_NO_OUTPUT_REASON,
     SALAD_INTERRUPTED,
     infra_attempts,
+    never_allocated_marked,
     provisioning_overrun,
     safety_stop_cause,
 )
@@ -483,15 +484,7 @@ def _never_allocated(row: dict[str, Any]) -> bool:
         found = json.loads(row.get("guardian_final_json") or "null")
     except ValueError:
         return False
-    if (
-        type(found) is dict
-        and found.get("never_allocated") is True
-        and found.get("route_deadline") is None
-        and found.get("allocation_timeout") is None
-        and found.get("start_events") is None
-        and found.get("start_failure") is None
-        and found.get("status") in ("stopped", "reconciled")
-    ):
+    if never_allocated_marked(found):
         return True  # ADR 0225: the guardian's own closed-frame word
     if type(found) is dict and provisioning_overrun(found.get("route_deadline")):
         return found.get("allocation_timeout") is None
@@ -511,15 +504,7 @@ def _never_marked(row: dict[str, Any]) -> bool:
         found = json.loads(row.get("guardian_final_json") or "null")
     except ValueError:
         return False
-    return (
-        type(found) is dict
-        and found.get("never_allocated") is True
-        and found.get("status") in ("stopped", "reconciled")
-        and found.get("route_deadline") is None
-        and found.get("allocation_timeout") is None
-        and found.get("start_events") is None
-        and found.get("start_failure") is None
-    )
+    return never_allocated_marked(found)
 
 
 def _was_interrupted(attempt: dict[str, Any]) -> bool:
@@ -2267,6 +2252,16 @@ class SaladStageDriver:
             # out. Otherwise the held code is recorded and today's wait decides.
             if route_lost.resolve(self, ctx, attempt, row):
                 return True
+        if self._hung_end_requested(ctx, attempt):
+            # ADR 0281: control recorded (behind its own gate: fenced grant, no outcome, first
+            # lease + route window + 30 minutes) that this hung live check is ended. The waits
+            # below are skipped and the attempt takes today's silent-executor exit: ``unknown``,
+            # its slot and hold kept until the sanctioned reconcile settles it. Nothing here
+            # confirms a stop or releases money.
+            if self._never_sent(ctx, row, state):
+                return self._abandon(ctx, stage, spec_stage, attempt, SILENT_NEVER_SENT)
+            self._unknown(attempt, SILENT_EXECUTOR)
+            return True
         if row["phase"] == "route_started" and self._lease_fresh(row):
             # Queued behind the executor's own route limits but alive (it renews the lease):
             # not silent. The route-window clock starts at ``mark_executing`` (v0.104.0).
@@ -2320,6 +2315,20 @@ class SaladStageDriver:
             self._unknown(attempt, SILENT_EXECUTOR)
             return True
         raise _waiting()()
+
+    def _hung_end_requested(self, ctx: _Ctx, attempt: dict[str, Any]) -> bool:
+        """ADR 0281: control recorded an end of this attempt's hung live check."""
+        from .agent_campaign_ops import HUNG_END_EVENT
+
+        return (
+            self.runner._one(
+                """SELECT 1 AS one FROM events WHERE project_id=? AND event_type=?
+                AND json_extract(payload_json,'$.campaign_id')=?
+                AND json_extract(payload_json,'$.attempt_id')=? LIMIT 1""",
+                (ctx.campaign["project_id"], HUNG_END_EVENT, ctx.campaign["id"], attempt["id"]),
+            )
+            is not None
+        )
 
     def _import_awaited_at(self, ctx: _Ctx, attempt: dict[str, Any]) -> datetime | None:
         """When the runner first waited for this attempt's import (its ``at``, or the event's
@@ -3435,7 +3444,11 @@ class SaladStageDriver:
         deadline = _parse_utc(row["updated_at"]) + timedelta(
             seconds=window + SILENT_EXECUTOR_GRACE_SECONDS
         )
-        if runner.now() > deadline and row["phase"] != "unknown":
+        # ADR 0281: a cancelling campaign's hung live check that control recorded as ended
+        # takes the same exit as the deadline (``unknown`` at its hold; ADR 0216 then holds it
+        # for the cancel). Nothing here confirms a stop or settles.
+        ended = self._hung_end_requested(ctx, attempt)
+        if (runner.now() > deadline or ended) and row["phase"] != "unknown":
             self._unknown(attempt, "claimed provider effect without confirmed termination")
         return False
 

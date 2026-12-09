@@ -296,6 +296,19 @@ class SaladProfile(Frozen):
     provider_trust: Literal["broad_egress_ephemeral_reallocation_credit_not_hard_cap"]
     # Legacy offline routes remain readable but cannot pass proxy admission.
     execution: SaladExecution | None = None
+    # Salad's scheduling priority for a GPU group. Absent means ``high``, the only priority a
+    # route asked for before the field existed, so every existing selection keeps its bytes and
+    # digests. ``batch`` is the operator's opt-in lower priority (cheaper, may be preempted); it
+    # is reviewed with the route, sent in the create body, checked on readback and used to pick
+    # the published rate. A CPU-only group runs at Salad's lowest priority whatever is sent.
+    priority: Literal["batch"] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_default_priority(self, handler):
+        data = handler(self)
+        if self.priority is None:
+            data.pop("priority", None)
+        return data
 
 
 class ExecutionSelection(Frozen):
@@ -326,6 +339,9 @@ class ExecutionSelection(Frozen):
         execution = self.salad.execution if self.salad else None
         if execution is not None and execution.cpu_rate is not None and self.resources.gpu_count:
             raise ValueError("CPU rates belong only to a CPU-only route")
+        priority = self.salad.priority if self.salad is not None else None
+        if priority is not None and not self.resources.gpu_count:
+            raise ValueError("a Salad priority applies only to a GPU route")
         # (A CPU-only route without rates still parses, so a stored proposal keeps working for
         # stop and reconcile; admission and the transport require the rates.)
         work = execution.workload if execution else None

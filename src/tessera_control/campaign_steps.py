@@ -10,6 +10,7 @@ HTTP routes use, writes the intent, makes the call, and reports the completed in
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
@@ -20,6 +21,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from . import campaign_bookkeeping_hold as bookkeeping
+from . import campaign_held_reason as held_reasons
 from . import runner_faults as faults
 from .artifact_custody import ArtifactCustodyReleaseRequest, ArtifactCustodyStore
 from .artifact_dispositions import ArtifactDispositionRequest, ArtifactDispositionStore
@@ -121,6 +123,9 @@ STEP_MODELS: dict[str, type] = {
 }
 
 
+_LOG = logging.getLogger(__name__)
+
+
 class StepFailed(Exception):
     """A delegated step was refused or failed permanently (intent marked ``failed``)."""
 
@@ -159,12 +164,24 @@ class StepHeld(StepTransient):
     with its held count, the attempt keeps its status, and nothing is failed, freed or settled.
     ``needs_operator`` once the automatic replays are spent and no owner replay is asked."""
 
-    def __init__(self, step: str, error_class: str, tries: int, *, needs_operator: bool) -> None:
+    def __init__(
+        self,
+        step: str,
+        error_class: str,
+        tries: int,
+        *,
+        needs_operator: bool,
+        reason: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(f"{step}: held after {error_class}", error_class=error_class)
         self.step = step
         self.held_class = error_class
         self.tries = tries
         self.needs_operator = needs_operator
+        # ADR 0262: the refusal's closed code and bounded, redacted message
+        # (``campaign_held_reason``); None when this raise did not see the refusal itself (a
+        # backoff wait or an owner-replay wait of an earlier one).
+        self.reason = reason
 
 
 class DelegationLapsed(Exception):
@@ -637,7 +654,12 @@ class StepExecutor:
             prepared.call(principal, intent["idempotency_key"])
         except (Conflict, Forbidden, StoreError) as error:
             # ADR 0237: asked before the transaction (``hold`` reads in its own).
-            held = step in bookkeeping.POST_VERIFICATION_STEPS and hold is not None and hold()
+            held = (
+                step in bookkeeping.POST_VERIFICATION_STEPS
+                and hold is not None
+                and hold()
+                and bookkeeping.is_holdable_refusal(step, error)
+            )
             with self.store.runner_connection() as connection:
                 if isinstance(error, Forbidden):
                     if not approver_is_live(connection, approval):
@@ -670,6 +692,17 @@ class StepExecutor:
                     self._fail_intent(
                         connection, campaign, intent["id"], type(error).__name__, step
                     )
+            if held:
+                # ADR 0262: every held refusal names its closed code and redacted message.
+                reason = held_reasons.held_reason(error)
+                _LOG.warning(
+                    "bookkeeping step held: step=%s class=%s tries=%d code=%s message=%s",
+                    step,
+                    type(error).__name__,
+                    tries,
+                    reason["refusal_code"],
+                    reason["refusal_message"],
+                )
             if held and isinstance(error, Conflict) and not tries and not _rebuilt:
                 return self.run(
                     campaign=campaign,
@@ -695,6 +728,7 @@ class StepExecutor:
                     type(error).__name__,
                     tries,
                     needs_operator=tries >= bookkeeping.HELD_REPLAY_LIMIT,
+                    reason=reason,
                 ) from None
             raise StepFailed(step, type(error).__name__, str(error)[:300]) from None
         except Exception as error:

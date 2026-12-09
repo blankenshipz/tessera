@@ -91,6 +91,7 @@ namespaces = false
 
 [tool.setuptools.package-data]
 tessera_operator = ["garage-compose.yaml"]
+tessera_control = ["tool_manifest_schema.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

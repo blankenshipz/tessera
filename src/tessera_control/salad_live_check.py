@@ -21,9 +21,9 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from .salad_events import closed_record
-from .salad_presend import PLATFORM_FAULT_REASON, SERVER_PRESEND, platform_fault
-from .salad_exit_watch import container_exit_receipt
+from .salad_exit_watch import NONZERO_EXIT_CAUSE, container_exit_receipt
 from .salad_guardian import START_FAILURE_REASON
+from .salad_presend import PLATFORM_FAULT_REASON, SERVER_PRESEND, platform_fault
 from .salad_running_latch import RunningLatch
 from .salad_workload_contract import WORKLOAD_FAILED_CAUSE_PREFIX, WORKLOAD_FAILURE_REASONS
 
@@ -140,6 +140,52 @@ def _calling(name):
 CONFLICT_REASONS = frozenset({"route_revision_changed", "provider_read_unavailable", "conflict"})
 # Only these are retried (once): the route moved under the read; the next read sees the new state.
 TRANSIENT_CONFLICT_REASONS = frozenset({"route_revision_changed"})
+
+
+# Why the poll loop ended before the route window because the run can no longer produce output
+# (ADR 0257). Closed tokens, kept on the receipt as ``route_ended``.
+ROUTE_ENDED_REALLOCATED = "reallocated_stopped"
+ROUTE_ENDED_STOPPED = "stop_requested_provider_stopped"
+# ADR 0266: the guardian stopped the group because its container exited non-zero.
+ROUTE_ENDED_EXITED_NONZERO = "container_exited_nonzero"
+
+
+def _route_ended(state, evidence):
+    """Closed token when a successful observe and evidence read prove the run can no longer
+    produce output, else None (ADR 0257). Only affirmative facts count; a failed, partial or
+    unknown read never ends the run.
+
+    * The route was moved (control's ``reallocated`` fence, or the guardian's
+      ``allocation_changed`` stop) and the guardian stopped it for that, or the provider
+      confirmed the exact group stopped: custody can never seal and its output is never
+      imported (ADR 0149).
+    * Control already records the route's desired state ``stop`` (a stop anyone recorded) and
+      the provider confirmed termination of the exact group.
+    * ADR 0266: the guardian recorded the stop cause ``container_exited_nonzero`` (its exit
+      watch read ``Instance Exited`` with a failing code, closed the custody writers and put the
+      frame into stop-only recovery): the workload process is gone and nothing it wrote can be
+      retained any more.
+
+    Retained output is never cut short here: the caller breaks on it first, and a completed run
+    still waits for custody to seal in the stop tail. The classification after the loop is the
+    same as at the route window (ADR 0179 precustody retry, custody unsealed or interrupted)."""
+    if evidence.get("output_retained") is True:
+        return None
+    stop_cause = evidence.get("stop_cause")
+    provider_stopped = (
+        evidence.get("provider_stop_confirmed") is True or evidence.get("stop_confirmed") is True
+    )
+    moved = state.get("reallocated") is True or stop_cause == "allocation_changed"
+    if moved and (stop_cause == "allocation_changed" or provider_stopped):
+        return ROUTE_ENDED_REALLOCATED
+    exact_stopped = (
+        state.get("provider_status") == "stopped" and state.get("termination_confirmed") is True
+    )
+    if state.get("desired") == "stop" and (provider_stopped or exact_stopped):
+        return ROUTE_ENDED_STOPPED
+    if stop_cause == NONZERO_EXIT_CAUSE:
+        return ROUTE_ENDED_EXITED_NONZERO
+    return None
 
 
 def conflict_reason(error):
@@ -585,17 +631,29 @@ class SaladLiveSession:
                     raise
                 stalled = error
             try:
+                from .execution import LeaseFenced
+
                 proposal = self.state(route)["proposal"]
+                fenced = self.__dict__.setdefault("_fenced_leases", {})
+                lease_key = (proposal["lease_id"], proposal["epoch"])
+                if lease_key in fenced:
+                    # ADR 0257: control already said this lease is over; the same refusal is
+                    # raised again without another renewal write.
+                    raise LeaseFenced(fenced[lease_key])
                 payload = {"lease_id": proposal["lease_id"], "expected_epoch": proposal["epoch"]}
                 # Its own bound: a slow registry write never skips the renewal.
-                with _calling("Store.renew_execution_lease"), _wall_bound(5):
-                    self.server.store.renew_execution_lease(
-                        self.server.worker,
-                        proposal["lease_id"],
-                        "salad-live-renew-" + uuid.uuid4().hex,
-                        canonical_digest(payload),
-                        proposal["epoch"],
-                    )
+                try:
+                    with _calling("Store.renew_execution_lease"), _wall_bound(5):
+                        self.server.store.renew_execution_lease(
+                            self.server.worker,
+                            proposal["lease_id"],
+                            "salad-live-renew-" + uuid.uuid4().hex,
+                            canonical_digest(payload),
+                            proposal["epoch"],
+                        )
+                except LeaseFenced as error:
+                    fenced[lease_key] = str(error)
+                    raise
             except Exception as error:
                 if not _is_stall(error) and refused is None:
                     raise
@@ -858,11 +916,27 @@ class SaladLiveSession:
             and status.get("orphan") is False
             and state["provider_status"] == "stopped"
         )
+        # ADR 0266: the guardian's own record that it stopped the exact group (sealed as exactly
+        # terminal, or reconciled by the provider's exact read), whether or not control's observe
+        # confirmed termination. It only lets the stop tail of a non-zero exit leave at its
+        # shorter bound; it never counts as stop_confirmed or permits acceptance.
+        guardian_group_stopped = status.get("orphan") is False and (
+            (
+                status.get("status") == "stopped"
+                and status.get("reason") == "exact_terminal_and_sealed"
+                and status.get("allocation_uncertain") is False
+            )
+            or (
+                status.get("status") == "reconciled"
+                and status.get("reason") == "provider_confirmed_exact_group_stopped"
+            )
+        )
         manifest = status.get("manifest")
         proof = dict(
             output_retained=False,
             stop_confirmed=stopped,
             provider_stop_confirmed=provider_stopped,
+            guardian_group_stopped=guardian_group_stopped,
             writers_quiescent=False,
             output_byte_cap=state["proposal"]["selection"]["salad"]["execution"][
                 "max_output_bytes"
@@ -1353,6 +1427,9 @@ def _write_receipt(directory, receipt, *, name="salad-live-receipt.json"):
 
 POLL_INTERVAL_CAP_SECONDS = 10
 STOP_CONFIRM_SECONDS = 120
+# How long the stop tail of a route that ended early (ADR 0257) waits, inside the stop bound,
+# for the guardian's one post-stop system-events read to be recorded on its status.
+LATE_EXIT_EVENTS_WAIT_SECONDS = 60
 # While the provider has not started an instance (allocating/downloading/creating, or a
 # group still pending/deploying; the route records those as "unknown"), observe slowly so a
 # long cold image pull cannot exhaust the route's effect budget. Heartbeats/keepalive stay
@@ -1365,7 +1442,13 @@ PRESTART_POLL_INTERVAL_SECONDS = 30
 # drives stops and retention; once the running latch engaged (start recorded or running seen),
 # a failed, blocked or unknown read never does (salad_running_latch).
 # Receipt reasons the guardian's own stop decides; later steps never overwrite them.
-GUARDIAN_REASONS = ("allocation_timeout", START_FAILURE_REASON)
+# ADR 0266: ``container_exited_nonzero`` is the guardian's own stop as well.
+# Startup milestones after the start, stamped once each on the receipt's ``startup_timestamps``
+# (with ``prestart_timestamps`` they split a stage's startup: create, bind, settle, inputs,
+# start, then the image pull and container start until running, then the workload's first
+# custody call).
+STARTUP_MARKS = ("running_seen", "custody_begun")
+GUARDIAN_REASONS = ("allocation_timeout", START_FAILURE_REASON, NONZERO_EXIT_CAUSE)
 PRESTART_PROVIDER_STATUSES = frozenset({"unknown", "pending", "deploying"})
 # Guardian heartbeat refusals (docs/salad-safety-service.md, "Loop freshness and
 # admin refusal codes").
@@ -1977,6 +2060,17 @@ def _drive(
         except Exception:
             pass
 
+    def stamp_startup(name):
+        """The first UTC time a startup milestone after the start was seen (STARTUP_MARKS):
+        the route first read running, the guardian first reported custody work begun. Added
+        only once one is seen, so receipts without one keep their digests. Diagnostic only."""
+        try:
+            if receipt.get("startup_timestamps", {}).get(name) is None:
+                value = wall_clock()
+                receipt.setdefault("startup_timestamps", {})[name] = value
+        except Exception:
+            pass
+
     deadline = clock() + max_seconds
     interval = min(POLL_INTERVAL_CAP_SECONDS, max(1, max_seconds / max_polls))
     launched = False
@@ -2067,6 +2161,8 @@ def _drive(
         block = latch.receipt()
         if block is not None:
             receipt["running_latch"] = block
+            if block.get("state") == "seen_running":
+                stamp_startup("running_seen")
 
     failure = {"error": None}
 
@@ -2745,6 +2841,8 @@ def _drive(
                 receipt["guardian_stop_cause"] = evidence.get("stop_cause")
                 _note_start_evidence(receipt, evidence)
                 receipt["custody_work_begun"] = evidence.get("custody_work_begun")
+                if evidence.get("custody_work_begun") is True:
+                    stamp_startup("custody_begun")
                 receipt["guardian_last_workload_refusal"] = evidence.get("last_workload_refusal")
                 receipt["guardian_last_rate_read_failure"] = evidence.get("last_rate_read_failure")
                 receipt["guardian_last_provider_read_failure"] = evidence.get(
@@ -2784,6 +2882,17 @@ def _drive(
                     receipt["reason"] = START_FAILURE_REASON
                     break
                 if evidence["output_retained"]:
+                    break
+                ended_early = _route_ended(state, evidence)
+                if ended_early is not None:
+                    # ADR 0257: the provider moved or stopped the route and nothing can produce
+                    # output any more: go to the exact stop tail now (it confirms the stop and
+                    # classifies the run) instead of polling to the route window.
+                    receipt["route_ended"] = ended_early
+                    if ended_early == ROUTE_ENDED_EXITED_NONZERO:
+                        # ADR 0266: the guardian's own stop decides the run, like a workload
+                        # failure: a final reason (cancel class ``guardian_stop_cause``).
+                        receipt["reason"] = NONZERO_EXIT_CAUSE
                     break
                 # Spread polls over the approved window; stay well inside the guardian's
                 # 30s heartbeat staleness bound so a live run is not stopped for silence. A slow
@@ -2903,6 +3012,10 @@ def _drive(
                 deadline,
                 clock() + (CUSTODY_SEAL_SECONDS if execution_complete else STOP_CONFIRM_SECONDS),
             )
+            # ADR 0257: a route that ended early (moved or stopped, nothing to retain) keeps
+            # the same bound as the route-window path, so a slow provider confirmation is
+            # classified identically; the tail below leaves on the first confirmation, so a
+            # promptly confirmed stop still settles within seconds.
 
             def send_stop():
                 # Re-read before every try: once a stop effect exists (its intent is committed
@@ -2918,6 +3031,16 @@ def _drive(
                 TAIL_READ_FAILURES if execution_complete else MAX_TRANSIENT_OBSERVE_FAILURES
             )
             # Seal waits (below) have their own bound and do not spend the stop poll bound.
+            # So does an ended route's wait for the guardian's post-stop events read.
+            exit_events_deadline = clock() + LATE_EXIT_EVENTS_WAIT_SECONDS
+            # ADR 0266: once the guardian has stopped a run whose container exited non-zero (no
+            # output retained) and its status says it stopped the exact group, the confirmation
+            # is awaited for STOP_CONFIRM_SECONDS, not to the route window: the guardian may seal
+            # on its own provider read while control's observe never confirms termination. The
+            # executor then holds the outcome until it reports the guardian's confirmed stop of
+            # the exact group to control (STOP_PENDING_FINAL_REASONS) and classifies the exit
+            # from the guardian's own record.
+            exit_stop_deadline = clock() + STOP_CONFIRM_SECONDS
             seal_waits_left = math.ceil(CUSTODY_SEAL_SECONDS / interval)
             stop_polls = 0
             while stop_polls < max_polls:
@@ -2950,6 +3073,8 @@ def _drive(
                 receipt["guardian_stop_cause"] = evidence.get("stop_cause")
                 _note_start_evidence(receipt, evidence)
                 receipt["custody_work_begun"] = evidence.get("custody_work_begun")
+                if evidence.get("custody_work_begun") is True:
+                    stamp_startup("custody_begun")
                 receipt["guardian_last_workload_refusal"] = evidence.get("last_workload_refusal")
                 receipt["guardian_last_rate_read_failure"] = evidence.get("last_rate_read_failure")
                 receipt["guardian_last_provider_read_failure"] = evidence.get(
@@ -2967,11 +3092,52 @@ def _drive(
                 receipt["guardian_last_provider_read_failure_request_kind"] = evidence.get(
                     "last_provider_read_failure_request_kind"
                 )
+                # ADR 0266: the guardian's recorded non-zero exit (no output retained) names the
+                # run's end, even when the loop was left on its stop_only heartbeat refusal.
+                exited = (
+                    not execution_complete
+                    and evidence.get("stop_cause") == NONZERO_EXIT_CAUSE
+                    and evidence.get("output_retained") is not True
+                )
+                if (
+                    exited
+                    and not _final_reason(receipt["reason"])
+                    and receipt["reason"] != CANCEL_UNRECORDED_REASON
+                ):
+                    receipt["reason"] = NONZERO_EXIT_CAUSE
                 if evidence.get("provider_stop_confirmed"):
                     receipt["provider_stop_confirmed"] = True
                 if evidence["stop_confirmed"]:
                     receipt["stop_confirmed"] = True
                     break
+                if (
+                    evidence.get("provider_stop_confirmed")
+                    and receipt.get("route_ended") is not None
+                    and not execution_complete
+                ):
+                    # ADR 0257: name a late exit. The guardian makes its one claimed post-stop
+                    # system-events read (closed tokens; within Salad's log limits, never a new
+                    # read from here) on its own thread; wait briefly, inside the stop bound,
+                    # for it to be recorded so the receipt can tell a workload exit
+                    # ("Instance Exited: <code>") from a node move.
+                    start_events = evidence.get("start_events")
+                    if start_events is not None:
+                        # A failed or rate-limited post-stop read is recorded too, but it names
+                        # nothing: the receipt carries its own closed outcome token instead.
+                        outcome = start_events.get("outcome")
+                        receipt["late_exit_events"] = (
+                            "recorded"
+                            if outcome in {"read", "empty"}
+                            else outcome
+                            if outcome in {"log_quota_exhausted", "unavailable"}
+                            else "not_recorded"
+                        )
+                    elif clock() < min(stop_deadline, exit_events_deadline):
+                        stop_polls -= 1
+                        sleep(min(interval, max(0, stop_deadline - clock())))
+                        continue
+                    else:
+                        receipt["late_exit_events"] = "not_recorded"
                 if evidence.get("provider_stop_confirmed"):
                     precustody = (
                         receipt["guardian_stop_cause"] == "allocation_changed"
@@ -3003,9 +3169,32 @@ def _drive(
                             else "provider_stopped_custody_unsealed"
                         )
                     break
-                if clock() >= stop_deadline:
+                # The shorter bound needs the guardian's own stop of the exact group, not just
+                # the cause: a guardian whose stop is failing keeps the route-window bound.
+                # ADR 0270: the same bound for every stop cause of a run that did not complete,
+                # retained no output and whose custody work had begun, once the guardian
+                # reports it stopped the exact group. Before custody (a reallocation in
+                # particular) the route-window wait of ADR 0257 stays, so a slow provider
+                # confirmation is still classed as a pre-custody reallocation.
+                guardian_stopped = evidence.get("guardian_group_stopped") is True and (
+                    exited
+                    or (
+                        not execution_complete
+                        and evidence.get("output_retained") is not True
+                        and receipt.get("custody_work_begun") is True
+                    )
+                )
+                tail_deadline = (
+                    min(stop_deadline, exit_stop_deadline) if guardian_stopped else stop_deadline
+                )
+                if clock() >= tail_deadline:
+                    if guardian_stopped and tail_deadline < stop_deadline:
+                        # Left before the route window without control's confirmation: the
+                        # executor holds the outcome for the guardian's confirmed stop of the
+                        # exact group (ADR 0266 item 5, widened by ADR 0270), whatever the reason.
+                        receipt["stop_tail_bounded"] = True
                     break
-                sleep(min(interval, max(0, stop_deadline - clock())))
+                sleep(min(interval, max(0, tail_deadline - clock())))
         except Exception:
             if not _final_reason(receipt["reason"]) and (
                 receipt["reason"] != CANCEL_UNRECORDED_REASON

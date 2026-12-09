@@ -18,6 +18,7 @@ from typing import Annotated, Any
 
 from pydantic import Field, StringConstraints, ValidationError
 
+from . import agent_campaign_ops as agent_ops
 from . import campaign_heavy_remote as heavy_remote
 from . import campaign_image_pull, smoke_credentials
 from .campaign_models import (
@@ -32,7 +33,7 @@ from .campaign_models import (
 )
 from .campaign_salad_adapter import expand_with_registered
 from .campaign_salad_retry_default import with_salad_infra_retry_default
-from .store import Conflict, Forbidden, NotFound, StoreError, _connect, utc_now
+from .store import Conflict, Forbidden, NotFound, Store, StoreError, _connect, utc_now
 
 Reason = Annotated[str, StringConstraints(min_length=1, max_length=1000)]
 # ADR 0061: only a campaign the runner is actively driving can be paused, limited or have a
@@ -90,10 +91,74 @@ class CancelCampaignStage(_Strict):
     reason: Reason
 
 
+class EndHungLiveCheck(_Strict):
+    attempt: Annotated[int, Field(strict=True, ge=1)]
+    reason: Reason
+
+
 def _invalid(error: ValidationError) -> StoreError:
     first = error.errors()[0] if error.errors() else {}
     location = ".".join(str(part) for part in first.get("loc", ()))[:200]
     return StoreError(f"Invalid campaign request: {location}: {str(first.get('msg', ''))[:200]}")
+
+
+LAUNCH_PLAN_LIMIT_REASON = "starting limit from the owner-signed launch plan"
+
+
+def apply_starting_limit(
+    connection: sqlite3.Connection,
+    actor: dict[str, Any],
+    campaign: Any,
+    wanted: int,
+    *,
+    revision: int,
+    delegation_id: str,
+) -> dict[str, Any]:
+    """Set a campaign's starting concurrency limit inside the transaction that approves it
+    (ADR 0272), so the runner can never reserve a stage before the limit is in place.
+
+    The caller holds the write lock and has just made the campaign ``running``. The limit only
+    narrows: it never goes above the binding layer (``raise_ceiling``) or above a limit already
+    on the campaign. It is recorded as a person's limit (``actor_kind`` ``human``), because the
+    owner signed it in the plan: an agent then may lower it but never raise it (ADR 0254, ADR
+    0281). The event is written by ``actor`` at the approval's own revision."""
+    from .campaign_limits import LIMIT_EVENT, raise_ceiling
+
+    row = CampaignSteeringCommands._steering_row(connection, campaign["id"])
+    current = None if row is None else row["max_concurrent_stages"]
+    ceiling, layer, _ = raise_ceiling(connection, campaign)
+    applied = min(wanted, ceiling) if current is None else min(wanted, ceiling, current)
+    now = utc_now()
+    connection.execute(
+        """INSERT INTO campaign_steering (campaign_id, org_id, project_id,
+        max_concurrent_stages, updated_at) VALUES (?,?,?,?,?)
+        ON CONFLICT(campaign_id) DO UPDATE SET
+        max_concurrent_stages=excluded.max_concurrent_stages,
+        updated_at=excluded.updated_at""",
+        (campaign["id"], campaign["org_id"], campaign["project_id"], applied, now),
+    )
+    Store._event(
+        connection,
+        actor,
+        campaign["project_id"],
+        None,
+        LIMIT_EVENT,
+        revision,
+        {
+            "campaign_id": campaign["id"],
+            "from": current,
+            "to": applied,
+            "reason": LAUNCH_PLAN_LIMIT_REASON,
+            "actor_kind": "human",
+            "direction": "lower",
+            "ceiling": ceiling,
+            "ceiling_layer": layer,
+            "requested": wanted,
+            "set_under": "launch_plan",
+            "delegation_id": delegation_id,
+        },
+    )
+    return {"max_concurrent_stages": applied, "requested": wanted, "ceiling": ceiling}
 
 
 def _image_pull_plan(stage: Any) -> dict[str, Any]:
@@ -437,6 +502,14 @@ class CampaignSteeringCommands:
             raise _invalid(error) from None
 
         def command(connection, live):
+            # ADR 0281: a loop agent's own-campaign, reason and rate checks come first.
+            agent_ops.guard(
+                connection,
+                live,
+                self._readable_campaign(connection, live, campaign_id),
+                "pause",
+                body.reason,
+            )
             campaign = self._steerable(connection, live, campaign_id, body.expected_revision)
             row = self._steering_row(connection, campaign_id)
             if row is not None and row["paused"]:
@@ -480,6 +553,13 @@ class CampaignSteeringCommands:
             raise _invalid(error) from None
 
         def command(connection, live):
+            agent_ops.guard(
+                connection,
+                live,
+                self._readable_campaign(connection, live, campaign_id),
+                "resume",
+                body.reason,
+            )
             campaign = self._steerable(connection, live, campaign_id, body.expected_revision)
             row = self._steering_row(connection, campaign_id)
             if row is None or not row["paused"]:
@@ -504,20 +584,47 @@ class CampaignSteeringCommands:
         )
 
     def limit_campaign_concurrency(self, principal, campaign_id, key, digest, payload):
-        """Cap how many stages may have an unfinished attempt at once. Lower-only."""
+        """Cap how many stages may have an unfinished attempt at once (ADR 0061, ADR 0254).
+
+        Lowering is open to anyone who may steer the campaign. Raising is bounded by the
+        project's limit, the operator's project ceiling and (for an all-Salad campaign) control's
+        route width, and follows the pause rule: a limit a person set is raised only by a
+        person, and an agent never raises above the latest value a person set. Every set, a
+        first limit included, stays at or below the binding layer. Revision-guarded and
+        idempotent like every steering command."""
+        from .campaign_limits import raise_ceiling
+        from .execution import ConcurrencyAboveCeiling
+
         try:
             body = LimitCampaignConcurrency.model_validate(payload)
         except ValidationError as error:
             raise _invalid(error) from None
 
         def command(connection, live):
+            agent_ops.guard(
+                connection,
+                live,
+                self._readable_campaign(connection, live, campaign_id),
+                "limit",
+                body.reason,
+            )
             campaign = self._steerable(connection, live, campaign_id, body.expected_revision)
             row = self._steering_row(connection, campaign_id)
             current = None if row is None else row["max_concurrent_stages"]
-            if current is not None and body.max_concurrent_stages >= current:
-                raise Conflict(
-                    "A concurrency limit can only be lowered; "
-                    "raising it needs the operator's project limits."
+            wanted = body.max_concurrent_stages
+            if current is not None and wanted == current:
+                raise Conflict(f"The concurrency limit is already {current}.")
+            direction = "raise" if current is not None and wanted > current else "lower"
+            ceiling, layer, layers = raise_ceiling(connection, campaign)
+            # ADR 0281 (narrows ADR 0254): a person raises limits. Any non-human raise is
+            # refused ``agent_cap_concurrency``, whoever set the current limit.
+            agent_ops.refuse_raise(live, direction)
+            # Every set, a first limit included, stays at or below the binding layer.
+            if wanted > ceiling:
+                raise ConcurrencyAboveCeiling(
+                    f"max_concurrent_stages {wanted} is above the {layer} limit of "
+                    f"{ceiling}; raise that layer first (project: a person, "
+                    "operator_project_ceiling and control_route_width: the operator)."
                 )
             now = utc_now()
             connection.execute(
@@ -530,7 +637,7 @@ class CampaignSteeringCommands:
                     campaign_id,
                     campaign["org_id"],
                     campaign["project_id"],
-                    body.max_concurrent_stages,
+                    wanted,
                     now,
                 ),
             )
@@ -541,19 +648,116 @@ class CampaignSteeringCommands:
                 "campaign.concurrency_limited",
                 {
                     "from": current,
-                    "to": body.max_concurrent_stages,
+                    "to": wanted,
                     "reason": body.reason,
+                    # ADR 0254, additive: who set it (the raise rule reads it), which way, and
+                    # the ceiling a raise was checked against.
+                    "actor_kind": live["role"],
+                    "direction": direction,
+                    "ceiling": ceiling,
+                    "ceiling_layer": layer,
                 },
             )
             return 200, {
                 "campaign_id": campaign_id,
-                "max_concurrent_stages": body.max_concurrent_stages,
+                "max_concurrent_stages": wanted,
                 "previous_max_concurrent_stages": current,
+                "direction": direction,
+                "raise_ceiling": {"value": ceiling, "layer": layer, "layers": layers},
                 "revision": revision,
             }
 
         return self._mutate(
             principal, key, "POST", f"/campaigns/{campaign_id}/concurrency-limit", digest, command
+        )
+
+    def campaign_concurrency_limits(self, principal, campaign_id) -> dict[str, Any]:
+        """ADR 0254: every concurrency layer of the campaign, which binds and what is in flight.
+        Read-only: autocommit reads, each its own short read; no write transaction and no
+        snapshot held across the view (the figures are advisory, like the slot ledger)."""
+        from .campaign_limits import limits_view
+        from .campaign_salad_slots import utcnow
+
+        connection = _connect(self.database_path)
+        try:
+            actor = self._read_actor(connection, principal)
+            campaign = self._readable_campaign(connection, actor, campaign_id)
+            return limits_view(connection, campaign, now=utcnow())
+        finally:
+            connection.close()
+
+    def end_hung_live_check(self, principal, campaign_id, stage_key, key, digest, payload):
+        """ADR 0281: record that a fenced, hung live check of the stage's running attempt is
+        ended. Only the gate computed here from control's own records (``hang_gate``) decides;
+        the effect is one ``campaign.hung_live_check_end_requested`` event, which the runner's
+        existing silent-executor path reads to move the attempt to ``unknown`` (the sanctioned
+        reconcile then settles it). No stop confirmation is recorded, no hold is released here
+        and no process is touched. A second request for the same attempt answers the first."""
+        try:
+            body = EndHungLiveCheck.model_validate(payload)
+        except ValidationError as error:
+            raise _invalid(error) from None
+
+        def command(connection, live):
+            campaign = self._readable_campaign(connection, live, campaign_id)
+            if self._external_scope(connection, live):
+                # As the other steering commands: an external-scoped credential needs the
+                # declared scope (campaign:cancel), checked before anything is answered.
+                self._scope(connection, live, "campaign:cancel")
+            if live.get("role") != "human":
+                # Any non-person: own campaign only, whether or not it is a known loop agent.
+                agent_ops._own(campaign, live)
+            attempt = connection.execute(
+                "SELECT id, grant_id FROM campaign_stage_attempts WHERE campaign_id=? "
+                "AND stage_key=? AND attempt=?",
+                (campaign_id, stage_key, body.attempt),
+            ).fetchone()
+            earlier = agent_ops.end_requested(connection, attempt["id"]) if attempt else None
+            if earlier is not None:
+                return 200, {
+                    "campaign_id": campaign_id,
+                    "stage_key": stage_key,
+                    "attempt": body.attempt,
+                    "end_requested": True,
+                    "already_requested": True,
+                    "requested_at": earlier["created_at"],
+                    "next_step": agent_ops.hung_end_next_step(attempt["grant_id"]),
+                }
+            agent_ops.guard(connection, live, campaign, "end_hung", body.reason)
+            gate = agent_ops.hang_gate(
+                connection, campaign, stage_key, body.attempt, agent_ops._now()
+            )
+            revision, now = self._bump(
+                connection,
+                live,
+                campaign,
+                agent_ops.HUNG_END_EVENT,
+                {
+                    "stage_key": stage_key,
+                    "attempt": body.attempt,
+                    "reason": body.reason,
+                    "requested_by_role": live["role"],
+                    **gate,
+                },
+            )
+            return 200, {
+                "campaign_id": campaign_id,
+                "stage_key": stage_key,
+                "attempt": body.attempt,
+                "end_requested": True,
+                "requested_at": now,
+                "revision": revision,
+                "next_step": agent_ops.hung_end_next_step(attempt["grant_id"]),
+                **gate,
+            }
+
+        return self._mutate(
+            principal,
+            key,
+            "POST",
+            f"/campaigns/{campaign_id}/stages/{stage_key}/end-hung-live-check",
+            digest,
+            command,
         )
 
     def cancel_campaign_stage(self, principal, campaign_id, stage_key, key, digest, payload):
@@ -564,6 +768,27 @@ class CampaignSteeringCommands:
             raise _invalid(error) from None
 
         def command(connection, live):
+            guarded = agent_ops.guard(
+                connection,
+                live,
+                self._readable_campaign(connection, live, campaign_id),
+                "cancel_stage",
+                body.reason,
+            )
+            if guarded:
+                # A second cancel of the same stage is a no-op answer for an agent, not an
+                # error it would loop on.
+                done = connection.execute(
+                    "SELECT 1 FROM campaign_stage_cancels WHERE campaign_id=? AND stage_key=?",
+                    (campaign_id, stage_key),
+                ).fetchone()
+                if done is not None:
+                    return 200, {
+                        "campaign_id": campaign_id,
+                        "stage_key": stage_key,
+                        "cancel_requested": True,
+                        "already_requested": True,
+                    }
             campaign = self._steerable(connection, live, campaign_id, body.expected_revision)
             stage = connection.execute(
                 "SELECT status FROM campaign_stages WHERE campaign_id=? AND stage_key=?",

@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 
 from .api import idempotency_key, principal
+from .route_access import declare_routes
 from .skills import CreateSkillSnapshot, ReleaseSkill, RevokeSkillRelease, SkillStore
 from .store import canonical_digest
 
@@ -81,3 +82,16 @@ def revoke_skill_release(
             actor, release_id, key, canonical_digest(payload), body.expected_revision
         )
     )
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/skills": "owner",
+        "GET /projects/{project_id}/skills": "read",
+        "GET /skills/{skill_id}": "read",
+        "POST /skills/{skill_id}/releases": "owner",
+        "GET /skills/{skill_id}/releases": "read",
+        "POST /skill-releases/{release_id}/revoke": "owner",
+    },
+)

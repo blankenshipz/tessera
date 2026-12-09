@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 
 from .api import idempotency_key, principal
 from .dataset_staging import StageArtifactSnapshot
+from .route_access import declare_routes
 
 router = APIRouter()
 Actor = Annotated[dict, Depends(principal)]
@@ -24,3 +25,12 @@ def stage(project_id: str, body: StageArtifactSnapshot, request: Request, actor:
 @router.get("/snapshots/{snapshot_id}/staging")
 def staging(snapshot_id: str, request: Request, actor: Actor):
     return request.app.state.dataset_staging.get_staging(actor, snapshot_id)
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/artifact-snapshots": "owner",
+        "GET /snapshots/{snapshot_id}/staging": "read",
+    },
+)

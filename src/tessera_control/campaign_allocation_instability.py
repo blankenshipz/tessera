@@ -100,12 +100,18 @@ def route_class(state: Mapping[str, Any]) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _first_seen(receipt: Mapping[str, Any]) -> datetime | None:
+    """When a readback's answer was first seen: a receipt that stands for several unchanged
+    polls (ADR 0274) carries the first one's time as ``first_observed_at``."""
+    return _parse(receipt.get("first_observed_at") or receipt.get("observed_at"))
+
+
 def _started(state: Mapping[str, Any]) -> datetime | None:
     """When the route first ran: the first readback that saw it running, else the first
     ``start``/``create`` effect."""
     for receipt in state.get("receipts") or ():
         if receipt.get("state") == "running":
-            found = _parse(receipt.get("observed_at"))
+            found = _first_seen(receipt)
             if found is not None:
                 return found
     for effect in state.get("effects") or ():
@@ -126,7 +132,7 @@ def _reallocated_at(state: Mapping[str, Any]) -> datetime | None:
             first is not None and allocation and allocation != first
         )
         if changed:
-            return _parse(receipt.get("observed_at"))
+            return _first_seen(receipt)
         first = first or allocation
     return None
 

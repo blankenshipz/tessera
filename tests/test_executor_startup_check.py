@@ -64,7 +64,7 @@ def _bad_files(tmp_path):
     return {
         "unknown key": lambda: _file(tmp_path, surprise=1),
         "bool width": lambda: _file(tmp_path, max_concurrent_paid_routes=True),
-        "width too large": lambda: _file(tmp_path, max_concurrent_paid_routes=5),
+        "width too large": lambda: _file(tmp_path, max_concurrent_paid_routes=65),
         "width zero": lambda: _file(tmp_path, max_concurrent_paid_routes=0),
         "unknown profile": lambda: _file(tmp_path, profile="no-such"),
         "custody differs": lambda: _custody(tmp_path, workload_host="other.example"),

@@ -10,7 +10,9 @@ already holds.
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -21,13 +23,25 @@ log = logging.getLogger(__name__)
 # A write transaction held longer than this is logged once (milliseconds).
 SLOW_WRITE_THRESHOLD_MS = 250.0
 _MESSAGE_LIMIT = 200
-_PRAGMAS = ("journal_mode", "busy_timeout", "synchronous")
+_PRAGMAS = (
+    "journal_mode",
+    "busy_timeout",
+    "synchronous",
+    "cache_spill",
+    "wal_autocheckpoint",
+    "journal_size_limit",
+)
+# A WAL file larger than this is logged (at most once per interval per database). Half the
+# 2 GB WAL-mode rollback trigger, so the warning comes before the trigger is reached.
+WAL_WARN_BYTES = 1 << 30
+WAL_WARN_INTERVAL_SECONDS = 60.0
+_wal_warned_at: dict[str, float] = {}
 _logged_scopes: set[str] = set()
 _logged_lock = threading.Lock()
 
 
 def pragma_snapshot(connection: sqlite3.Connection | None) -> dict[str, object]:
-    """journal_mode, busy_timeout and synchronous of an open connection; empty when unknown."""
+    """The connection settings in ``_PRAGMAS`` of an open connection; empty when unknown."""
     values: dict[str, object] = {}
     if connection is None:
         return values
@@ -100,15 +114,44 @@ def log_if_slow(
     threshold_ms: float | None = None,
     logger: logging.Logger | None = None,
     clock=time.monotonic,
+    detail=None,
 ) -> None:
-    """Log one line when ``clock() - started`` exceeds the slow-write threshold."""
+    """Log one line when ``clock() - started`` exceeds the slow-write threshold.
+
+    ``detail`` is an optional callable returning extra ``key=value`` text, evaluated only for a
+    slow write; it must carry timings, counts and code locations, never SQL, rows or secrets."""
     limit = SLOW_WRITE_THRESHOLD_MS if threshold_ms is None else threshold_ms
     held = (clock() - started) * 1000
     if held > limit:
         try:
-            (logger or log).warning("slow_write_transaction op=%s held_ms=%.0f", label, held)
+            extra = detail() if detail is not None else ""
+        except Exception:  # noqa: BLE001 - never disturb the caller
+            extra = ""
+        try:
+            if extra:
+                (logger or log).warning(
+                    "slow_write_transaction op=%s held_ms=%.0f %s", label, held, extra
+                )
+            else:
+                (logger or log).warning("slow_write_transaction op=%s held_ms=%.0f", label, held)
         except Exception:  # noqa: BLE001 - never disturb the caller
             pass
+
+
+def caller_site(skip_files: tuple[str, ...] = ()) -> str:
+    """``module.py:line:function`` of the nearest caller outside contextlib and ``skip_files``
+    (file basenames); ``unknown`` when not found. Only a code location, never data."""
+    try:
+        frame = sys._getframe(1)
+        skipped = {"contextlib.py", "sqlite_diagnostics.py", *skip_files}
+        while frame is not None and os.path.basename(frame.f_code.co_filename) in skipped:
+            frame = frame.f_back
+        if frame is None:
+            return "unknown"
+        code = frame.f_code
+        return f"{os.path.basename(code.co_filename)}:{frame.f_lineno}:{code.co_name}"
+    except Exception:  # noqa: BLE001 - diagnostics must never disturb the caller
+        return "unknown"
 
 
 @contextmanager
@@ -130,7 +173,7 @@ def watch_write_transaction(
 def log_connection_pragmas_once(
     connection: sqlite3.Connection, scope: str, *, logger: logging.Logger | None = None
 ) -> None:
-    """Log journal_mode, busy_timeout and synchronous once per process for ``scope``."""
+    """Log the connection settings in ``_PRAGMAS`` once per process for ``scope``."""
     with _logged_lock:
         if scope in _logged_scopes:
             return
@@ -144,3 +187,38 @@ def log_connection_pragmas_once(
         )
     except Exception:  # noqa: BLE001
         pass
+
+
+def wal_bytes(database_path) -> int | None:
+    """Size of the database's ``-wal`` file, or None when there is none (or it is unreadable)."""
+    try:
+        return os.stat(f"{database_path}-wal").st_size
+    except OSError:
+        return None
+
+
+def log_wal_size_if_large(
+    database_path,
+    *,
+    threshold_bytes: int | None = None,
+    logger: logging.Logger | None = None,
+    clock=time.monotonic,
+) -> int | None:
+    """Log ``sqlite_wal_large`` when the WAL file exceeds the threshold; at most once per
+    interval per database. One ``stat`` call; returns the size it saw. Never raises."""
+    try:
+        size = wal_bytes(database_path)
+        limit = WAL_WARN_BYTES if threshold_bytes is None else threshold_bytes
+        if size is None or size <= limit:
+            return size
+        key = str(database_path)
+        now = clock()
+        with _logged_lock:
+            last = _wal_warned_at.get(key)
+            if last is not None and now - last < WAL_WARN_INTERVAL_SECONDS:
+                return size
+            _wal_warned_at[key] = now
+        (logger or log).warning("sqlite_wal_large wal_bytes=%d threshold_bytes=%d", size, limit)
+        return size
+    except Exception:  # noqa: BLE001 - diagnostics must never disturb the caller
+        return None

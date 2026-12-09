@@ -46,6 +46,9 @@ class RerunCampaign(BaseModel):
     mode: Literal["failed_stages", "identical"] = "failed_stages"
     stage_keys: Annotated[list[str], Field(min_length=1, max_length=64)] | None = None
     budget_cap_cents: Annotated[int, Field(strict=True, ge=0, le=5000)] | None = None
+    # ADR 0281: why (required of an on-platform agent, 1-300 plain-words characters; stored on
+    # the lineage event, never executed).
+    reason: Annotated[str, Field(min_length=1, max_length=1000)] | None = None
 
 
 def _dependencies(stage: dict[str, Any]) -> list[str]:

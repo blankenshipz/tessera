@@ -1,0 +1,659 @@
+"""The owner's talk surface for live on-platform agents (ADR 0256).
+
+The owner talks to a named agent (``chem-researcher``) through owner-only routes; the agent host
+(the always-on supervisor, ``tessera_agent.agent_supervisor``) reads what the owner said and
+reports what its agents did through two host routes. Everything is an event in the ``events``
+table, written with its idempotency record in one transaction: no migration.
+
+Owner-only (``owner`` in the route-access table; agent, worker and loop credentials are refused
+``owner_route_denied`` before the handler, and this store requires a human again):
+
+* ``agent.owner_message``: ``say``. The text is data for the agent; it never grants, approves
+  or changes a permission, a cap or a toolset.
+* ``agent.paused`` / ``agent.resumed``: the per-agent pause flag (no new run, no resume).
+* ``agent.host_bound``: bind the agent's name to one agent-host principal, or release it
+  (``host_principal_id`` null). A bound name is reported for, and its inbox read, by that
+  principal only; binding another principal reassigns it.
+* ``agent.stop_requested``: stop the agent's open runs. Also writes the ordinary per-run stop
+  (``agent_run.stop_requested``) for each open run the host last reported, so a running loop
+  observes it through its existing signals.
+* reads: the agents and their latest reported status, the reported log, the proposal log and
+  the open owner questions.
+
+Agent host (an agent credential enrolled with ``loop:pause``, the agent-loop control scope):
+
+* ``agent.reported``: status, new log entries and changed proposals. A name the owner bound is
+  held by the bound principal. An unbound name is held by the first principal that reports it
+  (since the owner's last release); another principal is refused for that name (report and
+  inbox). Bind the host before it first reports to rule out another credential claiming it.
+* the inbox: owner messages, pause/resume/stop, the pause flag, the project kill flag, and the
+  owner answers after a cursor for runs this host reported or asked a question in.
+
+A report is what the host says it did; the run log on the host is the record, and campaigns,
+approvals and receipts stay in their own tables.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from typing import Annotated, Any
+
+from pydantic import Field, StringConstraints
+
+from .agent_loop_control import (
+    ANSWER_EVENT,
+    CLEAR_EVENT,
+    KILL_EVENT,
+    QUESTION_EVENT,
+    STOP_EVENT,
+    AgentLoopControlStore,
+    Text8000,
+)
+from .models import NonBlank200, StrictRequest
+from .store import Forbidden, NotFound, StoreError, _connect
+
+AGENT_PATTERN = r"^[a-z][a-z0-9_-]{0,63}$"
+_AGENT = re.compile(AGENT_PATTERN)
+PROPOSAL_PATTERN = r"^prop_[0-9a-f]{24}$"
+
+MESSAGE_EVENT = "agent.owner_message"
+PAUSE_EVENT = "agent.paused"
+RESUME_EVENT = "agent.resumed"
+AGENT_STOP_EVENT = "agent.stop_requested"
+HOST_EVENT = "agent.host_bound"
+REPORT_EVENT = "agent.reported"
+CONTROL_EVENTS = (PAUSE_EVENT, RESUME_EVENT, AGENT_STOP_EVENT)
+REPORT_MAX_BYTES = 512 * 1024
+LIST_CAP = 200
+
+MESSAGE_BOUNDARY = (
+    "Recorded as data for the agent. A message never grants, approves or changes a permission, "
+    "a cap or a toolset; the agent's reply appears in its log and status."
+)
+CONTROL_BOUNDARY = (
+    "Records the owner's request. It does not prove the agent host observed it; the host's "
+    "next report and its run log record that."
+)
+REPORT_BOUNDARY = (
+    "Reported by the agent host. A report is not proof that a run did anything: the run log on "
+    "the host is the record, and campaigns, approvals and receipts stay in their own tables."
+)
+
+
+class SayToAgent(StrictRequest):
+    text: Text8000
+
+
+class AgentControl(StrictRequest):
+    reason: NonBlank200
+
+
+class AgentHostBind(StrictRequest):
+    # None releases the name: the next principal to report holds it.
+    host_principal_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.:-]{1,128}$")] | None
+    reason: NonBlank200
+
+
+class AgentReport(StrictRequest):
+    status: dict[str, Any]
+    log: Annotated[list[dict[str, Any]], Field(max_length=LIST_CAP)] = []
+    proposals: Annotated[list[dict[str, Any]], Field(max_length=LIST_CAP)] = []
+
+
+AgentName = Annotated[str, StringConstraints(pattern=AGENT_PATTERN)]
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _check_agent(agent: str) -> None:
+    if not isinstance(agent, str) or not _AGENT.fullmatch(agent):
+        raise StoreError("Invalid agent name.")
+
+
+class AgentTalkStore(AgentLoopControlStore):
+    # -- shared -----------------------------------------------------------------------------
+    @staticmethod
+    def _agent_events(connection, actor, project_id, agent, types, *, after=0, order="ASC"):
+        marks = ",".join("?" for _ in types)
+        return connection.execute(
+            "SELECT cursor, created_at, actor_principal_id, event_type, payload_json FROM events "
+            f"WHERE org_id=? AND project_id=? AND event_type IN ({marks}) "
+            "AND json_extract(payload_json,'$.agent')=? AND cursor>? "
+            f"ORDER BY cursor {order} LIMIT ?",
+            (actor["org_id"], project_id, *types, agent, after, LIST_CAP),
+        ).fetchall()
+
+    @staticmethod
+    def _binding(connection, actor, project_id, agent):
+        """The owner's latest bind or release of the name, or None."""
+        row = connection.execute(
+            "SELECT cursor, payload_json FROM events WHERE org_id=? AND project_id=? "
+            "AND event_type=? AND json_extract(payload_json,'$.agent')=? "
+            "ORDER BY cursor DESC LIMIT 1",
+            (actor["org_id"], project_id, HOST_EVENT, agent),
+        ).fetchone()
+        if row is None:
+            return None
+        return {"cursor": row["cursor"], **json.loads(row["payload_json"])}
+
+    def _holder(self, connection, actor, project_id, agent) -> str | None:
+        """The bound principal; else the first to report since the last release."""
+        binding = self._binding(connection, actor, project_id, agent)
+        if binding is not None and binding.get("host_principal_id"):
+            return binding["host_principal_id"]
+        row = connection.execute(
+            "SELECT actor_principal_id FROM events WHERE org_id=? AND project_id=? "
+            "AND event_type=? AND json_extract(payload_json,'$.agent')=? AND cursor>? "
+            "ORDER BY cursor LIMIT 1",
+            (actor["org_id"], project_id, REPORT_EVENT, agent, binding["cursor"] if binding else 0),
+        ).fetchone()
+        return None if row is None else row["actor_principal_id"]
+
+    def _host(self, connection, actor, project_id, agent, *, first_ok: bool) -> None:
+        """The agent host: an agent credential with ``loop:pause`` that holds the name."""
+        if actor["role"] != "agent":
+            raise Forbidden("Only the agent host's credential reports for an agent.")
+        self._authorize(connection, actor, project_id)
+        holder = self._holder(connection, actor, project_id, agent)
+        if holder is None and not first_ok:
+            raise Forbidden("This agent has not reported yet; report before reading its inbox.")
+        if holder is not None and holder != actor["id"]:
+            raise Forbidden("Another principal hosts this agent.")
+
+    def _paused(self, connection, actor, project_id, agent) -> bool:
+        rows = connection.execute(
+            "SELECT event_type FROM events WHERE org_id=? AND project_id=? AND event_type IN "
+            "(?,?) AND json_extract(payload_json,'$.agent')=? ORDER BY cursor DESC LIMIT 1",
+            (actor["org_id"], project_id, PAUSE_EVENT, RESUME_EVENT, agent),
+        ).fetchone()
+        return rows is not None and rows["event_type"] == PAUSE_EVENT
+
+    @staticmethod
+    def _killed(connection, actor, project_id) -> bool:
+        row = connection.execute(
+            "SELECT event_type FROM events WHERE org_id=? AND project_id=? AND event_type IN "
+            "(?,?) ORDER BY cursor DESC LIMIT 1",
+            (actor["org_id"], project_id, KILL_EVENT, CLEAR_EVENT),
+        ).fetchone()
+        return row is not None and row["event_type"] == KILL_EVENT
+
+    def _reader(self, principal, project_id, guard, reader):
+        connection = _connect(self.database_path)
+        try:
+            connection.execute("BEGIN")
+            actor = self._actor(connection, principal)
+            guard(connection, actor)
+            return reader(connection, actor)
+        finally:
+            connection.close()
+
+    def _latest_report(self, connection, actor, project_id, agent):
+        row = connection.execute(
+            "SELECT cursor, created_at, actor_principal_id, payload_json FROM events "
+            "WHERE org_id=? AND project_id=? AND event_type=? "
+            "AND json_extract(payload_json,'$.agent')=? "
+            "AND json_extract(payload_json,'$.has_status')=1 ORDER BY cursor DESC LIMIT 1",
+            (actor["org_id"], project_id, REPORT_EVENT, agent),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "cursor": row["cursor"],
+            "reported_at": row["created_at"],
+            "host_principal_id": row["actor_principal_id"],
+            "status": json.loads(row["payload_json"])["status"],
+        }
+
+    # -- owner commands ---------------------------------------------------------------------
+    def say(self, principal, project_id, agent, key, payload):
+        _check_agent(agent)
+        body = self._body(SayToAgent, payload)
+        text = body["text"]
+
+        def command(connection, actor):
+            self._owner_only(connection, actor, project_id)
+            cursor, at = self._write(
+                connection,
+                actor,
+                project_id,
+                MESSAGE_EVENT,
+                {
+                    "agent": agent,
+                    "text": text,
+                    "text_sha256": _sha(text),
+                    "scope": "agent_owner_message",
+                },
+            )
+            return 201, {
+                "event": MESSAGE_EVENT,
+                "message_id": f"msg-{cursor}",
+                "cursor": cursor,
+                "recorded_at": at,
+                "agent": agent,
+                "boundary": MESSAGE_BOUNDARY,
+            }
+
+        return self._command(
+            principal, project_id, key, f"/agents/{agent}/messages", body,
+            self._owner_only, command,
+        )  # fmt: skip
+
+    def _control(self, principal, project_id, agent, key, payload, event, verb):
+        _check_agent(agent)
+        body = self._body(AgentControl, payload)
+
+        def command(connection, actor):
+            self._owner_only(connection, actor, project_id)
+            stopped: list[str] = []
+            if event == AGENT_STOP_EVENT:
+                report = self._latest_report(connection, actor, project_id, agent)
+                status = report["status"] if report else {}
+                for run_id in status.get("open_runs") or ():
+                    if isinstance(run_id, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", run_id):
+                        self._write(
+                            connection,
+                            actor,
+                            project_id,
+                            STOP_EVENT,
+                            {
+                                "run_id": run_id,
+                                "agent": agent,
+                                "reason": body["reason"],
+                                "reason_sha256": _sha(body["reason"]),
+                                "scope": "agent_run_stop_request",
+                            },
+                        )
+                        stopped.append(run_id)
+            cursor, at = self._write(
+                connection,
+                actor,
+                project_id,
+                event,
+                {
+                    "agent": agent,
+                    "reason": body["reason"],
+                    "reason_sha256": _sha(body["reason"]),
+                    "runs": stopped,
+                    "scope": event,
+                },
+            )
+            return 201, {
+                "event": event,
+                "cursor": cursor,
+                "recorded_at": at,
+                "agent": agent,
+                **({"runs_stop_requested": stopped} if event == AGENT_STOP_EVENT else {}),
+                "boundary": CONTROL_BOUNDARY,
+            }
+
+        return self._command(
+            principal, project_id, key, f"/agents/{agent}/{verb}", body,
+            self._owner_only, command,
+        )  # fmt: skip
+
+    def bind_host(self, principal, project_id, agent, key, payload):
+        """Bind the name to one agent-host principal of the organization, or release it."""
+        _check_agent(agent)
+        body = self._body(AgentHostBind, payload)
+        host = body["host_principal_id"]
+
+        def command(connection, actor):
+            self._owner_only(connection, actor, project_id)
+            if host is not None:
+                found = connection.execute(
+                    "SELECT 1 FROM principals WHERE id=? AND org_id=? AND role='agent' "
+                    "AND revoked_at IS NULL",
+                    (host, actor["org_id"]),
+                ).fetchone()
+                if found is None:
+                    raise StoreError("No active agent principal has that id.")
+            cursor, at = self._write(
+                connection,
+                actor,
+                project_id,
+                HOST_EVENT,
+                {
+                    "agent": agent,
+                    "host_principal_id": host,
+                    "reason": body["reason"],
+                    "reason_sha256": _sha(body["reason"]),
+                    "scope": HOST_EVENT,
+                },
+            )
+            return 201, {
+                "event": HOST_EVENT,
+                "cursor": cursor,
+                "recorded_at": at,
+                "agent": agent,
+                "host_principal_id": host,
+                "boundary": CONTROL_BOUNDARY,
+            }
+
+        return self._command(
+            principal, project_id, key, f"/agents/{agent}/host", body,
+            self._owner_only, command,
+        )  # fmt: skip
+
+    def pause(self, principal, project_id, agent, key, payload):
+        return self._control(principal, project_id, agent, key, payload, PAUSE_EVENT, "pause")
+
+    def resume(self, principal, project_id, agent, key, payload):
+        return self._control(principal, project_id, agent, key, payload, RESUME_EVENT, "resume")
+
+    def stop(self, principal, project_id, agent, key, payload):
+        return self._control(principal, project_id, agent, key, payload, AGENT_STOP_EVENT, "stop")
+
+    # -- owner reads ------------------------------------------------------------------------
+    def _owner_guard(self, project_id):
+        return lambda connection, actor: self._owner_only(connection, actor, project_id)
+
+    def _summary(self, connection, actor, project_id, agent):
+        report = self._latest_report(connection, actor, project_id, agent)
+        status = report["status"] if report else {}
+        seen = status.get("inbox_cursor") if type(status.get("inbox_cursor")) is int else 0
+        pending = self._agent_events(
+            connection, actor, project_id, agent, (MESSAGE_EVENT,), after=seen
+        )
+        return {
+            "agent": agent,
+            "paused": self._paused(connection, actor, project_id, agent),
+            "killed": self._killed(connection, actor, project_id),
+            "reported_at": report["reported_at"] if report else None,
+            "host_principal_id": report["host_principal_id"] if report else None,
+            "bound_host_principal_id": (
+                self._binding(connection, actor, project_id, agent) or {}
+            ).get("host_principal_id"),
+            "state": status.get("state"),
+            "current_run": status.get("current_run"),
+            "model_cents_today": status.get("model_cents_today"),
+            "compute_cents_today": status.get("compute_cents_today"),
+            "open_proposals": status.get("open_proposals"),
+            "waiting_questions": status.get("waiting_questions") or [],
+            "last_reply": status.get("last_reply"),
+            "messages_not_yet_read": len(pending),
+            # ADR 0281: the host's plain-words "Actions I took" lines, as reported.
+            "actions": [a for a in status.get("actions") or () if isinstance(a, str)][:50],
+            # ADR 0281: the watchdog's plain-words state (idle, checked, or not acting).
+            "watchdog": (
+                status["watchdog"][:200] if isinstance(status.get("watchdog"), str) else None
+            ),
+        }
+
+    def list_agents(self, principal, project_id):
+        def reader(connection, actor):
+            names = [
+                row[0]
+                for row in connection.execute(
+                    "SELECT DISTINCT json_extract(payload_json,'$.agent') FROM events "
+                    "WHERE org_id=? AND project_id=? AND event_type IN (?,?,?,?,?,?) "
+                    "ORDER BY 1 LIMIT ?",
+                    (
+                        actor["org_id"],
+                        project_id,
+                        REPORT_EVENT,
+                        MESSAGE_EVENT,
+                        HOST_EVENT,
+                        *CONTROL_EVENTS,
+                        LIST_CAP,
+                    ),
+                )
+                if isinstance(row[0], str)
+            ]
+            return {
+                "agents": [self._summary(connection, actor, project_id, n) for n in names],
+                "boundary": REPORT_BOUNDARY,
+            }
+
+        return self._reader(principal, project_id, self._owner_guard(project_id), reader)
+
+    def status(self, principal, project_id, agent):
+        _check_agent(agent)
+
+        def reader(connection, actor):
+            report = self._latest_report(connection, actor, project_id, agent)
+            if report is None and not self._agent_events(
+                connection, actor, project_id, agent, (MESSAGE_EVENT, HOST_EVENT, *CONTROL_EVENTS)
+            ):
+                raise NotFound("No such agent has reported or been addressed.")
+            return {
+                **self._summary(connection, actor, project_id, agent),
+                "status": report["status"] if report else None,
+                "boundary": REPORT_BOUNDARY,
+            }
+
+        return self._reader(principal, project_id, self._owner_guard(project_id), reader)
+
+    def log(self, principal, project_id, agent, *, after=0, run_id=None, limit=LIST_CAP):
+        _check_agent(agent)
+
+        def reader(connection, actor):
+            entries: list[dict] = []
+            head = after
+            for row in self._agent_events(
+                connection, actor, project_id, agent, (REPORT_EVENT,), after=after
+            ):
+                head = row["cursor"]
+                for entry in json.loads(row["payload_json"]).get("log") or ():
+                    if run_id is None or entry.get("run_id") == run_id:
+                        entries.append({**entry, "cursor": row["cursor"]})
+                if len(entries) >= limit:
+                    break
+            return {"agent": agent, "entries": entries, "next_after": head}
+
+        return self._reader(principal, project_id, self._owner_guard(project_id), reader)
+
+    def _proposals(self, connection, actor, project_id):
+        latest: dict[str, dict] = {}
+        rows = connection.execute(
+            "SELECT cursor, payload_json FROM events WHERE org_id=? AND project_id=? "
+            "AND event_type=? AND json_extract(payload_json,'$.has_proposals')=1 ORDER BY cursor",
+            (actor["org_id"], project_id, REPORT_EVENT),
+        )
+        for row in rows:
+            payload = json.loads(row["payload_json"])
+            for proposal in payload.get("proposals") or ():
+                pid = proposal.get("proposal_id")
+                if isinstance(pid, str):
+                    latest[pid] = {**proposal, "agent": payload["agent"], "cursor": row["cursor"]}
+        return latest
+
+    def proposals(self, principal, project_id, *, agent=None, state=None):
+        def reader(connection, actor):
+            found = [
+                p
+                for p in self._proposals(connection, actor, project_id).values()
+                if (agent is None or p["agent"] == agent) and (state is None or p["state"] == state)
+            ]
+            found.sort(key=lambda p: (p.get("created_at") or 0, p["proposal_id"]))
+            return {"proposals": found, "boundary": REPORT_BOUNDARY}
+
+        return self._reader(principal, project_id, self._owner_guard(project_id), reader)
+
+    def proposal(self, principal, project_id, proposal_id):
+        def reader(connection, actor):
+            found = self._proposals(connection, actor, project_id).get(proposal_id)
+            if found is None:
+                raise NotFound("Proposal was not found.")
+            return {**found, "boundary": REPORT_BOUNDARY}
+
+        return self._reader(principal, project_id, self._owner_guard(project_id), reader)
+
+    def open_questions(self, principal, project_id):
+        def reader(connection, actor):
+            asked = connection.execute(
+                "SELECT cursor, created_at, payload_json FROM events WHERE org_id=? "
+                "AND project_id=? AND event_type=? ORDER BY cursor DESC LIMIT ?",
+                (actor["org_id"], project_id, QUESTION_EVENT, LIST_CAP),
+            ).fetchall()
+            answered = {
+                (row[0], row[1])
+                for row in connection.execute(
+                    "SELECT json_extract(payload_json,'$.run_id'), "
+                    "json_extract(payload_json,'$.question_id') FROM events WHERE org_id=? "
+                    "AND project_id=? AND event_type=?",
+                    (actor["org_id"], project_id, ANSWER_EVENT),
+                )
+            }
+            out = []
+            for row in asked:
+                payload = json.loads(row["payload_json"])
+                if (payload["run_id"], payload["question_id"]) in answered:
+                    continue
+                out.append(
+                    {
+                        "run_id": payload["run_id"],
+                        "question_id": payload["question_id"],
+                        "question": payload["question"],
+                        "options": payload.get("options") or [],
+                        "recorded_at": row["created_at"],
+                    }
+                )
+            return {"questions": out}
+
+        return self._reader(principal, project_id, self._owner_guard(project_id), reader)
+
+    # -- agent host -------------------------------------------------------------------------
+    def report(self, principal, project_id, agent, key, payload):
+        _check_agent(agent)
+        body = self._body(AgentReport, payload)
+        if len(json.dumps(body)) > REPORT_MAX_BYTES:
+            raise StoreError("The report is too large.")
+
+        def guard(connection, actor, project):
+            self._host(connection, actor, project, agent, first_ok=True)
+
+        def command(connection, actor):
+            guard(connection, actor, project_id)
+            cursor, at = self._write(
+                connection,
+                actor,
+                project_id,
+                REPORT_EVENT,
+                {
+                    "agent": agent,
+                    "status": body["status"],
+                    "log": body["log"],
+                    "proposals": body["proposals"],
+                    "has_status": 1,
+                    "has_proposals": 1 if body["proposals"] else 0,
+                    "scope": "agent_host_report",
+                },
+            )
+            return 201, {
+                "event": REPORT_EVENT,
+                "cursor": cursor,
+                "recorded_at": at,
+                "agent": agent,
+                "boundary": REPORT_BOUNDARY,
+            }
+
+        return self._command(
+            principal, project_id, key, f"/agents/{agent}/reports", body, guard, command
+        )
+
+    def inbox(self, principal, project_id, agent, *, after=0):
+        _check_agent(agent)
+
+        def guard(connection, actor):
+            self._host(connection, actor, project_id, agent, first_ok=False)
+
+        def reader(connection, actor):
+            messages, controls = [], []
+            rows = self._agent_events(
+                connection, actor, project_id, agent, (MESSAGE_EVENT, *CONTROL_EVENTS), after=after
+            )
+            for row in rows:
+                payload = json.loads(row["payload_json"])
+                if row["event_type"] == MESSAGE_EVENT:
+                    messages.append(
+                        {
+                            "message_id": f"msg-{row['cursor']}",
+                            "cursor": row["cursor"],
+                            "text": payload["text"],
+                            "recorded_at": row["created_at"],
+                        }
+                    )
+                else:
+                    controls.append(
+                        {
+                            "cursor": row["cursor"],
+                            "kind": row["event_type"].split(".", 1)[1],
+                            "reason": payload.get("reason"),
+                            "runs": payload.get("runs") or [],
+                            "recorded_at": row["created_at"],
+                        }
+                    )
+            answers = []
+            # Only answers for runs this host reported for this agent (in a report's open runs,
+            # waiting questions or log) or asked the question in: never another host's runs.
+            for row in connection.execute(
+                "SELECT a.cursor, a.created_at, a.payload_json FROM events a WHERE a.org_id=? "
+                "AND a.project_id=? AND a.event_type=? AND a.cursor>? AND ("
+                "EXISTS (SELECT 1 FROM events q WHERE q.org_id=a.org_id "
+                "AND q.project_id=a.project_id AND q.event_type=? AND q.actor_principal_id=? "
+                "AND json_extract(q.payload_json,'$.run_id')="
+                "json_extract(a.payload_json,'$.run_id')) "
+                "OR EXISTS (SELECT 1 FROM events r WHERE r.org_id=a.org_id "
+                "AND r.project_id=a.project_id AND r.event_type=? AND r.actor_principal_id=? "
+                "AND json_extract(r.payload_json,'$.agent')=? AND ("
+                "EXISTS (SELECT 1 FROM json_each(r.payload_json,'$.status.open_runs') o "
+                "WHERE o.value=json_extract(a.payload_json,'$.run_id')) "
+                "OR EXISTS (SELECT 1 FROM json_each(r.payload_json,'$.log') l "
+                "WHERE json_extract(l.value,'$.run_id')=json_extract(a.payload_json,'$.run_id')))"
+                ")) ORDER BY a.cursor LIMIT ?",
+                (
+                    actor["org_id"],
+                    project_id,
+                    ANSWER_EVENT,
+                    after,
+                    QUESTION_EVENT,
+                    actor["id"],
+                    REPORT_EVENT,
+                    actor["id"],
+                    agent,
+                    LIST_CAP,
+                ),
+            ):
+                payload = json.loads(row["payload_json"])
+                answers.append(
+                    {
+                        "cursor": row["cursor"],
+                        "run_id": payload["run_id"],
+                        "question_id": payload["question_id"],
+                        "answer": payload["answer"],
+                    }
+                )
+            # The head is the highest cursor both streams have delivered completely: a stream cut
+            # at LIST_CAP holds the head at its last row, so nothing is skipped.
+            ends = [(rows[-1]["cursor"] if rows else after, len(rows) >= LIST_CAP)]
+            ends.append((answers[-1]["cursor"] if answers else after, len(answers) >= LIST_CAP))
+            capped = [cursor for cursor, cut in ends if cut]
+            head = min(capped) if capped else max(cursor for cursor, _ in ends)
+            return {
+                "agent": agent,
+                "after": after,
+                "head": head,
+                "messages": messages,
+                "controls": controls,
+                "answers": answers,
+                "paused": self._paused(connection, actor, project_id, agent),
+                "killed": self._killed(connection, actor, project_id),
+                "boundary": MESSAGE_BOUNDARY,
+            }
+
+        return self._reader(principal, project_id, guard, reader)
+
+
+__all__ = [
+    "AGENT_PATTERN",
+    "AgentControl",
+    "AgentHostBind",
+    "AgentName",
+    "AgentReport",
+    "AgentTalkStore",
+    "SayToAgent",
+]

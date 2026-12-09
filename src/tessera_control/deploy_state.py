@@ -274,7 +274,31 @@ def check_frame_verdict_read(document: Any, guardian_status_file: Path | None = 
     reason = "ok"
     summary = ""
     path = document.get("salad_guardian_read")
-    if path is None:
+    paths = document.get("salad_guardian_reads")
+    if path is not None and paths is not None:
+        reason = "config_invalid"
+        summary = "Set salad_guardian_read or salad_guardian_reads, not both."
+    elif paths is not None:
+        # Several executor/guardian pairs: one reader config per guardian.
+        from .guardian_record_reader import MAX_GUARDIAN_READERS, MIN_GUARDIAN_READERS
+
+        try:
+            if (
+                not isinstance(paths, list)
+                or not MIN_GUARDIAN_READERS <= len(paths) <= MAX_GUARDIAN_READERS
+                or any(not isinstance(p, str) or not p.startswith("/") for p in paths)
+                or len(set(paths)) != len(paths)
+            ):
+                raise ValueError("salad_guardian_reads must list 2 to 8 distinct absolute paths")
+            from .guardian_record_reader import load_reader_config
+
+            fields = [load_reader_config(p) for p in paths]
+            if len({(f["host"], f["certificate_sha256"]) for f in fields}) != len(fields):
+                raise ValueError("salad_guardian_reads must name distinct guardians")
+        except ValueError as error:
+            reason = "config_invalid"
+            summary = f"salad_guardian_reads is unusable: {error}."
+    elif path is None:
         reason = "config_missing"
         summary = "Salad profiles are configured but salad_guardian_read is absent."
     else:

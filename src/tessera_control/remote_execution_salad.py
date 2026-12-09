@@ -41,6 +41,16 @@ def preflight_refusal(preflight, action, provider_id, *, max_age=PREFLIGHT_MAX_A
     return None
 
 
+# Across every org: a Salad group name is reserved once, whoever proposed it.
+_GROUP_RESERVED_SQL = (
+    "SELECT 1 FROM events WHERE event_type='remote_execution.state' "
+    "AND json_extract(payload_json,'$.proposal.selection.salad.organization')=? "
+    "AND json_extract(payload_json,'$.proposal.selection.salad.project')=? "
+    "AND json_extract(payload_json,'$.proposal.selection.salad.group')=?"
+)
+_MAX_CURSOR = 2**63 - 1
+
+
 class SaladRouteHooks(RouteHooks):
     group_cleanup = True
 
@@ -48,18 +58,34 @@ class SaladRouteHooks(RouteHooks):
         if proposal["selection"]["target"] == "salad_inference":
             raise Conflict("Salad inference is reserved, not executable.")
 
-    def on_propose(self, db, op, selection, admit_workload):
+    def on_propose(self, db, op, selection, admit_workload, *, reserved_through=None):
         if selection["salad"]:
             admit_workload(db, op["project_id"], selection, op["worker_principal_id"])
             salad = selection["salad"]
-            if db.execute(
-                "SELECT 1 FROM events WHERE event_type='remote_execution.state' "
-                "AND json_extract(payload_json,'$.proposal.selection.salad.organization')=? "
-                "AND json_extract(payload_json,'$.proposal.selection.salad.project')=? "
-                "AND json_extract(payload_json,'$.proposal.selection.salad.group')=?",
-                (salad["organization"], salad["project"], salad["group"]),
-            ).fetchone():
+            if reserved_through is None:
+                reserved = db.execute(
+                    _GROUP_RESERVED_SQL,
+                    (salad["organization"], salad["project"], salad["group"]),
+                ).fetchone()
+            else:
+                # Every event at or below the watermark was read before the lock in short
+                # windows (ADR 0258); only newer ones are read here.
+                watermark, reserved = reserved_through
+                reserved = reserved or self.group_reserved(db, selection, watermark, _MAX_CURSOR)
+            if reserved:
                 raise Conflict("Salad group already reserved; one immutable group per attempt.")
+
+    def group_reserved(self, db, selection, low, high):
+        salad = selection.get("salad")
+        if not salad:
+            return False
+        return (
+            db.execute(
+                _GROUP_RESERVED_SQL + " AND cursor > ? AND cursor <= ? LIMIT 1",
+                (salad["organization"], salad["project"], salad["group"], low, high),
+            ).fetchone()
+            is not None
+        )
 
     def cleanup_group(self, selection):
         return (selection.get("salad") or {}).get("group")

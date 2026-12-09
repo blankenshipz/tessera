@@ -512,10 +512,15 @@ def test_autonomy_gates_approve_resume_but_not_reject_or_cancel(make_broker):
     assert rejected["stop_provenance"]["decision_class"] == "owner_unlabelled"
 
     _, session = store.create(bare, h.grant["task_id"], "s2", plan)
-    with pytest.raises(Forbidden, match="X-Tessera-Automation"):
-        command(store, bare, session, "approve", plan_digest=session["plan_digest"])
-    session = command(store, labelled, session, "approve", plan_digest=session["plan_digest"])
-    assert session["approval_provenance"] == {
+    # ADR 0202: a bare owner is admitted to approve; the decision is recorded unlabelled.
+    session = command(store, bare, session, "approve", plan_digest=session["plan_digest"])
+    assert session["approval_provenance"]["decision_class"] == "owner_unlabelled"
+    assert session["approval_provenance"]["credential_kind"] == "local_owner"
+    _, labelled_session = store.create(bare, h.grant["task_id"], "s3", plan)
+    labelled_session = command(
+        store, labelled, labelled_session, "approve", plan_digest=labelled_session["plan_digest"]
+    )
+    assert labelled_session["approval_provenance"] == {
         "credential_kind": "local_owner",
         "decision_class": "owner_automation_unverified",
         "automation": True,

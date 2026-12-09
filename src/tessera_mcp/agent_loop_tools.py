@@ -1,8 +1,10 @@
-"""Opt-in MCP tools to see and pause the standing agent loop (ADR 0089).
+"""Opt-in MCP tools to see and pause the agent loop (ADR 0089, ADR 0203).
 
 The loop's kill switch is a marker file (ADR 0085). These tools read that marker and, optionally,
-the loop's call ledger, and can create the marker. Nothing here removes or edits a marker, and
-nothing here talks to the control API, a provider or a worker.
+the standing loop's call ledger and the agent runs' log, and can create the marker. The same
+marker is the agent runs' global kill (ADR 0203): every run reading it ends ``killed`` at its next
+guard check and logs that it observed the kill. Nothing here removes or edits a marker, and
+nothing here talks to a provider or a worker.
 """
 
 from __future__ import annotations
@@ -65,6 +67,59 @@ def _read_ledger(ledger_path: Path | None) -> dict[str, Any]:
         return empty
 
 
+RUNS_CAP = 50
+
+
+def _read_runs(run_store_dir: Path | None) -> list[dict[str, Any]] | None:
+    """Agent runs from the run log, read-only: state, and per-run stop requested vs observed.
+    None when no run log is configured or it cannot be read; never invented."""
+    if run_store_dir is None:
+        return None
+    try:
+        path = Path(os.path.abspath(run_store_dir)) / "reasoning.sqlite3"
+        uri = path.as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)) as conn:
+            runs = conn.execute(
+                "SELECT id, parent_run_id, synthetic FROM agent_runs "
+                "ORDER BY created_at DESC, id LIMIT ?",
+                (RUNS_CAP,),
+            ).fetchall()
+            found = []
+            for run_id, parent, synthetic in runs:
+                state = conn.execute(
+                    "SELECT state, code FROM agent_run_events WHERE run_id=? AND kind='state' "
+                    "ORDER BY seq DESC LIMIT 1",
+                    (run_id,),
+                ).fetchone()
+                requested = conn.execute(
+                    "SELECT MIN(requested_at) FROM agent_run_requests "
+                    "WHERE run_id=? AND kind='stop'",
+                    (run_id,),
+                ).fetchone()[0]
+                observed = conn.execute(
+                    "SELECT code, observed_at, as_of_cursor_in FROM agent_run_events "
+                    "WHERE run_id=? AND kind='guard' AND code IN ('run_stopped','killed') "
+                    "ORDER BY seq LIMIT 1",
+                    (run_id,),
+                ).fetchone()
+                found.append(
+                    {
+                        "run_id": run_id,
+                        "parent_run_id": parent,
+                        "synthetic": bool(synthetic),
+                        "state": state[0] if state else "new",
+                        "code": state[1] if state else None,
+                        "stop_requested_at": requested,
+                        "stop_observed": None
+                        if observed is None
+                        else {"code": observed[0], "observed_at": observed[1], "ref": observed[2]},
+                    }
+                )
+        return found
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+
+
 def _open_private_parent(marker_path: Path) -> int:
     """Open the marker's parent directory and check it; return the directory fd."""
     parent = marker_path.parent
@@ -93,9 +148,11 @@ def register_agent_loop_tools(
     marker_path: Path,
     ledger_path: Path | None = None,
     client: ControlClient | None = None,
+    run_store_dir: Path | None = None,
 ) -> None:
     """``client`` makes a pause a recorded platform act (an authenticated control call that
-    writes an event) before the local marker is created; without it the tool is marker-only."""
+    writes an event) before the local marker is created; without it the tool is marker-only.
+    ``run_store_dir`` is the agent runs' state directory, read-only, for the status view."""
     marker_path = Path(marker_path)
     switch = KillSwitch(marker_path)
 
@@ -106,9 +163,11 @@ def register_agent_loop_tools(
         """Show whether the standing agent loop's kill switch is engaged, plus ledger state.
 
         `engaged` is the loop's own fail-closed answer: a marker that exists, cannot be read or
-        has a missing parent directory all count as engaged. Ledger fields are null when no
-        ledger is configured or it cannot be read; they are never invented. The ledger is
-        opened read-only.
+        has a missing parent directory all count as engaged. The same marker is the agent
+        runs' global kill. Ledger fields are null when no ledger is configured or it cannot be
+        read; they are never invented. ``agent_runs`` lists recent agent runs with their state
+        and, per run, when a stop was requested and when (and whether) the run observed it; it
+        is null when no run log is configured. Everything is opened read-only.
         """
         engaged = switch.engaged()
         if not engaged:
@@ -121,6 +180,8 @@ def register_agent_loop_tools(
             "engaged": engaged,
             "reason": reason,
             **_read_ledger(ledger_path),
+            "global_kill_engaged": engaged,
+            "agent_runs": _read_runs(run_store_dir),
             "boundary": BOUNDARY,
         }
 

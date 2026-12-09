@@ -19,6 +19,7 @@ from fastapi import APIRouter, Query, Request
 
 from .agent_campaign_reads import BOUNDARY, LOGS_SCOPE, AgentCampaignReads
 from .external_agent_api import Actor
+from .route_access import declare_routes
 from .stage_watch import EVENT_TYPE, OBSERVATION_PROOF
 from .stage_watch_decisions import DECISION_EVENT_TYPE
 from .stage_watch_limits import DECISION_KIND_REASONS
@@ -173,3 +174,11 @@ def stage_watch(
     return request.app.state.stage_watch_read.campaign_stage_watch(
         actor, campaign_id, offset, limit
     )
+
+
+declare_routes(
+    router,
+    {
+        "GET /campaigns/{campaign_id}/stage-watch": "read",
+    },
+)

@@ -34,8 +34,13 @@ a call or touch the network, never clear the per-finding rows, append an ``opera
 ``uncertain_resolved`` receipt to the journal, print one line and exit 0. They cannot be combined
 with ticking.
 
+Credential: before the journal or ledger is opened, a ticking start checks the configured token
+with one ``GET /me`` and refuses (exit 78, fixed reason code, never the token) when it is an owner
+principal's token, a person's session, any human-role credential or cannot be read (ADR 0202).
+Recovery and the disabled path make no call and need no check.
+
 Exit codes: 0 stopped (or disabled, or recovered), 2 configuration error or refusal, 3 the loop is
-halted.
+halted, 78 the configured token is not a usable agent credential.
 """
 
 from __future__ import annotations
@@ -65,6 +70,7 @@ from tessera_agent.standing_loop import (
 from tessera_agent.stuck_loop_action import NO_MODEL, StuckOfferHandler
 from tessera_agent.stuck_loop_control import StuckControl
 from tessera_agent.stuck_work_source import MAX_ITEMS, StuckWorkSource
+from tessera_control.agent_credential_guard import AsyncWhoami, refuse_owner_credential
 
 try:
     from tessera_agent.model_destinations import FORBIDDEN_ENVIRONMENT
@@ -500,7 +506,13 @@ def main(
             config.token()  # validates the reference now; the value is never kept or shown
         except ValueError as error:
             return _refuse(f"configuration invalid: {error}")
-        control = StuckControl(ControlClient(config), policy.project_id)
+        client = ControlClient(config)
+        # Every ticking start: refuse an owner credential before the journal, the ledger or any
+        # control call (ADR 0202). Only a fixed code is printed, never the token.
+        refused = refuse_owner_credential(AsyncWhoami(client), "tessera-stuck-loop")
+        if refused is not None:
+            return refused
+        control = StuckControl(client, policy.project_id)
     kill = KillSwitch(args.kill_switch)
     try:
         journal = RunnerJournal(args.journal, clock)

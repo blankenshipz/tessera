@@ -20,6 +20,7 @@ from .interaction_models import (
     ReportHarnessDelivery,
     ResolveDecision,
 )
+from .route_access import declare_routes
 
 router = APIRouter(prefix="/interaction")
 worker_router = APIRouter(prefix="/worker")
@@ -180,3 +181,34 @@ def list_decisions(
 @router.post("/projects/{project_id}/decisions/expire")
 def expire_decisions(project_id: str, actor: Actor, key: Key, store: Records) -> JSONResponse:
     return response(store.expire_decisions(actor, key, project_id))
+
+
+declare_routes(
+    router,
+    {
+        "POST /interaction/threads": "propose",
+        "POST /interaction/messages": "propose",
+        "POST /interaction/deliveries": "owner",
+        "GET /interaction/harness-session-bindings/{binding_id}": "read",
+        "POST /interaction/deliveries/{delivery_id}/cancel": "owner",
+        "GET /interaction/projects/{project_id}/threads": "read",
+        "GET /interaction/threads/{thread_id}/messages": "read",
+        "POST /interaction/decisions": "propose",
+        "GET /interaction/studies/{study_id}/program-context": "read",
+        "POST /interaction/decisions/resolve": "owner",
+        "GET /interaction/projects/{project_id}/decisions": "read",
+        "POST /interaction/projects/{project_id}/decisions/expire": "propose",
+    },
+)
+
+
+declare_routes(
+    worker_router,
+    {
+        "POST /worker/interaction-deliveries/{delivery_id}/claim": "worker",
+        "POST /worker/operation-harness-session-bindings": "worker",
+        "POST /worker/interaction-deliveries/{delivery_id}/ack": "worker",
+        "POST /worker/interaction-deliveries/{delivery_id}/authorize": "worker",
+        "POST /worker/interaction-deliveries/{delivery_id}/report": "worker",
+    },
+)

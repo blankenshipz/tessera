@@ -90,6 +90,41 @@ def approval_count(connection: sqlite3.Connection, delegation_id: str) -> int:
     return int(row[0])
 
 
+def digest_approval_count(
+    connection: sqlite3.Connection, delegation_id: str, spec_digest: str
+) -> int:
+    """Campaigns with this exact spec digest approved under this delegation, cancelled ones
+    included: what a launch plan item's ``max_launches`` limits (ADR 0272). A count is never
+    given back, so cancelling and resubmitting cannot launch a digest more often than signed."""
+    row = connection.execute(
+        """SELECT COUNT(DISTINCT campaign_id) FROM campaign_approvals
+        WHERE delegation_id=? AND spec_digest=?""",
+        (delegation_id, spec_digest),
+    ).fetchone()
+    return int(row[0])
+
+
+def _launch_plan_reasons(
+    connection: sqlite3.Connection,
+    terms: DelegationTerms,
+    delegation_id: str,
+    spec_digest: str,
+    details: dict[str, Any],
+) -> list[str]:
+    """With a launch plan, only a listed digest whose count is not used up is covered."""
+    plan = terms.launch_plan
+    if plan is None:
+        return []
+    item = plan.item(spec_digest)
+    if item is None:
+        return ["launch_plan_digest_not_listed"]
+    launched = digest_approval_count(connection, delegation_id, spec_digest)
+    details["launch_plan"] = {"launched": launched, "max_launches": item.max_launches}
+    if launched >= item.max_launches:
+        return ["launch_plan_count_reached"]
+    return []
+
+
 def _delegation_reasons(delegation: Delegation, now: datetime) -> list[str]:
     reasons: list[str] = []
     if delegation["status"] != "active":
@@ -327,6 +362,9 @@ def _evaluate_approval(connection, delegation, campaign, spec, now, creator) -> 
         if not _providers(spec) <= set(terms.allowed_providers):
             reasons.append("provider_not_allowed")
         reasons += _program_reasons(terms, row["project_id"], connection)
+        reasons += _launch_plan_reasons(
+            connection, terms, delegation["id"], row["spec_digest"], details
+        )
     reasons += _review_reasons(terms, spec)
     reasons += _not_before_reasons(delegation, spec, now)
     details["reasons"] = list(reasons)

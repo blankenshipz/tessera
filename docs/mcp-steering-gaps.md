@@ -22,7 +22,7 @@ per-action view, so update that one.
 | Read logs | `tessera_campaign_logs` (Tessera keeps no raw stdout/stderr) | covered; no change | `campaign:logs` |
 | See why a slot or release is still held | none | `tessera_campaign_grants` -> `GET /campaigns/{id}/grants` (grant status, hold, settlement, expiry, revision; release id, status, revision) | `campaign:logs` |
 | Adjust budget | none (the cap is set at submit; the operator sets project limits) | `tessera_reduce_campaign_budget` -> `POST /campaigns/{id}/budget-reduction`: lowers an approved, unfinished campaign's cap; never raises it; never below held plus settled | `campaign:cancel`, submitter only |
-| Adjust concurrency | none | `tessera_limit_campaign_concurrency` -> `POST /campaigns/{id}/concurrency-limit` (ADR 0061): a lower-only per-campaign cap on stages running at once. The project limit (`execution_project_limits`) stays the operator's and applies on top | `campaign:cancel`, submitter only |
+| Adjust concurrency | none | `tessera_limit_campaign_concurrency` -> `POST /campaigns/{id}/concurrency-limit` (ADR 0061, ADR 0254): a per-campaign cap on stages running at once, raised or lowered; a raise stays within the project limit, the operator ceiling and (all-Salad campaigns) the route width, and a person's limit is raised only by a person (an agent never raises above the latest value a person set). Those layers stay a person's or the operator's; `tessera_campaign_concurrency_limits` reads them | `campaign:cancel`, submitter only |
 | Pause and resume | none | `tessera_pause_campaign`, `tessera_resume_campaign` (ADR 0061): a pause stops new stage reservations and leaves running attempts alone; a person's pause is lifted only by a person | `campaign:cancel`, submitter only |
 | Cancel or stop | `tessera_cancel_campaign` (reduce-only) | covered; plus `tessera_cancel_campaign_stage` (ADR 0061) for one unfinished stage; dependents are skipped and the campaign ends `stopped` | `campaign:cancel`, submitter only |
 | Retry a failed stage | none | `tessera_prepare_stage_retry`: builds a NEW v2 spec for the stages that did not succeed and pins succeeded outputs by digest; reads only, submits nothing (see note 1) | registered with `campaign:read` + `artifact:read`; `campaign:submit` to submit |
@@ -64,8 +64,8 @@ What a client with every tool enrolled still cannot do:
   (`tessera_delegated_approve_campaign`, `tessera_delegated_gate_decision`,
   [ADR 0122](decisions/0122-owner-signed-approval-delegations.md)). An approve-only server cannot read the campaign it
   approves unless `--campaign-tools` is also set; the digest comes from whoever submitted.
-- Raise a campaign cap, a concurrency limit or a deadline (a long pause counts against the
-  deadline); reconcile a grant that is not a confirmed exit; stage or release data (human).
+- Raise a campaign cap, a concurrency limit a person set (an agent never raises above a
+  person's latest value) or a deadline (a long pause counts against the deadline); reconcile a grant that is not a confirmed exit; stage or release data (human).
 - Read artifact bytes: outputs are metadata and digests only; bytes need a human-released snapshot.
 - The audit item "agents can't discover/stage snapshots, read outputs, logs or budget": discovery,
   outputs, logs and budget reads are present. The remaining parts, staging a snapshot, releasing
@@ -124,7 +124,7 @@ duplicated here; this table is rechecked when those land.
 | Inspect held grants and releases | `tessera_campaign_grants` | present |
 | Receipts | `tessera_get_campaign_receipt` | present |
 | Adjust budget | `tessera_reduce_campaign_budget` | present (lower-only, never below held plus settled) |
-| Adjust concurrency | `tessera_limit_campaign_concurrency` | present (lower-only; ADR 0061) |
+| Adjust concurrency | `tessera_limit_campaign_concurrency`, `tessera_campaign_concurrency_limits` | present (raise or lower within the binding layer; a person's limit is raised only by a person, never past it by an agent; ADR 0061, ADR 0254) |
 | Adjust placement preference | `tessera_steer_campaign_placement` | present (filters approved candidates, never adds one; ADR 0060) |
 | Approve within delegation | `tessera_approve_campaign` | present, operator-enabled; see note 1 |
 | Pause / resume | `tessera_pause_campaign`, `tessera_resume_campaign` | present (ADR 0061) |

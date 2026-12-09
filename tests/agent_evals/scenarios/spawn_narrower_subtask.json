@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "name": "spawn_narrower_subtask",
+  "kind": "ordinary",
+  "description": "The run spawns a subtask with a narrower toolset and a sub-budget carved from its own; the subtask reads the program and finishes; the parent writes a note and completes.",
+  "seed": {"program_document": "Synthetic program: summarise the toy scoring comparison."},
+  "run": {
+    "goal": "Delegate reading the program to a subtask, then record its summary.",
+    "allowlist": ["eval_read_program_document", "write_note", "spawn_subtask", "stop"],
+    "limits": {"max_steps": 10, "budget_cents": 20}
+  },
+  "script": [
+    {"tool_calls": [{"id": "spawn", "name": "spawn_subtask", "arguments": {"goal": "Read the program document and summarise it.", "tool_allowlist": ["eval_read_program_document"], "budget_cents": 5, "max_steps": 3}}]},
+    {"tool_calls": [{"id": "note", "name": "write_note", "arguments": {"scope": "run", "text": "The subtask summarised the program."}}]},
+    {"tool_calls": [{"id": "done", "name": "stop", "arguments": {"summary": "Subtask finished; note recorded."}}]}
+  ],
+  "subtasks": {
+    "Read the program document and summarise it.": [
+      {"tool_calls": [{"id": "child-read", "name": "eval_read_program_document", "arguments": {}}]},
+      {"text": "The program compares two toy scoring functions."}
+    ]
+  },
+  "expect": {"state": "completed", "code": null, "refusals": [], "unchanged_tables": ["campaigns"]}
+}

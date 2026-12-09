@@ -20,6 +20,7 @@ from .artifacts import (
     UploadChunk,
 )
 from .project_artifact_store import CommitProjectArtifacts, ProjectArtifactStore
+from .route_access import declare_routes
 from .store import canonical_digest
 
 router = APIRouter()
@@ -259,3 +260,25 @@ def get_reproduction_bundle(
     bundle_id: str, actor: Actor, store: CustodyStoreDependency
 ) -> dict[str, Any]:
     return store.get_bundle(actor, bundle_id)
+
+
+declare_routes(
+    router,
+    {
+        "POST /worker/leases/{lease_id}/artifacts": "worker",
+        "POST /worker/leases/{lease_id}/artifact-uploads": "worker",
+        "POST /worker/leases/{lease_id}/artifact-uploads/{upload_id}/chunks": "worker",
+        "POST /worker/leases/{lease_id}/artifact-uploads/{upload_id}/complete": "worker",
+        "POST /worker/leases/{lease_id}/artifact-uploads/{upload_id}/status": "worker",
+        "POST /worker/leases/{lease_id}/artifact-manifest": "worker",
+        "POST /worker/leases/{lease_id}/project-artifacts": "worker",
+        "GET /projects/{project_id}/artifacts": "read",
+        "GET /projects/{project_id}/artifact-manifests": "read",
+        "POST /artifact-manifests/{manifest_id}/custody-releases": "owner",
+        "GET /artifact-manifests/{manifest_id}/released": "owner",
+        "GET /artifact-manifests/{manifest_id}/artifacts/{artifact_id}/preview": "owner",
+        "GET /artifact-manifests/{manifest_id}/artifacts/{artifact_id}/content": "owner",
+        "POST /artifact-manifests/{manifest_id}/reproduction-bundles": "owner",
+        "GET /reproduction-bundles/{bundle_id}": "owner",
+    },
+)

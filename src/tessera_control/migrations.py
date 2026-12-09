@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 CAMPAIGN_SUBMISSIONS_SCHEMA_VERSION = 76
-# Literal: must equal the highest registered constant (STUCK_SLOT_MISMATCH_SCHEMA_VERSION, below).
-LATEST_SCHEMA_VERSION = 93
+# Literal: must equal the highest registered constant (AGENT_TOOL_SCHEMA_VERSION, below).
+LATEST_SCHEMA_VERSION = 96
 LOCAL_ORG_ID = "org_local"
 
 
@@ -2206,3 +2206,87 @@ def migrate_stuck_slot_mismatch_schema(connection: sqlite3.Connection) -> None:
 
 
 MIGRATIONS.setdefault(STUCK_SLOT_MISMATCH_SCHEMA_VERSION - 1, migrate_stuck_slot_mismatch_schema)
+
+
+# Indexed lookup of each route's latest remote_execution.state (ADR 0252, schema 94;
+# migration number 120 reserved): a partial index on json_extract(payload_json,'$.id') and
+# cursor for event_type='remote_execution.state', so the stuck scan's per-unknown-route
+# latest-state lookup (and other readers of the same shape) is a seek, not a scan of that
+# event type. Additive and idempotent; no row changes. The next contiguous version after
+# stuck-findings slot mismatch (93); if another change owns it when branches merge, raise
+# ROUTE_LATEST_STATE_INDEX_SCHEMA_VERSION, LATEST_SCHEMA_VERSION (the literal near the top)
+# and the fresh-database INSERT in store.py.
+ROUTE_LATEST_STATE_INDEX_SCHEMA_VERSION = 94
+
+
+def migrate_route_latest_state_index(connection: sqlite3.Connection) -> None:
+    from .route_state_lookup import create_route_latest_state_indexes
+
+    create_route_latest_state_indexes(connection)
+    connection.execute(
+        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
+        WHERE singleton=1 AND EXISTS (
+            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
+        )"""
+    )
+    connection.execute(
+        "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
+        (ROUTE_LATEST_STATE_INDEX_SCHEMA_VERSION,),
+    )
+
+
+MIGRATIONS.setdefault(ROUTE_LATEST_STATE_INDEX_SCHEMA_VERSION - 1, migrate_route_latest_state_index)
+
+
+# Append-only campaign receipt revisions after a re-measure (ADR 0253, schema 95;
+# migration number 121 reserved). The original campaign_receipts row stays append-only;
+# a later verified revision supersedes it for readers of load_verified_receipt.
+# Additive and idempotent; no existing row changes. The next contiguous version after
+# the route-latest-state index (94); if another change owns it when branches merge, raise
+# RECEIPT_REVISIONS_SCHEMA_VERSION, LATEST_SCHEMA_VERSION (the literal near the top)
+# and the fresh-database INSERT in store.py.
+RECEIPT_REVISIONS_SCHEMA_VERSION = 95
+
+
+def migrate_receipt_revisions(connection: sqlite3.Connection) -> None:
+    from .campaign_receipt_revisions import create_receipt_revisions_schema
+
+    create_receipt_revisions_schema(connection)
+    connection.execute(
+        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
+        WHERE singleton=1 AND EXISTS (
+            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
+        )"""
+    )
+    connection.execute(
+        "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
+        (RECEIPT_REVISIONS_SCHEMA_VERSION,),
+    )
+
+
+MIGRATIONS.setdefault(RECEIPT_REVISIONS_SCHEMA_VERSION - 1, migrate_receipt_revisions)
+
+
+# Agent tool registry (ADR 0201, schema 96; migration number 122 reserved, renumbered at merge
+# from schema 93 / migration 113 and raised again at merge from 95, which ADR 0253's receipt
+# revisions already own, so the chain stays contiguous): the per-organization
+# store clock that serves as_of_cursor reads (agent_state_clocks, agent_state_versions and their
+# triggers on the campaign-status and result tables) and the expiring, single-use preview rows
+# of the preview/commit contract (agent_tool_previews). Additive; no existing row changes. The
+# next contiguous version after the receipt revisions (95); if another change owns it when
+# branches merge, raise AGENT_TOOL_SCHEMA_VERSION, LATEST_SCHEMA_VERSION and the fresh-database
+# INSERT in store.py.
+AGENT_TOOL_SCHEMA_VERSION = 96
+
+
+def migrate_agent_tool_schema(connection: sqlite3.Connection) -> None:
+    from .agent_tool_cursor import create_agent_tool_schema
+
+    create_agent_tool_schema(connection)
+    connection.execute(
+        "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
+        (AGENT_TOOL_SCHEMA_VERSION,),
+    )
+
+
+MIGRATIONS.setdefault(AGENT_TOOL_SCHEMA_VERSION - 1, migrate_agent_tool_schema)

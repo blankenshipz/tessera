@@ -1,0 +1,804 @@
+"""The agent tool registry (ADR 0201): one catalog for platform routes, MCP tools and modules.
+
+Every tool an agent loop can reach is a manifest entry (``tool_registry_models``). The platform
+builds its own entries from the served routes and the MCP registrations
+(``build_platform_manifest``); a module contributes a manifest document of the same shape
+(``load_module_manifest``). MCP tools are a view of this registry, not a second catalog.
+
+A run never sees the registry directly. It gets a ``RunToolset``: an explicit allowlist of
+names pinned by ``catalog_digest``, deny-by-default, that refuses owner entries, entries that
+are not loop-callable and entries with no mounted handler. A subtask's toolset can only narrow
+its parent's. A run whose pinned digest no longer matches the live catalog is refused
+(``catalog_digest_mismatch``): no silent tool swap.
+
+Guardrails live at the tool boundary, not here: the registry decides what may be *offered*;
+the control API still authenticates and re-checks every call.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Literal
+
+from .store import Conflict, Forbidden
+from .tool_registry_models import (
+    CURRENT_MANIFEST_VERSION,
+    PERMISSION_TEXT,
+    REFUSAL_SHAPE,
+    ManifestDocument,
+    ManifestEntry,
+    canonical_json_bytes,
+    sha256_hex,
+)
+from .tool_registry_platform import (
+    AS_OF_CURSOR_TOOLS,
+    LOOP_CALLABLE_TOOLS,
+    LOOP_ONLY_ENTRIES,
+    MCP_TOOLS,
+    PREVIEW_COMMIT_TOOLS,
+    PROGRAM_DOCUMENT_MANIFEST,
+    TOOL_REFUSAL_CODES,
+    route_permission,
+)
+
+SCHEMA_PATH = Path(__file__).with_name("tool_manifest_schema.json")
+_GENERIC = ("forbidden", "invalid", "invalid_request")
+
+
+# -- refusals --------------------------------------------------------------------------------
+
+
+# Refusals that hand the decision to a person instead of failing the call: the loop records them
+# as escalations, not errors. ``self_approval``: a proposer (its principal or its agent-run tree)
+# acting on its own campaign/version; ``self_approval_undeterminable``: the platform cannot tell.
+ESCALATION_CODES = frozenset({"self_approval", "self_approval_undeterminable"})
+# A warning on an admitted call: the read does not serve ``as_of_cursor``, so its answer is not
+# pinned to a cursor (the run log records it).
+CURSOR_UNSUPPORTED = "cursor_unsupported"
+# A module read served over HTTP may echo its cursor only in this response header.
+CURSOR_HEADER = "X-Tessera-Cursor"
+
+
+@dataclass(frozen=True)
+class Refusal:
+    code: str
+    detail: str
+
+    @property
+    def escalation(self) -> bool:
+        return self.code in ESCALATION_CODES
+
+    def as_dict(self) -> dict[str, Any]:
+        found: dict[str, Any] = {"code": self.code, "detail": self.detail}
+        if self.escalation:
+            found["escalation"] = True
+        return found
+
+
+def refusal_kind(code: str) -> Literal["escalation", "refusal"]:
+    """How the loop classifies a refusal code; the code itself is passed through unchanged."""
+    return "escalation" if code in ESCALATION_CODES else "refusal"
+
+
+class ToolRefused(Conflict):
+    """A registry or tool-boundary refusal; the API body is ``{detail, code}`` (HTTP 409)."""
+
+    # The API adds ``code`` to an error body only for errors carrying this marker.
+    registry_refusal = True
+
+    def __init__(self, code: str, detail: str):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+
+    @property
+    def refusal(self) -> Refusal:
+        return Refusal(self.code, self.detail)
+
+
+class ToolForbidden(Forbidden):
+    """A permission refusal (HTTP 403) that carries a stable code, e.g. ``owner_only``."""
+
+    registry_refusal = True
+
+    def __init__(self, code: str, detail: str):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+
+    @property
+    def refusal(self) -> Refusal:
+        return Refusal(self.code, self.detail)
+
+
+_PARAMETER = re.compile(r"\{[^}/]*\}")
+
+
+def route_shape(path: str) -> str:
+    """A route path with its parameter names erased: ``/a/{x}/b`` and ``/a/{y}/b`` match."""
+    return _PARAMETER.sub("{}", path.rstrip("/") or "/")
+
+
+# -- specs and digests -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """A validated entry plus its ``spec_sha256`` (canonical JSON of its behaviour fields)."""
+
+    entry: ManifestEntry
+    spec_sha256: str
+
+    @classmethod
+    def of(cls, entry: ManifestEntry) -> ToolSpec:
+        return cls(entry, entry.spec_sha256())
+
+    def __getattr__(self, name: str) -> Any:
+        # name, permission, loop_callable, ... read through to the entry.
+        return getattr(self.entry, name)
+
+
+def catalog_digest(entries: Iterable[ToolSpec | ManifestEntry]) -> str:
+    """sha256 over the sorted ``(name, spec_sha256)`` pairs, in the same canonical JSON the
+    reasoning runtime's tool catalog pin uses. Stable across processes; any behaviour change
+    to an included entry (schema, permission, availability, ...) changes it."""
+    pairs = []
+    for item in entries:
+        spec = item if isinstance(item, ToolSpec) else ToolSpec.of(item)
+        pairs.append({"name": spec.entry.name, "spec_sha256": spec.spec_sha256})
+    pairs.sort(key=lambda pair: pair["name"])
+    if len({pair["name"] for pair in pairs}) != len(pairs):
+        raise ValueError("duplicate tool names in a catalog")
+    return sha256_hex(canonical_json_bytes(pairs))
+
+
+# -- the registry ----------------------------------------------------------------------------
+
+ToolHandler = Callable[..., Any]
+
+
+class ToolRegistry:
+    """All manifest entries the platform knows, by name, with their availability.
+
+    An entry is *available* when it says so and something can serve it: its route is served
+    by the control API (``served_routes``) or a handler was registered for it. A ``LOCAL``
+    entry needs a handler. Unavailable entries are listed but never offered to a run.
+    """
+
+    def __init__(self, served_routes: Iterable[tuple[str, str]] = ()):
+        self._served = frozenset(served_routes)
+        self._entries: dict[str, ManifestEntry] = {}
+        self._handlers: dict[str, ToolHandler] = {}
+        self._defs: dict[str, Any] = {}
+
+    # registration
+
+    def register_manifest(
+        self,
+        manifest: Mapping[str, Any] | ManifestDocument,
+        *,
+        handlers: Mapping[str, ToolHandler] | None = None,
+    ) -> list[ToolSpec]:
+        """Validate a whole document and merge it; refuses any name already registered."""
+        document = (
+            manifest
+            if isinstance(manifest, ManifestDocument)
+            else ManifestDocument.model_validate(dict(manifest))
+        )
+        clash = sorted({entry.name for entry in document.tools} & self._entries.keys())
+        if clash:
+            raise ValueError(f"tool names already registered: {', '.join(clash)}")
+        unknown = sorted(set(handlers or {}) - {entry.name for entry in document.tools})
+        if unknown:
+            raise ValueError(f"handlers for tools the manifest does not declare: {unknown}")
+        for entry in document.tools:
+            self._entries[entry.name] = entry
+        self._handlers.update(handlers or {})
+        for key, value in document.defs.items():
+            if key in self._defs and self._defs[key] != value:
+                raise ValueError(f"conflicting shared schema definition: {key}")
+            self._defs[key] = value
+        return [self.spec(entry.name) for entry in document.tools]
+
+    def register_handler(self, name: str, handler: ToolHandler) -> None:
+        """Mount a handler for a declared entry (e.g. a loop-only tool)."""
+        if name not in self._entries:
+            raise ValueError(f"no declared tool named {name}")
+        self._handlers[name] = handler
+
+    def handler(self, name: str) -> ToolHandler | None:
+        return self._handlers.get(name)
+
+    # lookup
+
+    def _available(self, entry: ManifestEntry) -> bool:
+        if not entry.available:
+            return False
+        if entry.name in self._handlers:
+            return True
+        if entry.method == "LOCAL":
+            return False
+        return (entry.method, entry.path) in self._served or any(
+            (entry.method, alias) in self._served for alias in entry.aliases
+        )
+
+    def spec(self, name: str) -> ToolSpec:
+        entry = self._entries.get(name)
+        if entry is None:
+            raise ToolRefused("tool_not_allowed", "No tool by that name is registered.")
+        if entry.available != self._available(entry):
+            entry = entry.model_copy(update={"available": self._available(entry)})
+        return ToolSpec.of(entry)
+
+    def names(self) -> list[str]:
+        return sorted(self._entries)
+
+    def serves(self, method: str, path: str) -> bool:
+        """Whether the control API serves ``method path`` (a platform route), whatever its path
+        parameters are named."""
+        shape = route_shape(path)
+        return any(m == method and route_shape(p) == shape for m, p in self._served)
+
+    def entries_at(self, method: str, path: str) -> list[ManifestEntry]:
+        """Registered entries whose path or an alias is ``method path`` (parameter names
+        ignored)."""
+        shape = route_shape(path)
+        return [
+            entry
+            for entry in self._entries.values()
+            if entry.method == method
+            and any(route_shape(p) == shape for p in (entry.path, *entry.aliases))
+        ]
+
+    def specs(self) -> dict[str, ToolSpec]:
+        return {name: self.spec(name) for name in self.names()}
+
+    def catalog_digest(self, names: Iterable[str]) -> str:
+        return catalog_digest(self.spec(name) for name in sorted(set(names)))
+
+    def pin(self, names: Iterable[str]) -> str:
+        """Build the run toolset for ``names`` (refusing what a run may never hold) and return
+        its digest; the run stores it and every later ``resolve`` checks it."""
+        return RunToolset.build(self, names).catalog_digest
+
+    def resolve(self, pinned_digest: str, names: Iterable[str], name: str) -> ToolSpec:
+        toolset = RunToolset.build(self, names, pinned_digest=pinned_digest)
+        return toolset.resolve(name)
+
+    def export_manifest(self) -> dict[str, Any]:
+        """The whole registry as one version 2 document (entries carry their module)."""
+        tools = []
+        for name in self.names():
+            data = self.spec(name).entry.model_dump(mode="json")
+            data["aliases"] = list(data["aliases"])
+            data["refusal_codes"] = list(data["refusal_codes"])
+            tools.append(data)
+        return {
+            "manifest_version": CURRENT_MANIFEST_VERSION,
+            "module": "platform",
+            "refusal_shape": dict(REFUSAL_SHAPE),
+            "permissions": dict(PERMISSION_TEXT),
+            "tools": tools,
+            "$defs": dict(sorted(self._defs.items())),
+        }
+
+
+def load_module_manifest(
+    source: str | Path | Mapping[str, Any], registry: ToolRegistry | None = None
+) -> ManifestDocument:
+    """Validate a module's manifest (version 1 or 2) and, given a registry, merge it.
+
+    A module manifest is untrusted input: ``tool_registry_loader`` caps its size and refuses
+    entries that would shadow a platform route or claim a platform module id
+    (``ManifestRefused`` with a stable code). A module entry is routed to whatever serves its
+    route; with no route served and no handler it is listed ``available: false`` and never
+    offered to a run.
+    """
+    from .tool_registry_loader import check_module_manifest
+
+    document = check_module_manifest(source, registry)
+    if registry is not None:
+        registry.register_manifest(document)
+    return document
+
+
+# -- run toolsets ----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DelegationPin:
+    """An owner delegation a run is pinned to: recorded at run start after the control plane
+    verified it active, unexpired and in the run's project (``POST /agent-tools/toolset``).
+
+    A pin only decides whether ``decide_delegated`` entries are *offered* to the run. It grants
+    nothing: every delegated call is still evaluated by the server against the delegation's
+    rule and the self-approval rule."""
+
+    delegation_id: str
+    project_id: str
+    expires_at: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "delegation_id": self.delegation_id,
+            "project_id": self.project_id,
+            "expires_at": self.expires_at,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Any) -> DelegationPin | None:
+        if not isinstance(value, Mapping):
+            return None
+        found = [value.get(key) for key in ("delegation_id", "project_id", "expires_at")]
+        if not all(isinstance(item, str) and item for item in found):
+            return None
+        return cls(*found)
+
+
+def _delegated(spec: ToolSpec) -> bool:
+    return spec.entry.permission == "decide_delegated"
+
+
+@dataclass(frozen=True)
+class RunToolset:
+    """The tools one run may call: an explicit allowlist pinned by digest. Deny by default.
+
+    ``decide_delegated`` entries are offered only to a run pinned to a verified delegation
+    (``DelegationPin``); without one they are absent, so calling them is refused
+    ``tool_not_allowed`` like any tool outside the allowlist."""
+
+    specs: Mapping[str, ToolSpec]
+    catalog_digest: str
+    parent_digest: str | None = None
+    delegation: DelegationPin | None = None
+
+    @property
+    def names(self) -> frozenset[str]:
+        return frozenset(self.specs)
+
+    @property
+    def warnings(self) -> dict[str, tuple[Refusal, ...]]:
+        """Admitted, with a warning: a read that does not serve ``as_of_cursor`` gets
+        ``cursor_unsupported`` (its answers are current, never pinned). Not part of the digest;
+        it is derived from the pinned entries."""
+        return {
+            name: (Refusal(CURSOR_UNSUPPORTED, f"{name} does not serve as_of_cursor reads."),)
+            for name, spec in sorted(self.specs.items())
+            if spec.entry.permission == "read" and spec.entry.as_of_cursor == "none"
+        }
+
+    @staticmethod
+    def _admit(spec: ToolSpec) -> None:
+        entry = spec.entry
+        if entry.permission == "owner":
+            raise ToolForbidden(
+                "owner_only", f"{entry.name} is an owner tool; a run never holds it."
+            )
+        if not entry.loop_callable:
+            raise ToolRefused("tool_not_allowed", f"{entry.name} is not loop-callable.")
+        if not entry.available:
+            raise ToolRefused("tool_unavailable", f"{entry.name} has no mounted handler.")
+
+    @classmethod
+    def build(
+        cls,
+        registry: ToolRegistry,
+        allowlist: Iterable[str],
+        *,
+        pinned_digest: str | None = None,
+        delegation: DelegationPin | None = None,
+    ) -> RunToolset:
+        names = sorted(set(allowlist))
+        specs: dict[str, ToolSpec] = {}
+        for name in names:
+            spec = registry.spec(name)
+            cls._admit(spec)
+            if _delegated(spec) and delegation is None:
+                continue  # not offered: the run is not pinned to a verified delegation
+            specs[name] = spec
+        digest = catalog_digest(specs.values())
+        if pinned_digest is not None and pinned_digest != digest:
+            raise ToolRefused(
+                "catalog_digest_mismatch",
+                "The live tool catalog differs from the run's pinned digest.",
+            )
+        return cls(MappingProxyType(specs), digest, delegation=delegation)
+
+    def resolve(self, name: str) -> ToolSpec:
+        spec = self.specs.get(name)
+        if spec is None:
+            raise ToolRefused("tool_not_allowed", "That tool is not in this run's allowlist.")
+        return spec
+
+    def narrow(self, names: Iterable[str]) -> RunToolset:
+        """A child toolset: a subset of this one, inheritable entries only. Never widens."""
+        chosen = sorted(set(names))
+        specs: dict[str, ToolSpec] = {}
+        for name in chosen:
+            spec = self.resolve(name)
+            # A decide_delegated entry would need a pinned parent and an inheritable entry; the
+            # manifest never marks one inheritable, so a subtask never holds one.
+            if not spec.entry.subtask_inheritable or (_delegated(spec) and self.delegation is None):
+                raise ToolRefused("tool_not_allowed", f"{name} is not inherited by a subtask.")
+            specs[name] = spec
+        delegation = self.delegation if any(map(_delegated, specs.values())) else None
+        return RunToolset(
+            MappingProxyType(specs),
+            catalog_digest(specs.values()),
+            self.catalog_digest,
+            delegation,
+        )
+
+    def verify(self, registry: ToolRegistry) -> None:
+        """Refuse (``catalog_digest_mismatch``) when the live catalog no longer matches."""
+        try:
+            live = RunToolset.build(registry, self.names, delegation=self.delegation)
+        except (ToolRefused, ToolForbidden):
+            live = None
+        if live is None or live.catalog_digest != self.catalog_digest:
+            raise ToolRefused(
+                "catalog_digest_mismatch",
+                "The live tool catalog differs from the run's pinned digest.",
+            )
+
+
+# -- per-call records (consumed by the loop runtime and its run log) ---------------------------
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    call_id: str
+    run_id: str
+    step: int
+    name: str
+    arguments: Mapping[str, Any]
+    input_sha256: str
+    as_of_cursor_in: str | None = None
+    phase: Literal["direct", "preview", "commit"] = "direct"
+    preview_digest: str | None = None
+    idempotency_key: str | None = None
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    call_id: str
+    run_id: str
+    step: int
+    output: Mapping[str, Any] | None
+    output_sha256: str | None
+    as_of_cursor_out: str | None
+    refusal: Refusal | None
+    cost_cents: int = 0
+    preview_digest: str | None = None
+    effect_summary: str | None = None
+    model_call_receipt_id: str | None = None
+    # Added with defaults (source-compatible): warnings such as ``cursor_unsupported``, and the
+    # entry's ``data_class_out`` so the loop and run log can enforce data rules.
+    warnings: tuple[Refusal, ...] = ()
+    data_class_out: str | None = None
+
+
+@dataclass(frozen=True)
+class ReadRequest:
+    """What a module read handler mounted on the registry receives from ``.../read``: the
+    authenticated principal (never caller-chosen headers), the project and the arguments."""
+
+    principal: Mapping[str, Any]
+    project_id: str
+    arguments: Mapping[str, Any]
+    as_of_cursor: str | None = None
+
+
+@dataclass(frozen=True)
+class ReadReply:
+    """A module read's answer: the body, plus response headers (``X-Tessera-Cursor``)."""
+
+    body: Any
+    headers: Mapping[str, str] = field(default_factory=dict)
+
+
+def echoed_cursor(reply: ReadReply) -> str | None:
+    """The cursor a module read echoed, in its body (``as_of_cursor``) or only in the
+    ``X-Tessera-Cursor`` header; both count the same. Both present and different refuses."""
+    header = next(
+        (value for key, value in reply.headers.items() if key.lower() == CURSOR_HEADER.lower()),
+        None,
+    )
+    body = reply.body.get("as_of_cursor") if isinstance(reply.body, Mapping) else None
+    if header is not None and body is not None and header != body:
+        raise ToolRefused("cursor_unavailable", "The read echoed two different cursors.")
+    found = body if body is not None else header
+    if found is not None and not isinstance(found, str):
+        raise ToolRefused("cursor_unavailable", "The read echoed a malformed cursor.")
+    return found
+
+
+# -- the platform's own manifest ---------------------------------------------------------------
+
+
+def served_routes(app: Any) -> list[tuple[str, str, Any]]:
+    """``(method, full path, APIRoute)`` for every served route, through nested routers."""
+    from fastapi.routing import APIRoute
+
+    found: list[tuple[str, str, Any]] = []
+
+    def walk(routes: Iterable[Any], prefix: str) -> None:
+        for route in routes:
+            inner = getattr(route, "original_router", None)
+            if inner is not None:
+                context = getattr(route, "include_context", None)
+                walk(inner.routes, prefix + (getattr(context, "prefix", "") or ""))
+            elif isinstance(route, APIRoute):
+                for method in sorted(route.methods):
+                    found.append((method, prefix + route.path, route))
+
+    walk(app.routes, "")
+    return sorted(found, key=lambda item: (item[1], item[0]))
+
+
+def _uses_idempotency_key(route: Any) -> bool:
+    pending = list(route.dependant.dependencies)
+    while pending:
+        dependant = pending.pop()
+        if getattr(dependant.call, "__name__", "") == "idempotency_key":
+            return True
+        pending.extend(dependant.dependencies)
+    return False
+
+
+def _refs(value: Any) -> Any:
+    if value is None:
+        return None
+    return json.loads(json.dumps(value).replace("#/components/schemas/", "#/$defs/"))
+
+
+def _input_schema(operation: dict[str, Any] | None) -> dict[str, Any]:
+    if operation is None:
+        return {"type": "object"}
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+    for parameter in operation.get("parameters", []):
+        if parameter.get("in") not in ("path", "query"):
+            continue
+        properties[parameter["name"]] = parameter.get("schema", {})
+        if parameter.get("required"):
+            required.append(parameter["name"])
+    body = operation.get("requestBody")
+    if body is not None:
+        content = body.get("content", {}).get("application/json")
+        if content is not None:
+            properties["body"] = content.get("schema", {})
+            if body.get("required"):
+                required.append("body")
+    return _refs({"type": "object", "properties": properties, "required": required})
+
+
+def _output_schema(operation: dict[str, Any] | None) -> dict[str, Any] | None:
+    if operation is None:
+        return None
+    for status, response in sorted(operation.get("responses", {}).items()):
+        if status.startswith("2"):
+            schema = response.get("content", {}).get("application/json", {}).get("schema")
+            return _refs(schema)
+    return None
+
+
+def _mcp_listing(mcp_server: Any) -> dict[str, dict[str, Any]]:
+    async def listing() -> list[Any]:
+        return await mcp_server.list_tools()
+
+    return {tool.name: {"input_schema": tool.inputSchema} for tool in asyncio.run(listing())}
+
+
+def full_mcp_server() -> Any:
+    """Every MCP tool the server can register (all operator switches on), for the manifest.
+
+    Registration only: the stub client is never used to send a request.
+    """
+    import tempfile
+    from types import SimpleNamespace
+
+    from tessera_mcp.client import ControlClient
+    from tessera_mcp.review_tools import REVIEW_ACTIONS
+    from tessera_mcp.server import RETENTION_TOOL_SCOPES, create_server
+
+    client = ControlClient(SimpleNamespace(project_id=None, default_project_id=None))
+    marker = Path(tempfile.gettempdir()) / "tessera-manifest-unused-marker"
+    return create_server(
+        client,
+        campaign_tools=True,
+        provider_trust_tools=True,
+        model_spend_tools=True,
+        approval_tool=True,
+        provider_registration_tools=True,
+        review_tools=True,
+        review_actions=REVIEW_ACTIONS,
+        review_decision_tool=True,
+        agent_loop_marker=marker,
+        agent_loop_ledger=marker.with_suffix(".ledger"),
+        person_enrollment_tool=True,
+        storage_retention_tool=True,
+        model_spend_resolve_tool=True,
+        retention_actions=frozenset(RETENTION_TOOL_SCOPES.values()),
+        reasoning_grant_tool=True,
+        agent_talk_tools=True,
+    )
+
+
+_NAME_SAFE = re.compile(r"[^a-z0-9_]")
+
+
+def _route_names(routes: list[tuple[str, str, Any]]) -> dict[tuple[str, str], str]:
+    """``api.<endpoint>``, qualified by module (then method) only where names would clash."""
+    first: dict[tuple[str, str], str] = {}
+    for method, path, route in routes:
+        first[(method, path)] = "api." + _NAME_SAFE.sub("_", route.endpoint.__name__.lower())
+    counts: dict[str, int] = {}
+    for name in first.values():
+        counts[name] = counts.get(name, 0) + 1
+    names: dict[tuple[str, str], str] = {}
+    for method, path, route in routes:
+        name = first[(method, path)]
+        if counts[name] > 1:
+            module = route.endpoint.__module__.rsplit(".", 1)[-1]
+            name = f"api.{_NAME_SAFE.sub('_', module)}.{name[4:]}"
+        names[(method, path)] = name
+    seen: dict[str, int] = {}
+    for key in sorted(names):
+        seen[names[key]] = seen.get(names[key], 0) + 1
+    for key in sorted(names):
+        if seen[names[key]] > 1:
+            # One endpoint function serving several paths: a short digest of method and path.
+            suffix = sha256_hex(f"{key[0]} {key[1]}".encode())[:8]
+            names[key] = f"{names[key]}.r{suffix}"
+    return names
+
+
+def _codes(name: str, path: str) -> list[str]:
+    codes = set(_GENERIC)
+    if "{" in path:
+        codes.add("not_found")
+    codes.update(TOOL_REFUSAL_CODES.get(name, ()))
+    return sorted(codes)
+
+
+def _entry(
+    *,
+    name: str,
+    method: str,
+    path: str,
+    permission: str,
+    operation: dict[str, Any] | None,
+    has_key: bool,
+    mcp_tool: str | None = None,
+    mcp_scope: str | None = None,
+    mcp_input_schema: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    read_like = permission == "read"
+    mutates = not read_like and method != "GET"
+    return {
+        "name": name,
+        "method": method,
+        "path": path,
+        "aliases": [],
+        "permission": permission,
+        "loop_callable": name in LOOP_CALLABLE_TOOLS and permission != "owner",
+        "mcp_tool": mcp_tool,
+        "mcp_scope": None if permission == "owner" else mcp_scope,
+        "mcp_input_schema": mcp_input_schema,
+        "input_schema": (
+            _input_schema(operation)
+            if method != "LOCAL"
+            else (mcp_input_schema or {"type": "object"})
+        ),
+        "output_schema": _output_schema(operation),
+        "mutates": mutates,
+        "idempotent": not mutates or has_key,
+        "idempotency_key_required": has_key,
+        "refusal_codes": _codes(name, path),
+        "side_effects": None,
+        "preview_commit": name in PREVIEW_COMMIT_TOOLS,
+        "as_of_cursor": "accepts_and_echoes" if name in AS_OF_CURSOR_TOOLS else "none",
+    }
+
+
+def build_platform_manifest(app: Any, mcp_server: Any = None) -> dict[str, Any]:
+    """The platform's version 2 manifest: one entry per MCP tool (at the route it reaches), one
+    per served route no MCP tool reaches, and the loop-only tools. Byte-stable for one tree.
+
+    An MCP tool the registry does not declare (``tool_registry_mcp_table``) is an error, so a
+    new tool cannot reach a run, or change an agent's scopes, without a reviewed declaration.
+    """
+    routes = served_routes(app)
+    by_key = {(method, path): route for method, path, route in routes}
+    spec = app.openapi()
+    if mcp_server is None:
+        try:
+            mcp_server = full_mcp_server()
+        except ImportError:
+            mcp_server = None  # the mcp extra is absent: the declarations alone, no MCP schemas
+    listing = (
+        _mcp_listing(mcp_server)
+        if mcp_server is not None
+        else {name: {"input_schema": None} for name in MCP_TOOLS}
+    )
+    undeclared = sorted(set(listing) - set(MCP_TOOLS))
+    if undeclared:
+        raise ValueError(f"MCP tools without a registry declaration: {', '.join(undeclared)}")
+
+    def operation(method: str, path: str) -> dict[str, Any] | None:
+        return spec.get("paths", {}).get(path, {}).get(method.lower())
+
+    entries: list[dict[str, Any]] = []
+    covered: set[tuple[str, str]] = set()
+    for name in sorted(listing):
+        decl = MCP_TOOLS[name]
+        route = by_key.get((decl.method, decl.path))
+        if decl.method != "LOCAL" and route is None:
+            raise ValueError(f"{name} declares a route that is not served: {decl.path}")
+        covered.add((decl.method, decl.path))
+        entries.append(
+            _entry(
+                name=name,
+                method=decl.method,
+                path=decl.path,
+                permission=decl.permission,
+                operation=None if route is None else operation(decl.method, decl.path),
+                has_key=route is not None and _uses_idempotency_key(route),
+                mcp_tool=name,
+                mcp_scope=decl.scope,
+                mcp_input_schema=listing[name]["input_schema"],
+            )
+        )
+    route_names = _route_names(routes)
+    for method, path, route in routes:
+        if (method, path) in covered or route.endpoint.__module__.endswith(".agent_tools_api"):
+            # The registry's own transport routes carry tool calls; they are not tools.
+            continue
+        name = route_names[(method, path)]
+        entries.append(
+            _entry(
+                name=name,
+                method=method,
+                path=path,
+                permission=route_permission(method, path),
+                operation=operation(method, path),
+                has_key=_uses_idempotency_key(route),
+            )
+        )
+    for loop_entry in LOOP_ONLY_ENTRIES:
+        entries.append(
+            {
+                "method": "LOCAL",
+                "path": f"loop:{loop_entry['name']}",
+                "loop_callable": loop_entry["name"] in LOOP_CALLABLE_TOOLS,
+                "idempotent": True,
+                "idempotency_key_required": True,
+                "refusal_codes": _codes(loop_entry["name"], ""),
+                **loop_entry,
+            }
+        )
+    entries.sort(key=lambda entry: entry["name"])
+    return {
+        "manifest_version": CURRENT_MANIFEST_VERSION,
+        "module": "platform",
+        "refusal_shape": dict(REFUSAL_SHAPE),
+        "permissions": dict(PERMISSION_TEXT),
+        "tools": entries,
+        "$defs": dict(sorted(_refs(spec.get("components", {}).get("schemas", {})).items())),
+    }
+
+
+def platform_registry(app: Any, mcp_server: Any = None) -> ToolRegistry:
+    """The registry the control plane serves: the platform manifest plus the program-document
+    module (available only where its routes are mounted)."""
+    registry = ToolRegistry((method, path) for method, path, _ in served_routes(app))
+    registry.register_manifest(build_platform_manifest(app, mcp_server))
+    registry.register_manifest(PROGRAM_DOCUMENT_MANIFEST)
+    return registry

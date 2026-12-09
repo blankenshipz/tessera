@@ -5,6 +5,7 @@ from fastapi.responses import JSONResponse
 
 from .external_agent_api import Actor, Key
 from .people import EnrolPerson, RenewPerson
+from .route_access import declare_routes
 from .store import _token_hash, canonical_digest
 
 router = APIRouter()
@@ -42,3 +43,13 @@ def renew_person(principal_id: str, body: RenewPerson, request: Request, actor: 
         payload,
     )
     return JSONResponse(status_code=status, content=response)
+
+
+declare_routes(
+    router,
+    {
+        "POST /people": "owner",
+        "GET /people": "owner",
+        "POST /people/{principal_id}/renew": "owner",
+    },
+)

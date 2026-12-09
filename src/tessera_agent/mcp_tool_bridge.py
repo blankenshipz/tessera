@@ -28,6 +28,8 @@ from mcp import ClientSession, types
 from mcp.shared.exceptions import McpError
 from mcp.shared.message import SessionMessage
 
+from tessera_control.tool_registry_models import canonical_json_bytes
+
 _ALLOWED_ENV_KEYS = (
     "TESSERA_CONTROL_URL",
     "TESSERA_AGENT_TOKEN_FILE",
@@ -83,8 +85,7 @@ def catalog_sha256(tools: list[dict]) -> str:
     defs = sorted((_tool_def(tool) for tool in tools), key=lambda tool: tool["name"])
     if len({tool["name"] for tool in defs}) != len(defs):
         raise ToolBridgeBlocked("tool_catalog_invalid")
-    canonical = json.dumps(defs, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return hashlib.sha256(canonical_json_bytes(defs)).hexdigest()
 
 
 class McpToolBridge:

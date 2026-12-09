@@ -17,6 +17,7 @@ from .reasoning_admissions import (
     ReasoningAdmissionCommands,
     RevokeReasoningAdmission,
 )
+from .route_access import declare_routes
 from .store import canonical_digest
 
 router = APIRouter()
@@ -73,3 +74,14 @@ def revoke_reasoning_admission(
             actor, project_id, admission_id, key, canonical_digest(payload), payload
         )
     )
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/reasoning-admissions": "owner",
+        "GET /projects/{project_id}/reasoning-admissions": "read",
+        "GET /projects/{project_id}/reasoning-admissions/{admission_id}": "read",
+        "POST /projects/{project_id}/reasoning-admissions/{admission_id}/revoke": "owner",
+    },
+)

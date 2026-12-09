@@ -21,6 +21,7 @@ from .campaign_submissions import (
     SubmitApprovedSubmission,
 )
 from .external_agent_api import Actor
+from .route_access import declare_routes
 from .store import canonical_digest
 
 router = APIRouter()
@@ -108,3 +109,15 @@ def cancel_submission_approval(
             actor, approval_id, key, canonical_digest(payload), payload
         )
     )
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/submission-approvals": "owner",
+        "GET /projects/{project_id}/submission-approvals": "read",
+        "GET /submission-approvals/{approval_id}": "read",
+        "POST /submission-approvals/{approval_id}/submit": "propose",
+        "POST /submission-approvals/{approval_id}/cancel": "propose",
+    },
+)

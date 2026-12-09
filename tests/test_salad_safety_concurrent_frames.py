@@ -393,7 +393,8 @@ def test_a_provider_group_held_by_an_open_frame_is_never_bound_to_another(tmp_pa
 
 # The unseen-run gap grows with the frames one pass may read, and every charge uses it.
 def test_the_unseen_gap_grows_with_the_setting():
-    assert [unseen_run_gap_seconds(n) for n in range(1, MAX_OPEN_BILLABLE_FRAMES_LIMIT + 1)] == [
+    # The original range 1..4; larger counts are pinned in test_guardian_frame_limit_raised.
+    assert [unseen_run_gap_seconds(n) for n in range(1, 5)] == [
         60,
         60 + EXTRA_FRAME_PASS_SECONDS,
         60 + 2 * EXTRA_FRAME_PASS_SECONDS,
@@ -430,9 +431,11 @@ def test_backdated_accrual_uses_the_configured_gap(tmp_path):
         service.close()
 
 
-# (f) startup refuses anything but an integer 1..4.
-@pytest.mark.parametrize("value", [0, 5, -1, True, False, "2", 2.0, None])
-def test_startup_refuses_values_outside_one_to_four(tmp_path, value):
+# (f) startup refuses anything but an integer 1..MAX_OPEN_BILLABLE_FRAMES_LIMIT.
+@pytest.mark.parametrize(
+    "value", [0, MAX_OPEN_BILLABLE_FRAMES_LIMIT + 1, -1, True, False, "2", 2.0, None]
+)
+def test_startup_refuses_values_outside_the_limit(tmp_path, value):
     tmp_path.chmod(0o700)
     with pytest.raises(ValueError, match="invalid_max_open_billable_frames"):
         make_service(

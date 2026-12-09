@@ -50,6 +50,7 @@ from .egress_models import EgressPolicy
 from .image_build_models import RegisteredRepository, repository_registered
 from .models import ExecutionSpec
 from .store import Conflict, Forbidden, Store
+from .worker_models import SALAD_GUARDIAN_FRAMES_MAX, SALAD_ROUTE_WIDTH_MAX
 
 # Outputs above 16 MiB use chunked large-artifact custody; the operator limit applies.
 MAX_OUTPUT_TOTAL_BYTES = operator_limits().max_artifact_bytes
@@ -560,12 +561,23 @@ class ProvidersFile(_Strict):
     # Absolute path of the guardian-read config (ADR 0041): control reads each Salad frame's
     # guardian record itself. Read by the Salad provider module.
     salad_guardian_read: str | None = None
+    # Several executor/guardian pairs: one guardian-read config per guardian (2 to 8 absolute
+    # paths), instead of ``salad_guardian_read``. Read by the Salad provider module.
+    salad_guardian_reads: list[str] | None = None
     # ADR 0208: the Salad executor's ``max_concurrent_paid_routes``. Unset means unbounded;
-    # when set, a non-bool integer from 1 to 4 (same rule as the Salad provider module).
-    salad_max_concurrent_routes: Annotated[int, Field(strict=True, ge=1, le=4)] | None = None
+    # when set, a non-bool integer from 1 to 64 (same rule as the Salad provider module).
+    salad_max_concurrent_routes: (
+        Annotated[int, Field(strict=True, ge=1, le=SALAD_ROUTE_WIDTH_MAX)] | None
+    ) = None
     # Automatic deletion of settled Salad container groups through the guardian; default on.
     # Read by the Salad provider module (same boolean rule there).
     salad_settled_group_cleanup: Annotated[bool, Field(strict=True)] | None = None
+    # The Salad guardian's ``max_open_billable_frames`` as the operator records it for control.
+    # Unset means 1. Read by the Salad provider module, so an adapted stage's hold estimate
+    # charges the same admission gap that guardian charges.
+    salad_guardian_max_open_billable_frames: (
+        Annotated[int, Field(strict=True, ge=1, le=SALAD_GUARDIAN_FRAMES_MAX)] | None
+    ) = None
     # Third-party vendor plugins: ``{entry point or module name: that plugin's config}``.
     # Read by ``campaign_providers.load_plugin``; opaque here.
     plugins: dict[str, Any] = {}  # noqa: RUF012

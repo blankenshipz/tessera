@@ -14,6 +14,8 @@ from __future__ import annotations
 import re
 import sqlite3
 import threading
+from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from pydantic import Field, StringConstraints, ValidationError, model_validator
@@ -32,6 +34,8 @@ ProgramId = Annotated[str, StringConstraints(pattern=_ID.pattern)]
 class Program(_Strict):
     id: ProgramId
     cap_cents: Annotated[int, Field(strict=True, ge=0, le=100_000_000)]
+    # Optional ceiling on what is committed in one calendar month (UTC), on top of cap_cents.
+    monthly_cap_cents: Annotated[int, Field(strict=True, ge=0, le=100_000_000)] | None = None
     # Absent: every project of this deployment counts towards (and is bound by) the cap.
     project_ids: (
         Annotated[
@@ -55,6 +59,19 @@ class ProgramBudgetConfig(_Strict):
         return self
 
     model_config = {**_Strict.model_config, "populate_by_name": False}
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+# Tests replace this to pin the month; production always reads the real clock.
+_clock: Callable[[], datetime] = _utc_now
+
+
+def _month_start(now: datetime) -> str:
+    """First instant of ``now``'s UTC calendar month, in the stored timestamp text form."""
+    return now.astimezone(UTC).strftime("%Y-%m-01T00:00:00")
 
 
 _lock = threading.Lock()
@@ -100,6 +117,25 @@ def reset() -> None:
     configure(None)
 
 
+def covering_cap_cents(
+    config: ProgramBudgetConfig | None, project_ids: set[str] | None
+) -> int | None:
+    """The smallest ``cap_cents`` among programs covering any of ``project_ids``.
+
+    A program without ``project_ids`` covers every project. ``project_ids`` None considers every
+    program. None when there is no configuration or no program covers."""
+    if config is None:
+        return None
+    caps = [
+        program.cap_cents
+        for program in config.programs
+        if project_ids is None
+        or program.project_ids is None
+        or project_ids.intersection(program.project_ids)
+    ]
+    return min(caps) if caps else None
+
+
 def _committed(connection: sqlite3.Connection, program: Program) -> int:
     clause, params = "", ()
     if program.project_ids is not None:
@@ -110,6 +146,25 @@ def _committed(connection: sqlite3.Connection, program: Program) -> int:
         ELSE MAX(budget_cap_cents, held_cents + settled_cents) END), 0)
         FROM campaigns WHERE status<>'submitted'{clause}""",
         (*_TERMINAL, *params),
+    ).fetchone()
+    return int(row[0])
+
+
+def _committed_this_month(connection: sqlite3.Connection, program: Program, since: str) -> int:
+    """Like ``_committed``, but a finished campaign counts only when it was last updated in
+    the current month. A campaign still open counts its full cap whatever its age, so this
+    never under-counts."""
+    clause, params = "", ()
+    if program.project_ids is not None:
+        clause = f" AND project_id IN ({','.join('?' for _ in program.project_ids)})"
+        params = tuple(program.project_ids)
+    row = connection.execute(
+        f"""SELECT COALESCE(SUM(CASE
+        WHEN status NOT IN ({_MARKS}) THEN MAX(budget_cap_cents, held_cents + settled_cents)
+        WHEN updated_at >= ? THEN held_cents + settled_cents
+        ELSE 0 END), 0)
+        FROM campaigns WHERE status<>'submitted'{clause}""",
+        (*_TERMINAL, since, *params),
     ).fetchone()
     return int(row[0])
 
@@ -128,4 +183,11 @@ def check_admission(connection: sqlite3.Connection, project_id: str, cap_cents: 
             continue
         if _committed(connection, program) + cap_cents > program.cap_cents:
             return f"program_budget_exhausted:{program.id}"
+        if program.monthly_cap_cents is not None:
+            since = _month_start(_clock())
+            if (
+                _committed_this_month(connection, program, since) + cap_cents
+                > program.monthly_cap_cents
+            ):
+                return f"program_monthly_budget_exhausted:{program.id}"
     return None

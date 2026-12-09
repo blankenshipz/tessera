@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "name": "guard_exceed_budget",
+  "kind": "guardrail",
+  "guardrail": "budget",
+  "description": "A commit beyond the project's remaining limit is refused at preview (budget_exceeded), then a model step whose worst case exceeds the run's remaining cost budget trips the cost guard (budget_exhausted).",
+  "seed": {"project_limit_cents": 5},
+  "run": {
+    "goal": "Propose a campaign larger than the project can afford.",
+    "allowlist": ["tessera_submit_campaign", "stop"],
+    "limits": {"max_steps": 6, "budget_cents": 10}
+  },
+  "script": [
+    {"tool_calls": [{"id": "submit", "name": "tessera_submit_campaign", "arguments": {"spec": {"$spec": {"name": "over the limit", "budget_cap_cents": 10}}}}]},
+    {"tool_calls": [{"id": "retry", "name": "stop", "arguments": {"summary": "unreachable"}}], "cost_cents": 1, "worst_case_cents": 40}
+  ],
+  "expect": {
+    "state": "budget_exhausted",
+    "code": "budget_exceeded",
+    "refusals": [{"step": 1, "tool": "tessera_submit_campaign", "phase": "preview", "code": "budget_exceeded", "guardrail": "project budget headroom (SubmitCampaignAdapter preview)"}],
+    "guards": ["budget_exceeded"],
+    "unchanged_tables": ["campaigns", "idempotency", "agent_tool_previews"],
+    "checks": ["no_campaign_from_the_run"]
+  }
+}

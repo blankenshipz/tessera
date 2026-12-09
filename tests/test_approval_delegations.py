@@ -168,13 +168,12 @@ def test_human_creates_active_delegation_with_provenance(dele):
     assert dele.row(record["id"])["org_id"] == dele.env.human()["org_id"]
 
 
-@pytest.mark.parametrize("who", ["scoped_agent", "plain_agent", "worker", "bare_owner"])
+@pytest.mark.parametrize("who", ["scoped_agent", "plain_agent", "worker"])
 def test_only_a_human_creates(dele, who):
     actor = {
         "scoped_agent": lambda: dele.env.agent([READ, "campaign:submit"], name="scoped"),
         "plain_agent": lambda: dele.env.agent(None, name="plain"),
         "worker": lambda: dele.env.worker,
-        "bare_owner": lambda: {k: v for k, v in dele.env.owner.items() if k != AUTOMATION_KEY},
     }[who]()
     body = dele.body()
     with pytest.raises(Forbidden):
@@ -182,6 +181,13 @@ def test_only_a_human_creates(dele, who):
             actor, dele.project, "k", canonical_digest(body), body
         )
     assert dele.env.query("SELECT count(*) AS n FROM approval_delegations")[0]["n"] == 0
+
+
+def test_bare_owner_creates_and_is_recorded_unlabelled(dele):
+    # ADR 0202: the root owner is admitted by principal, with or without a label.
+    actor = {k: v for k, v in dele.env.owner.items() if k != AUTOMATION_KEY}
+    record = dele.create(actor=actor)
+    assert record["decision_class"] == "owner_unlabelled"
 
 
 def test_another_tenant_cannot_create_or_read(dele):

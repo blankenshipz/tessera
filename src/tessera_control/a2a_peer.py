@@ -4,6 +4,11 @@ This peer exchanges durable task/result references, not model reasoning or job
 execution. Optional generated references require central public-output registration
 and current recipient disclosure; planner consumption requires its own authenticated
 ACK. Execution authority is checked/consumed by Tessera, never this ledger.
+
+Every start (``serve`` and ``drain-outbox``) first checks the configured control token
+(``control_token_env``) with one ``GET /me`` and refuses, exit 78 with a fixed reason code, when it
+is an owner principal's token, a person's session, any human-role credential, missing, or cannot
+be read: before the peer store is opened, provenance is drained or the listener starts (ADR 0202).
 """
 
 import argparse
@@ -40,6 +45,13 @@ from .a2a_store import (
     PeerNotFound,
     generated_reference,
     validate_generated_pins,
+)
+from .agent_credential_guard import (
+    AGENT_TOKEN_MISSING,
+    AGENT_TOKEN_UNVERIFIED,
+    AgentCredentialRefused,
+    WhoamiEndpoint,
+    refuse_owner_credential,
 )
 
 REFERENCE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._/-]{0,199}$")
@@ -595,22 +607,48 @@ class PeerHandler(RequestHandler):
     on_get_extended_agent_card = unsupported
 
 
+def require_service_url(value):
+    """An explicit, credential-free http(s) URL; plain http only on loopback."""
+    url = urlsplit(value)
+    if (
+        url.username
+        or url.password
+        or url.query
+        or url.fragment
+        or url.scheme not in {"http", "https"}
+    ):
+        raise ValueError("explicit credential-free service URL required")
+    if url.scheme == "http" and url.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        raise ValueError("off-host services require TLS")
+
+
+def peer_control_whoami(config):
+    """The ``GET /me`` client for the peer's control token, or the fixed refusal for it.
+
+    The token is named by ``control_token_env``; a missing name or unset variable is
+    ``agent_token_missing``, and a control URL that is not explicit and credential-free (TLS
+    off-host) is refused before the token is sent anywhere.
+    """
+    variable = config.get("control_token_env") if isinstance(config, dict) else None
+    if not isinstance(variable, str) or not os.environ.get(variable):
+        return AgentCredentialRefused(AGENT_TOKEN_MISSING)
+    try:
+        require_service_url(config["control_url"])
+        return WhoamiEndpoint(
+            config["control_url"], os.environ[variable], config.get("destination")
+        )
+    except AgentCredentialRefused as refused:
+        return refused
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return AgentCredentialRefused(AGENT_TOKEN_UNVERIFIED)
+
+
 def create_peer(config, verifier=None, generated_verifier=None):
     # SDK debug/validation logs can contain raw request bodies. This service's
     # durable ledger deliberately records only validated reference envelopes.
     logging.getLogger("a2a.server.routes.jsonrpc_dispatcher").disabled = True
     for key in ("public_url", "control_url"):
-        url = urlsplit(config[key])
-        if (
-            url.username
-            or url.password
-            or url.query
-            or url.fragment
-            or url.scheme not in {"http", "https"}
-        ):
-            raise ValueError("explicit credential-free service URL required")
-        if url.scheme == "http" and url.hostname not in {"127.0.0.1", "localhost", "::1"}:
-            raise ValueError("off-host services require TLS")
+        require_service_url(config[key])
     card = pb.AgentCard(
         name=config["agent_id"],
         version="1.0.0",
@@ -710,6 +748,12 @@ def main(argv=None):
     if args.command == "drain-outbox":
         if not all((args.task_id, args.sender_id, args.tenant, args.project_id)):
             parser.error("drain-outbox requires --task-id --sender-id --tenant --project-id")
+    # Every start, including a restart: refuse an owner credential before the peer store, any
+    # provenance drain or the listener (ADR 0202). Only a fixed code is printed, never the token.
+    refused = refuse_owner_credential(peer_control_whoami(config), "tessera-a2a-peer")
+    if refused is not None:
+        return refused
+    if args.command == "drain-outbox":
         result = drain_peer_outbox(
             config,
             {"agent_id": args.sender_id, "tenant": args.tenant, "project_id": args.project_id},

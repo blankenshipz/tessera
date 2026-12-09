@@ -36,11 +36,15 @@ tessera deploy-request watch  --state-dir /srv/tessera/state [--interval 60] [--
 
 ## Plan requirements
 
-The plan is the [deploy-upgrade plan](deploy-upgrade.md) with three conditions, checked at
+The plan is the [deploy-upgrade plan](deploy-upgrade.md) with four conditions, checked at
 `create` and again at every tick:
 
 - `source_revision` equals the requested release;
 - `repo_root` is set, so the request can read the head of the main ref there;
+- `repo_root` is a git checkout on local branch `main` with HEAD at the release. A deploy runs
+  only from `main` ([ADR 0261](decisions/0261-deploy-upgrade-minor-unit-resume-main-only.md)),
+  and a fire happens once, so `create` refuses (`main_only`) any other checkout. The request is
+  refused at request time, not at fire time;
 - `state_dir` is the state directory the request lives in.
 
 The plan file must also be unchanged since `create` (its sha256 is recorded).

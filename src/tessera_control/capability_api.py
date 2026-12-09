@@ -13,6 +13,7 @@ from .capability_models import (
     RevokeCapabilities,
 )
 from .execution_api import Actor, Key, Worker, result
+from .route_access import declare_routes
 
 router = APIRouter()
 
@@ -67,3 +68,17 @@ def report_capability(
     operation_id: str, body: CapabilityReceipt, actor: Worker, key: Key, store: Capabilities
 ):
     return result(store.receipt(actor, operation_id, key, body.model_dump(mode="json")))
+
+
+declare_routes(
+    router,
+    {
+        "POST /tasks/{task_id}/capabilities": "propose",
+        "GET /capabilities/{policy_id}": "read",
+        "POST /capabilities/{policy_id}/approve": "owner",
+        "POST /capabilities/{policy_id}/revoke": "owner",
+        "POST /worker/capabilities/{policy_id}/operations": "worker",
+        "POST /worker/capability-operations/{operation_id}/authorize": "worker",
+        "POST /worker/capability-operations/{operation_id}/receipt": "worker",
+    },
+)

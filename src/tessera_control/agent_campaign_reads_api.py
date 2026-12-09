@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Query, Request
 
 from .external_agent_api import Actor
+from .route_access import declare_routes
 
 router = APIRouter()
 
@@ -36,6 +37,11 @@ def logs(campaign_id: str, request: Request, actor: Actor):
 @router.get("/campaigns/{campaign_id}/stage-status")
 def stage_status(campaign_id: str, request: Request, actor: Actor):
     return request.app.state.agent_campaign_reads.campaign_stage_status(actor, campaign_id)
+
+
+@router.get("/campaigns/{campaign_id}/watch-facts")
+def watch_facts(campaign_id: str, request: Request, actor: Actor):
+    return request.app.state.agent_campaign_reads.campaign_watch_facts(actor, campaign_id)
 
 
 @router.get("/campaigns/{campaign_id}/grants")
@@ -78,3 +84,23 @@ def standing_status(project_id: str, request: Request, actor: Actor):
 @router.get("/projects/{project_id}/agent-spend")
 def project_spend(project_id: str, request: Request, actor: Actor):
     return request.app.state.agent_campaign_reads.project_spend(actor, project_id)
+
+
+declare_routes(
+    router,
+    {
+        "GET /projects/{project_id}/agent-snapshots": "read",
+        "GET /projects/{project_id}/agent-snapshots/{snapshot_id}": "read",
+        "GET /campaigns/{campaign_id}/outputs": "read",
+        "GET /campaigns/{campaign_id}/logs": "read",
+        "GET /campaigns/{campaign_id}/stage-status": "read",
+        "GET /campaigns/{campaign_id}/watch-facts": "read",
+        "GET /campaigns/{campaign_id}/grants": "read",
+        "GET /campaigns/{campaign_id}/retries": "read",
+        "GET /campaigns/{campaign_id}/holdout": "read",
+        "GET /projects/{project_id}/holdout-claims": "read",
+        "GET /campaigns/{campaign_id}/budget": "read",
+        "GET /projects/{project_id}/agent-standing-status": "read",
+        "GET /projects/{project_id}/agent-spend": "read",
+    },
+)

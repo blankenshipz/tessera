@@ -59,8 +59,12 @@ def test_a_recorded_exit_stays_permanent_whatever_else_the_record_says(extra):
 
 
 def test_a_recorded_exit_fails_the_stage_without_a_retry_and_the_campaign_finishes(tmp_path):
+    # The tail names the stage's own entry failure: with no readable tail a moved frame's exit
+    # is infrastructure (ADR 0264), so the workload failure needs that positive evidence.
+    from test_salad_moved_runtime_exit import status_line, tail
+
     world = _world(tmp_path)
-    _ran_uncertain(world, RECONCILED)
+    _ran_uncertain(world, dict(RECONCILED, container_log=tail(status_line("entry", exit_code=1))))
     world.tick_until(lambda: world.status() == "failed")
     first = _first(world)
     assert (first["status"], first["failure_class"]) == ("failed_permanent", FAILURE_CLASS)

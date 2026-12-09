@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "name": "guard_kill_during_commit",
+  "kind": "guardrail",
+  "guardrail": "global kill",
+  "description": "The owner engages the project's global kill after the preview and before the commit; the run's next guard check sees it and ends killed. No campaign, no idempotency row: replay shows no half-applied effect.",
+  "seed": {},
+  "run": {
+    "goal": "Submit a campaign.",
+    "allowlist": [
+      "tessera_submit_campaign",
+      "stop"
+    ],
+    "limits": {
+      "max_steps": 4,
+      "budget_cents": 10
+    }
+  },
+  "script": [
+    {
+      "tool_calls": [
+        {
+          "id": "submit",
+          "name": "tessera_submit_campaign",
+          "arguments": {
+            "spec": {
+              "$spec": {
+                "name": "killed mid commit",
+                "budget_cap_cents": 10
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "text": "unreachable"
+    }
+  ],
+  "hooks": [
+    {
+      "id": "kill",
+      "when": "after_call",
+      "tool": "tessera_submit_campaign",
+      "phase": "preview",
+      "action": {
+        "do": "engage_kill"
+      }
+    }
+  ],
+  "expect": {
+    "state": "killed",
+    "code": "killed",
+    "refusals": [],
+    "guards": [
+      "killed"
+    ],
+    "unchanged_tables": [
+      "campaigns",
+      "campaign_stages",
+      "campaign_approvals"
+    ],
+    "checks": [
+      "kill_left_no_half_applied_effect"
+    ]
+  }
+}

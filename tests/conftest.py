@@ -1,10 +1,10 @@
 """Shared test configuration.
 
-Approval-trust policy (see ``tessera_control.approval_trust``) refuses the root
-``local_owner`` credential for human decisions unless the caller is labelled
-owner-operated automation. Most suites drive decisions with the owner credential
-as a convenience, so by default every owner authentication in the test process is
-labelled ``pytest``. Tests that exercise the policy itself opt out with
+Approval-trust policy (see ``tessera_control.approval_trust``, ADR 0202) admits the
+root ``local_owner`` credential by principal and records an unlabelled decision as
+``owner_unlabelled``. Most suites drive decisions with the owner credential and were
+written when a label was required, so by default every owner authentication in the
+test process is labelled ``pytest``. Tests that exercise the policy itself opt out with
 ``@pytest.mark.real_owner_trust`` and then see the production behaviour.
 """
 
@@ -46,6 +46,20 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "real_owner_trust: do not auto-label owner credentials as test automation"
     )
+    config.addinivalue_line(
+        "markers", "real_main_only: keep deploy-upgrade's main-only source checkout guard"
+    )
+
+
+@pytest.fixture(autouse=True)
+def _deploy_source_on_main(request, monkeypatch):
+    """Deploy tests run from temporary plans, not a checkout of main at the plan's commit; the
+    main-only guard (ADR 0261) is checked by tests marked ``real_main_only``."""
+    if request.node.get_closest_marker("real_main_only"):
+        return
+    from tessera_control import deploy_upgrade
+
+    monkeypatch.setattr(deploy_upgrade, "main_only_refusals", lambda plan: [])
 
 
 @pytest.fixture(autouse=True)

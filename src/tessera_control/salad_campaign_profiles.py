@@ -79,11 +79,26 @@ _SaladName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{0,62}
 _Hex64 = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 _ImageDigest = Annotated[str, StringConstraints(pattern=r"^sha256:[a-f0-9]{64}$")]
 # Runtime capability names an operator may declare for an image (``campaign_providers``).
-_RuntimeCapability = Literal["pinned_fetch_manifest"]
+# ``cpu_quota_check``: the image runs a reviewed runtime that performs the opt-in CPU quota check
+# (``VERIFY_CPU_QUOTA_ENV``); a ``verify_cpu_quota`` profile runs only images declared with it.
+CPU_QUOTA_CHECK = "cpu_quota_check"
+_RuntimeCapability = Literal["pinned_fetch_manifest", "cpu_quota_check", "checkpoint_interval"]
 _GPU_CLASS = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 # Same shape as the CPU rates (``remote_execution_models.CpuRate``); positive.
 _GPU_HOUR_USD = r"^(?:0|[1-9][0-9]{0,3})(?:\.[0-9]{1,6})?$"
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+# The environment name a stage uses to tell its own code how many vCPUs it has (thread
+# pinning reads it before any cgroup quota). It may be declared in the workload ``env`` or as
+# an ``env NAME=N`` argv token. On a profile with ``require_declared_vcpus`` the platform puts
+# the profile's own count into the container environment when the stage did not, and refuses a
+# stage that declares a different count.
+DECLARED_VCPUS_ENV = "TESSERA_DECLARED_VCPUS"
+# Set to "1" in the container environment by a profile with ``verify_cpu_quota``: the reviewed
+# runtime (workloads/gpu_runtime_v1) then reads the container's cgroup CPU quota before it does
+# anything else and fails the run early when the quota is missing or differs from the declared
+# count. An image with its own entrypoint ignores it.
+VERIFY_CPU_QUOTA_ENV = "TESSERA_VERIFY_CPU_QUOTA"
+_DECLARED_VCPUS_TOKEN = re.compile(rf"^{DECLARED_VCPUS_ENV}=(.*)\Z")
 
 
 class _Closed(BaseModel):
@@ -125,6 +140,20 @@ class SaladCampaignProfile(_Closed):
     # rates, exactly one of the two (ADR 0062).
     gpu_class: Annotated[str, StringConstraints(pattern=_GPU_CLASS)] | None = None
     cpu_rate: CpuRate | None = None
+    # Salad scheduling priority of a GPU profile. Absent (or ``high``) is today's high priority,
+    # and its route bytes and digests are unchanged; ``batch`` asks Salad for its cheaper,
+    # preemptible priority and prices the route at Salad's published batch rate. A CPU-only
+    # profile never names one: Salad runs a group without a GPU at its lowest priority anyway.
+    priority: Literal["high", "batch"] | None = None
+    # Operator opt-in: the container always carries ``DECLARED_VCPUS_ENV`` equal to this
+    # profile's whole vCPUs (the platform adds it to the reviewed workload environment when the
+    # stage did not declare it), and a stage that declares another count is refused, so the
+    # code's thread pinning always reads the CPU count the container is created with.
+    require_declared_vcpus: bool = False
+    # Operator opt-in on top of ``require_declared_vcpus``: also set ``VERIFY_CPU_QUOTA_ENV`` so
+    # the reviewed runtime checks the container's real cgroup CPU quota at start and fails early
+    # (``cpu_quota_unreadable``, ``cpu_quota_mismatch``) instead of running mis-sized.
+    verify_cpu_quota: bool = False
     cpu_millicores: int = Field(ge=1000, le=64000)
     memory_mb: int = Field(ge=1024, le=262144)
     disk_mb: int = Field(ge=1024, le=1048576)
@@ -206,6 +235,10 @@ class SaladCampaignProfile(_Closed):
         if adapter is not None and adapter.gpu_hour_usd is not None:
             if Decimal(adapter.gpu_hour_usd) <= 0:
                 raise ValueError("stage_adapter.gpu_hour_usd must be positive")
+        if self.priority is not None and not self.gpu:
+            raise ValueError("priority applies to a GPU profile only")
+        if self.verify_cpu_quota and not self.require_declared_vcpus:
+            raise ValueError("verify_cpu_quota needs require_declared_vcpus")
         if self.strict_image_pull and self.max_image_pull_bytes is None:
             raise ValueError("strict_image_pull needs max_image_pull_bytes")
         if not set(self.image_pull_sizes) <= set(self.allowed_image_digests):
@@ -227,12 +260,34 @@ class SaladCampaignProfile(_Closed):
         value = handler(self)
         if self.fallback_profiles is None:
             value.pop("fallback_profiles", None)
+        if self.priority in (None, "high"):  # an explicit ``high`` is the default: same shape
+            value.pop("priority", None)
+        if not self.require_declared_vcpus:
+            value.pop("require_declared_vcpus", None)
+        if not self.verify_cpu_quota:
+            value.pop("verify_cpu_quota", None)
         return value
 
     @property
     def gpu(self) -> bool:
         """Whether this profile places a stage on a GPU (False: a CPU-only profile)."""
         return self.gpu_class is not None
+
+    @property
+    def vcpus(self) -> int:
+        """Whole vCPUs of one container (the CPU count Salad is asked for)."""
+        return self.cpu_millicores // 1000
+
+    @property
+    def route_priority(self) -> str | None:
+        """The priority the route selection carries: ``batch``, or None for high (today's)."""
+        return "batch" if self.priority == "batch" else None
+
+    @property
+    def salad_priority(self) -> str:
+        """The Salad priority a group of this profile asks for (CPU groups run at Salad's
+        lowest priority whatever is sent; this names what is requested)."""
+        return self.priority or "high"
 
     def estimated_cents(self, seconds: int) -> Decimal:
         """Operator-rate cost estimate of running this CPU profile for ``seconds`` (cents).
@@ -371,6 +426,97 @@ def stage_data_policy(stage: Any) -> str:
     return DATA_POLICY_TRUST if stage_has_nonpublic_input(stage) else DATA_POLICY_PUBLIC
 
 
+def declared_vcpus(contract: WorkloadContractV1) -> set[str]:
+    """Every vCPU count the workload declares through ``DECLARED_VCPUS_ENV`` (its ``env`` and
+    any ``NAME=N`` argv token), as written. Empty when it declares none."""
+    found = set()
+    if DECLARED_VCPUS_ENV in contract.env:
+        found.add(contract.env[DECLARED_VCPUS_ENV])
+    for token in contract.argv_template:
+        match = _DECLARED_VCPUS_TOKEN.match(token)
+        if match is not None:
+            found.add(match.group(1))
+    return found
+
+
+def platform_vcpu_env(profile: SaladCampaignProfile) -> dict[str, str]:
+    """The container environment a profile adds from its own reviewed values: the declared vCPU
+    count (``require_declared_vcpus``) and the runtime's quota check (``verify_cpu_quota``).
+    Empty for every other profile."""
+    if not profile.require_declared_vcpus:
+        return {}
+    env = {DECLARED_VCPUS_ENV: str(profile.vcpus)}
+    if profile.verify_cpu_quota:
+        env[VERIFY_CPU_QUOTA_ENV] = "1"
+    return env
+
+
+def with_platform_vcpu_env(
+    profile: SaladCampaignProfile, contract: WorkloadContractV1
+) -> WorkloadContractV1:
+    """``contract`` with ``platform_vcpu_env`` added to its environment where the stage did not
+    set those names (a value the stage set is kept; ``vcpu_declaration_refusal`` refuses one that
+    differs). The same contract object when nothing is added, so a profile without the opt-in,
+    or a contract that already carries the values (the executor re-deriving a proposed route),
+    derives exactly the same bytes."""
+    added = {k: v for k, v in platform_vcpu_env(profile).items() if k not in contract.env}
+    if not added:
+        return contract
+    return WorkloadContractV1.model_validate(
+        contract.model_dump(mode="json") | {"env": {**contract.env, **added}}
+    )
+
+
+def vcpu_declaration_refusal(
+    profile: SaladCampaignProfile, contract: WorkloadContractV1
+) -> str | None:
+    """Why a stage may not run on ``profile`` because of its vCPU declaration, else None.
+
+    Only a profile with ``require_declared_vcpus`` checks anything (every other profile keeps
+    today's behaviour). A count the stage declares (env or argv token) must be exactly the
+    profile's whole vCPUs, the CPU count the container is created with; a stage that declares
+    none gets the profile's count added (``with_platform_vcpu_env``). With ``verify_cpu_quota``
+    the stage may not set the check's switch to anything but "1". The environment must still
+    have room for what the platform adds."""
+    if not profile.require_declared_vcpus:
+        return None
+    found = declared_vcpus(contract)
+    expected = str(profile.vcpus)
+    if found and found != {expected}:
+        return (
+            f"stage declares {DECLARED_VCPUS_ENV}={','.join(sorted(found))} but profile "
+            f"{profile.name!r} has {expected} vCPUs"
+        )
+    if profile.verify_cpu_quota and contract.env.get(VERIFY_CPU_QUOTA_ENV, "1") != "1":
+        return (
+            f"profile {profile.name!r} checks the CPU quota; the stage may not change "
+            f"{VERIFY_CPU_QUOTA_ENV}"
+        )
+    try:
+        with_platform_vcpu_env(profile, contract)
+    except ValueError:
+        return (
+            f"profile {profile.name!r} adds {DECLARED_VCPUS_ENV} to the stage environment and "
+            "the environment has no room for it"
+        )
+    return None
+
+
+def cpu_quota_image_refusal(profile: SaladCampaignProfile, image: str) -> str | None:
+    """Why ``image`` may not run on a ``verify_cpu_quota`` profile, else None: the operator must
+    have declared the image with ``cpu_quota_check``, so the quota check can never be skipped
+    silently by an image whose runtime predates it. Every other profile checks nothing."""
+    if not profile.verify_cpu_quota:
+        return None
+    capabilities = profile.image_runtime_capabilities(image)
+    if capabilities is None or CPU_QUOTA_CHECK not in capabilities:
+        return (
+            f"profile {profile.name!r} checks the CPU quota and the image is not declared with "
+            f"{CPU_QUOTA_CHECK} in image_capabilities"
+        )
+    return None
+
+
 def _image_digest(image: str) -> str:
     return image.split("@", 1)[1]
 
@@ -435,6 +581,9 @@ def derived_digests(
                 # A CPU-only target is a different target from any GPU one; absent for GPU so
                 # every existing GPU target digest is unchanged.
                 **({} if profile.gpu else {"cpu_rate": profile.cpu_rate.model_dump(mode="json")}),
+                # A batch-priority GPU target differs from the high one; absent for high, so
+                # every existing target digest is unchanged.
+                **({"priority": "batch"} if profile.route_priority else {}),
             )
         ),
         # The reviewed contract is the code identity of a generic workload route.
@@ -470,6 +619,12 @@ def derive_selection(
     )
     if refusal is not None:
         raise ValueError(refusal)
+    refusal = vcpu_declaration_refusal(profile, contract) or cpu_quota_image_refusal(profile, image)
+    if refusal is not None:
+        raise ValueError(refusal)
+    # A profile that requires it puts its own vCPU count (and the quota check switch) into the
+    # reviewed environment; every other profile leaves the contract untouched.
+    contract = with_platform_vcpu_env(profile, contract)
     declaration = capability_declaration(profile, contract, image)
     execution = execution_profile(
         profile,
@@ -510,6 +665,7 @@ def derive_selection(
                 country=profile.country,
                 provider_trust="broad_egress_ephemeral_reallocation_credit_not_hard_cap",
                 execution=execution,
+                **({"priority": profile.route_priority} if profile.route_priority else {}),
             ),
         )
     )

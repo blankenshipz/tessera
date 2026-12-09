@@ -11,6 +11,7 @@ from .generated_output_models import (
     RegisterGeneratedOutput,
 )
 from .generated_outputs import GeneratedOutputStore
+from .route_access import declare_routes
 
 router = APIRouter()
 
@@ -65,3 +66,17 @@ def withdraw(disclosure_id: str, body: OutputFence, request: Request, actor: Act
             actor, disclosure_id, key, body.model_dump(mode="json"), disclosure=True
         )
     )
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/generated-output-grants": "owner",
+        "POST /projects/{project_id}/generated-outputs": "propose",
+        "POST /generated-outputs/{output_id}/disclosures": "owner",
+        "GET /generated-outputs/{output_id}": "read",
+        "GET /generated-outputs/{output_id}/metadata": "read",
+        "POST /generated-output-grants/{grant_id}/revoke": "owner",
+        "POST /generated-output-disclosures/{disclosure_id}/revoke": "owner",
+    },
+)

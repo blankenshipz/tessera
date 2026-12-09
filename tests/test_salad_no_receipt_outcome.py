@@ -143,7 +143,8 @@ def test_the_executor_reports_a_live_check_that_left_no_receipt(tmp_path):
     h = Harness(tmp_path, ReportingControl(), receipt=None)
     h.control.items = [item("route_started")]
     actions = [a["action"] for a in h.executor.run_once()]
-    assert actions[-2:] == ["no_receipt", "no_receipt_reported"]
+    # ADR 0263: the one closed no-manifest signal follows the delivered report.
+    assert actions[-3:] == ["no_receipt", "no_receipt_reported", "attempt_ended_without_manifest"]
     assert ("record_no_receipt", "att_1", "route_1") in h.control.calls
     assert "record_outcome" not in h.names()
 
@@ -191,9 +192,10 @@ def test_the_real_exception_path_reports_the_terminal_no_receipt_outcome(tmp_pat
     h = Harness(tmp_path, ReportingControl(), runner=runner)
     h.control.items = [item("route_started")]
     actions = [(a["action"], a["detail"]) for a in h.executor.run_once()]
-    assert actions[-2:] == [
+    assert actions[-3:] == [
         ("no_receipt", "inconclusive:source_pin_malformed"),
         ("no_receipt_reported", ""),
+        ("attempt_ended_without_manifest", "live_check_no_receipt"),
     ]
     assert ("record_no_receipt", "att_1", "route_1") in h.control.calls
     assert "record_outcome" not in h.names()

@@ -43,9 +43,10 @@ def test_claim_proxy_runs_the_target_hook_inside_mutate(monkeypatch):
             seen["args"] = (st, db, live, ident, effect_id, preflight, recheck)
             return 201, "claimed"
 
-    def mutate(worker, key, method, path, digest, command, audience):
+    def mutate(worker, key, method, path, digest, command, audience, stub_response):
         seen["path"] = path
         seen["audience"] = audience
+        seen["stub_response"] = stub_response
         return command("DB", "LIVE")
 
     monkeypatch.setattr(core, "hooks_for", lambda target: Hooks())
@@ -53,6 +54,7 @@ def test_claim_proxy_runs_the_target_hook_inside_mutate(monkeypatch):
     assert store.claim_proxy("w", "r1", "e1", _policy("t"), "pre") == "claimed"
     assert seen["path"] == "/internal/x/r1/claim"
     assert seen["audience"] == "worker"
+    assert seen["stub_response"] is core.digest_only
     assert seen["args"] == (store, "DB", "LIVE", "r1", "e1", "pre", False)
 
 

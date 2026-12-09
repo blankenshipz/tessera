@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from .api import idempotency_key, worker_principal
 from .egress_journal import EgressJournalStore
 from .egress_models import ReportEgressJournal
+from .route_access import declare_routes
 from .store import canonical_digest
 
 router = APIRouter()
@@ -31,3 +32,11 @@ def report_egress_journal(
         worker, operation_id, key, canonical_digest(payload), payload
     )
     return JSONResponse(response, status_code=status)
+
+
+declare_routes(
+    router,
+    {
+        "POST /worker/operations/{operation_id}/egress-journal": "worker",
+    },
+)

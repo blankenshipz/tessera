@@ -1,4 +1,8 @@
-"""One agent steers a campaign over tessera_mcp only and approves it under a delegation (ADR 0122).
+"""Agents steer a campaign over tessera_mcp only and approve it under a delegation (ADR 0122).
+
+One agent proposes (submits and follows its campaigns); another enrolled agent approves under the
+owner's delegation: a delegated approval never comes from the proposer (``self_approval``,
+ADR 0122 point 7, covered in ``test_self_approval.py``).
 
 Real control app (in process, temp state), the real campaign runner and a fake worker on the
 ``local-docker`` provider: no network and no Docker. The only human acts, marked ``HUMAN``, are
@@ -136,12 +140,12 @@ def find_key(value: Any, name: str) -> list[Any]:
 class Recorder:
     """One enrolled agent; records what each MCP tool call left in the store."""
 
-    def __init__(self, sched: Sched, tmp_path) -> None:
+    def __init__(self, sched: Sched, tmp_path, name: str = "steerer") -> None:
         env = sched.env
         self.env = env
-        env.agent(ACTIONS, "steerer")
-        reference = tmp_path / "agent.token"
-        reference.write_text("synthetic-steerer-token-" + "x" * 30)
+        env.agent(ACTIONS, name)
+        reference = tmp_path / f"{name}.token"
+        reference.write_text(f"synthetic-{name}-token-" + "x" * 30)
         reference.chmod(0o600)
         self.client = ControlClient(
             Config("http://127.0.0.1:8765", reference, env.project["id"], "planner.local"),
@@ -277,7 +281,8 @@ def test_an_agent_approves_within_a_delegation_and_an_out_of_rule_campaign_stays
     cp.configure_providers({"local_docker": {"worker_principal_id": env.worker["id"]}})
     install_trust({"local-docker": (DERIVED, [env.worker["id"]])})
     delegation = _delegate(env, per_run=12, ceiling=40)
-    steer = Recorder(sched, tmp_path)
+    steer = Recorder(sched, tmp_path)  # approves under the delegation
+    proposer = Recorder(sched, tmp_path, "proposer")  # submits and follows its own campaigns
 
     # -- 1. the agent finds the delegation it may act under ------------------------------------
     listed = steer("tessera_list_approval_delegations", status="active")
@@ -287,9 +292,9 @@ def test_an_agent_approves_within_a_delegation_and_an_out_of_rule_campaign_stays
 
     # -- 2. submit a campaign inside the rule and approve it under the delegation ---------------
     spec_a = _spec("delegated-in-rule", _stage(env, "s1"), _stage(env, "s2", upstream="s1"))
-    assert steer("tessera_validate_campaign_spec", spec=spec_a)
-    a = steer("tessera_submit_campaign", spec=spec_a, idempotency_key="submit-a")["id"]
-    live = steer("tessera_get_campaign", campaign_id=a)
+    assert proposer("tessera_validate_campaign_spec", spec=spec_a)
+    a = proposer("tessera_submit_campaign", spec=spec_a, idempotency_key="submit-a")["id"]
+    live = proposer("tessera_get_campaign", campaign_id=a)
     assert live["status"] == "submitted"
     approved = steer(
         "tessera_delegated_approve_campaign",
@@ -307,23 +312,23 @@ def test_an_agent_approves_within_a_delegation_and_an_out_of_rule_campaign_stays
     world.tick_all(a)
     assert world.stages(a) == {"s1": "succeeded", "s2": "succeeded"}
     assert world.status(a) == "succeeded"
-    assert steer("tessera_get_campaign", campaign_id=a)["status"] == "succeeded"
-    assert steer("tessera_campaign_stage_status", campaign_id=a)
-    logs = steer("tessera_campaign_logs", campaign_id=a)
+    assert proposer("tessera_get_campaign", campaign_id=a)["status"] == "succeeded"
+    assert proposer("tessera_campaign_stage_status", campaign_id=a)
+    logs = proposer("tessera_campaign_logs", campaign_id=a)
     assert {att["stage_key"] for att in logs["attempts"]} == {"s1", "s2"}
-    budget = steer("tessera_campaign_budget", campaign_id=a)
+    budget = proposer("tessera_campaign_budget", campaign_id=a)
     assert budget["held_cents"] == 0 and budget["budget_cap_cents"] == 10
-    grants = steer("tessera_campaign_grants", campaign_id=a)
+    grants = proposer("tessera_campaign_grants", campaign_id=a)
     assert all(g["grant_status"] == "reconciled" for g in grants["grants"])
-    receipt = steer("tessera_get_campaign_receipt", campaign_id=a)
+    receipt = proposer("tessera_get_campaign_receipt", campaign_id=a)
     (decision,) = receipt["receipt"]["delegation"]["decisions"]
     assert decision["outcome"] == "approved" and decision["delegation_id"] == delegation["id"]
-    assert steer("tessera_campaign_outputs", campaign_id=a)["outputs"]
+    assert proposer("tessera_campaign_outputs", campaign_id=a)["outputs"]
 
     # -- 4. an out-of-rule campaign is refused and stays with a person --------------------------
     spec_b = _spec("delegated-out-of-rule", _stage(env, "s1"), cap=30)
-    b = steer("tessera_submit_campaign", spec=spec_b, idempotency_key="submit-b")["id"]
-    live_b = steer("tessera_get_campaign", campaign_id=b)
+    b = proposer("tessera_submit_campaign", spec=spec_b, idempotency_key="submit-b")["id"]
+    live_b = proposer("tessera_get_campaign", campaign_id=b)
     with pytest.raises(ToolError) as refused:
         steer(
             "tessera_delegated_approve_campaign",
@@ -341,7 +346,7 @@ def test_an_agent_approves_within_a_delegation_and_an_out_of_rule_campaign_stays
     for _ in range(5):
         world.runner.tick()
     assert world.status(b) == "submitted"  # nothing runs without a person
-    assert steer("tessera_get_campaign", campaign_id=b)["status"] == "submitted"
+    assert proposer("tessera_get_campaign", campaign_id=b)["status"] == "submitted"
     asked = steer("tessera_delegation_escalations")
     assert b in json.dumps(asked)
     owner_view = DelegatedDecisionStore(env.state).list_delegation_escalations(
@@ -351,11 +356,13 @@ def test_an_agent_approves_within_a_delegation_and_an_out_of_rule_campaign_stays
 
     # -- 5. the generic checks over every step ---------------------------------------------------
     steer.assert_every_step_recorded()
-    acted = [s["tool"] for s in steer.steps if not s["read_only"]]
-    assert acted == [
+    proposer.assert_every_step_recorded()
+    assert [s["tool"] for s in proposer.steps if not s["read_only"]] == [
         "tessera_submit_campaign",
+        "tessera_submit_campaign",
+    ]
+    assert [s["tool"] for s in steer.steps if not s["read_only"]] == [
         "tessera_delegated_approve_campaign",
-        "tessera_submit_campaign",
         "tessera_delegated_approve_campaign",
     ]
     # Non-vacuous: the approver is recorded and a person sees it.
@@ -372,14 +379,16 @@ def test_an_agent_approves_within_a_delegation_and_an_out_of_rule_campaign_stays
         )
         if v
     )
-    skipped = steer.assert_no_approver_in_responses((stored["approving_principal_id"], *signer))
+    values = (stored["approving_principal_id"], *signer)
+    skipped = steer.assert_no_approver_in_responses(values)
+    skipped += proposer.assert_no_approver_in_responses(values)
     # The redaction is positively checked: the receipt view names the hidden approver path.
     if PENDING_PROJECTION["tessera_get_campaign_receipt"]:
-        receipts = [s for s in steer.steps if s["tool"] == "tessera_get_campaign_receipt"]
+        receipts = [s for s in proposer.steps if s["tool"] == "tessera_get_campaign_receipt"]
         assert receipts
         for step in receipts:
             lists = find_key(step["response"], "redacted")
             assert lists and all("approval.approving_principal_id" in r for r in lists), lists
     assert set(skipped) == {t for t, present in PENDING_PROJECTION.items() if not present} & {
-        s["tool"] for s in steer.steps
+        s["tool"] for s in [*steer.steps, *proposer.steps]
     }

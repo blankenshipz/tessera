@@ -98,7 +98,20 @@ def completion_evidence(
     connection: sqlite3.Connection, operation_id: str
 ) -> tuple[dict[str, Any] | None, str]:
     """``(evidence, "")`` when the operation's cancel fence is the driver's completion stop of a
-    verified pass, else ``(None, refusal_code)``. A pure read of control-plane records."""
+    verified pass, else ``(None, refusal_code)``. A pure read of control-plane records.
+
+    Stored JSON that does not parse or has the wrong shape is the closed refusal
+    ``stored_record_unreadable``, never an exception: the completion-output rule runs inside
+    control's resolution transaction (ADR 0260), which must not abort on bad stored data."""
+    try:
+        return _completion_evidence(connection, operation_id)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None, "stored_record_unreadable"
+
+
+def _completion_evidence(
+    connection: sqlite3.Connection, operation_id: str
+) -> tuple[dict[str, Any] | None, str]:
     from .artifact_manifests import grant_manifest_is_partial
     from .external_operations import current_operation_reconciliation
 

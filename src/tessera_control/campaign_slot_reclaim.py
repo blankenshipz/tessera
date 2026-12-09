@@ -94,9 +94,13 @@ _CANDIDATE_FROM = f"""FROM campaign_stage_attempts a JOIN campaigns c ON c.id=a.
 
 
 def _spell_start(connection: sqlite3.Connection, project_id: str, campaign_id: str) -> int:
-    """Cursor of the campaign's last event after which it may have been running again."""
+    """Cursor of the campaign's last event after which it may have been running again.
+
+    ``+r.project_id`` keeps the planner on ``events_by_type_cursor`` (three rare types): without
+    index statistics it otherwise walks every event of the project, once per idle campaign,
+    inside the runner's write transaction (ADR 0267)."""
     row = connection.execute(
-        f"""SELECT max(r.cursor) AS cursor FROM events r WHERE r.project_id=?
+        f"""SELECT max(r.cursor) AS cursor FROM events r WHERE +r.project_id=?
         AND r.event_type IN ({_in(_RESUME_EVENTS)})
         AND json_extract(r.payload_json, '$.campaign_id')=?
         AND COALESCE(json_extract(r.payload_json, '$.resulting_status'), '')

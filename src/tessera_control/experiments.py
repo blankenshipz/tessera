@@ -438,6 +438,72 @@ def _append_admitted_attempt_state(
     return result
 
 
+RETAINED_VALUE_MISSING = "Retained output has no unambiguous finite numeric value at pointer."
+# Closed refusals of ``_read_retained_output`` (ADR 0259). A placement that is not committed yet
+# may still appear (the upload and its custody commit are separate calls); a late or otherwise
+# ineligible output never becomes evidence by retrying (DESIGN 6.1: late outputs remain
+# quarantined history), so a derive of one is recorded as not recorded, never held. A custody
+# integrity mismatch, or retention that is degraded or on a different backend than configured, is
+# an incident or operator configuration that can be repaired, so it is held and replayable.
+RETAINED_OUTPUT_NOT_PLACED = "Output has no committed retained placement yet."
+RETAINED_OUTPUT_LATE = "Output is late and stays quarantined history; it is not evidence."
+RETAINED_OUTPUT_INELIGIBLE = "Output has no eligible active retained placement."
+RETAINED_OUTPUT_NOT_LINKED = "Output artifact is not linked to this attempt provenance."
+RETAINED_OUTPUT_INTEGRITY_FAILED = "Output custody integrity check failed."
+RETAINED_OUTPUT_PLACEMENT_MISMATCH = (
+    "Output custody integrity check failed: its placement does not match the stored artifact."
+)
+RETAINED_OUTPUT_UNAVAILABLE = "Output retention is not available right now."
+
+
+def retained_json_number(content: bytes, pointer: str | None) -> int | float:
+    """The finite JSON number at ``pointer`` in retained output bytes (``retained-json-number-v1``).
+
+    Refuses with :data:`RETAINED_VALUE_MISSING` on undecodable bytes, duplicate keys,
+    non-finite constants, an invalid or unresolved pointer, or a non-number value. The one
+    derivation shared by ``derive_output_measurement`` and the campaign re-measure (ADR 0253).
+    """
+
+    def unique_object(pairs):
+        result = {}
+        for name, value in pairs:
+            if name in result:
+                raise ValueError("duplicate JSON key")
+            result[name] = value
+        return result
+
+    try:
+        document = json.loads(
+            content.decode("utf-8"),
+            object_pairs_hook=unique_object,
+            parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite JSON")),
+        )
+        if pointer:
+            if not pointer.startswith("/"):
+                raise ValueError("invalid JSON pointer")
+            for part in pointer[1:].split("/"):
+                if "~" in part.replace("~0", "").replace("~1", ""):
+                    raise ValueError("invalid JSON pointer escape")
+                token = part.replace("~1", "/").replace("~0", "~")
+                if isinstance(document, dict):
+                    document = document[token]
+                elif (
+                    isinstance(document, list)
+                    and token.isascii()
+                    and (token == "0" or (token.isdecimal() and not token.startswith("0")))
+                ):
+                    document = document[int(token)]
+                else:
+                    raise ValueError("JSON pointer does not identify a number")
+        if type(document) not in (int, float) or (
+            isinstance(document, float) and not math.isfinite(document)
+        ):
+            raise ValueError("JSON pointer does not identify a finite number")
+    except (UnicodeDecodeError, ValueError, KeyError, IndexError, TypeError) as error:
+        raise Conflict(RETAINED_VALUE_MISSING) from error
+    return document
+
+
 def _bump_admitted_attempt_revision(connection: sqlite3.Connection, attempt: dict[str, Any]) -> int:
     """Fence evidence writes without inventing an operational state transition."""
     revision = attempt["revision"] + 1
@@ -1803,6 +1869,13 @@ class ExperimentStore(EvidenceIngestMixin, ProviderFetchRecordMixin, Store):
         if expected_revision is None:
             expected_revision = attempt["revision"]
         self._validate_admitted_resolution_evidence(connection, attempt, outcome)
+        if outcome == "succeeded" and attempt["operation_id"] is not None:
+            # A verified run's own completion stop fenced its grant before its sealed outputs
+            # could be uploaded, so they were registered late: re-judged here, in the same
+            # transaction, under the explicit rule (a real cancel is never re-judged).
+            from .completion_output_lateness import rejudge_operation
+
+            rejudge_operation(connection, actor, attempt["operation_id"], cause="resolve")
         now = utc_now()
         connection.execute(
             """INSERT INTO research_experiment_admitted_attempt_resolutions
@@ -2326,6 +2399,28 @@ class ExperimentStore(EvidenceIngestMixin, ProviderFetchRecordMixin, Store):
             command,
         )
 
+    @staticmethod
+    def _rejudge_late_output(
+        connection: sqlite3.Connection,
+        actor: dict[str, Any],
+        attempt: dict[str, Any],
+        artifact_id: str,
+    ) -> None:
+        """A late output of a verified run fenced only by its own completion stop is re-judged
+        on time (``completion-output-on-time-v1``) before it is read, inside this transaction.
+        Covers runs resolved before that rule; any other late output stays late."""
+        if attempt.get("attempt_kind") != "admitted" or not attempt.get("operation_id"):
+            return
+        late = connection.execute(
+            "SELECT late, operation_id FROM artifacts WHERE id=? AND project_id=?",
+            (artifact_id, attempt["project_id"]),
+        ).fetchone()
+        if late is None or not late["late"] or late["operation_id"] != attempt["operation_id"]:
+            return
+        from .completion_output_lateness import rejudge_operation
+
+        rejudge_operation(connection, actor, attempt["operation_id"], cause="derive")
+
     def _read_retained_output(
         self,
         connection: sqlite3.Connection,
@@ -2346,7 +2441,7 @@ class ExperimentStore(EvidenceIngestMixin, ProviderFetchRecordMixin, Store):
         ).fetchone() is None or not self._artifact_matches_attempt_provenance(
             connection, actor, attempt, artifact_id
         ):
-            raise Conflict("Output artifact is not linked to this attempt provenance.")
+            raise Conflict(RETAINED_OUTPUT_NOT_LINKED)
         validate_experiment_artifact_evidence_reference(
             connection, attempt["project_id"], artifact_id
         )
@@ -2361,18 +2456,21 @@ class ExperimentStore(EvidenceIngestMixin, ProviderFetchRecordMixin, Store):
             WHERE a.id=? AND a.project_id=?""",
             (artifact_id, attempt["project_id"]),
         ).fetchone()
+        if row is None:
+            raise Conflict(RETAINED_OUTPUT_NOT_PLACED)
+        if row["late"]:
+            raise Conflict(RETAINED_OUTPUT_LATE)
         if (
-            row is None
-            or row["status"] != "quarantined"
+            row["status"] != "quarantined"
             or row["classification"] != "unclassified"
-            or row["late"]
-            or row["retention_state"] != "active"
-            or row["backend_kind"] != self.backend.kind
-            or row["sha256"] != row["placement_sha256"]
-            or row["size"] != row["placement_size"]
+            or row["retention_state"] not in ("active", "degraded")
             or row["size"] > 1024 * 1024
         ):
-            raise Conflict("Output has no eligible active retained placement.")
+            raise Conflict(RETAINED_OUTPUT_INELIGIBLE)
+        if row["sha256"] != row["placement_sha256"] or row["size"] != row["placement_size"]:
+            raise Conflict(RETAINED_OUTPUT_PLACEMENT_MISMATCH)
+        if row["retention_state"] != "active" or row["backend_kind"] != self.backend.kind:
+            raise Conflict(RETAINED_OUTPUT_UNAVAILABLE)
         placement = ProjectArtifactPlacement(
             row["tenant_namespace"],
             row["project_namespace"],
@@ -2385,7 +2483,7 @@ class ExperimentStore(EvidenceIngestMixin, ProviderFetchRecordMixin, Store):
                 actor["org_id"], attempt["project_id"], artifact_id, placement
             )
         except ProjectArtifactStorageError as error:
-            raise Conflict("Output custody integrity check failed.") from error
+            raise Conflict(RETAINED_OUTPUT_INTEGRITY_FAILED) from error
         return content, row["sha256"]
 
     def derive_output_measurement(
@@ -2409,50 +2507,12 @@ class ExperimentStore(EvidenceIngestMixin, ProviderFetchRecordMixin, Store):
             if attempt["revision"] != body["expected_revision"]:
                 raise Conflict("Experiment attempt revision is no longer current.")
             artifact_id = body["artifact_id"]
+            self._rejudge_late_output(connection, actor, attempt, artifact_id)
             content, artifact_sha256 = self._read_retained_output(
                 connection, actor, attempt, attempt_id, artifact_id
             )
-
-            def unique_object(pairs):
-                result = {}
-                for name, value in pairs:
-                    if name in result:
-                        raise ValueError("duplicate JSON key")
-                    result[name] = value
-                return result
-
-            try:
-                document = json.loads(
-                    content.decode("utf-8"),
-                    object_pairs_hook=unique_object,
-                    parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite JSON")),
-                )
-                pointer = body["json_pointer"]
-                if pointer:
-                    if not pointer.startswith("/"):
-                        raise ValueError("invalid JSON pointer")
-                    for part in pointer[1:].split("/"):
-                        if "~" in part.replace("~0", "").replace("~1", ""):
-                            raise ValueError("invalid JSON pointer escape")
-                        token = part.replace("~1", "/").replace("~0", "~")
-                        if isinstance(document, dict):
-                            document = document[token]
-                        elif (
-                            isinstance(document, list)
-                            and token.isascii()
-                            and (token == "0" or (token.isdecimal() and not token.startswith("0")))
-                        ):
-                            document = document[int(token)]
-                        else:
-                            raise ValueError("JSON pointer does not identify a number")
-                if type(document) not in (int, float) or (
-                    isinstance(document, float) and not math.isfinite(document)
-                ):
-                    raise ValueError("JSON pointer does not identify a finite number")
-            except (UnicodeDecodeError, ValueError, KeyError, IndexError, TypeError) as error:
-                raise Conflict(
-                    "Retained output has no unambiguous finite numeric value at pointer."
-                ) from error
+            pointer = body["json_pointer"]
+            document = retained_json_number(content, pointer)
             value = {
                 "number": document,
                 "derivation": "retained-json-number-v1",

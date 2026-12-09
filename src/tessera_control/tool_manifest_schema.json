@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tessera.invalid/schemas/agent-tool-manifest.json",
+  "title": "Tessera agent tool manifest (ADR 0201)",
+  "description": "One manifest shape for platform routes, MCP tools and module operations. Version 1 documents (the shape of the first module builder) validate unchanged; version 2 adds the fields marked v2, each with a default.",
+  "type": "object",
+  "required": ["manifest_version", "tools"],
+  "properties": {
+    "manifest_version": {"enum": [1, 2]},
+    "module": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{1,63}$"},
+    "module_version": {"type": "string"},
+    "refusal_shape": {
+      "type": "object",
+      "properties": {"detail": {"const": "string"}, "code": {"const": "string"}},
+      "required": ["detail", "code"]
+    },
+    "permissions": {
+      "type": "object",
+      "propertyNames": {"enum": ["read", "propose", "decide_delegated", "owner"]},
+      "additionalProperties": {"type": "string"}
+    },
+    "sources": {"type": "object", "additionalProperties": {"type": "string"}},
+    "meta": {"description": "free-form builder provenance; never behaviour", "type": "object"},
+    "tools": {"type": "array", "items": {"$ref": "#/$defs/ManifestEntry"}},
+    "$defs": {"type": "object"}
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "ManifestEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name", "method", "path", "permission", "input_schema", "mutates", "idempotent",
+        "idempotency_key_required", "refusal_codes"
+      ],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[a-z][a-z0-9_.]{2,127}$"},
+        "module": {"description": "v2; defaults to the document's module", "type": "string"},
+        "method": {"enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "LOCAL"]},
+        "path": {"type": "string", "minLength": 1},
+        "aliases": {"type": "array", "items": {"type": "string"}, "default": []},
+        "permission": {"enum": ["read", "propose", "decide_delegated", "owner"]},
+        "loop_callable": {"type": "boolean", "default": false},
+        "mcp_tool": {"type": ["string", "null"]},
+        "mcp_scope": {"type": ["string", "null"]},
+        "mcp_input_schema": {"type": ["object", "null"]},
+        "input_schema": {"type": "object"},
+        "output_schema": {"type": ["object", "null"]},
+        "mutates": {"type": "boolean"},
+        "idempotent": {"type": "boolean"},
+        "idempotency_key_required": {"type": "boolean"},
+        "refusal_codes": {
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{2,63}$"}
+        },
+        "side_effects": {"type": ["string", "null"]},
+        "preview_commit": {"description": "v2", "type": "boolean", "default": false},
+        "as_of_cursor": {
+          "description": "v2; a boolean is read as accepts_and_echoes (true) or none (false)",
+          "oneOf": [
+            {"type": "boolean"},
+            {"enum": ["none", "accepts", "accepts_and_echoes"]}
+          ],
+          "default": "none"
+        },
+        "cost_class": {
+          "description": "v2",
+          "enum": ["free", "metered_compute", "metered_model", "metered_provider"],
+          "default": "free"
+        },
+        "data_class_out": {
+          "description": "v2; fail-closed default",
+          "enum": ["public", "private_derived", "private", "sealed", "mixed"],
+          "default": "private_derived"
+        },
+        "subtask_inheritable": {"description": "v2", "type": "boolean", "default": true},
+        "available": {
+          "description": "v2; false when no handler is mounted. Never offered to a run.",
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"permission": {"const": "owner"}}, "required": ["permission"]},
+          "then": {"properties": {"loop_callable": {"const": false}, "mcp_scope": {"const": null}}}
+        },
+        {
+          "if": {"properties": {"permission": {"const": "read"}}, "required": ["permission"]},
+          "then": {"properties": {"mutates": {"const": false}}}
+        },
+        {
+          "if": {
+            "properties": {"loop_callable": {"const": true}, "mutates": {"const": true}},
+            "required": ["loop_callable", "mutates"]
+          },
+          "then": {"properties": {"idempotency_key_required": {"const": true}}}
+        },
+        {
+          "if": {"properties": {"preview_commit": {"const": true}}, "required": ["preview_commit"]},
+          "then": {"properties": {"mutates": {"const": true}}}
+        },
+        {
+          "if": {
+            "properties": {"permission": {"const": "decide_delegated"}},
+            "required": ["permission"]
+          },
+          "then": {"properties": {"subtask_inheritable": {"const": false}}}
+        }
+      ]
+    }
+  }
+}

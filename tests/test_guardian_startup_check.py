@@ -65,7 +65,10 @@ def bad_configs(home):
     }
     corpus["bool_frames"] = {**base, "max_open_billable_frames": True}
     corpus["string_frames"] = {**base, "max_open_billable_frames": "2"}
-    corpus["frames_range"] = {**base, "max_open_billable_frames": 5}
+    corpus["frames_range"] = {
+        **base,
+        "max_open_billable_frames": guardian.MAX_OPEN_BILLABLE_FRAMES_LIMIT + 1,
+    }
     corpus["bool_cap"] = {**base, "total_cap_cents": True}
     corpus["bool_version"] = {**base, "credential_version": True}
     corpus["bool_port"] = {**base, "listen_port": True}

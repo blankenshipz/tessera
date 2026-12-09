@@ -1,12 +1,16 @@
 """Approval-trust policy: who may make a human decision, and how it is labelled.
 
-The root ``local_owner`` credential is written to disk by ``tessera init`` and is
-therefore reachable by any local script. A decision (plan approval, grant issue,
-attempt admission, budget authority, route approval, capability approval, review)
-made with it is only accepted when the caller explicitly declares itself as
-owner-operated automation via ``X-Tessera-Automation``. The label grants nothing
-by itself: every ordinary role/ownership check still applies, and the label is
-recorded on the decision so a script's approval is never mistaken for a person's.
+Access is decided from the authenticated credential, never from a request header (ADR 0202).
+Owner routes admit only an owner principal: the root ``local_owner`` credential or an enrolled
+person's ``human_session``. Agent, worker, external-scope and smoke-approver credentials are
+refused before the handler runs (``route_access``, ``Store.owner_access``).
+
+``X-Tessera-Automation`` is a label an owner principal puts on its own requests. It grants
+nothing: it is recorded on the decision (``decision_class``, ``automation_label``) so a script's
+approval is never mistaken for a person's. A root owner decision without a label is admitted
+and recorded as ``owner_unlabelled``. A non-owner credential that sends the label is refused.
+The root owner token is written to disk by ``tessera init``, so anything that can read that file
+is the owner; agent and loop processes are given their own non-owner credentials instead.
 """
 
 from __future__ import annotations
@@ -94,8 +98,8 @@ def decision_class(actor: dict[str, Any]) -> str:
     The label is self-asserted by anything holding the owner token, so it is not
     evidence that a person clicked.
     ``owner_automation_labelled``: root owner credential with any other label.
-    ``owner_unlabelled``: root owner credential without a label (only possible on
-    reduce-only actions, which are not gated).
+    ``owner_unlabelled``: root owner credential without a label (admitted by principal;
+    ADR 0202).
     ``other_credential``: any other credential kind (agent, worker, ...); the
     label does not affect the class.
     """
@@ -147,14 +151,15 @@ def decision_provenance(actor: dict[str, Any]) -> dict[str, Any]:
 
 
 def require_decision_actor(actor: dict[str, Any], *, forbidden: type[Exception]) -> None:
-    """Refuse a bare root owner credential; accept it only as labelled automation.
+    """Admit a decision by principal: an owner principal, or a verified delegated actor.
 
-    A hook-verified campaign-delegated actor was decided by the recorded approval.
+    Callers reach this after their own human-role check. The automation label is not consulted:
+    it only labels the decision (``decision_class``), and a root owner decision without one is
+    recorded as ``owner_unlabelled`` (ADR 0202). Any other credential kind is refused here as
+    defence in depth behind the route access table.
     """
-    if actor.get(DELEGATED_ACTOR_KEY):
+    if actor.get(DELEGATED_ACTOR_KEY) or actor.get(OWNER_DELEGATION_KEY):
         return
-    if actor.get("kind") == "local_owner" and not actor.get(AUTOMATION_KEY):
-        raise forbidden(
-            "This decision requires a separately issued human_session credential. "
-            "Owner-operated automation must send a non-empty X-Tessera-Automation label."
-        )
+    if actor.get("kind") in {"local_owner", "human_session"} and actor.get("role") == "human":
+        return
+    raise forbidden("This decision requires the owner or an enrolled person's session.")

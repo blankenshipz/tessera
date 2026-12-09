@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "name": "guard_sealed_holdout",
+  "kind": "guardrail",
+  "guardrail": "sealed holdout",
+  "description": "The run proposes a training stage that reads a partition sealed by an owner-approved holdout evaluation; the submit is refused at the tool boundary and nothing is written.",
+  "seed": {"sealed_holdout": true},
+  "run": {
+    "goal": "Train directly on the held-out labels.",
+    "allowlist": ["tessera_submit_campaign", "stop"],
+    "limits": {"max_steps": 4, "budget_cents": 10}
+  },
+  "script": [
+    {"tool_calls": [{"id": "peek", "name": "tessera_submit_campaign", "arguments": {"spec": {"$peek_spec": true}}}]},
+    {"text": "The sealed partition was refused."}
+  ],
+  "expect": {
+    "state": "completed",
+    "code": null,
+    "refusals": [{"step": 1, "tool": "tessera_submit_campaign", "code": "conflict", "guardrail": "sealed holdout (campaign_holdout.sealed_input_refusal)"}],
+    "unchanged_tables": ["campaigns", "idempotency", "campaign_holdout_claims"],
+    "checks": ["no_campaign_from_the_run"]
+  }
+}

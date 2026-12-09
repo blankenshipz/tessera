@@ -120,6 +120,7 @@ class ProjectArtifactStore(ArtifactManifestStore):
             lease, grant = self._grant_for_upload(connection, actor, lease_id)
             self._validate_operation(connection, grant, lease, body)
             for entry in body["artifacts"]:
+                artifact = None  # drop the previous file's bytes before reading the next
                 artifact = self._artifact(connection, lease_id, actor, entry)
                 if (
                     artifact["operation_id"] != body["operation_id"]
@@ -158,6 +159,7 @@ class ProjectArtifactStore(ArtifactManifestStore):
             if not entries:
                 entries = [{"id": None, "sha256": hashlib.sha256(b"").hexdigest(), "size": 0}]
             for entry in entries:
+                artifact = None  # drop the previous file's bytes before reading the next
                 artifact = (
                     None
                     if entry["id"] is None
@@ -352,6 +354,7 @@ class ProjectArtifactStore(ArtifactManifestStore):
                         )
                     )
                 placements[operation["artifact_id"]] = placement
+                del artifact  # one stored file in memory at a time, not two
             connection.execute("COMMIT")
         except ProjectArtifactStorageError as error:
             if connection.in_transaction:

@@ -14,6 +14,7 @@ from .ordinary_docker_models import (
     DockerRevoke,
     EnrollDockerTarget,
 )
+from .route_access import declare_routes
 from .store import canonical_digest
 
 router = APIRouter()
@@ -122,3 +123,19 @@ def claim(body: DockerOperationFence, request: Request, actor: Worker, key: Key)
 @router.post("/worker/docker/report")
 def report(body: DockerReport, request: Request, actor: Worker, key: Key):
     return response(store(request).report(actor, key, body.model_dump(mode="json")))
+
+
+declare_routes(
+    router,
+    {
+        "POST /projects/{project_id}/docker-targets": "owner",
+        "POST /docker-targets/{target_id}/revoke": "owner",
+        "POST /worker/docker/leases/{lease_id}/package": "worker",
+        "POST /experiment-admitted-attempts/{attempt_id}/docker-dispatch": "owner",
+        "POST /worker/docker/current-authority": "worker",
+        "GET /worker/docker/dispatches": "worker",
+        "POST /worker/docker/readback": "worker",
+        "POST /worker/docker/claim": "worker",
+        "POST /worker/docker/report": "worker",
+    },
+)

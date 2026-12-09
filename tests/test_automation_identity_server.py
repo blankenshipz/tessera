@@ -55,11 +55,14 @@ def _adopted_events(r):
     return [event for event in events if event.get("automation_label") != "pytest"]
 
 
-def test_a_bare_owner_credential_cannot_adopt_dataset_bytes(strict):
+def test_a_bare_owner_credential_adopts_and_is_recorded_unlabelled(strict):
+    # ADR 0202: the root owner is admitted by principal; no label -> owner_unlabelled.
     response = _post(strict, {}, "bare")
-    assert response.status_code == 403
-    assert AUTOMATION_HEADER in response.text
-    assert _adopted_events(strict) == []
+    assert response.status_code == 201, response.text
+    (event,) = _adopted_events(strict)
+    assert event["credential_kind"] == "local_owner"
+    assert event["decision_class"] == "owner_unlabelled"
+    assert event["automation"] is False
 
 
 def test_a_labelled_owner_adopts_and_the_event_records_label_and_delegation(strict):

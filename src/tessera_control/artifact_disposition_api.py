@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 
 from .api import idempotency_key, principal
 from .artifact_dispositions import ArtifactDispositionRequest, ArtifactDispositionStore
+from .route_access import declare_routes
 from .store import canonical_digest
 
 router = APIRouter()
@@ -45,3 +46,12 @@ def list_dispositions(
     limit: int = Query(default=100, ge=1, le=200),
 ) -> dict[str, list[dict[str, Any]]]:
     return {"dispositions": store.list_dispositions(actor, manifest_id, offset, limit)}
+
+
+declare_routes(
+    router,
+    {
+        "POST /artifact-manifests/{manifest_id}/dispositions": "decide_delegated",
+        "GET /artifact-manifests/{manifest_id}/dispositions": "read",
+    },
+)

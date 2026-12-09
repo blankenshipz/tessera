@@ -9,6 +9,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from tessera_control.agent_credential_guard import AgentCredentialRefused
+
 from .model_destinations import (
     RUNTIME_OPENCODE,
     DestinationRefused,
@@ -309,6 +311,10 @@ def main(argv=None, *, installed=None):
                 time.sleep(1)
         print(json.dumps(receipt))
         exit_code = 0 if receipt["stage"] == "completed" else 2
+    except AgentCredentialRefused as refused:
+        # A role's agent token is an owner principal's, or who it is stays unknown (ADR 0202).
+        print(f"tessera-research: configuration error ({refused.code})", file=sys.stderr)
+        exit_code = 78
     except Exception:
         print(
             "Tessera research startup blocked; installed admission/factory required.",

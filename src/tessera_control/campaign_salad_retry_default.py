@@ -14,6 +14,12 @@ explicit value (0 included) is always kept. The default is not applied where the
 longer validate with it (a one-time holdout claim, which allows no infrastructure retry, or a
 worst-case hold over the experiment ceiling or the per-task ceiling of a named operator profile
 or of a profile on its operator fallback chain): every check runs unchanged and none is loosened.
+
+ADR 0270 adds ``retry.startup_retries`` the same way: a Salad stage that leaves it unset gets
+``SALAD_DEFAULT_STARTUP_RETRIES`` written in before the digest, under the same rules (explicit
+values kept, never applied to a stored spec, skipped where the stage would not validate or fit).
+Each key is tried on its own, infrastructure retries first, so one that does not fit never
+removes the other.
 """
 
 from __future__ import annotations
@@ -25,6 +31,13 @@ from pydantic import ValidationError
 from .campaign_models import SALAD_BACKEND, SALAD_PROVIDER
 
 SALAD_DEFAULT_INFRA_RETRIES = 2
+# ADR 0270: with the model default of 2 reallocation retries this makes a startup pool of 4
+# fresh attempts; the attempt-number cap of 5 per stage still binds.
+SALAD_DEFAULT_STARTUP_RETRIES = 2
+_DEFAULTS = (
+    ("infra_retries", SALAD_DEFAULT_INFRA_RETRIES),
+    ("startup_retries", SALAD_DEFAULT_STARTUP_RETRIES),
+)
 
 
 def may_run_on_salad(stage: Any) -> bool:
@@ -101,35 +114,35 @@ def _registered_profiles() -> Any:
         return None
 
 
-def _unset(stage: Any) -> bool:
-    """True when the submitted stage did not write ``retry.infra_retries`` itself."""
-    return "retry" not in stage.model_fields_set or (
-        "infra_retries" not in stage.retry.model_fields_set
-    )
+def _unset(stage: Any, name: str = "infra_retries") -> bool:
+    """True when the submitted stage did not write ``retry.<name>`` itself."""
+    return "retry" not in stage.model_fields_set or name not in stage.retry.model_fields_set
 
 
 def with_salad_infra_retry_default(spec: Any, profiles: Any = None) -> Any:
-    """``spec`` with ``retry.infra_retries`` set to the Salad default on each Salad stage that
-    left it unset and validates with it; ``spec`` itself when nothing changes.
+    """``spec`` with ``retry.infra_retries`` (ADR 0215) and ``retry.startup_retries`` (ADR 0270)
+    set to the Salad defaults on each Salad stage that left them unset and validates with them;
+    ``spec`` itself when nothing changes.
 
     Only for a freshly submitted spec (parsed from the request body, so ``model_fields_set``
     says what the author wrote), never for a stored spec or a re-run derived from one."""
     # Decided on the submitted spec only: a round trip through the dump drops an explicit 0
     # (it serializes as absent), so it must never be re-read from ``current``.
     targets = [
-        index
+        (index, name, value)
+        for name, value in _DEFAULTS
         for index, stage in enumerate(spec.stages)
-        if may_run_on_salad(stage) and _unset(stage)
+        if may_run_on_salad(stage) and _unset(stage, name)
     ]
     if not targets:
         return spec
     if profiles is None:
         profiles = _registered_profiles()
     current = spec
-    for index in targets:
+    for index, name, value in targets:
         data = current.model_dump(mode="json")
         retry = dict(data["stages"][index].get("retry") or {})
-        retry["infra_retries"] = SALAD_DEFAULT_INFRA_RETRIES
+        retry[name] = value
         data["stages"][index]["retry"] = retry
         try:
             trial = type(current).model_validate(data)
@@ -142,6 +155,7 @@ def with_salad_infra_retry_default(spec: Any, profiles: Any = None) -> Any:
 
 __all__ = [
     "SALAD_DEFAULT_INFRA_RETRIES",
+    "SALAD_DEFAULT_STARTUP_RETRIES",
     "may_run_on_salad",
     "with_salad_infra_retry_default",
 ]

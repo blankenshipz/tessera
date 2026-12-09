@@ -19,6 +19,9 @@ Invariants (each one is a test):
   when the request was made, its ``source_revision`` must equal the release, and the head of
   the named main ref in the plan's ``repo_root`` must still be the release. A main that moved
   refuses the request (``main_moved``); a new request with new gate evidence is needed.
+  The ``repo_root`` checkout must also be on local branch ``main`` at the release
+  (``main_only``, ADR 0261); ``create`` refuses otherwise, so the request fails at request time
+  and not at fire time, where the upgrade would refuse once and never retry.
 * Fail closed: an expired request refuses (``expired``); a changed plan or gate evidence file
   refuses; an unreadable state database or main head is a blocker, never a pass.
 * Receipts: every request, wait (when the blocker set changes), fire, result, refusal and
@@ -362,6 +365,14 @@ def create(
         raise RequestRefused("The head of the main ref could not be read.")
     if head != release:
         raise RequestRefused("main_moved: the requested release is not the head of main.")
+    from . import deploy_upgrade
+
+    why = deploy_upgrade.main_only_refusals(plan)
+    if why:
+        raise RequestRefused(
+            "main_only: the plan's repo_root checkout must be on local branch main at the "
+            "requested release (a queued deploy runs only from main; ADR 0261). " + " ".join(why)
+        )
     with _locked(state_dir) as directory:
         for record in _records(directory):
             if record["status"] not in OPEN:

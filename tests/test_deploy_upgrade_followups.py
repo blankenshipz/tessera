@@ -218,3 +218,35 @@ def test_failure_steps_record_the_exception_type_and_no_path(tmp_path):
     assert secret_path not in json.dumps(document) and str(tmp_path) not in json.dumps(
         document["steps"]
     )
+
+
+def test_a_store_error_failure_records_its_fixed_message(tmp_path):
+    """ADR 0265: a StoreError's sentence says which recovery bound refused; it is recorded."""
+    from tessera_control.store import StoreError
+
+    plan, _path, _state = make_plan(tmp_path)
+
+    def refused(*_a, **_k):
+        raise StoreError("Backup exceeds its project artifact object count limit.")
+
+    document = run(plan, Fakes(), execute=True, backup=refused)
+    detail = next(s["detail"] for s in document["steps"] if s["step"] == "backup")
+    assert detail == (
+        "backup_failed (StoreError: Backup exceeds its project artifact object count limit.)"
+    )
+
+
+def test_a_store_error_message_is_one_line_pathless_and_bounded():
+    from tessera_control.deploy_upgrade import _failure
+    from tessera_control.store import NotFound, StoreError
+
+    error = StoreError("Backup directory /srv/tessera/private backups\nis not safe: '/etc/x'")
+    assert _failure("backup_failed", error) == (
+        "backup_failed (StoreError: Backup directory <path> backups is not safe: '<path>)"
+    )
+    long = _failure("migrate_failed", StoreError("word " * 100))
+    assert long.startswith("migrate_failed (StoreError: word word")
+    assert len(long) == len("migrate_failed (StoreError: )") + 160
+    assert _failure("x", NotFound("Backup /a/b missing.")) == "x (NotFound: Backup <path> missing.)"
+    assert _failure("x", StoreError()) == "x (StoreError)"
+    assert _failure("x", OSError("/secret/path")) == "x (OSError)"

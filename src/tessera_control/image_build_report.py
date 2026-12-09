@@ -19,6 +19,7 @@ from .egress_journal import LOCAL_CPU_ADAPTER
 from .execution import ExecutionStore
 from .image_build_models import BuildPolicyModel, ReportImageBuild, check_row_against_policy
 from .migrations import plan_payload
+from .route_access import declare_routes
 from .store import Conflict, NotFound, canonical_digest
 
 EVENT_TYPE = "execution.image_built"
@@ -181,3 +182,11 @@ def report_image_build(
         worker, operation_id, key, canonical_digest(payload), payload
     )
     return JSONResponse(response, status_code=status)
+
+
+declare_routes(
+    router,
+    {
+        "POST /worker/operations/{operation_id}/image-build": "worker",
+    },
+)

@@ -304,7 +304,10 @@ A person can also sign a delegation (a program, a budget ceiling, a per-run cap,
 gate rules) under which the platform approves a submitted campaign or records a gate go or no-go for a
 human or an enrolled agent only when the written rule is met, each decision on a receipt that cites the
 delegation, and asks the owner for anything outside it
-([ADR 0122](docs/decisions/0122-owner-signed-approval-delegations.md)). A delegation that also
+([ADR 0122](docs/decisions/0122-owner-signed-approval-delegations.md)). A delegated approval never
+comes from the agent that proposed the campaign: the submitting principal and every run of the
+submitting agent-run tree are refused `self_approval`, and an approver the platform cannot tell apart
+is refused `self_approval_undeterminable`; both are escalations that leave the decision with the owner. A delegation that also
 carries a review rule lets the runner clear a Salad stage's review stops at start (a deferred
 campaign included) inside that rule, citing the delegation, and leaves anything outside it with a
 person ([ADR 0150](docs/decisions/0150-deferred-launch-delegated-preclear.md)).
@@ -321,8 +324,11 @@ succeeded outputs by digest and is linked on the receipt
 (`tessera_rerun_campaign`, [ADR 0069](docs/decisions/0069-rerun-a-finished-campaign.md)),
 show held grants and releases (`tessera_campaign_grants`) and
 only reduce authority (`tessera_reduce_campaign_budget`, `tessera_revoke_campaign_release`).
-Pause and resume (new reservations only; running attempts finish), a lower-only per-campaign
-concurrency limit and cancelling a single stage
+Pause and resume (new reservations only; running attempts finish), a per-campaign
+concurrency limit (raised or lowered within the project, operator and Salad route-width
+layers; a limit a person set is raised only by a person;
+[ADR 0254](docs/decisions/0254-configurable-route-limits.md), read with
+`tessera_campaign_concurrency_limits`) and cancelling a single stage
 ([ADR 0061](docs/decisions/0061-campaign-pause-concurrency-stage-cancel.md):
 `tessera_pause_campaign`, `tessera_resume_campaign`, `tessera_limit_campaign_concurrency`,
 `tessera_cancel_campaign_stage`) are recorded as events and on the receipt; approval, cap or
@@ -339,6 +345,15 @@ still refuses any agent credential and applies every admission check and cap). A
 `scripts/mcp_steering_smoke.py`) is described in [docs/mcp-steering.md](docs/mcp-steering.md), with a companion check that steers a RUNNING campaign (report, pause while a stage runs, resume, a gate decision) through the same tools (`scripts/mcp_steering_running_check.py`). The smoke's owner-run credential command also ensures a tiny synthetic public snapshot, so it needs no human staging step, and it finds the control state directory from `TESSERA_CONTROL_STATE_DIR` or the host's deploy plan instead of a typed path.
 See
 [docs/mcp-campaign-client-path.md](docs/mcp-campaign-client-path.md).
+Every tool an agent can reach (platform routes, these MCP tools and module operations) is one
+entry of the agent tool registry ([ADR 0201](docs/decisions/0201-agent-tool-registry.md)), with
+a permission tier (`owner` tools are never loop-callable), a deny-by-default per-run allowlist
+pinned by digest, single-use preview/commit for the reference mutating tools and a
+per-organization `as_of_cursor` for campaign status and result reads; `tessera mcp manifest --out FILE` writes the manifest.
+An agent loop runtime ([ADR 0203](docs/decisions/0203-agent-loop-runtime.md)) calls those tools
+in an open loop with step, cost, time and stuck guards, a per-run stop and a global kill, and an
+append-only, hash-chained run log it can resume and replay from; only a scripted fake provider
+runs it (`tessera agent-run start --fake-script FILE`), and no live model is admitted for it.
 
 Clients can also request a research or review job (`tessera_submit_review_job`) and read its findings
 (`tessera_list_review_jobs`, `tessera_read_review_job`, `tessera_list_review_findings`,
@@ -372,6 +387,17 @@ findings. Only an agent holding `review:findings` can post findings, and only th
 complete default flow needs three roots: an enrolled person submits, an owner-enrolled reviewer agent posts,
 and a second enrolled person resolves. With one person enrolled nothing completes; a person's own agent path
 does not exist yet, which is an open question in the ADR.
+
+Owner access is decided by the authenticated credential, not by a request header
+([ADR 0202](docs/decisions/0202-owner-access-from-principal.md)). Every control route is classified in
+one route access table; an owner route admits only the root owner credential or an enrolled person's
+session (module checks such as root-only credential issue still apply), and refuses agent, worker,
+external-agent and smoke-approver credentials with `owner_route_denied`. `X-Tessera-Automation` only labels
+an owner's decision; a non-owner credential that sends it is refused with `automation_label_not_owner`.
+Agent-side processes that drive the control plane with a configured agent token (the reasoning supervisor,
+the A2A reasoning bridge and peer service, the campaign submit runner, the stuck-finding loop and the
+research service's role adapters) check who the token is at every start and exit 78 with
+`owner_credential_refused` before any write when it is an owner principal's.
 
 A `code_review` job ([ADR 0092](docs/decisions/0092-code-review-jobs.md)) reviews a content-addressed
 head snapshot or a base-to-head diff against a pinned rubric, with the digests bound to the job's
@@ -545,6 +571,8 @@ Console scripts installed by the package, one line each:
   `tessera retention plan|apply|verify` prunes old backups and unreferenced artifacts by an
   operator policy: a dry run first, never the last restorable backup or anything a live
   campaign, lineage or hold references, every deletion on a receipt ([ADR 0094](docs/decisions/0094-storage-retention-policy.md), [recovery](docs/recovery.md)).
+  `tessera db table-sizes` reports each table's rows and bytes from the stopped database, read-only
+  ([ADR 0271](docs/decisions/0271-faster-retention-and-unrestorable-removal.md)).
   `tessera db compact` reclaims free space in the control database while the service is
   stopped, keeping the previous database as a restorable backup ([recovery](docs/recovery.md)).
   `tessera deploy-check` reports what a deploy still needs and applies the safe fixes with a receipt
@@ -635,7 +663,7 @@ status, and [DESIGN.md](DESIGN.md) for authoritative contracts.
   reservation is refused when the grant is revoked or has less left than the worst case, and the
   grant's remaining budget is derived from the ledger, so sequential runs cannot bill past it
   ([ADR 0142](docs/decisions/0142-grant-budget-debited-by-model-spend.md)). The agent loop needs no
-  running experiment to make a call: a person (or the owner with an automation label) issues a
+  running experiment to make a call: a person (or the owner) issues a
   reasoning-only grant that authorizes model calls alone, with its own budget and expiry, requires a
   configured spend limit, and can neither consume, delegate nor affect any execution
   ([ADR 0155](docs/decisions/0155-reasoning-only-grant.md)); the egress to the model host is limited by
