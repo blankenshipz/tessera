@@ -236,18 +236,26 @@ def plan_holdout_refusal(
             f"{found['campaign_id']} ({found['status']}); a plan-sealed holdout opens once in "
             "any scope",
         )
+    return _claimed_copy_refusal(connection, stage, campaign_id)
+
+
+def _claimed_copy_refusal(
+    connection: sqlite3.Connection, stage: Any, campaign_id: str | None
+) -> tuple[str, str] | None:
+    """``holdout_already_claimed`` when another campaign claimed a partition sharing a
+    non-empty file with the stage's holdout input under another digest (``_claimed_copy``)."""
     item = _holdout_item(stage)
     found = _claimed_copy(connection, item, campaign_id) if item is not None else None
-    if found is not None:
-        return (
-            HOLDOUT_ALREADY_CLAIMED,
-            f"Stage {stage.key}: holdout input {item.name!r} shares non-empty files with "
-            f"partition {found['partition_digest'][:12]}, already claimed (scope "
-            f"{found['claim_scope']!r}) by campaign {found['campaign_id']} ({found['status']}) "
-            "under another digest; the bytes of a plan-sealed holdout open once, whichever "
-            "snapshot pins them",
-        )
-    return None
+    if found is None:
+        return None
+    return (
+        HOLDOUT_ALREADY_CLAIMED,
+        f"Stage {stage.key}: holdout input {item.name!r} shares non-empty files with "
+        f"partition {found['partition_digest'][:12]}, already claimed (scope "
+        f"{found['claim_scope']!r}) by campaign {found['campaign_id']} ({found['status']}) "
+        "under another digest; the bytes of a plan-sealed holdout open once, whichever "
+        "snapshot pins them",
+    )
 
 
 def _claimed_copy(
@@ -621,6 +629,8 @@ def open_claim(
     approval: Mapping[str, Any],
     stage: Any,
     now: str,
+    *,
+    spec: Any = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Open (or find this stage's own) claim inside the caller's transaction.
 
@@ -628,7 +638,10 @@ def open_claim(
     stage or campaign already holds it. Every stage the claiming stage depends on must have
     succeeded (the runner only gets here then; this re-checks it in the same transaction).
     Raises ``PlanSealRefused`` for a copy of a plan-sealed snapshot (``_plan_sealed_copy``)
-    or when its inventories cannot be read."""
+    or when its inventories cannot be read; and, for a plan-sealed holdout, when the plan
+    seals cannot be read, when the stage is not the claim the plan of ``spec``'s module
+    authorises (``plan_claim_problem``; no ``spec`` authorises nothing), or when its bytes
+    were already claimed under another digest (``_claimed_copy``)."""
     holdout = stage.holdout
     assert holdout is not None
     own = connection.execute(
@@ -654,10 +667,19 @@ def open_claim(
     if seals is None or _plan_sealed_holdout(seals, stage):
         # A plan-sealed partition opens once in any scope and any project
         # (unreadable seals count as sealed). Same transaction as the insert below (the
-        # runner holds BEGIN IMMEDIATE).
+        # runner holds BEGIN IMMEDIATE), so a plan locked after the runner's release re-check
+        # still refuses a stage that is not the plan's claim, or bytes already claimed under
+        # another digest; unreadable seals refuse (fail closed).
         found = existing_claim_any_scope(connection, holdout.partition_digest, campaign["id"])
         if found is not None:
             return False, found
+        if seals is None:
+            raise PlanSealRefused(PLAN_SEAL_UNREADABLE, "the plan seals cannot be read")
+        problem = plan_claim_problem(connection, spec, stage) or _claimed_copy_refusal(
+            connection, stage, campaign["id"]
+        )
+        if problem is not None:
+            raise PlanSealRefused(*problem)
     else:
         # A copy of a plan-sealed snapshot is never a holdout input. Re-checked here, in the
         # insert's transaction, so a plan locked after the runner's release re-check still

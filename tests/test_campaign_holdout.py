@@ -1609,3 +1609,118 @@ def test_the_first_claim_of_a_re_pinned_snapshot_is_still_admitted(tmp_path, _mo
     copy = _compose_from(world, labels)
     _repin(world, copy)
     assert _check(world, _pinned(world.env, copy, recorded)) is None
+
+
+def _open_direct(world: World, spec: dict, campaign_id: str, *, pass_spec: bool = True):
+    """``open_claim`` called directly in ``BEGIN IMMEDIATE`` for ``spec``'s final stage
+    (upstream stage inputs stripped), rolled back. Returns ``(held, claim)`` or the
+    ``PlanSealRefused`` raised; the claim row (if any) is read before the rollback."""
+    from tessera_control import campaign_holdout
+    from tessera_control.campaign_models import normalize, parse_spec
+    from tessera_control.plan_seals import PlanSealRefused
+    from tessera_control.store import _connect
+
+    normal = normalize(parse_spec(spec))
+    stage = normal.stage("final")
+    stage = dataclasses.replace(
+        stage, inputs=tuple(item for item in stage.inputs if item.kind != "stage")
+    )
+    campaign = {
+        "id": campaign_id,
+        "org_id": "org_local",
+        "project_id": world.env.project["id"],
+        "spec_digest": "e" * 64,
+    }
+    extra = {"spec": normal} if pass_spec else {}
+    connection = _connect(world.env.state / "tessera.sqlite3")
+    try:
+        connection.execute("PRAGMA foreign_keys=OFF")  # stand-in campaign and approval ids
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            return campaign_holdout.open_claim(
+                connection, campaign, {"id": "approval_x"}, stage, "2026-01-02T00:00:00Z", **extra
+            )
+        except PlanSealRefused as error:
+            return error
+        finally:
+            connection.rollback()
+    finally:
+        connection.close()
+
+
+def _no_claim(world: World, campaign_id: str) -> bool:
+    rows = world.env.query(
+        "SELECT 1 FROM campaign_holdout_claims WHERE campaign_id=?", campaign_id
+    )
+    return rows == []
+
+
+def test_open_claim_refuses_an_unplanned_holdout_on_a_snapshot_pinned_after_the_recheck(
+    tmp_path, _synthetic_module
+):
+    """gate-v2e n1: an ordinary holdout stage normalised (and re-checked) before a plan lock
+    pinning its snapshot cannot open a claim: ``open_claim`` repeats the plan checks."""
+    from tessera_control.plan_seals import PlanSealRefused
+
+    world = _world(tmp_path)
+    labels = _labels(world)
+    spec = _spec(world.env, labels, name="race")
+    _lock_plan_pinning(world, *labels)
+    result = _open_direct(world, spec, "campaign_race")
+    assert isinstance(result, PlanSealRefused)
+    assert result.code == "holdout_claim_not_planned"
+    assert _no_claim(world, "campaign_race")
+
+
+def test_open_claim_without_a_spec_refuses_a_plan_sealed_holdout(tmp_path, _modules):
+    from tessera_control.plan_seals import PlanSealRefused
+
+    world, labels, recorded = _plan_world(tmp_path)
+    result = _open_direct(
+        world, _pinned(world.env, labels, recorded), "campaign_second", pass_spec=False
+    )
+    assert isinstance(result, PlanSealRefused)
+    assert result.code == "holdout_claim_not_planned"
+    assert _no_claim(world, "campaign_second")
+
+
+def test_open_claim_refuses_bytes_claimed_under_another_digest(tmp_path, _modules):
+    from tessera_control.plan_seals import PlanSealRefused
+
+    world, labels, recorded = _plan_world(tmp_path)
+    copy = _compose_from(world, labels)
+    _insert_claim_row(world, "campaign_first", labels[1], PLANNED_SCOPE, "scored")
+    _repin(world, copy)
+    result = _open_direct(world, _pinned(world.env, copy, recorded), "campaign_second")
+    assert isinstance(result, PlanSealRefused)
+    assert result.code == "holdout_already_claimed"
+    assert _no_claim(world, "campaign_second")
+
+
+def test_open_claim_opens_the_planned_claim(tmp_path, _modules):
+    """The authorised planned holdout stage still opens its claim (the only positive test of
+    the pinned branch: a strict planned campaign cannot be submitted through the API today)."""
+    world, labels, recorded = _plan_world(tmp_path)
+    result = _open_direct(world, _pinned(world.env, labels, recorded), "campaign_second")
+    assert not isinstance(result, Exception)
+    held, claim = result
+    assert held is True
+    assert claim["claim_scope"] == PLANNED_SCOPE
+    assert claim["partition_digest"] == labels[1]
+
+
+def test_open_claim_fails_closed_on_unreadable_seals(tmp_path, _synthetic_module, monkeypatch):
+    from tessera_control.plan_seals import PlanSealRefused
+
+    world = _world(tmp_path)
+    labels = _labels(world)
+    _lock_plan_pinning(world, "snap_example_other", "a" * 64)
+
+    def broken(extension):
+        raise RuntimeError("broken hook")
+
+    monkeypatch.setattr(_synthetic_module, "plan_sealed_inputs", broken)
+    result = _open_direct(world, _spec(world.env, labels, name="unreadable"), "campaign_u")
+    assert isinstance(result, PlanSealRefused)
+    assert result.code == "plan_seal_unreadable"
+    assert _no_claim(world, "campaign_u")

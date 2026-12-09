@@ -4759,7 +4759,7 @@ class CampaignRunner:
             else:
                 try:
                     held, claim = holdout.open_claim(
-                        connection, ctx.campaign, ctx.approval, spec_stage, stamp
+                        connection, ctx.campaign, ctx.approval, spec_stage, stamp, spec=ctx.spec
                     )
                 except PlanSealRefused as error:
                     refused = str(error)
