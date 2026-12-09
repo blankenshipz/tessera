@@ -1333,9 +1333,19 @@ def _check(world: World, spec: dict, campaign_id: str | None = None) -> str | No
     return None
 
 
-def _insert_claim_row(world: World, campaign_id: str, digest: str, scope: str, status: str):
+def _insert_claim_row(
+    world: World,
+    campaign_id: str,
+    digest: str,
+    scope: str,
+    status: str,
+    *,
+    project_id: str | None = None,
+    org_id: str = "org_local",
+):
     """A closed claim row as the runner leaves it, for a stand-in earlier campaign (written
-    straight to the table: only the lookup is under test)."""
+    straight to the table: only the lookup is under test). ``project_id`` defaults to the
+    world's project."""
     from tessera_control.store import _connect
 
     connection = _connect(world.env.state / "tessera.sqlite3")
@@ -1347,8 +1357,8 @@ def _insert_claim_row(world: World, campaign_id: str, digest: str, scope: str, s
             opened_at, closed_at, close_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 "holdout_claim_" + campaign_id,
-                "org_local",
-                world.env.project["id"],
+                org_id,
+                project_id or world.env.project["id"],
                 digest,
                 scope,
                 campaign_id,
@@ -1609,6 +1619,58 @@ def test_the_first_claim_of_a_re_pinned_snapshot_is_still_admitted(tmp_path, _mo
     copy = _compose_from(world, labels)
     _repin(world, copy)
     assert _check(world, _pinned(world.env, copy, recorded)) is None
+
+
+def _refusal(world: World, spec: dict):
+    """``check_unclaimed``'s ``SealedInputRefused`` for ``spec`` (it must be refused)."""
+    from tessera_control.campaign_holdout import SealedInputRefused, check_unclaimed
+    from tessera_control.campaign_models import parse_spec
+    from tessera_control.store import _connect
+
+    connection = _connect(world.env.state / "tessera.sqlite3")
+    try:
+        with pytest.raises(SealedInputRefused) as refused:
+            check_unclaimed(connection, world.env.project["id"], parse_spec(spec), None)
+    finally:
+        connection.close()
+    return refused.value
+
+
+def _shared_readme_world(tmp_path, **claim_project):
+    """A pinned snapshot with its own labels plus a common README, and an earlier ordinary
+    holdout claim on another snapshot sharing only that README."""
+    world, _labels, recorded = _plan_world(tmp_path)
+    own = _adopt(world, "own", {"labels.csv": b"id,label\n5,5\n", "README": b"common"})
+    other = _adopt(world, "other", {"labels.csv": b"id,label\n6,6\n", "README": b"common"})
+    _insert_claim_row(
+        world, "campaign_first", other[1], "example/ordinary", "scored", **claim_project
+    )
+    _repin(world, own)
+    return world, own, other, recorded
+
+
+def test_an_ordinary_claim_sharing_only_a_common_file_blocks_the_pinned_holdout(
+    tmp_path, _modules
+):
+    """The other claim need not be on a sealed snapshot: one shared non-empty file (a README)
+    is enough. In the same project the reason still names the claiming campaign."""
+    world, own, _other, recorded = _shared_readme_world(tmp_path)
+    error = _refusal(world, _pinned(world.env, own, recorded))
+    assert error.code == "holdout_already_claimed"
+    assert "campaign_first" in str(error)
+
+
+def test_a_claim_in_another_project_is_not_named_in_the_refusal(tmp_path, _modules):
+    world, own, other, recorded = _shared_readme_world(
+        tmp_path, project_id="project_other", org_id="org_other"
+    )
+    error = _refusal(world, _pinned(world.env, own, recorded))
+    message = str(error)
+    assert error.code == "holdout_already_claimed"
+    assert message.startswith("holdout_already_claimed:")
+    assert "another project" in message
+    for leaked in ("campaign_first", "example/ordinary", "scored", other[1][:12]):
+        assert leaked not in message
 
 
 def _open_direct(world: World, spec: dict, campaign_id: str, *, pass_spec: bool = True):

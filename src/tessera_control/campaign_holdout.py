@@ -207,13 +207,21 @@ def plan_claim_problem(
 
 
 def plan_holdout_refusal(
-    connection: sqlite3.Connection, spec: Any, stage: Any, campaign_id: str | None
+    connection: sqlite3.Connection,
+    spec: Any,
+    stage: Any,
+    campaign_id: str | None,
+    *,
+    project_id: str | None = None,
 ) -> tuple[str, str] | None:
     """For a holdout stage reading a plan-sealed snapshot: ``plan_claim_problem``, then any
     claim on it by another campaign in any scope (``holdout_already_claimed``), and any such
     claim on another partition sharing one of its non-empty files (``_claimed_copy``: a
     relock pinning a byte copy of a claimed snapshot opens nothing). ``None`` for every other
-    stage. Raises ``PlanSealRefused`` when the plan seals cannot be read."""
+    stage. Raises ``PlanSealRefused`` when the plan seals cannot be read.
+
+    ``project_id`` is the caller's project: a claimed copy in another project (or any, when
+    ``None``) is reported without its campaign, scope, status or partition."""
     if stage.holdout is None:
         return None
     seals = plan_seals(connection)
@@ -236,18 +244,30 @@ def plan_holdout_refusal(
             f"{found['campaign_id']} ({found['status']}); a plan-sealed holdout opens once in "
             "any scope",
         )
-    return _claimed_copy_refusal(connection, stage, campaign_id)
+    return _claimed_copy_refusal(connection, stage, campaign_id, project_id)
 
 
 def _claimed_copy_refusal(
-    connection: sqlite3.Connection, stage: Any, campaign_id: str | None
+    connection: sqlite3.Connection,
+    stage: Any,
+    campaign_id: str | None,
+    project_id: str | None,
 ) -> tuple[str, str] | None:
     """``holdout_already_claimed`` when another campaign claimed a partition sharing a
-    non-empty file with the stage's holdout input under another digest (``_claimed_copy``)."""
+    non-empty file with the stage's holdout input under another digest (``_claimed_copy``).
+    The reason names the claim only when it is in ``project_id``; a claim in another project
+    (or any claim when ``project_id`` is ``None``) is not described (fail closed)."""
     item = _holdout_item(stage)
     found = _claimed_copy(connection, item, campaign_id) if item is not None else None
     if found is None:
         return None
+    if project_id is None or found["project_id"] != project_id:
+        return (
+            HOLDOUT_ALREADY_CLAIMED,
+            f"Stage {stage.key}: holdout input {item.name!r} shares non-empty files with a "
+            "partition already claimed in another project under another digest; the bytes "
+            "of a plan-sealed holdout open once, whichever snapshot pins them",
+        )
     return (
         HOLDOUT_ALREADY_CLAIMED,
         f"Stage {stage.key}: holdout input {item.name!r} shares non-empty files with "
@@ -265,7 +285,8 @@ def _claimed_copy(
     snapshot ``item`` itself that shares one of its non-empty files: a claimed artifact with
     one of its file sha256s, or a stored snapshot (a copy, or an earlier pin) whose inventory
     lists one. ``None`` when there is none. Read from stored inventory rows; an unreadable
-    inventory raises ``PlanSealRefused(plan_seal_unreadable)`` (fail closed)."""
+    inventory raises ``PlanSealRefused(plan_seal_unreadable)`` (fail closed). The result also
+    carries the claim's ``project_id``, for the reason builder only."""
     if item.kind != "snapshot":
         return None
     unreadable = PlanSealRefused(PLAN_SEAL_UNREADABLE, "a snapshot inventory is unreadable")
@@ -288,7 +309,7 @@ def _claimed_copy(
         ).fetchall()
         for claim in claims:
             if claim["partition_digest"] in files:
-                return _claim(claim)
+                return {**_claim(claim), "project_id": claim["project_id"]}
             for other in connection.execute(
                 "SELECT manifest_json FROM source_snapshots WHERE digest=?",
                 (claim["partition_digest"],),
@@ -297,7 +318,7 @@ def _claimed_copy(
                 if other_entries is None:
                     raise unreadable
                 if any(size > 0 and sha in files for sha, size in other_entries):
-                    return _claim(claim)
+                    return {**_claim(claim), "project_id": claim["project_id"]}
     except sqlite3.Error as error:
         raise unreadable from error
     return None
@@ -604,7 +625,9 @@ def check_unclaimed(
     for stage in normal.stages:
         holdout = stage.holdout
         if holdout is not None:
-            planned = plan_holdout_refusal(connection, normal, stage, campaign_id)
+            planned = plan_holdout_refusal(
+                connection, normal, stage, campaign_id, project_id=project_id
+            )
             if planned is not None:
                 raise SealedInputRefused(f"{planned[0]}: {planned[1]}", planned[0])
             found = existing_claim(
@@ -676,7 +699,7 @@ def open_claim(
         if seals is None:
             raise PlanSealRefused(PLAN_SEAL_UNREADABLE, "the plan seals cannot be read")
         problem = plan_claim_problem(connection, spec, stage) or _claimed_copy_refusal(
-            connection, stage, campaign["id"]
+            connection, stage, campaign["id"], campaign["project_id"]
         )
         if problem is not None:
             raise PlanSealRefused(*problem)
