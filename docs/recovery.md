@@ -326,3 +326,110 @@ object or an unparseable manifest), and it is refused unless at least two differ
 control database backups remain. A backup of another schema version is reported as a schema
 mismatch and kept; one that cannot be read is kept. The keep-last count applies separately
 to `backup-extra<N>-<stamp>` backups of extra state directories.
+
+### Scheduled backups, retention and disk guard
+
+Since ADR 0285, `tessera serve` takes control database backups on its own once the policy
+sets `scheduled_backup: true` (with a `backup_root`), keeps a floor of restorable backups when
+it prunes, and reports disk space. Scheduled backups are opt-in: a policy with only a
+`backup_root` takes none, and nothing is deleted by default for an existing policy file.
+A recommended policy:
+
+```json
+{"backup_root": "/safe/place", "backup_keep_daily": 7, "backup_min_restorable": 2,
+ "scheduled_backup": true}
+```
+
+With `scheduled_backup: true` the timer also prunes backups by the rules in the file (and the
+daily rule keeps the newest backup of each of the last 7 UTC days, thinning older same-day
+copies after 24 hours). Artifacts, large artifacts and test scratch still need `auto_apply`.
+
+| key | default | meaning |
+|---|---|---|
+| `scheduled_backup` | null | `true`: on (needs `backup_root`). null or `false`: off |
+| `scheduled_backup_interval_hours` | 24 | 1 to 720; how often a backup is due |
+| `scheduled_backup_max_bytes` | null | 1 GiB to 64 GiB; null means 64 GiB. The disk guard, not this cap, protects free space |
+| `scheduled_backup_prune` | null | null: prune after a backup when `auto_apply` or `scheduled_backup` is true |
+| `backup_min_restorable` | 2 | 2 to 100; the timer never deletes below this many restorable current-schema backups |
+| `backup_keep_daily` | null | 1 to 3650; keep the newest backup of each of the newest N UTC days |
+| `backup_quarantine` | true | move provably bad backups and abandoned staging directories aside instead of leaving them |
+| `backup_quarantine_delete_after_days` | null | 1 to 3650; purge quarantined items after this age (null: never) |
+| `disk_backup_margin_bytes` | 1 GiB | extra room required beyond the estimate (the estimate gets 10% headroom) |
+| `disk_warn_free_bytes` | 5 GiB | free space below this raises `disk_space_low` |
+| `disk_floor_free_bytes` | 1 GiB | below this raises `disk_space_floor` and a scheduled backup is refused; must be less than the warn value |
+
+How a pass behaves:
+
+- The serve retention timer (`timer_interval_seconds`, default hourly) checks whether a backup
+  is due: none yet, or the last attempt is older than the interval. A failed or refused attempt
+  is retried after one hour, except `over_cap`, which waits for the normal interval.
+- A backup is skipped as `up_to_date` when the live event watermark equals the newest verified
+  backup's watermark. Writes that add no event (worker heartbeats, last-seen times) do not
+  trigger a backup.
+- The pass takes the maintenance lock in shared mode without waiting. If a stop-the-service
+  maintenance command holds it exclusively, the pass records `skipped` with reason
+  `maintenance_busy` and tries again on the next tick.
+- Passes are serialized by a second, non-blocking lock (`.scheduled-pass.lock`, mode 0600, in
+  the `storage-retention/` receipt directory) held for the whole writing part of a pass. If
+  another pass (the timer or a manual `--apply`) holds it, the pass records `skipped` with
+  reason `pass_busy`; it takes no backup and removes nothing. Every `tessera retention apply`
+  (and the timer's or an agent's apply) takes the same lock from planning to its last deletion;
+  while a pass holds it the apply is refused with a receipt ("another retention pass is
+  running"), so list the plan again when it ends. Dry runs and plans do not need it.
+- The bundle is written to `.backup-auto-<stamp>.partial` inside `backup_root`, verified with
+  restore's own checks, and only then renamed to `backup-auto-<stamp>`. A bundle that fails its
+  verification is moved to quarantine and the pass is `failed`.
+- Before writing, the backup filesystem must have free space of at least the larger of
+  "estimate + 10% of the estimate + `disk_backup_margin_bytes`" and "estimate +
+  `disk_warn_free_bytes`". Because the warn value is never below the floor, this also covers the
+  floor, and a scheduled backup never takes the filesystem into the warn band. Otherwise the pass
+  prunes backups once to make room (when pruning is on) and, if still short, records `refused`
+  (`disk_insufficient`, or `disk_floor` when free space is already below the floor) and writes
+  nothing. A database larger than the byte cap is `refused` (`over_cap`). The pass uses
+  `disk_guard.check_backup_room`; a helper `disk_guard.require_room` (raise below the floor)
+  exists but nothing calls it in this change.
+- Pruning and the quarantine purge still run after a pass that is `up_to_date` or `refused`
+  (when enabled). They do not run after a `failed` pass or one that is `stopping`.
+- Pruning by the timer or a scheduled pass never selects the newest `backup_min_restorable`
+  current-schema backups; right before the first deletion it re-hashes the survivors and refuses
+  the whole apply if fewer than the minimum would remain, or if any main-series backup it would
+  delete is as new as or newer than the newest surviving verified current-schema backup. (A
+  candidate listed as an unrestorable backup is exempt from that age comparison, but the
+  minimum must still remain; only a manual run can list those.) Backups of an older schema,
+  including pre-migration snapshots, that verify are kept as rollback points and are never
+  deleted by these platform paths, whatever the age, daily or disk-pressure rules say. Manual
+  `retention plan` and `apply` keep their earlier behavior.
+
+Quarantine: a main-series backup with a manifest whose content is wrong and that has been quiet
+for 24 hours, and an abandoned staging directory of the same age, is moved to
+`<backup_root>/.quarantine/<name>.<run id>` with a small `.json` note beside it. To recover one
+that you believe is good, stop the service and move the directory back to `backup_root` under
+its original name (drop the `.<run id>` suffix), then run `tessera retention verify`.
+Quarantined items are not counted as restorable and are purged only when
+`backup_quarantine_delete_after_days` is set.
+
+```sh
+uv run --locked tessera retention scheduled --state-dir .tessera           # dry run: what a pass would do
+uv run --locked tessera retention scheduled --state-dir .tessera --apply   # perform one pass now
+uv run --locked tessera retention scheduled --state-dir .tessera --apply --force   # even if up to date
+```
+
+A pass that backs up, or that ends `skipped` for `maintenance_busy`, `pass_busy`, `up_to_date`
+or `stopping`, `refused` or `failed`, writes a private receipt `<stamp>Z-<run id>.backup.json`
+under `storage-retention/` (newest 90 kept) with the status, reason, watermarks, disk levels, the
+bundle and anything quarantined or pruned. A pass that is disabled or not due, and a dry run,
+write none (a dry run prints the result it would have had). Health (`GET /operator/health`, owner only) shows `backups.scheduled` and a
+`disk_state` block, with alerts `scheduled_backup_failed` (critical), `scheduled_backup_refused`,
+`backup_quarantined`, `backup_retention_unset` (backups accumulate with no rule) and
+`disk_space_low` / `disk_space_floor`. A quiet system whose newest pass was `up_to_date` keeps
+`backups.freshness: stale` but does not raise `backup_stale`; nothing is faked as fresh.
+`tessera deploy-check` reports the same disk levels as `disk.state`.
+
+Limits: the disk guard refuses only the scheduled backup (manual backups, uploads and
+essential writes are not blocked by it); compaction is only suggested (`tessera db compact`,
+service stopped), never run; bundles are not compressed. Stopping the service during a
+backup can leave a staging directory, which is quarantined after 24 hours. A scheduled
+backup updates the operator backup health only after the fresh bundle verifies (or records a
+failure when the backup or its verification fails). A policy file with these keys
+is rejected by a release that predates them, and the plan digest of an earlier listing changes
+once after upgrading, so list the plan again.

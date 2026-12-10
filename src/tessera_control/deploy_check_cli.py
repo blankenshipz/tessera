@@ -115,6 +115,7 @@ def gather(
         deploy_smoke,
         deploy_state,
         deploy_stored_state,
+        disk_guard,
     )
     from . import (
         startup_checks as sc,
@@ -124,6 +125,7 @@ def gather(
     if state_dir is not None:
         findings.append(deploy_state.check_schema(state_dir))
         findings.append(deploy_state.check_backup_cap(state_dir, max_backup_bytes))
+        findings.append(disk_guard.check_disk(state_dir))
         findings.extend(deploy_stored_state.check_stored_state(state_dir))
     findings.extend(sc.check_all(list(startup_checks)))
     for index, path in enumerate([*executor_configs, *live_configs], start=1):

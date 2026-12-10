@@ -86,7 +86,8 @@ from .salad_campaign_profiles import (
 from .salad_exit_watch import FAILURE_CLASS as EXIT_FAILURE_CLASS
 from .salad_exit_watch import container_exit_receipt
 from .salad_exit_watch import failure_detail as exit_failure_detail
-from .salad_live_check import PRESTART_FAILURE_CLASSES
+from .salad_guardian_bound import CHARGE_DEADLINE_SECONDS
+from .salad_live_check import CANCEL_CAUSE_CLASSES, PRESTART_FAILURE_CLASSES
 from .salad_unclaimed import CLAIMS, PROOF, unclaimed_proof
 from .salad_workload_contract import COMMAND as SALAD_COMMAND
 from .salad_workload_contract import (
@@ -577,6 +578,21 @@ UNCLAIMABLE_PHASES = frozenset(
 )
 
 
+def _driver_cancel_class(live_receipt_json: Any) -> str | None:
+    """The stored live receipt's ``cancel_cause.class`` when it is a closed
+    ``CANCEL_CAUSE_CLASSES`` token, else None (no receipt, no cause, unknown token or
+    malformed JSON). Read-only; never raises."""
+    if not isinstance(live_receipt_json, str):
+        return None
+    try:
+        receipt = json.loads(live_receipt_json)
+    except (ValueError, RecursionError):
+        return None
+    cause = receipt.get("cancel_cause") if isinstance(receipt, dict) else None
+    token = cause.get("class") if isinstance(cause, dict) else None
+    return token if isinstance(token, str) and token in CANCEL_CAUSE_CLASSES else None
+
+
 class CredentialBlocked(Conflict):
     """A 409 for a stage whose provider credential cannot be used (placement skips such a
     candidate as ``credential_unavailable``; submit and approval show the message)."""
@@ -625,7 +641,11 @@ class SaladRouteProvider:
         route_width: int | None = None,
         settled_group_cleanup: bool = True,
         guardian_frames: int = 1,
+        charge_deadline_seconds: int = CHARGE_DEADLINE_SECONDS,
     ) -> None:
+        # ADR 0284: the charge deadline handed to the stage driver (the operator's
+        # ``salad_charge_deadline_seconds``; the default is the ADR 0216 constant).
+        self.charge_deadline_seconds = charge_deadline_seconds
         # The Salad guardian's ``max_open_billable_frames`` as the operator records it for
         # control (``salad_guardian_max_open_billable_frames``, default 1). Only the adapter's
         # hold estimate reads it, to charge the same admission gap the guardian charges; it
@@ -738,9 +758,13 @@ class SaladRouteProvider:
             driver is None
             or driver._profiles is not self.profiles
             or driver._guardian_reader is not self.guardian_reader
+            or driver.charge_deadline_seconds != self.charge_deadline_seconds
         ):
             driver = rt.provider_state[PROVIDER_ID] = SaladStageDriver(
-                rt, self.profiles, self.guardian_reader
+                rt,
+                self.profiles,
+                self.guardian_reader,
+                charge_deadline_seconds=self.charge_deadline_seconds,
             )
         return driver
 
@@ -1985,7 +2009,8 @@ class SaladRouteProvider:
         self, connection: sqlite3.Connection, attempt: Mapping[str, Any]
     ) -> dict[str, Any]:
         row = connection.execute(
-            "SELECT phase, route_id, guardian_final_json FROM campaign_salad_attempts "
+            "SELECT phase, route_id, guardian_final_json, live_receipt_json "
+            "FROM campaign_salad_attempts "
             "WHERE attempt_id=?",
             (attempt["id"],),
         ).fetchone()
@@ -2031,6 +2056,11 @@ class SaladRouteProvider:
             if rebinds:
                 # Recorded by the guardian: an allocation change before anything ran, re-bound.
                 fields["guardian_prestart_rebinds"] = rebinds
+        cancel_class = _driver_cancel_class(row["live_receipt_json"] if row else None)
+        if cancel_class is not None:
+            # Reporting only: the live-check driver's own cancel cause class from the stored
+            # receipt; nothing in control reads it for settlement or classification.
+            fields["driver_cancel_class"] = cancel_class
         termination = self._termination(connection, attempt, row)
         if termination is not None:
             # ADR 0149: only on a reallocated route, so every other receipt keeps its shape.
@@ -2123,6 +2153,7 @@ def register_provider_instance(
     route_width: int | None = None,
     settled_group_cleanup: bool = True,
     guardian_frames: int = 1,
+    charge_deadline_seconds: int = CHARGE_DEADLINE_SECONDS,
 ) -> ComputeProvider:
     """Register (or replace, when this module registered it before) the ``salad`` provider."""
     candidate = SaladRouteProvider(
@@ -2132,6 +2163,7 @@ def register_provider_instance(
         route_width=route_width,
         settled_group_cleanup=settled_group_cleanup,
         guardian_frames=guardian_frames,
+        charge_deadline_seconds=charge_deadline_seconds,
     )
     instance = replace_provider(candidate) if _REGISTERED else register_provider(candidate)
     if not _REGISTERED:
@@ -2189,7 +2221,26 @@ def register_from_config(config: dict | None) -> None:
         route_width=width,
         settled_group_cleanup=cleanup,
         guardian_frames=frames,
+        charge_deadline_seconds=_charge_deadline_seconds(config),
     )
+
+
+CHARGE_DEADLINE_MIN = 300
+CHARGE_DEADLINE_MAX = 86400
+
+
+def _charge_deadline_seconds(document: dict | None) -> int:
+    """``salad_charge_deadline_seconds`` (ADR 0284): an integer from 300 to 86400 seconds (a
+    bool is refused); absent or null is the ADR 0216 default."""
+    value = (document or {}).get("salad_charge_deadline_seconds")
+    if value is None:
+        return CHARGE_DEADLINE_SECONDS
+    if type(value) is not int or not CHARGE_DEADLINE_MIN <= value <= CHARGE_DEADLINE_MAX:
+        raise ValueError(
+            "salad_charge_deadline_seconds must be an integer from "
+            f"{CHARGE_DEADLINE_MIN} to {CHARGE_DEADLINE_MAX}"
+        )
+    return value
 
 
 def _guardian_frames(document: dict | None) -> int:
@@ -2229,6 +2280,7 @@ def config_sections() -> tuple[ConfigSection, ...]:
             raise ValueError("salad_max_concurrent_routes " + ROUTE_WIDTH_ERROR)
         _settled_group_cleanup(document)
         _guardian_frames(document)
+        _charge_deadline_seconds(document)
 
     def describe(entry: dict) -> dict:
         profile = SaladCampaignProfile.model_validate(entry)

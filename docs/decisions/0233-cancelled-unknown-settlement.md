@@ -97,3 +97,35 @@ slot ledger leased at admission is the intended follow-up.
 - No automatic reconcile of an unreconciled grant, and no change to what the guardian's `absent`
   verdict requires beyond the refusal in item 6.
 - No new settlement amount, no charge inference and no provider call.
+
+## Addendum 2: settling an absent attempt at its hold on the guardian's fresh final
+
+An unknown attempt of a cancelled campaign can hold a concurrency slot and its campaign hold
+indefinitely when the guardian reads its frame `absent`: the attempt's stored guardian final was
+captured by the executor while the frame was still `armed` or `unknown`, so the 0-cent path
+refuses it (`absent_accrual_unproven`), and the guardian's later proof of absence is never stored.
+
+The person-only retryable reconcile now takes one more path, inside the same route, with no schema
+change. When the guardian record reads `absent` and the only reason the 0-cent path refuses is that
+the stored final is a readable `armed`/`unknown` capture with no accrual, bill, orphan or pending
+escalation, control reads the guardian's fresh final (`read_final`, read-only) and then re-reads the
+frame record; the sequence and record digest must equal the first read (a late group that re-arms
+the frame refuses). The attempt is then settled **at its hold** (never 0, never a caller amount),
+through the existing shared reconcile and the existing event, only when all hold:
+
+- the campaign is `cancelled`, and the stored final has no never-0-cent marker;
+- no output is kept, and control's records name no provider group, allocation or machine;
+- the route's recorded effects are exactly one `create` (no start, no delete);
+- the fresh final is `reconciled` with reason `lost_create_absent`, `create_rejected_absent` or
+  `never_ready_absent` (operator reasons and `operator_lost_create_held` are excluded), with no
+  orphan, pending escalation or uncertain allocation, and no estimate or bill above 0;
+- the hold is at least 1 cent and within the grant's exposure.
+
+The event carries `settlement_basis` `guardian_absent_fresh_final_bound`, the stored final's
+status and reason, the fresh final's status, reason, estimate and digest, and the sequence and
+digest of both frame reads. The stored final is never overwritten. Refusals are closed codes:
+`absent_fresh_final_unproven`, `absent_fresh_final_unreadable`, `absent_fresh_final_moved`.
+
+Limit: the guardian keeps watching after the settlement. A group created after it is cancelled by
+that watch, but what it bills is outside the settled hold; the hold bounds the attempt as the
+guardian proved it at the time of the reads, not any later provider resource.

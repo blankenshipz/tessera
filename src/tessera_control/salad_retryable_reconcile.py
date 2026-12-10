@@ -24,6 +24,7 @@ from .campaign_infra_retry import RETRYABLE_RECONCILE_EVENT
 from .execution import ExecutionStore, reconcile_grant_row
 from .execution_models import ExecutionRequest, Revision
 from .guardian_record_reader import validate_frame_record
+from .route_state_lookup import ROUTE_LATEST_STATE_SQL
 from .salad_control_evidence import CREATE_ACKNOWLEDGED, acknowledged_create
 from .salad_guardian import REASON_OPERATOR_LOST_CREATE_HELD
 from .salad_guardian_bound import _final, guardian_bound_refusal, output_kept
@@ -57,6 +58,13 @@ REFUSALS = {
     "nothing was reconciled.",
     "absent_accrual_unproven": "The guardian reads the frame absent but its final shows accrued "
     "cost, an orphan or a pending escalation; nothing was reconciled.",
+    "absent_fresh_final_unproven": "The guardian reads the frame absent, but its fresh final or "
+    "control's records do not prove a closed, billing-free create of a cancelled campaign; "
+    "nothing was reconciled.",
+    "absent_fresh_final_unreadable": "The guardian reads the frame absent, but its fresh final "
+    "cannot be read; nothing was reconciled.",
+    "absent_fresh_final_moved": "The guardian's frame record changed while its fresh final was "
+    "read; nothing was reconciled.",
     "guardian_frame_open": "Control's own read of the guardian record shows the frame still "
     "open; nothing was reconciled.",
     # ADR 0233: the guardian reads the frame absent, but control's own records name a provider
@@ -69,6 +77,12 @@ _CLOSED_VERDICTS = frozenset({"stopped", "reconciled"})
 # q-2768/q-2767: the guardian's own "absent" verdict (a frame it never reserved: no create was
 # ever acknowledged) is also closed, and settles at 0 only with no output and no accrued cost.
 _ABSENT_VERDICT = "absent"
+# The settlement basis of an absent attempt settled at its hold on the guardian's fresh final.
+FRESH_FINAL_BASIS = "guardian_absent_fresh_final_bound"
+# Fresh-final reasons that prove absence by the guardian's own reads (never an operator's).
+_FRESH_ABSENT_REASONS = frozenset(
+    {"lost_create_absent", "create_rejected_absent", "never_ready_absent"}
+)
 
 
 def hold_floor(guardian_final_json: str | None) -> bool:
@@ -172,9 +186,10 @@ def absent_refusal(
     if final is None:
         return code
     try:
-        accrued = final.estimated_exposure_cents is not None and Decimal(
-            final.estimated_exposure_cents
-        ) != 0
+        accrued = (
+            final.estimated_exposure_cents is not None
+            and Decimal(final.estimated_exposure_cents) != 0
+        )
     except InvalidOperation:
         return "absent_accrual_unproven"
     if (
@@ -185,6 +200,96 @@ def absent_refusal(
         or final.status in ("armed", "unknown")
     ):
         return "absent_accrual_unproven"
+    return None
+
+
+def _stored_final_stale_only(row: dict[str, Any]) -> bool:
+    """True when the stored guardian final is readable, was captured while the frame was still
+    ``armed`` or ``unknown``, and shows no accrual, bill, orphan or pending escalation: the one
+    reason ``absent_refusal`` may refuse that a fresh guardian final can settle."""
+    final, _ = _final(row)
+    if final is None or final.status not in ("armed", "unknown"):
+        return False
+    try:
+        accrued = (
+            final.estimated_exposure_cents is not None
+            and Decimal(final.estimated_exposure_cents) != 0
+        )
+    except InvalidOperation:
+        return False
+    return not (
+        accrued
+        or final.actual_billed_cost_cents not in (None, 0)
+        or final.orphan
+        or final.escalation_pending
+    )
+
+
+def _route_effect_actions(connection: sqlite3.Connection, route_id: Any) -> list[str] | None:
+    """The actions of the route's latest recorded state effects; None when unreadable."""
+    if route_id is None:
+        return None
+    found = connection.execute(ROUTE_LATEST_STATE_SQL, (route_id,)).fetchone()
+    if found is None:
+        return []
+    try:
+        state = json.loads(found["payload_json"])
+        effects = state["effects"]
+        if type(effects) is not list or state.get("effects_collapsed"):
+            return None
+        return [str(effect["action"]) for effect in effects]
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def absent_fresh_bound_refusal(
+    *,
+    campaign_status: str | None,
+    floor: bool,
+    kept: str | None,
+    acknowledged: str | None,
+    effects: list[str] | None,
+    fresh: dict[str, Any] | None,
+    hold: int,
+    grant_max_cents: int,
+) -> str | None:
+    """None when an ``absent`` attempt whose stored final is stale may settle at its hold on the
+    guardian's fresh final (ADR 0233 addendum 2); otherwise a closed refusal code. Pure.
+
+    All must hold: a cancelled campaign, no never-0-cent marker, no output kept, no provider
+    resource in control's records, exactly one ``create`` effect on the route, a fresh final that is
+    ``reconciled`` for a guardian-proved absent reason with no orphan, escalation, uncertain
+    allocation, estimate or bill, and a hold of at least 1 cent within the grant's exposure."""
+    if kept is not None:
+        return kept
+    if acknowledged is not None:
+        return acknowledged
+    if fresh is None:
+        return "absent_fresh_final_unreadable"
+    if (
+        campaign_status != "cancelled"
+        or floor
+        or effects != ["create"]
+        or fresh.get("status") != "reconciled"
+        or fresh.get("reason") not in _FRESH_ABSENT_REASONS
+        or fresh.get("orphan") is not False
+        or fresh.get("escalation_pending") is not False
+        or fresh.get("allocation_uncertain") is not False
+    ):
+        return "absent_fresh_final_unproven"
+    try:
+        estimate = fresh.get("estimated_exposure_cents")
+        if estimate is not None and Decimal(estimate) != 0:
+            return "absent_fresh_final_unproven"
+    except (InvalidOperation, TypeError):
+        return "absent_fresh_final_unproven"
+    billed = fresh.get("actual_billed_cost_cents")
+    if billed is not None and not (type(billed) is int and billed == 0):
+        return "absent_fresh_final_unproven"
+    if hold < 1:
+        return "no_hold"
+    if hold > grant_max_cents:
+        return "hold_above_grant"
     return None
 
 
@@ -212,6 +317,8 @@ class SaladRetryableReconcileStore(ExecutionStore):
             else guardian_read(_guardian_reader(), reservation)
         )
 
+        fresh = self._fresh_final(grant_id, reservation, record)
+
         def command(
             connection: sqlite3.Connection, actor: dict[str, Any]
         ) -> tuple[int, dict[str, Any]]:
@@ -225,6 +332,22 @@ class SaladRetryableReconcileStore(ExecutionStore):
             refusal, attempt, bound = retryable_refusal(connection, grant_id, absent=absent)
             if attempt is not None and hold_floor(attempt["guardian_final_json"]):
                 absent = False  # ADR 0238: settled at the hold (or refused), never 0
+            fresh_basis = False
+            if (
+                refusal == "absent_accrual_unproven"
+                and absent
+                and attempt is not None
+                and fresh is not None
+                and _stored_final_stale_only(
+                    {"guardian_final_json": attempt["guardian_final_json"]}
+                )
+            ):
+                refusal = fresh["refusal"] or self._fresh_bound_refusal(
+                    connection, grant, attempt, fresh
+                )
+                if refusal is None:
+                    fresh_basis = True
+                    bound = int(attempt.get("hold_cents") or 0)
             if refusal is None and bound > int(grant["max_exposure_cents"]):
                 refusal = "hold_above_grant"
             if refusal is None and (
@@ -267,7 +390,9 @@ class SaladRetryableReconcileStore(ExecutionStore):
                     "attempt": attempt["attempt"],
                     "attempt_id": attempt["id"],
                     "settlement_cents": bound,
-                    "settlement_basis": "guardian_absent_zero" if absent else "guardian_bound",
+                    "settlement_basis": FRESH_FINAL_BASIS
+                    if fresh_basis
+                    else ("guardian_absent_zero" if absent else "guardian_bound"),
                     "settlement_supplied_by_caller": False,
                     "currency": limits["currency"],
                     "termination_evidence": {
@@ -281,11 +406,100 @@ class SaladRetryableReconcileStore(ExecutionStore):
                         "sequence": None if record is None else record["sequence"],
                     },
                     "operational_only": True,
+                    **(self._fresh_evidence(final, fresh) if fresh_basis and fresh else {}),
                 },
             )
             return 200, self._grant_response(connection, updated)
 
         return self._mutate(principal, key, "POST", path, digest, command)
+
+    def _fresh_final(
+        self, grant_id: str, reservation: str | None, record: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """Before the write transaction: when the guardian reads absent and the only thing that
+        refuses the 0-cent path is a stale stored final, the guardian's fresh final and a second
+        read of its frame record (read-only calls; a network read never holds the database).
+        ``{"final", "record", "refusal"}``, or None when no fresh read applies."""
+        if reservation is None or record is None or record["verdict"] != _ABSENT_VERDICT:
+            return None
+        connection = _connect(self.database_path)
+        try:
+            refusal, attempt, _ = retryable_refusal(connection, grant_id, absent=True)
+        finally:
+            connection.close()
+        if (
+            refusal != "absent_accrual_unproven"
+            or attempt is None
+            or hold_floor(attempt["guardian_final_json"])
+            or not _stored_final_stale_only({"guardian_final_json": attempt["guardian_final_json"]})
+        ):
+            return None
+        reader = _guardian_reader()
+        try:
+            final = reader.read_final(reservation)  # type: ignore[union-attr]
+        except Exception:  # noqa: BLE001 - an unreachable guardian refuses
+            final = None
+        second_refusal, second = guardian_read(reader, reservation)
+        code: str | None = None
+        if type(final) is not dict or second_refusal is not None or second is None:
+            code = "absent_fresh_final_unreadable"
+        elif (
+            second["verdict"] != _ABSENT_VERDICT
+            or second["sequence"] != record["sequence"]
+            or second["record_digest"] != record["record_digest"]
+        ):
+            code = "absent_fresh_final_moved"
+        return {"final": final if type(final) is dict else None, "record": second, "refusal": code}
+
+    def _fresh_bound_refusal(
+        self,
+        connection: sqlite3.Connection,
+        grant: dict[str, Any],
+        attempt: dict[str, Any],
+        fresh: dict[str, Any],
+    ) -> str | None:
+        """The in-transaction half of the fresh-final settlement: control's own records, read
+        in the write transaction, judged with ``absent_fresh_bound_refusal``."""
+        row = {
+            "guardian_final_json": attempt["guardian_final_json"],
+            "live_receipt_json": attempt["live_receipt_json"],
+            "manifest_id": attempt["salad_manifest_id"],
+        }
+        campaign = connection.execute(
+            "SELECT status FROM campaigns WHERE id=? AND project_id=?",
+            (attempt["campaign_id"], grant["project_id"]),
+        ).fetchone()
+        route = connection.execute(
+            "SELECT route_id FROM campaign_salad_attempts WHERE attempt_id=?", (attempt["id"],)
+        ).fetchone()
+        return absent_fresh_bound_refusal(
+            campaign_status=None if campaign is None else campaign["status"],
+            floor=hold_floor(attempt["guardian_final_json"]),
+            kept=output_kept(connection, attempt, row),
+            acknowledged=acknowledged_create(connection, attempt["id"]),
+            effects=_route_effect_actions(connection, None if route is None else route["route_id"]),
+            fresh=fresh["final"],
+            hold=int(attempt.get("hold_cents") or 0),
+            grant_max_cents=int(grant["max_exposure_cents"]),
+        )
+
+    @staticmethod
+    def _fresh_evidence(stored: dict[str, Any], fresh: dict[str, Any]) -> dict[str, Any]:
+        final = fresh["final"]
+        record = fresh["record"]
+        return {
+            "stored_final": {"status": stored.get("status"), "reason": stored.get("reason")},
+            "fresh_final": {
+                "status": final.get("status"),
+                "reason": final.get("reason"),
+                "estimated_exposure_cents": final.get("estimated_exposure_cents"),
+                "digest": canonical_digest(final),
+            },
+            "fresh_read": {
+                "sequence": record["sequence"],
+                "record_digest": record["record_digest"],
+            },
+        }
 
     def _reservation(
         self, grant_id: str, connection: sqlite3.Connection | None = None

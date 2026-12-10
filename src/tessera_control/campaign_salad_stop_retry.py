@@ -30,7 +30,22 @@ control's own records are read; a field on the live receipt can refuse, never ad
   stop). That cause is a provider move or a safety-plane
   cause (never the stage's own deadline, a budget or cost cap, a control cancel, a retained output
   or the workload's failure) and the driver's cancel cause, if any, is one of our own liveness
-  bounds (never completion, the deadline, a budget, a guardian refusal or control's own stop).
+  bounds or a platform refusal of a run the safety plane had already stopped for its own health
+  or the provider had moved (``control_refused``, ``guardian_refusal``: the stop cause gate
+  still applies, so neither admits by itself; never completion, the deadline, a budget or
+  control's own stop);
+* one narrower shape admits the stop cause ``control_cancel`` (the driver's own cancel): a route
+  that never started. The driver's cancel class must be a liveness bound of ours
+  (``PRESTART_LIVENESS_CANCEL_CAUSES``: the guardian not answering, silence, a control stall, an
+  observe timeout), this driver must have recorded that cancel itself, the receipt must name a
+  pre-start failure of the settle wait or the input ticket (never the create or the start
+  dispatch), and control's own latest route record (read within
+  the campaign's organization and project) must carry no ``start`` effect and no reallocation,
+  and control must hold no ``start`` proxy claim for the route (committed before any provider
+  start call).
+  Anything unknown or unreadable refuses (``route_start_unproven``);
+* the run never exited non-zero: a receipt naming a non-zero container exit refuses (that is the
+  workload's failure and keeps its own class).
 
 Outputs of the attempt are never accepted and its settlement is unchanged: it settles exactly as
 the ``salad_not_passed`` attempt it was (the whole bounded hold on a clean final, or a recorded
@@ -73,8 +88,26 @@ RETRYABLE_CANCEL_CAUSES = frozenset(
         "guardian_unavailable",
         "control_stall",
         "observe_timeout",
+        # A platform refusal of a run already stopped for the safety plane's own health or moved
+        # by the provider: admitted only together with such a recorded first stop cause.
+        "control_refused",
+        "guardian_refusal",
     }
 )
+# The driver's cancel classes that admit the guardian stop cause ``control_cancel`` (the driver's
+# own cancel) for a route control's records prove never started: liveness bounds of our own
+# infrastructure only, never a refusal, completion, deadline, budget or control's stop.
+PRESTART_LIVENESS_CANCEL_CAUSES = frozenset(
+    {"guardian_unavailable", "silence_bound", "control_stall", "observe_timeout"}
+)
+# The receipt's pre-start failure classes of a step strictly before the start dispatch, once the
+# group exists stopped (salad_live_check.PRESTART_FAILURE_CLASSES): the settle wait and the input
+# ticket. Never the create, the start dispatch or an unattributed wall-bound expiry.
+PRESTART_NO_START_CLASSES = frozenset(
+    {"group_unsettled", "ticket_mint_failed", "input_delivery_unconfirmed"}
+)
+# The receipt's ``route_ended`` / reason of a container that exited non-zero (salad_live_check).
+_EXITED_NONZERO = "container_exited_nonzero"
 # Guardian final records that select a narrower class (or the stage's own failure).
 _OTHER_CLASS_RECORDS = (
     "route_deadline",
@@ -132,9 +165,66 @@ def stopped_no_output_refusal(
             is not None
         ):
             return "output_collected"
-    return _receipt_refusal(
+    refusal = _receipt_refusal(
         row["live_receipt_json"], recorded_stop_cause(row["guardian_final_json"])
     )
+    if refusal == _PRESTART_CANDIDATE:
+        refusal = _never_started_refusal(connection, attempt)
+    return refusal
+
+
+# Internal marker: the receipt's only obstacle is a ``control_cancel`` stop cause of a pre-start
+# liveness cancel; admitted only when control's own route record proves no start.
+_PRESTART_CANDIDATE = "stop_cause_not_retryable:prestart"
+
+
+def _never_started_refusal(
+    connection: sqlite3.Connection, attempt: Mapping[str, Any]
+) -> str | None:
+    """``None`` when control's latest route record for the attempt (read within the campaign's
+    organization and project) carries no ``start`` effect and no reallocation, and control holds
+    no ``start`` proxy claim for the route; else the closed refusal. Unknown or unreadable
+    refuses."""
+    refused = "route_start_unproven"
+    campaign_id = attempt.get("campaign_id")
+    if campaign_id is None or attempt.get("id") is None:
+        return refused
+    try:
+        row = connection.execute(
+            "SELECT route_id FROM campaign_salad_attempts WHERE attempt_id=?",
+            (attempt["id"],),
+        ).fetchone()
+        if row is None or row["route_id"] is None:
+            return refused
+        found = connection.execute(
+            """SELECT e.payload_json FROM events e JOIN campaigns c ON c.id=?
+            WHERE e.event_type='remote_execution.state' AND e.org_id=c.org_id
+            AND e.project_id=c.project_id AND json_extract(e.payload_json,'$.id')=?
+            ORDER BY e.cursor DESC LIMIT 1""",
+            (campaign_id, row["route_id"]),
+        ).fetchone()
+        state = None if found is None else json.loads(found["payload_json"])
+        # A start claim is committed before any provider start call: one (even one refused
+        # later) means the start may have reached the provider.
+        claimed = connection.execute(
+            """SELECT 1 FROM events e JOIN campaigns c ON c.id=?
+            WHERE e.event_type='salad_proxy.claim' AND e.org_id=c.org_id
+            AND e.project_id=c.project_id AND json_extract(e.payload_json,'$.route_id')=?
+            AND json_extract(e.payload_json,'$.action')='start' LIMIT 1""",
+            (campaign_id, row["route_id"]),
+        ).fetchone()
+        if claimed is not None:
+            return refused
+    except (sqlite3.Error, TypeError, ValueError):
+        return refused
+    effects = state.get("effects") if type(state) is dict else None
+    if (
+        type(effects) is not list
+        or state.get("reallocated")
+        or any(type(e) is not dict or e.get("action") == "start" for e in effects)
+    ):
+        return refused
+    return None
 
 
 def recorded_stop_cause(text: object) -> str | None:
@@ -184,6 +274,9 @@ def _receipt_refusal(text: object, first_cause: str | None = None) -> str | None
         or (type(cancel) is dict and cancel.get("output_retained") is True)
     ):
         return "output_retained"
+    if _EXITED_NONZERO in (receipt.get("route_ended"), receipt.get("reason")):
+        # The workload's own non-zero exit: never retried here, whatever else the receipt says.
+        return "container_exited_nonzero"
     # The guardian's first cause on control's recorded final wins; only a final without one
     # (recorded before the field existed, or no cause at all) falls back to the receipt's.
     cause = first_cause if first_cause is not None else receipt.get("guardian_stop_cause")
@@ -192,14 +285,33 @@ def _receipt_refusal(text: object, first_cause: str | None = None) -> str | None
         # cause may be a read made before the stop: it never says whose stop it was. The
         # guardian keeps its first cause, so a recorded one is that first cause.
         return "stop_cause_unrecorded"
+    cancel_cause = receipt.get("cancel_cause")
+    if cause == "control_cancel" and _prestart_liveness_cancel(receipt):
+        # The driver's own cancel of a route that failed before start on our liveness: the
+        # caller admits it only once control's own route record proves no start.
+        return _PRESTART_CANDIDATE
     if cause not in RETRYABLE_STOP_CAUSES:
         return "stop_cause_not_retryable"
-    cancel_cause = receipt.get("cancel_cause")
     if cancel_cause is not None and (
         type(cancel_cause) is not dict or cancel_cause.get("class") not in RETRYABLE_CANCEL_CAUSES
     ):
         return "cancel_cause_not_retryable"
     return None
+
+
+def _prestart_liveness_cancel(receipt: Mapping[str, Any]) -> bool:
+    """The receipt says this driver itself cancelled a route that failed before its start
+    dispatch, on one of our liveness bounds (never admits by itself: see the caller)."""
+    cancel = receipt.get("cancel_cause")
+    failure = receipt.get("prestart_failure")
+    return (
+        type(cancel) is dict
+        and cancel.get("class") in PRESTART_LIVENESS_CANCEL_CAUSES
+        and receipt.get("cancel_recorded_by_driver") is True
+        and type(failure) is dict
+        and failure.get("class") in PRESTART_NO_START_CLASSES
+        and receipt.get("create_rejection") is None
+    )
 
 
 def retry_detail(detail: object) -> str:

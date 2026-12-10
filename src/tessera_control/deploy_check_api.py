@@ -14,7 +14,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
 
-from . import deploy_check, deploy_state
+from . import deploy_check, deploy_state, disk_guard
 from .deploy_check import Finding
 from .external_agent_api import Actor as ExternalActor
 from .provider_registration_api import ProviderRegistrationStore, registration_store
@@ -25,7 +25,7 @@ Registration = Annotated[ProviderRegistrationStore, Depends(registration_store)]
 
 
 def control_side_findings(state_dir: Path, providers_path: Path | None) -> list[Finding]:
-    findings = [deploy_state.check_schema(state_dir)]
+    findings = [deploy_state.check_schema(state_dir), disk_guard.check_disk(state_dir)]
     if providers_path is None:
         findings.append(
             Finding(

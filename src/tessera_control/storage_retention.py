@@ -19,6 +19,7 @@ apply must be given the same options as the plan it was listed from:
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
@@ -26,7 +27,8 @@ import os
 import shutil
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -38,7 +40,9 @@ from .storage_retention_models import (
     Candidate,
     Plan,
     RetentionPolicy,
+    prune_enabled,
     receipt_dir,
+    scheduled_enabled,
 )
 
 log = logging.getLogger(__name__)
@@ -46,6 +50,9 @@ log = logging.getLogger(__name__)
 
 VERIFY_SUFFIX = ".verify.json"  # sweep receipts are findable without reading every receipt
 VERIFY_KEEP = 14
+# One writing pass at a time per state directory: a scheduled backup pass, a timer apply and a
+# manual or agent apply all take it, so no apply deletes against a plan another pass made stale.
+PASS_LOCK = ".scheduled-pass.lock"
 
 
 class RetentionError(ValueError):
@@ -54,6 +61,21 @@ class RetentionError(ValueError):
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+@contextmanager
+def pass_lock(state_dir: Path) -> Iterator[None]:
+    """Hold the non-blocking retention pass lock; raises ``BlockingIOError`` when it is held."""
+    directory = receipt_dir(state_dir)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor = os.open(
+        directory / PASS_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600
+    )
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(descriptor)  # closing releases the lock
 
 
 def load_policy(state_dir: Path) -> RetentionPolicy | None:
@@ -94,6 +116,14 @@ def verify_cache(state_dir: Path, policy: RetentionPolicy, now: datetime | None 
     )
 
 
+def timer_min_current(policy: RetentionPolicy | None) -> int:
+    """How many restorable current-schema backups a timer-triggered deletion must leave:
+    the policy's ``backup_min_restorable`` when it has a ``backup_root``, else 0."""
+    if policy is None or policy.backup_root is None:
+        return 0
+    return policy.backup_min_restorable
+
+
 def build_plan(
     state_dir: Path,
     policy: RetentionPolicy | None,
@@ -101,6 +131,7 @@ def build_plan(
     now: datetime | None = None,
     backups_only: bool = False,
     remove_unrestorable: bool = False,
+    min_current_main: int = 0,
 ):
     """Dry-run listing of everything the policy would delete or keep, with reasons."""
     now = now or _now()
@@ -124,6 +155,7 @@ def build_plan(
             cache=cache,
             verify_all_bundles=remove_unrestorable,
             min_restorable_main=MIN_RESTORABLE_FOR_REMOVAL if remove_unrestorable else 0,
+            min_current_main=min_current_main,
         )
         cache.save()
         if remove_unrestorable:
@@ -197,6 +229,8 @@ def run(
     delete_scratch: Callable[..., dict] | None = None,
     backups_only: bool = False,
     remove_unrestorable: bool = False,
+    min_current_main: int | None = None,
+    holding_pass_lock: bool = False,
 ) -> dict[str, Any]:
     """Plan, and in ``apply`` mode delete; every run leaves a receipt, rewritten per deletion.
 
@@ -205,12 +239,63 @@ def run(
     its own fresh plan, which is allowed only when the policy sets ``auto_apply``.
     ``backups_only`` and ``remove_unrestorable`` are described in the module docstring; the
     latter is accepted only from a manual run.
+
+    ``min_current_main`` is the number of restorable current-schema control database backups a
+    deletion must leave: ``None`` means the policy's floor for a timer run and 0 (today's keep
+    floor) for a manual or agent run. A timer apply is allowed with ``auto_apply``, or when it
+    is ``backups_only`` and the policy's scheduled pruning is on.
+
+    An ``apply`` holds the retention pass lock from planning to the last deletion and is refused
+    (with a receipt) while another pass holds it. ``holding_pass_lock`` is for the scheduled
+    backup pass, which already holds it.
     """
+    with ExitStack() as stack:
+        busy = False
+        if mode == "apply" and not holding_pass_lock:
+            try:
+                stack.enter_context(pass_lock(state_dir))
+            except BlockingIOError:
+                busy = True
+        return _run(
+            state_dir,
+            mode=mode,
+            trigger=trigger,
+            expect_plan_digest=expect_plan_digest,
+            now=now,
+            delete_backup=delete_backup,
+            delete_artifact=delete_artifact,
+            delete_large=delete_large,
+            delete_scratch=delete_scratch,
+            backups_only=backups_only,
+            remove_unrestorable=remove_unrestorable,
+            min_current_main=min_current_main,
+            busy=busy,
+        )
+
+
+def _run(
+    state_dir: Path,
+    *,
+    mode: str,
+    trigger: str,
+    expect_plan_digest: str | None,
+    now: datetime | None,
+    delete_backup: Callable[..., dict] | None,
+    delete_artifact: Callable[..., dict] | None,
+    delete_large: Callable[..., dict] | None,
+    delete_scratch: Callable[..., dict] | None,
+    backups_only: bool,
+    remove_unrestorable: bool,
+    min_current_main: int | None,
+    busy: bool,
+) -> dict[str, Any]:
     if mode not in {"dry_run", "apply"} or trigger not in {"timer", "manual", "agent"}:
         raise RetentionError("mode is dry_run or apply; trigger is timer, manual or agent")
     if remove_unrestorable and trigger != "manual":
         raise RetentionError("removing unrestorable backups is a manual run only")
     policy = load_policy(state_dir)
+    if min_current_main is None:
+        min_current_main = timer_min_current(policy) if trigger == "timer" else 0
     started = (now or _now()).isoformat()
     run_id = uuid.uuid4().hex
     plan = build_plan(
@@ -219,6 +304,7 @@ def run(
         now=now,
         backups_only=backups_only,
         remove_unrestorable=remove_unrestorable,
+        min_current_main=min_current_main,
     )
     receipt: dict[str, Any] = {
         "run_id": run_id,
@@ -235,6 +321,7 @@ def run(
         "status": "started",
         "scope": "backups" if backups_only else "all",
         "remove_unrestorable": remove_unrestorable,
+        "min_current_main": min_current_main,
     }
     moment = (now or _now()).astimezone(UTC)
     name = f"{moment.strftime('%Y%m%dT%H%M%S%f')}Z-{run_id}.json"
@@ -262,7 +349,11 @@ def run(
         refusal = None
         if policy is None:
             refusal = "no retention policy is configured"
-        elif trigger == "timer" and not policy.auto_apply:
+        elif busy:
+            refusal = "another retention pass is running; list the plan again when it ends"
+        elif trigger == "timer" and not (
+            policy.auto_apply or (backups_only and prune_enabled(policy))
+        ):
             refusal = "auto_apply is not enabled"
         elif expect_plan_digest != plan.digest():
             refusal = "the plan changed since it was listed; list it again"
@@ -292,6 +383,22 @@ def run(
                 )
             except Exception as error:  # noqa: BLE001 - any failure refuses the whole apply
                 reason = f"a kept bundle no longer verifies: {_reason(error)}"
+                receipt.update(status="refused", reason=reason, finished_at=_now().isoformat())
+                _write_receipt(directory, name, receipt)
+                raise RetentionError(reason) from None
+        if min_current_main > 0 and any(
+            c.kind in {"backup", "unrestorable_backup"} for c in plan.deletions()
+        ):
+            # The platform's own floor, re-hashed (never from the cache) right before deletion.
+            from .storage_retention_backups import require_current_restorable
+
+            try:
+                assert policy is not None and policy.backup_root is not None
+                require_current_restorable(
+                    Path(policy.backup_root), plan.candidates, min_current_main
+                )
+            except Exception as error:  # noqa: BLE001 - any failure refuses the whole apply
+                reason = f"backups not removed: {_reason(error)}"
                 receipt.update(status="refused", reason=reason, finished_at=_now().isoformat())
                 _write_receipt(directory, name, receipt)
                 raise RetentionError(reason) from None
@@ -447,7 +554,9 @@ def _verify_due(state_dir: Path, policy: RetentionPolicy, now: datetime) -> bool
     return True
 
 
-def tick(state_dir: Path, last_dry_digest: str | None) -> str | None:
+def tick(
+    state_dir: Path, last_dry_digest: str | None, stop: threading.Event | None = None
+) -> str | None:
     """One timer pass. Reports a changed dry-run plan; applies only when ``auto_apply`` is set."""
     policy = load_policy(state_dir)
     if policy is None:
@@ -457,7 +566,14 @@ def tick(state_dir: Path, last_dry_digest: str | None) -> str | None:
             verify(state_dir, trigger="timer")
     except Exception as error:  # noqa: BLE001 - a failing sweep must never block the plan
         log.error("storage retention sweep failed: %s", type(error).__name__)
-    plan = build_plan(state_dir, policy)
+    if scheduled_enabled(policy):
+        try:
+            from . import backup_schedule
+
+            backup_schedule.scheduled_pass(state_dir, trigger="timer", stop=stop)
+        except Exception as error:  # noqa: BLE001 - a failing backup must never block the plan
+            log.error("scheduled backup pass failed: %s", type(error).__name__)
+    plan = build_plan(state_dir, policy, min_current_main=timer_min_current(policy))
     if not plan.deletions():
         return None
     if policy.auto_apply:
@@ -479,7 +595,7 @@ def start_background(state_dir: Path) -> TimerHandle:
             try:
                 policy = load_policy(state_dir)
                 interval = policy.timer_interval_seconds if policy else interval
-                digest = tick(state_dir, digest)
+                digest = tick(state_dir, digest, stop)
             except Exception as error:  # noqa: BLE001 - keep the timer alive, log no payloads
                 log.error("storage retention pass failed: %s", type(error).__name__)
             stop.wait(interval)
@@ -492,6 +608,7 @@ def start_background(state_dir: Path) -> TimerHandle:
 __all__ = [
     "RetentionError",
     "build_plan",
+    "timer_min_current",
     "load_policy",
     "policy_digest",
     "run",

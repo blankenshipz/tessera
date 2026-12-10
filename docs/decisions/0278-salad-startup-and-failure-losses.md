@@ -197,6 +197,13 @@ the interval and reading the checkpoint input when present.
   `guardian_first_stop_cause` when they are present, so losses can be checked without the
   database. This changes campaign-receipt bytes for receipts built from now on; stored receipts
   are not rewritten.
+* **The driver's cancel class, reporting only.** An attempt entry also carries
+  `driver_cancel_class`: the live-check driver's `cancel_cause.class` from the stored live
+  receipt, only when it is one of `salad_live_check.CANCEL_CAUSE_CLASSES` (omitted for no
+  receipt, no cause, an unknown token or malformed JSON). It sits beside
+  `guardian_first_stop_cause` so the driver's view and the guardian's recorded view can be
+  compared; nothing in control reads it for settlement, classification or any decision. Same
+  byte note as above; no schema change.
 * **The placed image, not the spec image.** The `checkpoint_interval` placement check reads the
   capabilities the operator declared for the stage on the profile its attempt will actually run
   on (its recorded profile switches), and refuses when that cannot be read. A salvaged checkpoint
@@ -205,3 +212,64 @@ the interval and reading the checkpoint input when present.
   Checkpoints recorded before the image was kept still resume.
 * **One transaction.** The stopped-no-output refusal is read again in the transaction that
   writes the attempt; if it now refuses, the attempt keeps `salad_not_passed`.
+
+## Follow-up (2026-12-10): wider stop-retry admission, custody and live-check retries
+
+These changes follow the guardian HTTPS drain ([ADR 0286](0286-guardian-https-drain-between-frames.md)).
+A busy single-threaded guardian answered one HTTPS request per pass, so healthy runs ended on
+timeouts of our own infrastructure. No schema change.
+
+* **Wider stop-retry admission (section 2).** Two driver cancel classes join the admitted
+  liveness bounds: `control_refused` and `guardian_refusal`. Neither admits a run by itself.
+  The recorded first stop cause must still be a provider move (`allocation_changed`) or a
+  safety-plane cause. A deadline, budget or cost-cap stop, `workload_failed:*` or a
+  control cancel still refuses. One narrower shape admits the stop cause `control_cancel`, the
+  driver's own cancel, and only for a route that never started. All of these must hold:
+  * the driver recorded that cancel itself (`cancel_recorded_by_driver`);
+  * its class is a liveness bound of ours (`guardian_unavailable`, `silence_bound`,
+    `control_stall`, `observe_timeout`);
+  * the receipt names a pre-start failure of the settle wait or the input ticket, never the
+    create or the start dispatch, and records no create rejection;
+  * control's own latest route record, read within the campaign's organization and project,
+    carries no `start` effect and no reallocation;
+  * control holds no `start` proxy claim for the route. That claim is committed before any
+    provider start call, so even a refused one blocks admission.
+
+  Anything unknown or unreadable refuses (`route_start_unproven`). A receipt naming a non-zero
+  container exit (`container_exited_nonzero`) now refuses before the stop cause is read: that
+  is the workload's failure and keeps its own class.
+* **GPU runtime custody retries.** The in-container runtime now retries a custody call that
+  failed in transport: a timeout, a reset or refused connection, or 429/502/503/504. Those
+  four statuses come only from a gateway or proxy in front of the guardian; the guardian
+  itself refuses with 400/401. The runtime makes at most 3 attempts with short pauses, never
+  past the custody deadline. Idempotent calls (the output plan read, a `report_failed`
+  replay) retry on any of these failures. Calls the guardian accepts only once (`begin_once`,
+  the legacy output call) retry only when the connection was refused, so the request never
+  reached the guardian. Chunk and input-range retries keep their callers' own limits and only
+  pause briefly after a transport failure. A definite refusal is never retried, and an
+  exhausted retry still ends in `Failure("custody")`. This takes effect only after a new
+  runtime image has been built and its digest pinned; routes on the current image keep the
+  old behaviour.
+* **Live-check guardian timeout.** A pre-start input delivery whose guardian admin exchange
+  timed out (`ServiceUnavailable`, detail `timeout`) is now retried like a guardian that did
+  not answer on its socket. The existing `DELIVERY_RETRY_ATTEMPTS` and
+  `DELIVERY_RETRY_SECONDS` limits and the run deadline still apply, and each exchange keeps its
+  own 10 s limit. A pre-start step that fails only because the guardian did not answer (its
+  socket, or a timed-out exchange) now gives the driver's cancel class `guardian_unavailable`
+  instead of `prestart`. `prestart_failure` still keeps the step's own closed class. A refusal,
+  a pin mismatch, a non-200 answer or a malformed reply is unchanged.
+* **Consequence of the reclassification.** This applies to any pre-start step whose guardian
+  exchange timed out, including the create and the start dispatch. Such a step is now classed
+  `guardian_unavailable` instead of `prestart`, and `guardian_unavailable` is an admitted
+  cancel class, so the run becomes eligible for stop-retry when the guardian recorded a
+  first stop cause of `allocation_changed` or a safety-plane cause. Before, a `prestart`
+  class always refused. This is acceptable for three reasons:
+  * The stop-cause gate is unchanged. The guardian's own recorded first cause must still be a
+    provider move or a safety-plane stop, so a create or start that reached the provider and
+    then ran into the stage's deadline, a budget or a cost cap still refuses.
+  * The narrower `control_cancel` route still excludes the create and the start dispatch.
+  * Settlement and the money caps are unchanged. The retry settles the earlier attempt
+    exactly as `salad_not_passed`, and the new attempt is counted in `infra_retries`, inside
+    the worst case the approver already saw.
+
+  In the worst case, a run that might have started is retried once more within those caps.

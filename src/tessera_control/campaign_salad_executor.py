@@ -794,6 +794,14 @@ def _lease_fenced(error: BaseException) -> bool:
     return isinstance(error, LeaseFenced)
 
 
+def _lease_lapsed(error: BaseException) -> bool:
+    """A refusal that is only a lapsed soft lease (epoch and grant unchanged): the plain store
+    will not renew it, a trusted live-check child's renewal still does."""
+    from .execution import LeaseLapsed
+
+    return isinstance(error, LeaseLapsed)
+
+
 # How long the pass waits for the keepalive thread to stop after a child returns. A beat stuck
 # in a lock wait finishes on its own; the pass goes on without it (and records that).
 KEEPALIVE_JOIN_SECONDS = 5.0
@@ -838,8 +846,13 @@ class _Keepalive:
         self.own = own
         self.own_refused: str | None = None
         self.own_fenced = False
+        # ADR 0284: the own lease's refusal was only a lapse (never a fence).
+        self.own_lapsed = False
         self._own_attempt = None if own is None else own[0]
         self.refused: dict[str, str] = {}
+        # ADR 0284: the refused attempts whose refusal was only a lapsed soft lease; the pass
+        # does not fence such an attempt while it is executing.
+        self.lapsed: dict[str, str] = {}
         self.transient: dict[str, int] = {}
         self.last_transient: dict[str, str] = {}
         self._streak: dict[str, int] = {}
@@ -878,6 +891,8 @@ class _Keepalive:
                 with self._lock:
                     if _renewal_refused(error):
                         self.refused[attempt] = type(error).__name__
+                        if _lease_lapsed(error):
+                            self.lapsed[attempt] = type(error).__name__
                         del self.leases[attempt]
                     else:
                         self.transient[attempt] = self.transient.get(attempt, 0) + 1
@@ -906,7 +921,8 @@ class _Keepalive:
                     self.own_refused = type(error).__name__
                     # A fenced own lease (the route's own stop or a cancel fenced it) is not a
                     # failure of the keepalive: kept apart from refusals in the counts.
-                    self.own_fenced = _lease_fenced(error)
+                    self.own_lapsed = _lease_lapsed(error)
+                    self.own_fenced = _lease_fenced(error) and not self.own_lapsed
                     self.own = None
                 else:
                     self.transient[own[0]] = self.transient.get(own[0], 0) + 1
@@ -922,6 +938,8 @@ class _Keepalive:
                 "refused": dict(self.refused),
                 "own_refused": self.own_refused,
                 "own_fenced": self.own_fenced,
+                "own_lapsed": self.own_lapsed,
+                "lapsed": dict(self.lapsed),
                 "own_attempt": self._own_attempt,
                 "transient": dict(self.transient),
                 "last_transient": dict(self.last_transient),
@@ -1030,6 +1048,8 @@ class SaladCampaignExecutor:
         # the finish still decide from control's answers. Dropped once the attempt is not in
         # flight.
         self._running_lease_fenced: set[str] = set()
+        # Attempts whose soft lease lapsed and was noted once as ``running_lease_lapsed``.
+        self._running_lease_lapsed: set[str] = set()
         self._step = "grant_poll"  # the control call in flight, named on a recorded refusal
         # Attempts whose live check exited on its own with no receipt, until control has the
         # report (a failed report is re-sent on the next pass of this process only).
@@ -1173,6 +1193,7 @@ class SaladCampaignExecutor:
             del self._renewal_streak[attempt]
         # A fenced running lease (ADR 0257) is forgotten once its attempt has ended here.
         self._running_lease_fenced &= listed | set(self._in_flight)
+        self._running_lease_lapsed &= listed | set(self._in_flight)
         if set(self._streaks) - listed - set(self._in_flight):
             # An attempt control no longer lists (unwound, refused, finished) ends its streak.
             for attempt in set(self._streaks) - listed - set(self._in_flight):
@@ -1593,7 +1614,17 @@ class SaladCampaignExecutor:
         try:
             self.control.renew(*lease)
             self._renewal_streak.pop(attempt, None)
+            self._running_lease_lapsed.discard(attempt)
         except Exception as error:
+            if _lease_lapsed(error) and item.get("phase") == "executing":
+                # A live (adopted) attempt whose soft lease merely lapsed around a restart: the
+                # live-check child renews it with the trusted store. Not a fence (nothing here
+                # launches an executing attempt); retried quietly, noted once.
+                self._renewal_streak.pop(attempt, None)
+                if attempt not in self._running_lease_lapsed:
+                    self._running_lease_lapsed.add(attempt)
+                    self._note("running_lease_lapsed", attempt, type(error).__name__)
+                return
             if not _renewal_refused(error):
                 # A held write lock or a timeout: retried next pass, up to the cap.
                 streak = self._renewal_streak[attempt] = self._renewal_streak.get(attempt, 0) + 1
@@ -1628,9 +1659,15 @@ class SaladCampaignExecutor:
             return
         try:
             self.control.renew(*lease)
+            self._running_lease_lapsed.discard(attempt)
         except Exception as error:  # noqa: BLE001 - noted; the child keeps its own renewals
             name = type(error).__name__
-            if _lease_fenced(error):
+            if _lease_lapsed(error):
+                # Only lapsed: the child's trusted renewal keeps the lease; retried, noted once.
+                if attempt not in self._running_lease_lapsed:
+                    self._running_lease_lapsed.add(attempt)
+                    self._note("running_lease_lapsed", attempt, name)
+            elif _lease_fenced(error):
                 self._running_lease_fenced.add(attempt)
                 self._note("running_lease_fenced", attempt, name)
             elif _renewal_refused(error):
@@ -1688,9 +1725,24 @@ class SaladCampaignExecutor:
                 self._note("running_lease_fenced", own_attempt, record["own_refused"])
             if own_attempt is not None:
                 self._running_lease_fenced.add(own_attempt)
+        elif record["own_refused"] and record.get("own_lapsed"):
+            # ADR 0284: only a lapse; the child's trusted renewal keeps the lease. Noted once.
+            own_attempt = record.get("own_attempt")
+            if own_attempt is not None and own_attempt not in self._running_lease_lapsed:
+                self._running_lease_lapsed.add(own_attempt)
+                self._note("running_lease_lapsed", own_attempt, record["own_refused"])
         elif record["own_refused"]:
             self._note("running_lease_renewal_refused", None, record["own_refused"])
-        for attempt, name in sorted(record["refused"].items()):
+        phases = {item["attempt_id"]: item.get("phase") for item in self._pass_items}
+        refused = dict(record["refused"])
+        for attempt, name in sorted(record.get("lapsed", {}).items()):
+            if phases.get(attempt) != "executing":
+                continue  # a lapse before launch still fences (nothing launches on it)
+            del refused[attempt]
+            if attempt not in self._running_lease_lapsed:
+                self._running_lease_lapsed.add(attempt)
+                self._note("running_lease_lapsed", attempt, name)
+        for attempt, name in sorted(refused.items()):
             if attempt not in self.fenced:
                 self.fenced[attempt] = name
                 self._note("lease_renewal_refused", attempt, name)

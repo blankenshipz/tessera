@@ -203,6 +203,60 @@ def _held_backup_health(state_dir: Path) -> sqlite3.Row | None:
         connection.close()
 
 
+def _scheduled_backup_health(
+    state_dir: Path, now: datetime
+) -> tuple[dict[str, Any], list[dict[str, str]], bool]:
+    """Scheduled-backup summary, its alerts, and whether a fresh up-to-date pass explains a
+    stale backup age. Never raises: a failure here must not hide the rest of health."""
+    try:
+        from .storage_retention_status import schedule_status
+
+        scheduled = schedule_status(state_dir, now=now)
+        alerts: list[dict[str, str]] = []
+        if scheduled["status"] == "failed":
+            alerts.append({"code": "scheduled_backup_failed", "severity": "critical"})
+        elif scheduled["status"] == "refused":
+            alerts.append({"code": "scheduled_backup_refused", "severity": "warning"})
+        if scheduled["quarantined_count_7d"]:
+            alerts.append({"code": "backup_quarantined", "severity": "warning"})
+        if scheduled["enabled"] and not scheduled["retention_rule_set"]:
+            alerts.append({"code": "backup_retention_unset", "severity": "warning"})
+        explains_stale = False
+        if scheduled["status"] == "up_to_date":
+            try:
+                finished = datetime.fromisoformat(scheduled["finished_at"])
+                if finished.tzinfo is None:
+                    finished = finished.replace(tzinfo=UTC)
+                explains_stale = timedelta(0) <= now - finished <= BACKUP_STALE_AFTER
+            except (TypeError, ValueError):
+                explains_stale = False
+        return scheduled, alerts, explains_stale
+    except Exception:
+        _LOG.warning("Scheduled backup status could not be read.", exc_info=True)
+        return {"status": "unknown"}, [], False
+
+
+def _disk_health(state_dir: Path, compaction: dict[str, Any]) -> dict[str, Any]:
+    """Free-space report for health; never raises and carries no paths."""
+    try:
+        from . import disk_guard
+        from .storage_retention import load_policy
+
+        try:
+            policy = load_policy(state_dir)
+        except Exception:
+            policy = None
+        return disk_guard.disk_state(state_dir, policy, compaction=compaction)
+    except Exception:
+        _LOG.warning("Disk state could not be read.", exc_info=True)
+        return {
+            "level": "unknown",
+            "filesystems": [],
+            "alerts": [{"code": "disk_state_unknown", "severity": "warning"}],
+            "suggestions": [],
+        }
+
+
 def _backup_freshness(backup: sqlite3.Row, now: datetime) -> tuple[str, int | None]:
     """Classify only a recorded backup timestamp; this is not an RPO claim."""
     recorded_at = backup["last_success_at"]
@@ -383,6 +437,9 @@ class OperatorObservabilityStore(Store):
                 backup["last_success_at"] is None
                 or backup["last_failure_at"] > backup["last_success_at"]
             )
+            scheduled, scheduled_alerts, up_to_date = _scheduled_backup_health(
+                self.database_path.parent, now
+            )
             alerts: list[dict[str, str]] = []
             if stale:
                 alerts.append({"code": "worker_heartbeat_stale", "severity": "warning"})
@@ -392,7 +449,9 @@ class OperatorObservabilityStore(Store):
                 alerts.append({"code": "reconciliation_backlog", "severity": "warning"})
             if failed_backup:
                 alerts.append({"code": "backup_failed", "severity": "critical"})
-            elif backup_freshness == "stale":
+            elif backup_freshness == "stale" and not up_to_date:
+                # Suppressed only while a fresh pass shows nothing changed since the newest
+                # verified backup; the freshness field below stays "stale".
                 alerts.append({"code": "backup_stale", "severity": "warning"})
             elif backup_freshness == "unknown":
                 alerts.append({"code": "backup_unverified", "severity": "warning"})
@@ -423,6 +482,9 @@ class OperatorObservabilityStore(Store):
             database = db_compaction_health.recommendation(connection)
             if database["recommended"]:
                 alerts.append({"code": "db_compaction_recommended", "severity": "warning"})
+            alerts.extend(scheduled_alerts)
+            disk_state = _disk_health(self.database_path.parent, database)
+            alerts.extend(disk_state.get("alerts", []))
             from .runner_faults import HOST_ALARM
 
             if HOST_ALARM.active() is not None:
@@ -434,6 +496,7 @@ class OperatorObservabilityStore(Store):
                 "credentials": credentials,
                 "worker_enrollments": worker_enrollments,
                 "database": database,
+                "disk_state": disk_state,
                 "workers": {
                     "stale_count": stale,
                     "unknown_freshness_count": unknown_worker_freshness,
@@ -460,6 +523,7 @@ class OperatorObservabilityStore(Store):
                     "freshness": backup_freshness,
                     "age_seconds": backup_age_seconds,
                     "stale_after_seconds": int(BACKUP_STALE_AFTER.total_seconds()),
+                    "scheduled": scheduled,
                 },
                 "resource_budgets": budgets,
                 "limitations": {

@@ -637,12 +637,28 @@ def retry_exit1_identical(
 # -- one read of per-attempt facts (ADR 0281) -----------------------------------------------------
 
 FACTS_UNKNOWN = "unknown"
+CAUSE_OWNER_PLATFORM = "platform"
+CAUSE_OWNER_STAGE = "stage"
+
+
+def cause_owner(status: Any, failure_class: Any) -> str | None:
+    """Who owns a permanent loss, from the stored class only (ADR 0284): ``platform`` when the
+    platform itself classified the class as infrastructure (:func:`infra_failure`), ``stage``
+    for any other ``failed_permanent`` attempt (a missing class included, so a gate never
+    misses a loss), None otherwise. A resubmission gate should exclude platform-owned losses
+    from the count of failed stage attempts."""
+    if failure_class is not None and infra_failure(failure_class):
+        return CAUSE_OWNER_PLATFORM
+    return CAUSE_OWNER_STAGE if status == "failed_permanent" else None
+
+
 _FACT_KEYS = (
     "attempt_id",
     "stage_key",
     "attempt",
     "state",
     "failure_class",
+    "cause_owner",
     "exit_code",
     "outcome_recorded",
     "live_check_running",
@@ -697,6 +713,7 @@ def attempt_facts(
                 "attempt": row["attempt"],
                 "state": row["status"],
                 "failure_class": row["failure_class"],
+                "cause_owner": cause_owner(row["status"], row["failure_class"]),
                 "exit_code": row["exit_code"] if type(row["exit_code"]) is int else None,
                 "outcome_recorded": outcome,
                 "live_check_running": live_check,

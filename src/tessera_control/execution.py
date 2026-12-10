@@ -70,6 +70,16 @@ class LeaseFenced(Conflict):
 LeaseFenced.__name__ = "Conflict"
 
 
+class LeaseLapsed(LeaseFenced):
+    """The soft lease merely lapsed (its epoch and grant are unchanged) and the renewing caller
+    may not renew a lapsed lease. A ``LeaseFenced`` for every caller that catches that (still
+    fail closed); only a caller that tells a lapse from a platform fence acts on the
+    difference. A trusted renewal (``renew_lapsed``) of the same lease still succeeds."""
+
+
+LeaseLapsed.__name__ = "Conflict"
+
+
 # The project limits table. Its CHECK is the hard cap, not the operator's ceiling (ADR 0171);
 # schema 89 rebuilds older tables, whose CHECK was 1 to 8, from this same statement.
 PROJECT_LIMITS_TABLE_SQL = f"""CREATE TABLE execution_project_limits (
@@ -1599,10 +1609,15 @@ class ExecutionStore(Store):
             if lease is None or lease["worker_principal_id"] != worker["id"]:
                 raise NotFound("Execution lease was not found.")
             lapsed = _parse_utc(lease["expires_at"]) <= self._now()
-            if lease["epoch"] != expected_epoch or (
-                lapsed and (not renew_lapsed or _parse_utc(lease["hard_expires_at"]) <= self._now())
-            ):
+            if lease["epoch"] != expected_epoch:
                 raise LeaseFenced("Execution lease is no longer current.")
+            hard_expired = _parse_utc(lease["hard_expires_at"]) <= self._now()
+            if lapsed and hard_expired:
+                raise LeaseFenced("Execution lease is no longer current.")
+            # ADR 0284: a lapse this caller may not renew is told apart from a fence only after
+            # every fence check below passed, so an inactive grant, a moved grant epoch or a
+            # reported launch error is always a plain fence, never a lapse.
+            lapse_only = lapsed and not renew_lapsed
             grant = self._active_worker_grant(connection, worker, lease["grant_id"])
             if grant["epoch"] != expected_epoch:
                 raise LeaseFenced("Execution grant epoch is no longer current.")
@@ -1610,6 +1625,8 @@ class ExecutionStore(Store):
                 # ADR 0046: a reported launch error is final for this operation, so its
                 # lease is never extended (the worker must not start after reporting it).
                 raise LeaseFenced("A launch error was reported for this operation.")
+            if lapse_only:
+                raise LeaseLapsed("Execution lease is no longer current.")
             now_datetime = self._now()
             expires_at = min(
                 now_datetime + timedelta(seconds=LEASE_SECONDS),

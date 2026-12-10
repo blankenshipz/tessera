@@ -17,6 +17,7 @@ import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
@@ -539,6 +540,13 @@ RECONCILED_NO_OUTPUT_HELD_EVENT = "campaign.salad_reconciled_no_output_held"
 RECONCILED_NO_OUTPUT_ERROR_EVENT = "campaign.salad_reconciled_no_output_error"
 GUARDIAN_FINAL_REFRESHED_EVENT = "campaign.salad_guardian_final_refreshed"
 GUARDIAN_FINAL_REFRESH_SECONDS = 60
+# ADR 0284: how long an attempt whose guardian final is missing or not terminal, and whose own
+# read of the guardian failed, waits for the guardian to answer before it classifies as it does
+# today (a restarting guardian usually answers within this).
+FINAL_CLASSIFY_WAIT_SECONDS = 300
+FINAL_CLASSIFY_WAIT_EVENT = "campaign.salad_final_classify_wait"
+# ADR 0284: an attempt settled before the charge deadline on the guardian's own closed frame.
+CHARGE_EARLY_SETTLED_EVENT = "campaign.salad_charge_early_settled"
 # Guardian statuses after which its final never changes (the guardian reconciles only a frame
 # that is neither stopped nor reconciled).
 _TERMINAL_FINAL = frozenset({"stopped", "reconciled"})
@@ -725,7 +733,11 @@ def _phase_open(connection: sqlite3.Connection, campaign_id: str, phases: tuple[
 
 class SaladStageDriver:
     def __init__(
-        self, runner: CampaignRunner, profiles: Any = None, guardian_reader: Any = None
+        self,
+        runner: CampaignRunner,
+        profiles: Any = None,
+        guardian_reader: Any = None,
+        charge_deadline_seconds: int = CHARGE_DEADLINE_SECONDS,
     ) -> None:
         # ``runner`` is the ``RunnerServices`` object the provider was handed; the driver
         # also uses the runner's step/attempt helpers (ADR 0040 §2).
@@ -735,6 +747,9 @@ class SaladStageDriver:
         # Control's own read of the guardian's per-frame record (ADR 0041 section 7); without
         # it no frame settles on a guardian verdict.
         self._guardian_reader = guardian_reader
+        # ADR 0284: the charge deadline (configurable per deployment; the default is the
+        # ADR 0216 constant).
+        self.charge_deadline_seconds = charge_deadline_seconds
         # (input, source stage) of the resolver refusal found by ``_late_bound_refusal``.
         self._refused_inputs: dict[str, tuple[str | None, str | None]] = {}
         # ADR 0212: per attempt, when control may next read the guardian's final, and the code
@@ -2501,6 +2516,15 @@ class SaladStageDriver:
             if refusal in GUARDIAN_BUSY_REFUSALS:
                 return self._abandon(ctx, stage, spec_stage, attempt, GUARDIAN_BUSY_BEFORE_CREATE)
             return self._abandon(ctx, stage, spec_stage, attempt, CREATE_NOT_SENT)
+        stored = _recorded_final(row)
+        if stored is None or stored.get("status") not in _TERMINAL_FINAL:
+            # ADR 0284: the executor recorded no terminal guardian final (a restarting guardian
+            # answered nothing). Read the guardian ourselves before the attempt's class is set,
+            # so a safety-plane stop is classified on the guardian's own word.
+            row, refresh_code = self._refresh_guardian_final(
+                ctx, attempt, row, phases=("outcome_recorded", "unknown")
+            )
+            self._final_classify_wait(ctx, attempt, row, refresh_code)
         verdict, detail, evidence = self.verify_outcome(ctx, attempt, row)
         if verdict == "unknown" and detail in (UNCONFIRMED_CODE, UNCONFIRMED_NEW_ALLOCATION_CODE):
             self._termination_unconfirmed(ctx, attempt, row)
@@ -2559,6 +2583,57 @@ class SaladStageDriver:
                 },
             )
         return True
+
+    def _final_classify_wait(
+        self,
+        ctx: _Ctx,
+        attempt: dict[str, Any],
+        row: dict[str, Any],
+        refresh_code: str | None,
+    ) -> None:
+        """ADR 0284: wait (at most ``FINAL_CLASSIFY_WAIT_SECONDS`` from the first wait event of
+        this attempt) when the stored guardian final is still missing or not terminal, control's
+        own read of the guardian failed, and the live receipt does not say ``passed``. The
+        receipt only delays; it never admits anything. After the bound the attempt classifies
+        exactly as it did before this wait existed. A receipt that cannot be read does not wait."""
+        stored = _recorded_final(row)
+        if refresh_code != "guardian_final_unreadable" or (
+            stored is not None and stored.get("status") in _TERMINAL_FINAL
+        ):
+            return
+        try:
+            receipt = json.loads(row.get("live_receipt_json") or "null")
+        except ValueError:
+            return
+        if type(receipt) is not dict or receipt.get("status") == "passed":
+            return
+        first = self.runner._one(
+            """SELECT created_at, json_extract(payload_json,'$.at') AS at FROM events
+            WHERE event_type=? AND json_extract(payload_json,'$.campaign_id')=?
+            AND json_extract(payload_json,'$.attempt_id')=? ORDER BY cursor LIMIT 1""",
+            (FINAL_CLASSIFY_WAIT_EVENT, attempt["campaign_id"], attempt["id"]),
+        )
+        now = self.runner.now()
+        if first is None:
+            self._record_once(
+                ctx.campaign,
+                FINAL_CLASSIFY_WAIT_EVENT,
+                attempt["id"],
+                {
+                    "stage_key": attempt["stage_key"],
+                    "attempt": attempt["attempt"],
+                    "at": self._stamp(),
+                    "wait_seconds": FINAL_CLASSIFY_WAIT_SECONDS,
+                    "refusal": refresh_code,
+                },
+            )
+            raise _waiting()()
+        try:
+            started = _parse_utc(first["at"] or first["created_at"])
+        except (TypeError, ValueError):
+            return  # an unreadable start never extends the wait
+        if now < started + timedelta(seconds=FINAL_CLASSIFY_WAIT_SECONDS):
+            raise _waiting()()
 
     def evidence_pass(self, ctx: _Ctx) -> None:
         """Evidence-only work, run while the campaign is blocked and before the stage loop of a
@@ -2765,7 +2840,11 @@ class SaladStageDriver:
             )
 
     def _refresh_guardian_final(
-        self, ctx: _Ctx, attempt: dict[str, Any], row: dict[str, Any]
+        self,
+        ctx: _Ctx,
+        attempt: dict[str, Any],
+        row: dict[str, Any],
+        phases: tuple[str, ...] = ("unknown",),
     ) -> tuple[dict[str, Any], str | None]:
         """ADR 0212: ``(row, code)``. The executor records the guardian final once; when that
         copy is missing or not terminal (not ``stopped``/``reconciled``), control reads the
@@ -2775,7 +2854,8 @@ class SaladStageDriver:
         final is never overwritten. ``code`` names why nothing was refreshed when control
         could not read (``guardian_final_unreadable``) or has no reader
         (``guardian_final_unrefreshable``); None otherwise. Fail closed: a failed read changes
-        nothing."""
+        nothing. ``phases`` names the attempt phases whose row may be written (ADR 0284); the
+        write itself refuses a row that already holds a terminal final."""
         stored = _recorded_final(row)
         if stored is not None and stored.get("status") in _TERMINAL_FINAL:
             return row, None
@@ -2802,27 +2882,32 @@ class SaladStageDriver:
         if fresh.get("status") not in _TERMINAL_FINAL:
             return row, None
         runner = self.runner
+        marks = ",".join("?" for _ in phases)
         with runner.store.runner_connection() as connection:
-            runner._touch(
-                connection,
-                "campaign_salad_attempts",
-                "attempt_id=? AND phase='unknown'",
-                (key,),
-                guardian_final_json=json.dumps(fresh, sort_keys=True),
-            )
-            runner.store.record_runner_event(
-                connection,
-                ctx.campaign,
-                GUARDIAN_FINAL_REFRESHED_EVENT,
-                {
-                    "stage_key": attempt["stage_key"],
-                    "attempt": attempt["attempt"],
-                    "attempt_id": key,
-                    "previous_status": None if stored is None else stored.get("status"),
-                    "status": fresh["status"],
-                    "reason": str(fresh.get("reason") or "")[:80],
-                },
-            )
+            runner._hold_lease(connection)
+            written = connection.execute(
+                f"""UPDATE campaign_salad_attempts SET guardian_final_json=?,
+                revision=revision+1, updated_at=?
+                WHERE attempt_id=? AND phase IN ({marks})
+                AND (guardian_final_json IS NULL OR json_extract(guardian_final_json,'$.status')
+                     IS NULL OR json_extract(guardian_final_json,'$.status')
+                     NOT IN ('stopped','reconciled'))""",
+                (json.dumps(fresh, sort_keys=True), self._stamp(), key, *phases),
+            ).rowcount
+            if written:
+                runner.store.record_runner_event(
+                    connection,
+                    ctx.campaign,
+                    GUARDIAN_FINAL_REFRESHED_EVENT,
+                    {
+                        "stage_key": attempt["stage_key"],
+                        "attempt": attempt["attempt"],
+                        "attempt_id": key,
+                        "previous_status": None if stored is None else stored.get("status"),
+                        "status": fresh["status"],
+                        "reason": str(fresh.get("reason") or "")[:80],
+                    },
+                )
         return self.row(key), None
 
     def reconcile_closed_no_output(
@@ -3502,6 +3587,9 @@ class SaladStageDriver:
             return bounded, "guardian_bounded_hold"
         # ADR 0216: a charge wait is bounded. Past the deadline the guardian's bound settles it,
         # or the campaign blocks once on this attempt (re-read every blocked pass).
+        early = self._early_bound(attempt, row)
+        if early is not None:
+            return early, "guardian_bounded_hold"
         default = self._charge_deadline(attempt, row, block=True)
         if default is not None:
             return default
@@ -3815,7 +3903,7 @@ class SaladStageDriver:
             return False
         started = self._charge_wait_started(attempt)
         return started is not None and self.runner.now() > started + timedelta(
-            seconds=CHARGE_DEADLINE_SECONDS
+            seconds=self.charge_deadline_seconds
         )
 
     def guardian_bound(self, attempt: dict[str, Any], row: dict[str, Any]) -> int | None:
@@ -3874,13 +3962,59 @@ class SaladStageDriver:
                     "settlement_cents": bound,
                     "settlement_basis": "guardian_bounded_hold",
                     "settlement_is_estimate": True,
-                    "deadline_seconds": CHARGE_DEADLINE_SECONDS,
+                    "deadline_seconds": self.charge_deadline_seconds,
                 },
             )
             return bound, "guardian_bounded_hold"
         if block:
             self._block_charge_overdue(attempt, guardian_bound_refusal(attempt, row))
         return None
+
+    def _early_bound(self, attempt: dict[str, Any], row: dict[str, Any]) -> int | None:
+        """ADR 0284: the hold, before the charge deadline, when the guardian's own closed frame
+        bounds the cost exactly as the deadline would settle it, for an attempt whose executor
+        recorded no terminal guardian final (missing, or ``stopping``). Every condition must
+        hold, in order; anything unreadable or unclean returns None and the deadline applies
+        unchanged. Pure of settlement: the caller's settle transaction writes the amount; this
+        may refresh the stored final (one row write and one event) and records one event."""
+        if self.charges(attempt)[0]:
+            return None
+        stored = _recorded_final(row)
+        if stored is not None and stored.get("status") in _TERMINAL_FINAL:
+            return None  # a recorded terminal final takes the ordinary bounded-hold path
+        state = self.route_state(row["route_id"])
+        if not _termination_confirmed(state):
+            return None
+        # The refresh needs only the campaign (its event is recorded against it).
+        ctx = SimpleNamespace(campaign=self.runner._campaign(attempt["campaign_id"]))
+        row, _ = self._refresh_guardian_final(
+            ctx, attempt, row, phases=("awaiting_charge", "outcome_recorded", "resolved")
+        )
+        fresh = _recorded_final(row)
+        if fresh is None or fresh.get("status") not in _TERMINAL_FINAL:
+            return None
+        if guardian_bound_refusal(attempt, row) is not None:
+            return None
+        if self._clean_guardian(attempt, row, provider_close=_safety_stopped(row)) is None:
+            return None
+        hold = int(attempt["hold_cents"])
+        bound = self.bounded_hold(attempt, row)
+        if bound is None or bound != hold or not self._read_verdict(attempt, row):
+            return None
+        self._record_once(
+            self.runner._campaign(attempt["campaign_id"]),
+            CHARGE_EARLY_SETTLED_EVENT,
+            attempt["id"],
+            {
+                "stage_key": attempt["stage_key"],
+                "attempt": attempt["attempt"],
+                "settlement_cents": bound,
+                "settlement_basis": "guardian_bounded_hold",
+                "settlement_is_estimate": True,
+                "deadline_seconds": self.charge_deadline_seconds,
+            },
+        )
+        return bound
 
     def _record_once(
         self, campaign: dict[str, Any], event_type: str, attempt_id: str, payload: dict
@@ -3957,7 +4091,7 @@ class SaladStageDriver:
                     "attempt": attempt["attempt"],
                     "attempt_id": attempt["id"],
                     "refusal": refusal or "guardian_verdict_unread",
-                    "deadline_seconds": CHARGE_DEADLINE_SECONDS,
+                    "deadline_seconds": self.charge_deadline_seconds,
                     "was": {
                         "status": fresh["status"],
                         "failure_class": fresh["failure_class"],

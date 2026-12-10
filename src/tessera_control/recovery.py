@@ -624,16 +624,30 @@ def _record_backup_health(
         _LOG.warning("Backup health could not be recorded.", exc_info=True)
 
 
-def backup_state(state_dir: Path, output: Path, *, max_bytes: int | None = None) -> dict[str, Any]:
+def backup_state(
+    state_dir: Path, output: Path, *, max_bytes: int | None = None, record_health: bool = True
+) -> dict[str, Any]:
     """Copy one SQLite-consistent snapshot and record best-effort backup health.
 
-    ``max_bytes`` is the operator's size bound (default 1 GiB; see backup_byte_limit)."""
+    ``max_bytes`` is the operator's size bound (default 1 GiB; see backup_byte_limit).
+    ``record_health=False`` leaves the health record to a caller that verifies the bundle
+    first (the scheduled backup pass) and then calls ``record_backup_health``."""
     require_sqlite_runtime()
     token = _BYTE_LIMIT.set(backup_byte_limit(max_bytes))
     try:
+        if not record_health:
+            return _backup_state(state_dir, output)
         return _backup_with_health(state_dir, output)
     finally:
         _BYTE_LIMIT.reset(token)
+
+
+def record_backup_health(
+    state_dir: Path, *, manifest: dict[str, Any] | None, failure: bool
+) -> None:
+    """Record a backup outcome in the best-effort operator backup health (never raises for
+    an unreadable source; see ``_record_backup_health``)."""
+    _record_backup_health(state_dir, manifest=manifest, failure=failure)
 
 
 def _backup_with_health(state_dir: Path, output: Path) -> dict[str, Any]:

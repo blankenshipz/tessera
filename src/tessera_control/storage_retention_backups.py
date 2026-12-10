@@ -41,7 +41,12 @@ from typing import Any
 
 from tessera_control.migrations import LATEST_SCHEMA_VERSION
 from tessera_control.recovery import MAX_MANIFEST_BYTES as _MAX_BUNDLE_MANIFEST_BYTES
-from tessera_control.storage_retention_models import MIN_KEEP, Candidate, RetentionPolicy
+from tessera_control.storage_retention_models import (
+    MIN_KEEP,
+    Candidate,
+    RetentionPolicy,
+    is_reserved_backup_name,
+)
 from tessera_control.storage_retention_verify_cache import (
     FingerprintError,
     VerifyCache,
@@ -443,6 +448,8 @@ def list_backups(
             }
         ]
     for name in names:
+        if is_reserved_backup_name(name):
+            continue  # the platform's own quarantine and in-progress staging directories
         child = root / name
         try:
             info = child.lstat()
@@ -504,8 +511,19 @@ def select_backups(
     *,
     now: datetime,
     free_bytes: Callable[[], int] | int,
+    protected: frozenset[str] = frozenset(),
+    rollback_points: frozenset[str] = frozenset(),
 ) -> list[Candidate]:
-    """Return the entries, newest first, with decision and reasons set."""
+    """Return the entries, newest first, with decision and reasons set.
+
+    ``rollback_points`` names (verified pre-migration or old-schema bundles of the control
+    database series) are kept with reason ``rollback_point`` and never taken by age, thinning
+    or disk pressure.
+
+    ``protected`` names (directory names) are kept with reason ``min_restorable`` and are never
+    taken by disk pressure. With ``backup_keep_daily`` the control database series is thinned:
+    the newest bundle of each of the newest N UTC days is kept, and anything else older than a
+    day is selected as ``beyond_daily``."""
     ordered = sorted(
         (c for c in entries if c.kind == "backup"),
         key=lambda c: (_parse_time(c.created_at), c.ref),
@@ -513,20 +531,49 @@ def select_backups(
     )
     floor = max(policy.backup_keep_last or 0, MIN_KEEP)
     floor_reason = ["keep_last"] if policy.backup_keep_last else ["min_keep"]
+    daily = policy.backup_keep_daily
+    day_seen: set[str] = set()
     decisions: list[tuple[str, list[str]]] = []
+    pinned: set[int] = set()  # indexes disk pressure may never take
     seen: dict[str, int] = {}
-    for entry in ordered:
+
+    def day_of(entry: Candidate) -> str:
+        return _parse_time(entry.created_at).date().isoformat()
+
+    for index, entry in enumerate(ordered):
         series = series_of(entry.path)
         rank = seen.get(series, 0)
         seen[series] = rank + 1
-        if rank < floor:  # the floor is per series: an extra backup never takes a main slot
+        thin = daily is not None and series == MAIN_SERIES
+        if entry.path in rollback_points:
+            decisions.append(("keep", ["rollback_point"]))
+            pinned.add(index)
+        elif rank < floor:  # the floor is per series: an extra backup never takes a main slot
             decisions.append(("keep", list(floor_reason)))
+            pinned.add(index)
+        elif entry.path in protected:
+            decisions.append(("keep", ["min_restorable"]))
+            pinned.add(index)
         elif policy.backup_max_age_days is not None and _parse_time(entry.created_at) < (
             now - timedelta(days=policy.backup_max_age_days)
         ):
             decisions.append(("delete", ["max_age"]))
+            continue
+        elif thin:
+            day = day_of(entry)
+            if day not in day_seen and len(day_seen) < (daily or 0):
+                day_seen.add(day)
+                decisions.append(("keep", ["keep_daily"]))
+            elif _parse_time(entry.created_at) < now - timedelta(hours=24):
+                decisions.append(("delete", ["beyond_daily"]))
+            else:
+                decisions.append(("keep", []))
+            continue
         else:
             decisions.append(("keep", []))
+            continue
+        if thin and len(day_seen) < (daily or 0):
+            day_seen.add(day_of(entry))  # a kept floor or protected bundle stands for its day
     threshold = policy.disk_free_min_bytes
     if threshold is not None:
         free = free_bytes() if callable(free_bytes) else free_bytes
@@ -537,7 +584,7 @@ def select_backups(
             for index in range(len(ordered) - 1, -1, -1):
                 if free + freed >= threshold:
                     break
-                if decisions[index][0] == "keep" and decisions[index][1] != floor_reason:
+                if decisions[index][0] == "keep" and index not in pinned:
                     decisions[index] = ("delete", ["disk_pressure"])
                     freed += ordered[index].size_bytes
     return [
@@ -614,6 +661,7 @@ def plan_backups(
     cache: VerifyCache | None = None,
     verify_all_bundles: bool = False,
     min_restorable_main: int = 0,
+    min_current_main: int = 0,
 ) -> tuple[list[Candidate], list[dict[str, str]]]:
     """Plan with bounded hashing: only bundles whose verdict matters are read in full.
 
@@ -625,6 +673,12 @@ def plan_backups(
     ``verify_all_bundles`` verifies every bundle (needed to find every unrestorable one), and
     ``min_restorable_main`` keeps verifying kept control database bundles, newest first, until
     that many kept ones are known to restore (or none is left to check).
+
+    ``min_current_main`` (the platform's own floor) walks the control database series newest
+    first, verifying, and protects the newest that many current-schema ``tessera backup``
+    bundles are kept with reason ``min_restorable``; every verified control database entry that
+    is not a current-schema bundle is kept with reason ``rollback_point`` (never aged out,
+    thinned or taken by disk pressure).
     """
     cheap, skipped = list_backups(root, verify=verify_all_bundles, cache=cache)
     ordered = sorted(cheap, key=lambda c: (_parse_time(c.created_at), c.ref), reverse=True)
@@ -632,18 +686,44 @@ def plan_backups(
     # by directory name: copies of one bundle share a backup id
     verified: set[str] = {c.path for c in ordered} if verify_all_bundles else set()
 
+    failed: set[str] = set()
+
     def check(entry: Candidate) -> bool:
         if entry.path in verified:
             return True
+        if entry.path in failed:
+            return False
         try:
             verify_candidate(root, entry, cache)
         except (OSError, BackupRetentionError) as error:
             skipped.append(
                 {"path": entry.path, "reason": f"restore would reject it: {_why(error)}"}
             )
+            failed.add(entry.path)
             return False
         verified.add(entry.path)
         return True
+
+    protected: set[str] = set()
+    rollback: set[str] = set()
+    if min_current_main > 0:
+        counted: set[str] = set()
+        for entry in ordered:
+            if series_of(entry.path) != MAIN_SERIES:
+                continue
+            current = is_current_bundle(root, entry)
+            if not current:
+                # a verified pre-migration or old-schema bundle is a rollback point: the platform
+                # never deletes it
+                if check(entry):
+                    rollback.add(entry.path)
+                continue
+            if len(counted) >= min_current_main:
+                continue
+            if not check(entry):
+                continue
+            protected.add(entry.path)
+            counted.add(entry.ref)
 
     groups: dict[str, list[Candidate]] = {}
     for entry in ordered:
@@ -659,8 +739,18 @@ def plan_backups(
             if check(entry):
                 restorable.append(entry)
         pool += restorable + entries[stop:]
+    pool = [c for c in pool if c.path not in failed]
+    frozen = frozenset(protected)
+    frozen_rollback = frozenset(rollback)
     while True:
-        result = select_backups(pool, policy, now=now, free_bytes=free_bytes)
+        result = select_backups(
+            pool,
+            policy,
+            now=now,
+            free_bytes=free_bytes,
+            protected=frozen,
+            rollback_points=frozen_rollback,
+        )
         unverified = [c for c in result if c.decision == "delete" and c.path not in verified]
         if not unverified and min_restorable_main:
             kept_main = [
@@ -679,6 +769,84 @@ def plan_backups(
         for entry in unverified:
             if not check(entry):
                 pool = [c for c in pool if c.path != entry.path]
+
+
+def is_current_bundle(root: Path, candidate: Candidate) -> bool:
+    """A `tessera backup` bundle (manifest.json, not a pre-migration snapshot) at this release's
+    schema version. Reads the manifest only; whether it restores is a separate verdict."""
+    try:
+        manifest = _bundle_manifest(root / candidate.path)
+    except (OSError, ValueError, BackupRetentionError):
+        return False
+    return manifest.get("schema_version") == LATEST_SCHEMA_VERSION
+
+
+def newest_verified_current(
+    root: Path, cache: VerifyCache | None = None
+) -> tuple[Candidate, dict[str, Any]] | None:
+    """The newest control database bundle that is current-schema and restores, with its
+    manifest; ``None`` when there is none. A recent verification may come from ``cache``."""
+    entries, _ = list_backups(root, verify=False)
+    ordered = sorted(
+        (c for c in entries if series_of(c.path) == MAIN_SERIES),
+        key=lambda c: (_parse_time(c.created_at), c.ref),
+        reverse=True,
+    )
+    for entry in ordered:
+        if not is_current_bundle(root, entry):
+            continue
+        try:
+            verify_candidate(root, entry, cache)
+            manifest = _bundle_manifest(root / entry.path)
+        except (OSError, ValueError, BackupRetentionError):
+            continue
+        return entry, manifest
+    return None
+
+
+def require_current_restorable(root: Path, candidates: list[Candidate], minimum: int) -> int:
+    """Before a platform deletion of backups: re-hash (never from the cache) the kept control
+    database current-schema bundles, newest first, until ``minimum`` different backups restore.
+
+    Raises when fewer remain, or when a backup selected for deletion is as new as the newest
+    surviving verified one. Returns how many distinct backups were confirmed."""
+    kept = sorted(
+        (
+            c
+            for c in candidates
+            if c.kind == "backup"
+            and c.decision == "keep"
+            and series_of(c.path) == MAIN_SERIES
+            and is_current_bundle(root, c)
+        ),
+        key=lambda c: (_parse_time(c.created_at), c.ref),
+        reverse=True,
+    )
+    passed: dict[str, Candidate] = {}
+    for entry in kept:
+        if entry.ref in passed:
+            continue
+        try:
+            verify_candidate(root, entry)
+        except (OSError, BackupRetentionError):
+            continue
+        passed[entry.ref] = entry
+        if len(passed) >= minimum:
+            break
+    if len(passed) < minimum:
+        raise BackupRetentionError(
+            f"fewer than {minimum} restorable current-schema control database backups would remain"
+        )
+    newest = max(_parse_time(c.created_at) for c in passed.values())
+    for doomed in candidates:
+        if (
+            doomed.kind == "backup"
+            and doomed.decision == "delete"
+            and series_of(doomed.path) == MAIN_SERIES
+            and _parse_time(doomed.created_at) >= newest
+        ):
+            raise BackupRetentionError("the newest verified backup would be deleted")
+    return len(passed)
 
 
 def restorable_main_kept(candidates: list[Candidate]) -> list[Candidate]:

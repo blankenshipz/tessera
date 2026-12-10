@@ -571,6 +571,7 @@ Console scripts installed by the package, one line each:
   `tessera retention plan|apply|verify` prunes old backups and unreferenced artifacts by an
   operator policy: a dry run first, never the last restorable backup or anything a live
   campaign, lineage or hold references, every deletion on a receipt ([ADR 0094](docs/decisions/0094-storage-retention-policy.md), [recovery](docs/recovery.md)).
+  `tessera serve` also takes scheduled control database backups when the retention policy sets `scheduled_backup: true` (opt-in), keeps at least two restorable ones when it prunes, and reports disk space in health ([ADR 0285](docs/decisions/0285-scheduled-backup-retention-disk-guard.md)).
   `tessera db table-sizes` reports each table's rows and bytes from the stopped database, read-only
   ([ADR 0271](docs/decisions/0271-faster-retention-and-unrestorable-removal.md)).
   `tessera db compact` reclaims free space in the control database while the service is

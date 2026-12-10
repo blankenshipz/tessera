@@ -7,12 +7,16 @@ counted, never raised, so a damaged file cannot hide the rest of the status.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from .storage_retention_models import POLICY_FILE, RetentionPolicy, receipt_dir
 
 RECEIPT_WINDOW = 30
+SCHEDULE_SUFFIX = ".backup.json"  # scheduled-backup receipts share the receipt directory
+SCHEDULE_WINDOW = 100
+QUARANTINE_WINDOW = timedelta(days=7)
 _MAX_BYTES = 16 * 1024 * 1024
 
 
@@ -79,11 +83,116 @@ def _read(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _text(value: Any, limit: int = 64) -> str | None:
+    return value[:limit] if isinstance(value, str) else None
+
+
+def _when(value: Any) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def _schedule_receipt(path: Path) -> dict[str, Any] | None:
+    try:
+        if path.stat().st_size > _MAX_BYTES:
+            return None
+        receipt = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(receipt, dict) or receipt.get("kind") != "scheduled_backup":
+        return None
+    if not isinstance(receipt.get("status"), str):
+        return None
+    return receipt
+
+
+def _watermark(receipt: dict[str, Any]) -> int | None:
+    for key in ("backup", "newest_verified"):
+        entry = receipt.get(key)
+        mark = entry.get("event_watermark") if isinstance(entry, dict) else None
+        if isinstance(mark, int) and not isinstance(mark, bool) and mark >= 0:
+            return mark
+    return None
+
+
+def schedule_status(state_dir: Path, *, now: datetime | None = None) -> dict[str, Any]:
+    """Closed summary of the scheduled-backup receipts (newest first); never raises."""
+    moment = (now or datetime.now(UTC)).astimezone(UTC)
+    try:
+        policy = _policy(state_dir)
+    except Exception:
+        policy = None
+    enabled = prune = rule_set = False
+    if policy is not None:
+        try:
+            from .storage_retention_models import (
+                prune_enabled,
+                retention_rule_set,
+                scheduled_enabled,
+            )
+
+            enabled = bool(scheduled_enabled(policy))
+            prune = bool(prune_enabled(policy))
+            rule_set = bool(retention_rule_set(policy))
+        except Exception:
+            enabled = prune = rule_set = False
+    try:
+        paths = sorted(
+            (p for p in receipt_dir(state_dir).glob(f"*{SCHEDULE_SUFFIX}") if p.is_file()),
+            key=lambda p: p.name,
+            reverse=True,
+        )[:SCHEDULE_WINDOW]
+    except OSError:
+        paths = []
+    receipts: list[dict[str, Any]] = []
+    unreadable = 0
+    for path in paths:
+        receipt = _schedule_receipt(path)
+        if receipt is None:
+            unreadable += 1
+        else:
+            receipts.append(receipt)
+    quarantined = 0
+    for receipt in receipts:
+        finished = _when(receipt.get("finished_at")) or _when(receipt.get("started_at"))
+        items = receipt.get("quarantined")
+        if finished is not None and moment - finished <= QUARANTINE_WINDOW:
+            quarantined += len(items) if isinstance(items, list) else 0
+    newest = receipts[0] if receipts else None
+    status = None
+    reason = None
+    if newest is not None:
+        status = _text(newest["status"], 20)
+        reason = _text(newest.get("reason"))
+        if status == "skipped" and reason == "up_to_date":
+            status = "up_to_date"
+    live = newest.get("live_watermark") if newest else None
+    return {
+        "enabled": enabled,
+        "prune_enabled": prune,
+        "retention_rule_set": rule_set,
+        "status": status if newest is not None else "none",
+        "reason": reason,
+        "finished_at": _text(newest.get("finished_at"), 40) if newest else None,
+        "live_watermark": live if isinstance(live, int) and not isinstance(live, bool) else None,
+        "newest_backup_event_watermark": _watermark(newest) if newest else None,
+        "quarantined_count_7d": quarantined,
+        "unreadable_receipts": unreadable,
+    }
+
+
 def retention_status(state_dir: Path) -> dict[str, Any]:
     policy = _policy(state_dir)
     try:
         names = sorted(
-            (p for p in receipt_dir(state_dir).glob("*.json") if p.is_file()),
+            (
+                p
+                for p in receipt_dir(state_dir).glob("*.json")
+                if p.is_file() and not p.name.endswith(SCHEDULE_SUFFIX)
+            ),
             key=lambda p: p.name,
             reverse=True,
         )[:RECEIPT_WINDOW]
@@ -139,4 +248,5 @@ def retention_status(state_dir: Path) -> dict[str, Any]:
             "failed_count": sum(r["failed_count"] for r in runs),
         },
         "unreadable_receipts": unreadable,
+        "scheduled": schedule_status(state_dir),
     }

@@ -19,7 +19,9 @@ def setup(tmp_path: Path, **knobs):
     root.mkdir()
     for n, age in ((1, 90), (2, 60), (3, 1)):
         make_bundle(root, n, age)
-    (state / POLICY_FILE).write_text(json.dumps({"backup_root": str(root), **knobs}))
+    # these tests are about retention; the scheduled backup pass has its own tests
+    policy = {"backup_root": str(root), "scheduled_backup": False, **knobs}
+    (state / POLICY_FILE).write_text(json.dumps(policy))
     return state, root
 
 
@@ -110,7 +112,8 @@ def test_timer_reports_but_only_applies_with_auto_apply(tmp_path):
         json.dumps({"backup_root": str(root), "backup_max_age_days": 30, "auto_apply": True})
     )
     storage_retention.tick(state, digest)
-    assert sorted(p.name for p in root.iterdir()) == ["backup-3"]
+    # the timer keeps the policy's two restorable current-schema backups (backup_min_restorable)
+    assert sorted(p.name for p in root.iterdir()) == ["backup-2", "backup-3"]
     assert receipts(state)[-1]["trigger"] == "timer"
 
 

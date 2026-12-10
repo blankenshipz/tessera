@@ -18,6 +18,7 @@ import math
 import os
 import random
 import re
+import selectors
 import signal
 import socket
 import ssl
@@ -228,7 +229,9 @@ PRE_START = frozenset({"allocating", "downloading", "creating"})
 # between requests on the single thread, and serve() handles at most one unix admin
 # frame (UNIX_ADMIN_FRAME_SECONDS read + UNIX_ADMIN_BUDGET_SECONDS) and then one HTTPS
 # request (at most CHUNK_REQUEST_SECONDS) between loop passes, so the gap must cover
-# all three plus one worst-case loop pass (LOOP_PASS_ALLOWANCE_SECONDS, below):
+# all three plus one worst-case loop pass (LOOP_PASS_ALLOWANCE_SECONDS, below). Further unix
+# and HTTPS calls in a pass are charged to the slack (IPC_PASS_DRAIN_SECONDS and
+# HTTPS_PASS_DRAIN_SECONDS, below), also asserted against this gap:
 # 2 + 10 + 20 + 12 = 44 <= 60; asserted below from the constants. The gap is 60, not 45, because
 # it is also the post-start tolerance for transient provider and rate reads (ADR 0204).
 UNSEEN_RUN_GAP_SECONDS = 60
@@ -576,6 +579,32 @@ assert (
 WORKLOAD_HEARTBEAT_FRESH_SECONDS = 30
 # At most this many IPC calls in one pass, whatever their speed.
 IPC_PASS_CALL_LIMIT = 64
+# HTTPS requests (workload custody calls and the HTTPS admin channel) are drained between frames
+# of a pass and after it too, on the loop thread, not one request per pass. Each pass's IPC time
+# stays within IPC_PASS_DRAIN_SECONDS + ADMIN_ACCEPT_WINDOW_SECONDS + CHUNK_REQUEST_SECONDS, the
+# IPC part of the gap asserted above, so the admitted unseen-run gap (and what it charges) is
+# unchanged:
+#   * The first HTTPS request of a pass is always served: the old one-request slot, the
+#     CHUNK_REQUEST_SECONDS term. Its own time is recorded (T, at most CHUNK_REQUEST_SECONDS:
+#     the request alarm runs from accept, TLS handshake included).
+#   * The first unix call of a pass is always served (ADR 0238), a further one only while the
+#     charged IPC time S is under IPC_PASS_DRAIN_SECONDS; each ends within
+#     ADMIN_ACCEPT_WINDOW_SECONDS, so unix alone keeps S under IPC_PASS_DRAIN_SECONDS +
+#     ADMIN_ACCEPT_WINDOW_SECONDS (= HTTPS_PASS_DRAIN_SECONDS).
+#   * A further HTTPS request is charged to S and the pass's call count (IPC_PASS_CALL_LIMIT)
+#     and starts only while S + T is under HTTPS_PASS_DRAIN_SECONDS, less one unix call
+#     (ADMIN_ACCEPT_WINDOW_SECONDS) while the pass's guaranteed unix call is still unused. It
+#     ends within CHUNK_REQUEST_SECONDS, so S + T never passes HTTPS_PASS_DRAIN_SECONDS +
+#     CHUNK_REQUEST_SECONDS, whichever channel started last.
+# Unix calls are drained first at every point, so heartbeats and ready are not starved by HTTPS.
+HTTPS_PASS_DRAIN_SECONDS = IPC_PASS_DRAIN_SECONDS + ADMIN_ACCEPT_WINDOW_SECONDS
+assert ADMIN_ACCEPT_WINDOW_SECONDS < HTTPS_PASS_DRAIN_SECONDS
+assert (
+    HTTPS_PASS_DRAIN_SECONDS
+    + CHUNK_REQUEST_SECONDS
+    + LOOP_PASS_ALLOWANCE_SECONDS
+    <= UNSEEN_RUN_GAP_SECONDS
+)
 # ADR 0238: the liveness clocks (the service's heartbeat silence and the guardian's control
 # disconnect, and the guardian's missed-poll bound) must cover the pass gap the service admits
 # for its frame count (unseen_run_gap_seconds), or a slow healthy pass stops a healthy run. The
@@ -1209,6 +1238,10 @@ class SaladSafetyService(ContainerExitWatch):
         self.ipc_drain = None
         self._pass_ipc_seconds = 0.0
         self._pass_ipc_calls = 0
+        # Unix calls served in this pass, and the time of its first HTTPS request (the old
+        # one-request slot, recorded but not charged; None while unused).
+        self._pass_unix_calls = 0
+        self._pass_https_slot_seconds = None
         # ADR 0238: pass-time metrics for guardian health (seconds; None before a pass).
         self.last_pass_seconds = None
         self.last_pass_gap_seconds = None
@@ -4225,7 +4258,7 @@ class SaladSafetyService(ContainerExitWatch):
         """ADR 0238: whether one more IPC call may start in this pass. The first always may (the
         old one-call slot); a further one only while the pass's IPC time is under
         IPC_PASS_DRAIN_SECONDS and its calls under IPC_PASS_CALL_LIMIT."""
-        if self._pass_ipc_calls == 0:
+        if self._pass_unix_calls == 0:
             return True
         return (
             self._pass_ipc_calls < IPC_PASS_CALL_LIMIT
@@ -4234,8 +4267,35 @@ class SaladSafetyService(ContainerExitWatch):
 
     def note_ipc(self, seconds):
         """Charge one served IPC call to the pass's IPC budget."""
+        self._pass_unix_calls += 1
+        self._charge_ipc(seconds)
+
+    def _charge_ipc(self, seconds):
         self._pass_ipc_calls += 1
         self._pass_ipc_seconds += max(0.0, float(seconds))
+
+    def https_may_start(self):
+        """Whether one more HTTPS request may start in this pass. The first always may (the old
+        one-request slot); a further one only while the pass's calls are under
+        IPC_PASS_CALL_LIMIT and its IPC time, the slot's included, is under
+        HTTPS_PASS_DRAIN_SECONDS, less one unix call while the pass's first unix call (always
+        served) is still to come. See HTTPS_PASS_DRAIN_SECONDS for the bound this keeps."""
+        slot = self._pass_https_slot_seconds
+        if slot is None:
+            return True
+        reserved = 0 if self._pass_unix_calls else ADMIN_ACCEPT_WINDOW_SECONDS
+        return (
+            self._pass_ipc_calls < IPC_PASS_CALL_LIMIT
+            and self._pass_ipc_seconds + slot + reserved < HTTPS_PASS_DRAIN_SECONDS
+        )
+
+    def note_https(self, seconds):
+        """Record one served HTTPS request: the pass's first is the slot (its time recorded, not
+        charged); every further one is charged to the pass's IPC time and calls."""
+        if self._pass_https_slot_seconds is None:
+            self._pass_https_slot_seconds = max(0.0, float(seconds))
+        else:
+            self._charge_ipc(seconds)
 
     def mark_loop_live(self):
         """Stamp the loop tick an IPC call is judged against (``admin``'s freshness and the
@@ -4254,7 +4314,9 @@ class SaladSafetyService(ContainerExitWatch):
         """ADR 0238: answer pending IPC between two frames of a pass, within the pass's IPC
         budget. An admin call is handled as outside a pass: it never shares the pass's read
         retry windows, its shared group lists or its absence budget."""
-        if self.ipc_drain is None or self.loop_at is None or not self.ipc_may_start():
+        if self.ipc_drain is None or self.loop_at is None:
+            return
+        if not (self.ipc_may_start() or self.https_may_start()):
             return
         saved = (self.retry_windows, self._pass_lists, self._pass_started)
         self.retry_windows = self._pass_lists = self._pass_started = None
@@ -4328,6 +4390,7 @@ class SaladSafetyService(ContainerExitWatch):
         self._pass_lists = {}
         self._pass_started = self.clock()
         self._pass_ipc_calls, self._pass_ipc_seconds = 0, 0.0
+        self._pass_unix_calls, self._pass_https_slot_seconds = 0, None
         self._note_pass_start(self._pass_started)
         self._drain_start_events()
         self._drain_container_logs()
@@ -5153,24 +5216,53 @@ class SafetyHTTPServer(HTTPServer):
         self.service, self.admin_token = service, admin_token
         self.accepted_at = None
         self.accepted_monotonic = None
+        self.accept_vanished = False
         super().__init__(address, SafetyHandler)
         self.timeout = 0.2
         self.socket = context.wrap_socket(
             self.socket, server_side=True, do_handshake_on_connect=False
         )
+        # A non-blocking listener: a connection reported ready that is gone by accept (reset,
+        # aborted) cannot block the loop thread in accept. Accepted connections are blocking
+        # with their own timeout and request alarm (get_request), so only accept changes.
+        self.socket.setblocking(False)
 
     def get_request(self):
-        request, address = super().get_request()
+        try:
+            request, address = super().get_request()
+        except (BlockingIOError, InterruptedError, ConnectionAbortedError):
+            # Ready at select, gone at accept (EAGAIN, EINTR, ECONNABORTED): no request. The
+            # stdlib caller swallows the OSError; serve_pending_request reports it.
+            self.accept_vanished = True
+            raise
         self.accepted_monotonic = time.monotonic()
         # Loop freshness is judged at acceptance, before the handshake and body.
         self.accepted_at = self.service.clock()
         request.settimeout(2)
         try:
-            request.do_handshake()
+            # The handshake is part of the header phase: a client trickling handshake bytes
+            # never holds the loop thread past HEADER_READ_SECONDS (the per-recv timeout alone
+            # would not bound it), so a request stays within its budget from accept.
+            with alarm_budget(HEADER_READ_SECONDS):
+                request.do_handshake()
         except Exception:
             request.close()
             raise
         return request, address
+
+    def request_pending(self, wait=0.0):
+        """True when a connection is waiting on the listener within ``wait`` seconds."""
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.socket, selectors.EVENT_READ)
+            return bool(selector.select(max(0.0, wait)))
+
+    def serve_pending_request(self):
+        """Accept and answer one ready connection with the same handling, refusals and
+        request deadline as ``handle_request`` (a failed handshake is closed, never raised).
+        False when the connection vanished between the readiness check and accept."""
+        self.accept_vanished = False
+        self._handle_request_noblock()
+        return not self.accept_vanished
 
     def finish_request(self, request, address):
         # Socket idle timeouts alone permit endless trickling. This process owns
@@ -5532,15 +5624,68 @@ def drain_unix_ipc(service, unix_listener, proxy_uid, prepare=None):
     return served
 
 
+def drain_https(service, server, prepare=None, wait=0.0):
+    """Answer every pending HTTPS request the pass's budget admits (https_may_start).
+
+    Runs on the loop thread only, between frames of a pass (``prepare`` given) and after it.
+    Each request keeps the server's own handling: TLS, authentication, refusals and the request
+    alarm from accept. Only the first readiness check may wait (``wait``, the idle pacing of the
+    old ``handle_request``); later ones never block, so an idle listener costs no loop time.
+    ``prepare`` runs once before the first request served here, and the loop tick is stamped
+    before each request, since the loop is live and between frames. Returns the number served."""
+    served = 0
+    clock = getattr(service, "clock", time.monotonic)
+    while service.https_may_start():
+        if not server.request_pending(wait if served == 0 else 0.0):
+            break
+        if served == 0 and prepare is not None:
+            try:
+                prepare()
+            except Exception as error:  # noqa: BLE001 - the request is then refused, not lost
+                log_unclosed_refusal(error, "https")
+        started = clock()
+        service.mark_loop_live()
+        try:
+            answered = server.serve_pending_request()
+        finally:
+            service.note_https(clock() - started)
+        if answered is False:
+            break  # The ready connection was gone by accept: nothing is pending.
+        served += 1
+    return served
+
+
 def serve(
     service, server, *, shutdown=lambda: False, unix_listener=None, proxy_uid=None, health=None
 ):
     hooks = hasattr(service, "ipc_may_start")
-    if unix_listener is not None and hooks:
-        # Between frames of a pass (ADR 0238): heartbeats and ready are not starved by a pass.
-        service.ipc_drain = lambda prepare: drain_unix_ipc(
-            service, unix_listener, proxy_uid, prepare
-        )
+    # HTTPS is drained like unix IPC only for a server that can poll without blocking and a
+    # service that budgets it; anything else keeps the old one ``handle_request`` per pass.
+    https = (
+        hooks
+        and hasattr(service, "https_may_start")
+        and callable(getattr(server, "request_pending", None))
+        and callable(getattr(server, "serve_pending_request", None))
+    )
+    if hooks and (unix_listener is not None or https):
+
+        def between_frames(prepare):
+            # Between frames of a pass (ADR 0238): heartbeats and ready first, then pending
+            # HTTPS requests (workload custody, HTTPS admin), so neither waits for the pass end.
+            # ``prepare`` (the aggregate cap) runs once, before whichever call is served first.
+            ran = []
+
+            def once():
+                if not ran:
+                    ran.append(True)
+                    prepare()
+
+            if unix_listener is not None:
+                drain_unix_ipc(service, unix_listener, proxy_uid, once)
+            if https:
+                drain_https(service, server, once)
+
+        service.ipc_drain = between_frames
     metrics = getattr(service, "pass_metrics", None)
     try:
         while not shutdown():
@@ -5549,7 +5694,10 @@ def serve(
                 health.tick(None if metrics is None else metrics())
             if unix_listener is not None:
                 drain_unix_ipc(service, unix_listener, proxy_uid)
-            server.handle_request()
+            if https:
+                drain_https(service, server, wait=server.timeout)
+            else:
+                server.handle_request()
     finally:
         if hooks:
             service.ipc_drain = None

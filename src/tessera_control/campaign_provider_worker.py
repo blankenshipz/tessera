@@ -578,6 +578,12 @@ class ProvidersFile(_Strict):
     salad_guardian_max_open_billable_frames: (
         Annotated[int, Field(strict=True, ge=1, le=SALAD_GUARDIAN_FRAMES_MAX)] | None
     ) = None
+    # ADR 0284: how long a Salad attempt waits for a recorded compute charge before the
+    # guardian-bounded default applies. Unset means 3600; a non-bool integer from 300 to 86400
+    # (same rule as the Salad provider module).
+    salad_charge_deadline_seconds: Annotated[int, Field(strict=True, ge=300, le=86400)] | None = (
+        None
+    )
     # Third-party vendor plugins: ``{entry point or module name: that plugin's config}``.
     # Read by ``campaign_providers.load_plugin``; opaque here.
     plugins: dict[str, Any] = {}  # noqa: RUF012

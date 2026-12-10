@@ -1745,6 +1745,25 @@ def _is_read_stall(error):
     return _is_stall(error)
 
 
+def _guardian_timed_out(error):
+    """The guardian's admin HTTPS exchange ran out of time (``ServiceUnavailable`` with the
+    closed detail ``timeout``): a guardian busy on its own provider reads, not a refusal."""
+    from .salad_safety_service import ServiceUnavailable
+
+    return isinstance(error, ServiceUnavailable) and error.detail == "timeout"
+
+
+def _guardian_not_answering(error):
+    """``error`` (or the cause a ``PrestartStepError`` carries) says the guardian did not answer:
+    ``GuardianUnavailable`` on its local socket, or a timed-out admin exchange. Never a refusal,
+    a pin mismatch, a non-200 answer or a malformed reply."""
+    from .salad_server import GuardianUnavailable
+
+    if isinstance(error, PrestartStepError):
+        error = error.__cause__
+    return isinstance(error, GuardianUnavailable) or _guardian_timed_out(error)
+
+
 def _is_read_failure(error):
     """A failed read the post-start loop may skip (bounded unless the route is running)."""
     from .salad_safety_service import ServiceUnavailable
@@ -2305,7 +2324,10 @@ def _drive(
             kind = "control_cancel_requested"
         elif ended["class"] is not None:
             kind = ended["class"]
-        elif code == "unavailable":
+        elif code == "unavailable" or (step["name"] is not None and _guardian_not_answering(error)):
+            # A pre-start step that failed only because the guardian did not answer (its
+            # socket, or its admin exchange timed out) is the guardian's liveness, not the
+            # step's own failure; prestart_failure still keeps the step's closed class.
             kind = "guardian_unavailable"
         elif code is not None:
             kind = "guardian_refusal"
@@ -2587,18 +2609,20 @@ def _drive(
         not a refusal, so delivery is tried again, re-minting the ticket (a reissue revokes the
         earlier one), after a short pause and a guardian beat, at most
         DELIVERY_RETRY_ATTEMPTS times and within DELIVERY_RETRY_SECONDS of the first failure,
-        never past the run deadline. Each retry is recorded on the receipt
-        (``prestart_delivery_retries``, only when one happened). A refusal, a timeout or any
-        other failure propagates at once, as before."""
-        from .salad_server import GuardianUnavailable
-
+        never past the run deadline. A guardian admin exchange that timed out
+        (``ServiceUnavailable`` detail ``timeout``: the single-threaded guardian busy on its
+        provider reads) is the same not-answering and retried under the same bounds; each
+        exchange keeps its own 10 s wall bound. Each retry is recorded on the receipt
+        (``prestart_delivery_retries``, only when one happened). A refusal, any other exchange
+        failure, a wall-bound expiry of the step itself or any other failure propagates at
+        once, as before."""
         first = None
         for attempt in range(DELIVERY_RETRY_ATTEMPTS + 1):
             try:
                 session.deliver_inputs(route_id)
                 return
             except PrestartStepError as error:
-                if not isinstance(error.__cause__, GuardianUnavailable):
+                if not _guardian_not_answering(error):
                     raise
                 now = clock()
                 first = now if first is None else first
@@ -2614,7 +2638,7 @@ def _drive(
                 receipt.setdefault("prestart_delivery_retries", []).append(
                     {
                         "step": _closed_token(error.failure_class),
-                        "exception": "GuardianUnavailable",
+                        "exception": _exception_type_name(error.__cause__),
                         "pause_seconds": pause,
                     }
                 )

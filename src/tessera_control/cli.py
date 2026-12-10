@@ -877,7 +877,7 @@ def parser() -> argparse.ArgumentParser:
     retention = subcommands.add_parser(
         "retention", help="storage retention: list (dry run) or apply the policy"
     )
-    retention.add_argument("action", choices=["plan", "apply", "verify"])
+    retention.add_argument("action", choices=["plan", "apply", "verify", "scheduled"])
     retention.add_argument("--state-dir", required=True, type=Path)
     retention.add_argument(
         "--plan-digest",
@@ -900,6 +900,16 @@ def parser() -> argparse.ArgumentParser:
         "--full",
         action="store_true",
         help="verify only: re-hash every backup, ignoring remembered verifications",
+    )
+    retention.add_argument(
+        "--apply",
+        action="store_true",
+        help="scheduled only: really run the pass (without it, report what it would do)",
+    )
+    retention.add_argument(
+        "--force",
+        action="store_true",
+        help="scheduled only: back up even when the newest verified backup is up to date",
     )
     serve = subcommands.add_parser("serve")
     serve.add_argument("--state-dir", required=True, type=Path)
@@ -1957,6 +1967,23 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.full and arguments.action != "verify":
             print("retention failed: --full applies to verify only", file=sys.stderr)
             return 2
+        if (arguments.apply or arguments.force) and arguments.action != "scheduled":
+            print("retention failed: --apply and --force apply to scheduled only", file=sys.stderr)
+            return 2
+        if arguments.action == "scheduled":
+            if arguments.backups_only or arguments.remove_unrestorable or arguments.plan_digest:
+                print(
+                    "retention failed: scheduled takes only --apply and --force",
+                    file=sys.stderr,
+                )
+                return 2
+            from .backup_schedule import scheduled_pass
+
+            result = scheduled_pass(
+                arguments.state_dir, trigger="manual", apply=arguments.apply, force=arguments.force
+            )
+            print(json.dumps(result, sort_keys=True, indent=1))
+            return 0 if result["status"] in {"complete", "skipped"} else 1
         options = {
             "backups_only": arguments.backups_only,
             "remove_unrestorable": arguments.remove_unrestorable,

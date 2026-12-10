@@ -65,6 +65,18 @@ MAX_OUTPUT_FILES = 16
 OUTPUT_CHUNK_BYTES = 1 << 20  # must equal the guardian's plan
 CHUNK_ATTEMPTS = 3  # per chunk; a chunk is idempotent at the guardian
 UPLOAD_RETRY_BUDGET = 8  # extra attempts across the whole upload
+# A custody call that failed on the transport alone (a busy guardian serves one request per
+# pass): tried at most CUSTODY_POST_ATTEMPTS times in all, after these pauses, never past the
+# custody deadline. Only an idempotent call, or a once-only call whose request provably never
+# reached the guardian (connection refused), is tried again; a definite refusal never is.
+CUSTODY_POST_ATTEMPTS = 3
+CUSTODY_RETRY_PAUSES = (1.0, 3.0)
+# Only a gateway or proxy in front of the guardian returns these: the guardian's own HTTPServer
+# answers 200, or 400/401 for a refusal, and never one of them.
+CUSTODY_RETRY_STATUSES = frozenset({429, 502, 503, 504})
+# Pause before the next attempt of an already-retried chunk or input range whose failure was a
+# transport failure (the callers' own attempt bounds are unchanged).
+CUSTODY_CHUNK_RETRY_PAUSE = 1.0
 OUTPUT_JSON = "output.json"
 _OUTPUT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 MIN_CLAIM_SECONDS = 60  # never spend the single claim with less than this left
@@ -100,6 +112,7 @@ FAILURE_REASONS = (
     "install", "manifest", "internal",
 )  # fmt: skip
 MONOTONIC = time.monotonic  # hooks, so a test can run the linger on a fake clock
+CUSTODY_SLEEP = time.sleep  # hook, so a test can run custody retries without waiting
 SLEEP = time.sleep
 _STOP = threading.Event()  # set by SIGTERM: the guardian (or Salad) is ending the container
 KINDS = ("wheel", "file", "entry")
@@ -183,6 +196,8 @@ class Failure(Exception):
         self.partial = False  # declared outputs that existed were uploaded, marked partial
         self.outputs = None  # what that partial upload retained
         self.step = None  # the custody phase it failed in (one of STEPS), when it is one
+        self.transient = False  # a custody transport failure (timeout, reset, 429/502/503/504)
+        self.unsent = False  # the custody request provably never reached the guardian
         self.reported = False  # the guardian recorded the failure and will stop the container
 
 
@@ -1320,6 +1335,15 @@ def resolve_input_items(manifest, input_root):
     return entry
 
 
+def _transport_pause(failure, deadline):
+    """Before a caller's next attempt of a chunk or range: a short pause only after a transport
+    failure (the busy guardian may answer next pass), never past ``deadline``."""
+    if getattr(failure, "transient", False) is not True:
+        return
+    if deadline is None or deadline - time.monotonic() > CUSTODY_CHUNK_RETRY_PAUSE + 1:
+        CUSTODY_SLEEP(CUSTODY_CHUNK_RETRY_PAUSE)
+
+
 def fetch_input(custody, expected, work, deadline):
     """Pull, verify and materialize the declared input snapshot read-only at <work>/input.
 
@@ -1340,10 +1364,11 @@ def fetch_input(custody, expected, work, deadline):
                 raise Failure("deadline")
             try:
                 return custody.input_request(body)
-            except Failure:
+            except Failure as failure:
                 if attempt + 1 == INPUT_CHUNK_ATTEMPTS or spare[0] == 0:
                     raise Failure("input_fetch") from None
                 spare[0] -= 1
+                _transport_pause(failure, deadline)
         raise Failure("input_fetch")  # pragma: no cover
 
     with _step("manifest"):
@@ -1431,6 +1456,23 @@ def fetch_input(custody, expected, work, deadline):
 # ------------------------------------------------------------------- custody
 
 
+def _custody_transient(error):
+    """A transport failure the next attempt may well not see: a timeout, a reset or refused
+    connection, a cut-off reply. Never an answer the guardian gave (status, size, body)."""
+    return isinstance(
+        error,
+        (
+            TimeoutError,  # socket.timeout
+            ConnectionResetError,
+            ConnectionRefusedError,
+            ConnectionAbortedError,
+            BrokenPipeError,
+            http.client.RemoteDisconnected,
+            http.client.IncompleteRead,
+        ),
+    )
+
+
 class HTTPSCustody:
     """Guardian protocol of the reviewed smoke recipe (IMDS JWT, begin-once, output).
 
@@ -1479,40 +1521,75 @@ class HTTPSCustody:
         finally:
             conn.close()
 
-    def post(self, path, body, cap=4096, timeout=10):
+    def post(self, path, body, cap=4096, timeout=10, retry=None):
+        """One custody call; ``Failure("custody")`` on any failure.
+
+        ``retry``: ``"idempotent"`` tries a transport failure (``_custody_transient``) again,
+        ``"unsent"`` only one whose request provably never reached the guardian (connection
+        refused), None never. At most CUSTODY_POST_ATTEMPTS in all, after CUSTODY_RETRY_PAUSES,
+        each attempt still bounded by ``timeout`` and the custody deadline."""
+        for attempt in range(CUSTODY_POST_ATTEMPTS):
+            try:
+                return self._post_once(path, body, cap, timeout)
+            except Failure as failure:
+                again = failure.transient if retry == "idempotent" else failure.unsent
+                if retry not in {"idempotent", "unsent"} or not again:
+                    raise
+                if attempt + 1 >= CUSTODY_POST_ATTEMPTS:
+                    raise
+                pause = CUSTODY_RETRY_PAUSES[min(attempt, len(CUSTODY_RETRY_PAUSES) - 1)]
+                if self.deadline - time.monotonic() <= pause + 1:
+                    raise
+                CUSTODY_SLEEP(pause)
+        raise Failure("custody")  # pragma: no cover
+
+    def _post_once(self, path, body, cap, timeout):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise Failure("custody")
         conn = http.client.HTTPSConnection(
             self.binding["destination"], 443, timeout=min(timeout, remaining), context=self.context
         )
+        failure = Failure("custody")
         try:
-            conn.request(
-                "POST",
-                path,
-                body=encode(body),
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": "Bearer " + self.token,
-                },
-            )
+            try:
+                conn.request(
+                    "POST",
+                    path,
+                    body=encode(body),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": "Bearer " + self.token,
+                    },
+                )
+            except ConnectionRefusedError:
+                # Refused at connect: no byte of the request reached the guardian.
+                failure.transient = failure.unsent = True
+                raise
             response = conn.getresponse()
             if response.status != 200:
-                raise Failure("custody")
+                # A gateway or a busy service (never one of the guardian's own refusals,
+                # which are 400/401) is transient; every other status is definite.
+                failure.transient = response.status in CUSTODY_RETRY_STATUSES
+                raise failure
             raw = response.read(cap + 1)
             if len(raw) > cap or time.monotonic() >= self.deadline:
-                raise Failure("custody")
+                raise failure
             result = json.loads(raw)
             if not isinstance(result, dict):
-                raise Failure("custody")
+                raise failure
             return result
-        except Exception:
-            raise Failure("custody") from None
+        except Exception as error:
+            if _custody_transient(error):
+                failure.transient = True
+            raise failure from None
         finally:
             conn.close()
 
     def begin_once(self):
-        result = self.post("/v1/workload/begin-once", {"binding": self.binding})
+        # Once-only at the guardian (a second begin is refused): retried only when the request
+        # provably never reached it.
+        result = self.post("/v1/workload/begin-once", {"binding": self.binding}, retry="unsent")
         return result == {
             "schema": "tessera.begin-once.v1",
             "granted": True,
@@ -1527,6 +1604,7 @@ class HTTPSCustody:
         result = self.post(
             "/v1/workload/output",
             {"binding": self.binding, "sha256": digest, "output": json.loads(output)},
+            retry="unsent",
         )
         return result == {
             "schema": "tessera.retained.v1",
@@ -1563,6 +1641,7 @@ class HTTPSCustody:
         result = self.post(
             FAILED_PATH,
             {"binding": self.binding, "reason": reason, "exit_code": exit_code},
+            retry="idempotent",  # the guardian answers a replay of the same report the same
         )
         return result == {
             "schema": "tessera.workload-failed.v1",
@@ -1573,7 +1652,8 @@ class HTTPSCustody:
 
     def output_plan(self):
         """The guardian's declared outputs for this operation (after begin-once)."""
-        result = self.post("/v1/workload/outputs", {"binding": self.binding})
+        # A read of the plan: idempotent.
+        result = self.post("/v1/workload/outputs", {"binding": self.binding}, retry="idempotent")
         if (
             set(result) != {"schema", "operation", "epoch", "chunk_bytes", "outputs"}
             or result["schema"] != "tessera.output-plan.v1"
@@ -2005,10 +2085,11 @@ def _put_file(custody, name, path, size, digest, spare):
                 try:
                     file_complete, complete = custody.put_chunk(name, size, digest, seq, data)
                     break
-                except Failure:
+                except Failure as failure:
                     if attempt + 1 == CHUNK_ATTEMPTS or spare == 0:
                         raise
                     spare -= 1
+                    _transport_pause(failure, getattr(custody, "deadline", None))
     if not file_complete:
         raise Failure("custody")
     return spare, complete
