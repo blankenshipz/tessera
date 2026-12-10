@@ -18,6 +18,7 @@ from .campaign_late_outputs import RejudgeLateOutputs
 from .campaign_models import ApproveCampaign, CancelCampaign, SubmitCampaign, approve_payload
 from .campaign_remeasure import RemeasureCampaign
 from .campaign_rerun import RerunCampaign
+from .campaign_salad_retry_default import request_payload
 from .campaign_standing import CreateStandingApproval, RevokeStandingApproval
 from .campaign_steering import (
     CancelCampaignStage,
@@ -58,7 +59,7 @@ def result(value: tuple[int, dict[str, Any]]) -> JSONResponse:
 def submit_campaign(
     project_id: str, body: SubmitCampaign, actor: Actor, key: Key, store: Campaigns
 ) -> JSONResponse:
-    payload = body.model_dump(mode="json")
+    payload = request_payload(body)  # explicit retry 0s survive the store's re-parse (ADR 0270)
     return result(store.submit_campaign(actor, project_id, key, canonical_digest(payload), payload))
 
 
@@ -197,7 +198,7 @@ def validate_campaign_spec(
     project_id: str, body: SubmitCampaign, actor: Actor, store: Campaigns
 ) -> dict[str, Any]:
     """Dry-run of submit (ADR 0055): the same checks, nothing stored, nothing granted."""
-    return store.validate_campaign_spec(actor, project_id, body.model_dump(mode="json"))
+    return store.validate_campaign_spec(actor, project_id, request_payload(body))
 
 
 @router.post("/campaigns/{campaign_id}/rerun")
@@ -417,7 +418,7 @@ def get_campaign_comparison(
 def create_standing_approval(
     project_id: str, body: CreateStandingApproval, actor: Actor, key: Key, store: Campaigns
 ) -> JSONResponse:
-    payload = body.model_dump(mode="json")
+    payload = request_payload(body)
     return result(
         store.create_standing_approval(actor, project_id, key, canonical_digest(payload), payload)
     )

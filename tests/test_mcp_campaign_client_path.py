@@ -273,3 +273,29 @@ def test_receipt_output_needs_exactly_one_reference(tmp_path):
                 {"spec": _chained(**ref), "idempotency_key": "k"},
             )
     assert seen == []
+
+
+def test_agent_adapter_and_mcp_submit_keep_an_explicit_retry_zero(tmp_path):
+    """ADR 0270: the canonical dump drops an explicit Salad ``startup_retries: 0``; both agent
+    paths must hand it to the control plane as written, or it would be defaulted to 2."""
+    from types import SimpleNamespace
+
+    from salad_campaign_fixture import salad_spec, salad_stage
+
+    from tessera_control.agent_tool_preview import SubmitCampaignAdapter
+
+    env = SimpleNamespace(snapshot_id="snap_1", snapshot_digest="b" * 64, worker={"id": "w1"})
+    retry = {"max_attempts": 1, "startup_retries": 0}
+    spec = salad_spec(env, [{**salad_stage(env), "retry": retry}])
+
+    payload = SubmitCampaignAdapter._payload({"spec": spec})
+    assert payload["spec"]["stages"][0]["retry"]["startup_retries"] == 0
+    assert "infra_retries" not in payload["spec"]["stages"][0]["retry"]  # unset stays unset
+
+    seen: list = []
+    _call(
+        _server(tmp_path, seen), "tessera_submit_campaign", {"spec": spec, "idempotency_key": "k"}
+    )
+    sent = json.loads(seen[0][3])["spec"]["stages"][0]["retry"]
+    assert sent["startup_retries"] == 0
+    assert "infra_retries" not in sent

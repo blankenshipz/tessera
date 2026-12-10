@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 
 from .api import idempotency_key
+from .campaign_salad_retry_default import request_payload
 from .campaign_submissions import (
     AgentSubmissionConfig,
     CampaignSubmissionStore,
@@ -50,7 +51,7 @@ def result(value: tuple[int, dict[str, Any]]) -> JSONResponse:
 def create_submission_approval(
     project_id: str, body: CreateSubmissionApproval, actor: Actor, key: Key, store: Submissions
 ) -> JSONResponse:
-    payload = body.model_dump(mode="json")
+    payload = request_payload(body)  # explicit retry 0s survive the store's re-parse
     return result(
         store.create_submission_approval(actor, project_id, key, canonical_digest(payload), payload)
     )

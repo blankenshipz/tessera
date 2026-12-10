@@ -170,6 +170,25 @@ Three gaps in the code:
 - Resume-from-last-good-segment and a Salad profile that is not lowest priority (the review's
   round-3 items) are out of scope.
 
+## Amendment 1: an explicit value survives the HTTP routes
+
+"Unset" is read from the parsed request (`model_fields_set`), but `RetryPolicy` serializes a value
+equal to its model default (`startup_retries: 0`, `infra_retries: 0`) as absent. The submit,
+validate, standing-approval and submission-approval routes dumped their body and let the store
+re-parse the dump, so an explicit 0 arrived as "unset" and the Salad default (2) was written in:
+the stored spec and digest were those of the defaulted spec, not of `parse_spec(raw)`, and a
+pinned `expected_spec_digest` computed from the raw spec was refused. Calling the store with the
+raw request was not affected. These routes, the agent loop's submit adapter and the MCP
+submit/validate/render tools now dump the spec with `request_payload` / `author_spec_json`
+(`campaign_salad_retry_default.py`), which writes back the Salad-default retry keys the author
+set on a Salad stage. No canonical serialization or digest rule changes: an explicit 0 is stored
+and digested as absent (equal to `spec_digest(parse_spec(raw))`), and an unset key still gets the
+default exactly as before. The idempotency payload digest of a request with an explicit 0 now
+includes that key (same request, same digest; a replay of such a request recorded before this
+fix under the same key is refused as a different request), and the same key reused for the
+unset and the explicit-0 form is refused, since they mean different specs. Tested over HTTP in
+`tests/test_salad_retry_default_http.py`.
+
 ## Tests
 
 `tests/test_startup_retry.py` (policy and digest, holdout refusal, backoff schedule, a burst of

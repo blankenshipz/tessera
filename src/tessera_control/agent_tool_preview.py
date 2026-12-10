@@ -361,8 +361,10 @@ class SubmitCampaignAdapter:
     @staticmethod
     def _payload(arguments: Mapping[str, Any]) -> dict[str, Any]:
         from .campaign_models import SubmitCampaign
+        from .campaign_salad_retry_default import request_payload
 
-        return SubmitCampaign.model_validate(dict(arguments)).model_dump(mode="json")
+        # ADR 0270: keeps an explicit retry 0 through the store's re-parse.
+        return request_payload(SubmitCampaign.model_validate(dict(arguments)))
 
     def evaluate(self, ctx: CallContext, arguments: Mapping[str, Any]) -> Evaluation:
         try:

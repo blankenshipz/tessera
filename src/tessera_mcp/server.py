@@ -14,6 +14,7 @@ from mcp.types import ToolAnnotations
 from pydantic import TypeAdapter
 
 from tessera_control.campaign_models import TERMINAL_CAMPAIGN, AnyCampaignSpec
+from tessera_control.campaign_salad_retry_default import author_spec_json
 from tessera_control.models import ExecutionSpec
 from tessera_control.tool_registry_mcp_table import MCP_TOOLS
 from tessera_control.tool_registry_platform import mcp_scopes
@@ -54,7 +55,8 @@ def _render_and_parse(template: str | dict[str, Any], values: dict[str, str]) ->
         spec = render_spec(template, values)
     except TemplateError as error:
         raise ValueError(str(error)) from None
-    return _SPEC_ADAPTER.validate_python(spec).model_dump(mode="json")
+    # ADR 0270: an explicit retry 0 stays in the request (the canonical dump drops it).
+    return author_spec_json(_SPEC_ADAPTER.validate_python(spec))
 
 
 def register_approval_tool(server: FastMCP, client: ControlClient) -> None:
@@ -382,9 +384,8 @@ def register_campaign_tools(
         new key. Never claim a campaign ran or succeeded without reading its receipt with
         tessera_get_campaign_receipt.
         """
-        return await client.submit_campaign(
-            spec.model_dump(mode="json"), idempotency_key, predecessors
-        )
+        # ADR 0270: an explicit retry 0 must reach the control plane as written.
+        return await client.submit_campaign(author_spec_json(spec), idempotency_key, predecessors)
 
     async def tessera_get_campaign(campaign_id: str) -> dict[str, Any]:
         """Read one of your campaigns: status, stages, attempts, intents and placement.
@@ -681,7 +682,7 @@ def register_campaign_tools(
         the pinned spec's. An unresolvable reference is refused with its reason. A submitted
         resolved_from is refused: only submit sets it.
         """
-        return await client.validate_campaign_spec(spec.model_dump(mode="json"), predecessors)
+        return await client.validate_campaign_spec(author_spec_json(spec), predecessors)
 
     async def tessera_render_campaign_spec(
         template: str | dict[str, Any],

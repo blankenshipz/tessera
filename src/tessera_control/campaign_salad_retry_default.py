@@ -20,6 +20,13 @@ ADR 0270 adds ``retry.startup_retries`` the same way: a Salad stage that leaves 
 values kept, never applied to a stored spec, skipped where the stage would not validate or fit).
 Each key is tried on its own, infrastructure retries first, so one that does not fit never
 removes the other.
+
+"Unset" is read from the parsed request's ``model_fields_set``. ``RetryPolicy`` serializes a
+value equal to its model default as absent (digests of older specs hold), so a route that dumps
+its body and lets the store re-parse the dump would turn an explicit 0 into "unset" and default
+it. Every route that hands a submitted spec to the store therefore dumps it with
+``request_payload`` (or ``author_spec_json``), which writes back the keys the author set. The
+stored spec and its digest are unchanged by this: an explicit 0 still serializes as absent.
 """
 
 from __future__ import annotations
@@ -153,9 +160,42 @@ def with_salad_infra_retry_default(spec: Any, profiles: Any = None) -> Any:
     return current
 
 
+def author_spec_json(spec: Any) -> dict[str, Any]:
+    """``spec``'s JSON dump with each Salad default retry key the author wrote on a Salad stage
+    written back (the canonical dump drops a value equal to the model default), so re-parsing it
+    keeps ``model_fields_set`` and an explicit 0 is never defaulted. Not a canonical form: never
+    digest it as a spec."""
+    data = spec.model_dump(mode="json")
+    for index, stage in enumerate(getattr(spec, "stages", None) or ()):
+        if not may_run_on_salad(stage) or "retry" not in stage.model_fields_set:
+            continue
+        written = {
+            name: getattr(stage.retry, name)
+            for name, _ in _DEFAULTS
+            if name in stage.retry.model_fields_set
+        }
+        if written:
+            retry = dict(data["stages"][index].get("retry") or {})
+            retry.update(written)
+            data["stages"][index]["retry"] = retry
+    return data
+
+
+def request_payload(body: Any, **dump: Any) -> dict[str, Any]:
+    """A request body's JSON payload (``model_dump(mode="json", **dump)``) whose ``spec``, when
+    present, keeps the author's explicit Salad default retry keys (``author_spec_json``)."""
+    payload = body.model_dump(mode="json", **dump)
+    spec = getattr(body, "spec", None)
+    if spec is not None and isinstance(payload.get("spec"), dict):
+        payload["spec"] = author_spec_json(spec)
+    return payload
+
+
 __all__ = [
     "SALAD_DEFAULT_INFRA_RETRIES",
     "SALAD_DEFAULT_STARTUP_RETRIES",
+    "author_spec_json",
     "may_run_on_salad",
+    "request_payload",
     "with_salad_infra_retry_default",
 ]
