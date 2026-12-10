@@ -36,6 +36,7 @@ from .store import (
     Forbidden,
     NotFound,
     _connect,
+    _connected,
     _parse_utc,
     canonical_digest,
     idempotency_stub,
@@ -863,7 +864,7 @@ class RemoteExecutionStore(CapabilityStore):
         return False
 
     def get(self, actor, ident):
-        with _connect(self.database_path) as db:
+        with _connected(self.database_path) as db:
             live = self._live_principal(db, actor, audience=actor.get("audience", "control"))
             state = self._load(db, live, ident)
             # Connection presence never renews a lease, cancels or grants execution.
@@ -930,7 +931,7 @@ class RemoteExecutionStore(CapabilityStore):
         return self.claim_proxy(worker, ident, effect_id, policy, preflight, recheck=recheck)
 
     def list(self, actor, task_id):
-        with _connect(self.database_path) as db:
+        with _connected(self.database_path) as db:
             live = self._live_principal(db, actor)
             self._task(db, live, task_id)
             rows = db.execute(

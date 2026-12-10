@@ -120,7 +120,10 @@ route at a time, so nothing else could run while the first waited.
    `max_open_billable_frames` (read from an in-flight route's guardian status) and a no-receiptless-end hold admit it;
    otherwise the attempt waits untouched (`route_deferred`), which is neither a failure nor a retry. A guardian refusal
    inside a started child still ends that attempt without a receipt (a route directory is never re-run) and blocks further
-   concurrent starts until everything in flight has finished. The stage watcher follows one in-flight route.
+   concurrent starts until that receiptless attempt is resolved: control no longer lists it after its no-receipt report was
+   delivered, or its route-lost report carried the guardian's settled `stopped`/`reconciled` final (journaled
+   `concurrency_hold_released`). Unresolved or unreadable, it holds until everything in flight has finished, as first built;
+   the guardian's frame limit still applies after a release. The stage watcher follows one in-flight route.
 7. **Operator guidance.** To allow two paid routes set the guardian's `max_open_billable_frames` and the executor's
    `max_concurrent_paid_routes` to 2 (guardian first), size `total_cap_cents` for two holds, and expect longer polls.
 

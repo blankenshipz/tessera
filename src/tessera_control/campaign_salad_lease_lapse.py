@@ -295,6 +295,85 @@ def deferral_reason(driver: SaladStageDriver, attempt_id: str) -> str | None:
     return None
 
 
+# ADR 0241 addendum: executor/guardian capacity waits (``_defer`` tokens of
+# ``campaign_salad_executor``). A release whose recorded deferral is one of these is a queue wait,
+# not a use of the stage; unreadable-state tokens (``lease_unreadable``,
+# ``guardian_capacity_unreadable``, ``lease_window_short``) are not.
+QUEUE_WAIT_DEFERRALS = frozenset(
+    {
+        "draining_after_no_receipt",
+        "executor_route_limit",
+        "guardian_frame_limit",
+        "guardian_limit_unknown",
+    }
+)
+# The unambiguous token this module writes into the detail of a queue-wait release.
+QUEUE_WAIT_TOKEN = "(queue_wait)"
+# The longest the next placement is held after a queue-wait release while the executor still
+# reports itself full: past the longest route window plus its provisioning allowance a full
+# executor is stuck rather than busy, and the stage goes on under its attempt-number cap.
+QUEUE_WAIT_HOLD_MAX_SECONDS = 4 * 3600
+QUEUE_WAIT_HOLD_EVENT = "campaign.salad_queue_wait_hold"
+
+
+def is_queue_wait(attempt: dict[str, Any]) -> bool:
+    """True for a ``not_started`` release this module marked as an executor queue wait."""
+    return attempt["failure_class"] == NOT_STARTED and QUEUE_WAIT_TOKEN in (
+        attempt["failure_detail"] or ""
+    )
+
+
+def queue_wait_releases(attempts: list[dict[str, Any]]) -> int:
+    """Attempts of a stage released before their route only because the executor queue was
+    full (``is_queue_wait``)."""
+    return sum(1 for attempt in attempts if is_queue_wait(attempt))
+
+
+def queue_wait_hold(
+    runner: Any, ctx: _Ctx, latest: dict[str, Any], now: datetime
+) -> dict[str, Any] | None:
+    """The executor's capacity report when the stage's next placement should wait: the latest
+    attempt is a queue-wait release, at most ``QUEUE_WAIT_HOLD_MAX_SECONDS`` ago, and its
+    worker's latest capacity report is readable, fresh and still full. Else None (place now, as
+    before). Placing into a full executor would only spend another attempt number on a wait."""
+    from . import campaign_salad_slots as slots
+
+    if not is_queue_wait(latest) or latest["grant_id"] is None:
+        return None
+    released = runner._one(
+        """SELECT created_at FROM events WHERE project_id=? AND event_type=?
+        AND json_extract(payload_json,'$.campaign_id')=?
+        AND json_extract(payload_json,'$.attempt_id')=? LIMIT 1""",
+        (ctx.campaign["project_id"], REQUEUE_EVENT, ctx.campaign["id"], latest["id"]),
+    )
+    grant = runner._one(
+        "SELECT worker_principal_id FROM execution_grants WHERE id=?", (latest["grant_id"],)
+    )
+    if released is None or grant is None:
+        return None
+    try:
+        if (now - _parse_utc(released["created_at"])).total_seconds() > (
+            QUEUE_WAIT_HOLD_MAX_SECONDS
+        ):
+            return None
+        report = slots.executor_report(slots._Reader(runner), grant["worker_principal_id"])
+        if report is None or not report["valid"]:
+            return None
+        if (now - _parse_utc(report["reported_at"])).total_seconds() > (
+            slots.CAPACITY_STALE_SECONDS
+        ):
+            return None
+    except (TypeError, ValueError, KeyError):
+        return None
+    if report["in_flight"] + report["leased_pending"] < report["max"]:
+        return None
+    return {
+        "in_flight": report["in_flight"],
+        "leased_pending": report["leased_pending"],
+        "max_concurrent_paid_routes": report["max"],
+    }
+
+
 def requeue(
     driver: SaladStageDriver,
     ctx: _Ctx,
@@ -353,6 +432,9 @@ def requeue(
         # scientific retry bound decides from here.
         failure_class = "t1_salad_unclaimed"
         detail = f"{detail}; not requeued as not started: {reason} repeated {repeats + 1} times"
+    if failure_class == NOT_STARTED and deferral in QUEUE_WAIT_DEFERRALS:
+        # ADR 0241 addendum: only the executor's own capacity queue held it back.
+        detail = f"{QUEUE_WAIT_TOKEN} {detail}"  # first: survives the 500 cut
     # ADR 0241: a lapse of worker authority before the route is never the stage's own failure,
     # however often it repeats; it stays ``not_started`` and the attempt-number cap ends it
     # (``not_started_exhausted``), never a scientific retry.
@@ -421,10 +503,15 @@ def after_refusal(
 __all__ = [
     "LEASE_LAPSED_BEFORE_ROUTE",
     "LEASE_WINDOW_SHORT_BEFORE_ROUTE",
+    "QUEUE_WAIT_DEFERRALS",
+    "QUEUE_WAIT_TOKEN",
     "REQUEUE_EVENT",
     "WORKER_UNAVAILABLE_BEFORE_ROUTE",
     "after_refusal",
     "before_handler",
+    "is_queue_wait",
+    "queue_wait_hold",
+    "queue_wait_releases",
     "requeue",
     "window_shortfall",
 ]

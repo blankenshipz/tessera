@@ -281,15 +281,16 @@ def test_one_route_ending_without_a_receipt_does_not_affect_the_other(tmp_path):
         ("no_receipt_reported", ""),
         # ADR 0263: the one closed terminal signal of an end without a manifest.
         ("attempt_ended_without_manifest", "live_check_no_receipt"),
+        # This fake control ends the attempt on the no-receipt report, so it is no longer
+        # listed: the hold scoped to it lifts (test_salad_executor_no_receipt_hold covers the
+        # unresolved case). It is never retried (its directory exists).
+        ("concurrency_hold_released", "control_ended_attempt"),
     ]
-    # A receiptless end holds further concurrent starts until what is in flight drains; it is
-    # never retried (its directory exists) and the other route is untouched.
-    assert actions(log, "att_3") == [("route_deferred", "draining_after_no_receipt")]
-    assert set(executor._in_flight) == {"att_2"}
+    assert ("route_launched", "") in actions(log, "att_3")
+    assert set(executor._in_flight) == {"att_2", "att_3"}
     runner.finish(executor, "route_2")
     log = executor.run_once()
     assert ("outcome_recorded", "manifest") in actions(log, "att_2")
-    assert ("route_launched", "") in actions(log, "att_3")
     runner.finish(executor, "route_3")
     executor.run_once()
     assert ("mark_executing", "att_1") in control.calls
@@ -308,7 +309,10 @@ def test_a_route_whose_runner_fails_is_recorded_and_the_other_finishes(tmp_path)
     runner.finish(executor, "route_2")
     log = executor.run_once()
     assert ("outcome_recorded", "manifest") in actions(log, "att_1")
-    assert actions(log, "att_2") == [("error", "OSError")]
+    assert actions(log, "att_2") == [
+        ("error", "OSError"),
+        ("concurrency_hold_released", "in_flight_drained"),
+    ]
     assert control.rejections == [("att_2", "execute", "OSError")]
     assert not (tmp_path / "work" / "route_2" / "live-config.json").exists()
 

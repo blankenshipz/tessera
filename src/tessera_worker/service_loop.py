@@ -86,6 +86,7 @@ def run_service(
     max_cycles: int | None = None,
     health_extra: Callable[[], dict[str, Any]] | None = None,
     degraded: Callable[[], str | None] | None = None,
+    watchdog: Any = None,
 ) -> int:
     """Call ``step`` until stopped, once, or ``max_cycles`` steps; return 0.
 
@@ -96,6 +97,8 @@ def run_service(
     its work (a refused credential); the health ``state`` is then ``degraded`` with that
     ``degraded_reason``, so a supervisor's ``state == "running"`` check reports it unhealthy.
     A failing callback is treated as degraded too.
+    ``watchdog`` (optional, a ``service_watchdog.ServiceWatchdog``) is told whether each health
+    write succeeded; enough failures in a row, or running out of descriptors, end the process.
     """
     if max_cycles is not None and (type(max_cycles) is not int or max_cycles < 1):
         raise ValueError("max_cycles must be a positive integer")
@@ -137,8 +140,13 @@ def run_service(
                     "last_error_class": last_error,
                 },
             )
-        except OSError:
+        except OSError as error:
             log_line({"service": name, "action": "health_write_failed"})
+            if watchdog is not None:
+                watchdog.failed("health", error)
+        else:
+            if watchdog is not None:
+                watchdog.succeeded("health")
 
     health()  # visible to a supervisor before the first, possibly long, step
     while not stop.requested:
@@ -151,6 +159,8 @@ def run_service(
             errors += 1
             last_error = type(error).__name__
             log_line({"service": name, "action": "step_error", "error_class": last_error})
+            if watchdog is not None:
+                watchdog.observe(error, "step")
         loops += 1
         if once or stop.requested or (max_cycles is not None and loops >= max_cycles):
             break

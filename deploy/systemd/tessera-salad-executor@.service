@@ -38,6 +38,14 @@ RestartPreventExitStatus=2
 # TimeoutStopSec bounds only the executor's own exit now (SIGKILL after it, children spared).
 KillMode=process
 OOMPolicy=continue
+# Open files: the executor holds a few control-database descriptors (two each with the WAL)
+# plus sockets, health and receipt files; 4096 leaves headroom over the 1024 default. If it
+# ever runs out anyway (or six health writes or registry heartbeats in a row fail), the
+# executor logs {"action":"watchdog_exit"} and exits 1, so it is restarted; route children
+# keep running (KillMode=process) and are adopted on start (ADR 0283). No WatchdogSec: with
+# the default max_concurrent_paid_routes 1 one step runs a whole route window without a
+# health write, so a systemd watchdog would kill a healthy executor mid-route.
+LimitNOFILE=4096
 TimeoutStopSec=30
 # Memory bound for this unit's cgroup: the executor and its route children together, at most
 # 1G of RAM plus 256M of swap. At the bound the kernel reclaims file cache and then OOM-kills the

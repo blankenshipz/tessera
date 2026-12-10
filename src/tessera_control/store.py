@@ -156,6 +156,23 @@ def _connect(database_path: Path) -> sqlite3.Connection:
 
 
 @contextmanager
+def _connected(database_path: Path) -> Iterator[sqlite3.Connection]:
+    """``_connect`` for one ``with`` block: commit or roll back as ``with connection:`` does,
+    then always close.
+
+    ``with _connect(path) as db:`` does not close the connection, and on Python 3.11+ every
+    ``sqlite3.Connection`` is in a reference cycle (its statement cache wraps it), so an
+    unclosed one keeps its database descriptor (two with the WAL) until a full cyclic garbage
+    collection. A long-running service that did that per pass ran out of descriptors."""
+    connection = _connect(database_path)
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
+
+@contextmanager
 def _read_snapshot(connection: sqlite3.Connection) -> Iterator[None]:
     """Run several reads as one consistent snapshot.
 

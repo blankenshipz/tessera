@@ -54,6 +54,8 @@ from pydantic import (
     model_validator,
 )
 
+from tessera_worker.service_watchdog import DEFAULT_MAX_CONSECUTIVE_FAILURES, ServiceWatchdog
+
 from . import exit_codes, maintenance_lock
 from .campaign_infra_retry import SAFETY_STOP_CAUSES, closed_stop_cause
 from .campaign_salad_lease_cap import needed_seconds
@@ -232,6 +234,12 @@ class ExecutorConfig(_Closed):
     # ADR 0263: the owner-only terminal-attempt feed (one JSON line per attempt end) a local
     # watcher tails. Absolute; default ``<work_directory>/terminal-attempts.jsonl``.
     terminal_feed_file: _Path | None = None
+    # ADR 0283: exit 1 (restarted) after this many failed health writes in a row, or as many
+    # failed registry heartbeats in a row (a lock wait that ran out is not counted); at once
+    # when the process is out of file descriptors. 6 is about a minute at a 10 s poll.
+    watchdog_max_consecutive_failures: Annotated[int, Field(ge=2, le=1000)] = (
+        DEFAULT_MAX_CONSECUTIVE_FAILURES
+    )
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True, populate_by_name=True)
 
@@ -822,8 +830,10 @@ class _Keepalive:
         leases: Mapping[str, tuple[str, int]],
         interval: float,
         own: tuple[str, tuple[str, int]] | None = None,
+        watchdog: Any = None,
     ) -> None:
         self.control, self.interval = control, interval
+        self.watchdog = watchdog
         self.leases = dict(leases)
         self.own = own
         self.own_refused: str | None = None
@@ -852,6 +862,11 @@ class _Keepalive:
         except Exception as error:  # noqa: BLE001 - recorded, retried next interval
             with self._lock:
                 self.heartbeat_failures.append(type(error).__name__)
+            if self.watchdog is not None:
+                self.watchdog.failed("heartbeat", error)
+        else:
+            if self.watchdog is not None:
+                self.watchdog.succeeded("heartbeat")
         for attempt, lease in list(self.leases.items()):
             if self._stop.is_set():
                 return  # stopping: the pass renews what is left itself
@@ -971,8 +986,12 @@ class SaladCampaignExecutor:
         observer: Callable[[str, SaladCampaignProfile], None] | None = None,
         keepalive_seconds: float = KEEPALIVE_SECONDS,
         wall_clock: Callable[[], datetime] | None = None,
+        watchdog: Any = None,
     ) -> None:
         self.sleep = sleep
+        # ADR 0283: told about every registry heartbeat and about errors that may show the
+        # process is out of descriptors; it may end the process (exit 1, restarted).
+        self.watchdog = watchdog
         self.keepalive_seconds = keepalive_seconds
         # Wall-clock UTC, the clock control judges lease bounds on (never the monotonic one).
         self.wall_clock = wall_clock or (lambda: datetime.now(UTC))
@@ -1042,7 +1061,12 @@ class SaladCampaignExecutor:
         # thread only; a route's thread runs ``route_runner`` alone and writes only its record.
         self._in_flight: dict[str, _RouteRun] = {}
         self._watched: str | None = None  # the one in-flight attempt the stage watcher follows
-        self._concurrency_held = False  # a concurrent route ended without a receipt: drain first
+        # Concurrent routes that ended without a receipt and are not yet resolved: while any is
+        # held, further concurrent starts wait (its provider frame may still bill). A hold lifts
+        # per attempt once control stops listing it after its no-receipt report was delivered, or
+        # its route-lost report carried the guardian's stopped/reconciled final; failing that,
+        # when everything in flight has drained, as before.
+        self._receiptless_held: set[str] = set()
         self._executing_elsewhere: set[str] = set()
         self._pass_frame_limit: Any = _UNREAD
         # Lease at admission (ADR 0241): the guardian's last successful reads (open frames and
@@ -1106,7 +1130,10 @@ class SaladCampaignExecutor:
         try:
             items = self.control.work()
         except Exception as error:
-            # Counted for the health file (a supervisor sees it), never fatal to the loop.
+            # Counted for the health file (a supervisor sees it), never fatal to the loop
+            # unless the process is out of descriptors (ADR 0283).
+            if self.watchdog is not None:
+                self.watchdog.observe(error, "work")
             self.counters["work_unavailable_total"] += 1
             self.counters["work_unavailable_consecutive"] += 1
             self.counters["last_work_error_class"] = type(error).__name__
@@ -1135,6 +1162,8 @@ class SaladCampaignExecutor:
         pending: set[str] | None = None
         self._pass_items = items
         listed = {item["attempt_id"] for item in items}
+        if concurrent:
+            self._release_unlisted_holds(listed)
         for attempt in sorted(set(self._refused) - listed - set(self._in_flight)):
             # Control refused this attempt's last call and no longer lists it: say so once,
             # rather than go quiet (v0.104.0).
@@ -1282,6 +1311,8 @@ class SaladCampaignExecutor:
             _write_private_json(self._breaker_path, {"streaks": self._streaks})
         except Exception as error:  # noqa: BLE001 - held in memory; the next save retries
             self._note("breaker_unsaved", None, type(error).__name__)
+            if self.watchdog is not None:
+                self.watchdog.observe(error, "breaker")
 
     def _count_failure(self, attempt_id: str, step: str) -> None:
         """One more consecutive failure of ``attempt_id`` (persisted); a different step starts
@@ -1509,7 +1540,14 @@ class SaladCampaignExecutor:
                 setter(self.capacity_report())
             except Exception:  # noqa: BLE001 - a capacity report never stops a heartbeat
                 pass
-        self.control.heartbeat()
+        try:
+            self.control.heartbeat()
+        except Exception as error:
+            if self.watchdog is not None:
+                self.watchdog.failed("heartbeat", error)
+            raise
+        if self.watchdog is not None:
+            self.watchdog.succeeded("heartbeat")
 
     def _heartbeat_before_lease(self, attempt_id: str) -> None:
         """At most one registry heartbeat per pass, sent right before asking for a lease.
@@ -1624,7 +1662,7 @@ class SaladCampaignExecutor:
                 continue
             if lease is not None:
                 leases[attempt] = lease
-        return _Keepalive(self.control, leases, self.keepalive_seconds, own)
+        return _Keepalive(self.control, leases, self.keepalive_seconds, own, self.watchdog)
 
     @contextmanager
     def _kept_alive(self, running: str):
@@ -1987,7 +2025,7 @@ class SaladCampaignExecutor:
         if not self._in_flight:
             return True
         occupied = len(self._in_flight) + len(self._executing_elsewhere)
-        if self._concurrency_held:
+        if self._receiptless_held:
             reason = "draining_after_no_receipt"
         elif occupied >= self.config.max_concurrent_paid_routes:
             reason = "executor_route_limit"
@@ -2040,15 +2078,33 @@ class SaladCampaignExecutor:
                 self._refused[attempt] = self._step
                 self._record_rejection(attempt, error)
         if not self._in_flight:
-            self._concurrency_held = False
+            for attempt in sorted(self._receiptless_held):
+                self._release_hold(attempt, "in_flight_drained")
+
+    def _release_hold(self, attempt: str, reason: str) -> None:
+        """Lift one receiptless end's concurrency hold, journaled once."""
+        if attempt in self._receiptless_held:
+            self._receiptless_held.discard(attempt)
+            self._note("concurrency_hold_released", attempt, reason)
+
+    def _release_unlisted_holds(self, listed: set[str]) -> None:
+        """Lift the hold of every receiptless end that control, in a work list it just
+        returned, no longer lists, provided its no-receipt report was delivered (control has
+        then ended the attempt by its own proof). An undelivered report, an attempt still
+        listed in any phase, or an unread work list (no pass) keeps the hold: fail closed."""
+        for attempt in sorted(self._receiptless_held - listed - set(self._in_flight)):
+            if attempt in self.no_receipt or attempt not in self._no_receipt_resumed:
+                continue
+            self._release_hold(attempt, "control_ended_attempt")
 
     def _complete(self, run: _RouteRun) -> None:
         """The serial executor's handling of the child's result, unchanged."""
         item, attempt = run.item, run.item["attempt_id"]
         if run.receipt is None:
             # Any receiptless end (a guardian fence refusal inside the child included) stops
-            # further concurrent starts until every in-flight route is finished.
-            self._concurrency_held = True
+            # further concurrent starts until this attempt is resolved (``_release_hold``) or
+            # every in-flight route is finished.
+            self._receiptless_held.add(attempt)
         try:
             run.stack.close()
             if run.error is not None:
@@ -2253,6 +2309,9 @@ class SaladCampaignExecutor:
         self._route_lost_failures.pop(attempt, None)
         self.counters["routes_lost_reported_total"] += 1
         self._note("route_lost_reported", attempt, str(recorded["guardian_final"]["status"]))
+        if recorded["guardian_final"].get("status") in ("stopped", "reconciled"):
+            # The guardian's settled terminal read: this route's frame no longer bills.
+            self._release_hold(attempt, "route_lost_reported")
         reason = route_lost_reason(recorded["guardian_final"]["status"])
         self._signal_no_manifest(attempt, route_id, reason)
         self._signal_terminal(item, reason, "route_lost")
@@ -3583,6 +3642,14 @@ def main(argv=None) -> int:
         return _setup_failed(error)
     stop = StopFlag()
     stop.install()
+    watchdog = getattr(executor, "watchdog", None)
+    if watchdog is None:
+        watchdog = ServiceWatchdog(
+            name="campaign-salad-executor",
+            max_consecutive_failures=config.watchdog_max_consecutive_failures,
+            exit_code=exit_codes.RUNTIME_FAILURE,
+        )
+        executor.watchdog = watchdog
     try:
         return run_service(
             step=executor.run_once,
@@ -3593,6 +3660,7 @@ def main(argv=None) -> int:
             name="campaign-salad-executor",
             stop=stop,
             health_extra=executor.health,
+            watchdog=watchdog,
         )
     finally:
         close = getattr(getattr(executor, "control", None), "close", None)

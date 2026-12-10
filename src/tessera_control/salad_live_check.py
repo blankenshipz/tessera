@@ -518,7 +518,7 @@ class SaladLiveSession:
 
     def dispatch(self, route, action):
         from .remote_execution_models import RemoteProposal
-        from .store import _connect
+        from .store import _connected
 
         state = self.state(route)
         if action == "stop":
@@ -541,7 +541,7 @@ class SaladLiveSession:
                     action,
                 )
             execution = state["proposal"]["selection"]["salad"]["execution"]
-            with _connect(self.server.store.database_path) as db:
+            with _connected(self.server.store.database_path) as db:
                 live = self.server.store._live_principal(db, self.server.worker, audience="worker")
                 _, package = self.server.store._operation(db, live, state["proposal"])
             plan = package["plan"]

@@ -330,3 +330,29 @@ def test_control_refuses_a_refusal_it_cannot_honour(tmp_path):
     assert world.salad()["waiting_reason"] is None or not str(
         world.salad()["waiting_reason"]
     ).startswith(EXECUTOR_REFUSED_PREFIX)
+
+
+def test_main_gives_the_service_loop_and_executor_one_restartable_watchdog(monkeypatch, tmp_path):
+    from tessera_worker.service_watchdog import ServiceWatchdog
+
+    seen = {}
+
+    class Built:
+        def run_once(self):
+            return []
+
+        def health(self):
+            return {}
+
+    built = Built()
+    monkeypatch.setattr(module, "load_config", lambda path: config_for(tmp_path))
+    monkeypatch.setattr(module, "build_executor", lambda config: built)
+    monkeypatch.setattr(module.maintenance_lock, "hold_shared_for_process", lambda *_: None)
+
+    import tessera_worker.service_loop as loop
+
+    monkeypatch.setattr(loop, "run_service", lambda **kwargs: seen.update(kwargs) or 0)
+    assert module.main(["--config", str(tmp_path / "c.json"), "--once"]) == 0
+    assert isinstance(seen["watchdog"], ServiceWatchdog)
+    assert built.watchdog is seen["watchdog"]
+    assert seen["watchdog"].exit_code == 1

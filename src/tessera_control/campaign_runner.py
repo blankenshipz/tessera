@@ -2797,6 +2797,8 @@ class CampaignRunner:
                 return False
             if self._lease_cap_waiting(ctx, key, spec_stage, latest):
                 return False
+            if self._queue_wait_holding(ctx, key, latest):
+                return False
             return self._place_and_reserve(ctx, key)
         try:
             return self._advance_attempt(ctx, stage, spec_stage, latest)
@@ -5094,6 +5096,25 @@ class CampaignRunner:
             f"({claim['status']})",
         )
         return False
+
+    def _queue_wait_holding(self, ctx: _Ctx, key: str, latest: dict[str, Any]) -> bool:
+        """True while the latest attempt was released before its route only because the
+        executor's queue was full and the executor still reports itself full (ADR 0241
+        addendum): the next attempt number is spent when it can be admitted, not on another
+        wait. Bounded by ``QUEUE_WAIT_HOLD_MAX_SECONDS``; one event per wait."""
+        from . import campaign_salad_lease_lapse as lease_lapse
+
+        record = lease_lapse.queue_wait_hold(self, ctx, latest, datetime.now(UTC))
+        if record is None:
+            return False
+        self.emit_once(
+            ctx,
+            lease_lapse.QUEUE_WAIT_HOLD_EVENT,
+            {"stage_key": key, "attempt": latest["attempt"]},
+            {"attempt_id": latest["id"], **record},
+        )
+        self._actions.append(f"waiting:{key}:queue_wait")
+        return True
 
     def _lease_cap_waiting(
         self, ctx: _Ctx, key: str, spec_stage: NormalStage, latest: dict[str, Any]

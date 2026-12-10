@@ -106,3 +106,32 @@ wait never frees a slot without proof.
 - **Query cost.** Each Salad grant check reads the latest capacity heartbeat for its worker from
   the events table. That cost has not been measured, including for an executor that never
   reports capacity, where the lookup finds nothing.
+
+## Addendum: a receiptless end and an executor queue wait do not use up stages
+
+Seen in concurrent mode with several multi-hour routes in flight. One live check that ended
+without a receipt made the executor hold every other admission (`draining_after_no_receipt`)
+until all of its in-flight routes ended, hours later. The held attempts sat in `route_started`
+with nothing sent, control released them for a short lease window (`not_started`), and five such
+releases ended stages `not_started_exhausted` without a single provider call.
+
+- **Executor (part A).** The receiptless-end hold is scoped to the attempts that ended without a
+  receipt. It is released when the guardian's stopped or reconciled final is reported for them,
+  or when control stops listing an attempt whose no-receipt report was delivered. Other routes
+  are admitted under the ordinary route and guardian limits.
+- **Control (part B).** A `not_started` release whose recorded executor deferral is a capacity
+  wait (`draining_after_no_receipt`, `executor_route_limit`, `guardian_frame_limit`,
+  `guardian_limit_unknown`) is a queue wait. Its detail starts with `(queue_wait)`. Unreadable
+  or other deferrals (`lease_unreadable`, `guardian_capacity_unreadable`, `lease_window_short`,
+  none) are not queue waits. After a queue-wait release, the stage does not place its next
+  attempt while the worker's latest capacity report is fresh, readable and full (in flight plus
+  leased pending at its width). One `campaign.salad_queue_wait_hold` event is written per wait.
+  The hold lasts at most `QUEUE_WAIT_HOLD_MAX_SECONDS` (4 h) from the release. A stale, missing
+  or unreadable report never holds, so the old behavior applies.
+- **Why not a sixth attempt.** The attempt number is in the schema
+  (`CHECK(attempt BETWEEN 1 AND 5)`, `attempts_used BETWEEN 0 AND 5`). It is also part of step
+  idempotency keys, so an attempt row cannot be reused. Letting queue waits not count would need
+  a migration. Instead, the next attempt number is spent only when the executor has room.
+  `MAX_ATTEMPT_NUMBERS` and every count are unchanged: a queue-wait release still uses an
+  attempt number, and five releases still end the stage `not_started_exhausted`. Failure
+  classes, the money and the scientific, infrastructure and repeat bounds are unchanged.

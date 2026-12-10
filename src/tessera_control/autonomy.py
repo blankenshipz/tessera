@@ -17,7 +17,7 @@ from .autonomy_models import (
     StartAction,
 )
 from .capabilities import CapabilityStore
-from .store import Conflict, Forbidden, NotFound, _connect, _parse_utc, canonical_digest
+from .store import Conflict, Forbidden, NotFound, _connected, _parse_utc, canonical_digest
 
 TERMINAL = {"cancelled", "unknown", "completed", "failed", "expired"}
 
@@ -487,13 +487,13 @@ class AutonomyStore(CapabilityStore):
         return result
 
     def get(self, actor, ident):
-        with _connect(self.database_path) as db:
+        with _connected(self.database_path) as db:
             db.execute("BEGIN")
             live = self._live_principal(db, actor)
             return self._projection(db, live, self._load(db, live, ident))
 
     def list(self, actor, task_id):
-        with _connect(self.database_path) as db:
+        with _connected(self.database_path) as db:
             db.execute("BEGIN")
             live = self._live_principal(db, actor)
             self._task(db, live, task_id)

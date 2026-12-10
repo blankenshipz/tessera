@@ -14,7 +14,7 @@ from .agent_sandbox_models import SandboxPlan
 from .artifact_manifests import ArtifactManifestStore
 from .project_artifact_retention import require_project_artifact_reference_admissible
 from .runtime_packages import RuntimePackageStore
-from .store import Conflict, Forbidden, NotFound, _connect, canonical_digest
+from .store import Conflict, Forbidden, NotFound, _connected, canonical_digest
 
 EGRESS_ORDER = ("sandbox_policy", "proxy_policy", "service", "proxy_pod")
 EGRESS_KINDS = {
@@ -235,7 +235,7 @@ class AgentSandboxStore(RuntimePackageStore):
         """Tenant/current-authority read, then bounded network reads without a writer."""
         from tessera_worker.agent_sandbox_discovery import discover, prepared
 
-        with _connect(self.database_path) as connection:
+        with _connected(self.database_path) as connection:
             live = self._live_principal(
                 connection, actor, audience="worker" if actor["kind"] == "worker" else "control"
             )
@@ -668,7 +668,7 @@ class AgentSandboxStore(RuntimePackageStore):
         return self._effect(actor, operation_id, key, action, body)
 
     def status(self, actor, operation_id):
-        with _connect(self.database_path) as connection:
+        with _connected(self.database_path) as connection:
             live = self._live_principal(
                 connection, actor, audience="worker" if actor["kind"] == "worker" else "control"
             )
@@ -764,7 +764,7 @@ class AgentSandboxStore(RuntimePackageStore):
 
         if actor["kind"] != "worker":
             raise Forbidden("Only the assigned worker may record a Sandbox egress journal.")
-        with _connect(self.database_path) as connection:
+        with _connected(self.database_path) as connection:
             live = self._live_principal(connection, actor, audience="worker")
             _, package, _, _ = self._bound(connection, live, operation_id)
         if _egress(package) is None:

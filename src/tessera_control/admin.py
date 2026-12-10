@@ -20,6 +20,7 @@ from .store import (
     Store,
     StoreError,
     _connect,
+    _connected,
     _parse_utc,
     canonical_digest,
     utc_now,
@@ -221,7 +222,7 @@ class AdminStore(Store):
 
     def salad_setup(self, actor, project_id, ident):
         """Exact-record metadata projection; no provider read, approval or secret access."""
-        with _connect(self.database_path) as db:
+        with _connected(self.database_path) as db:
             db.execute("BEGIN")
             live = self._live_principal(db, actor)
             state = self._load(db, live, project_id, ident)

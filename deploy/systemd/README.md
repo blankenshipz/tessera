@@ -47,6 +47,21 @@ host where one family hangs needs no resolver change. To pin a preference, set
 `ipv6_only`; default `auto`) in a drop-in for control, the Salad executor and the
 Salad guardian. The guardian refuses to start on an unknown value.
 
+## Executor open files and watchdog
+
+The executor units set `LimitNOFILE=4096` (the default soft limit is 1024). The executor also
+ends itself with exit code 1 when it can no longer work: after
+`watchdog_max_consecutive_failures` (default 6) failed health writes in a row, or as many failed
+registry heartbeats in a row, and at once when it runs out of file descriptors
+([ADR 0283](../../docs/decisions/0283-executor-descriptor-leak-and-watchdog.md)). It first logs
+one line with `"action": "watchdog_exit"` and the reason. `Restart=on-failure` restarts it.
+`RestartPreventExitStatus=2` still applies only to a refused configuration. Route children keep
+running (`KillMode=process`), and the restarted executor adopts them. A heartbeat that gave up
+on a busy database lock does not count. The units set no `WatchdogSec=`, because with the default
+`max_concurrent_paid_routes` of 1 one loop step runs a whole route without a health write. A
+host whose unit was installed before this change needs the new unit file (or a drop-in with
+`LimitNOFILE=4096`) and `systemctl daemon-reload`.
+
 ## Executor memory
 
 `tessera-salad-executor.service` bounds its cgroup with `MemoryMax=1G` and `MemorySwapMax=256M`:

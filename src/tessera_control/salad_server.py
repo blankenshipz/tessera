@@ -39,7 +39,7 @@ from .salad_safety_service import (
 from .salad_secret_files import PrivateFileSecretResolver
 from .salad_workload_contract import capability_network_matches
 from .salad_workload_jwt import strict_json
-from .store import Conflict, Forbidden, NotFound, _connect, _parse_utc, canonical_digest, utc_now
+from .store import Conflict, Forbidden, NotFound, _connected, _parse_utc, canonical_digest, utc_now
 
 _LOG = logging.getLogger(__name__)
 # Closed classes of an exception the first (pre-claim) ``claim_proxy`` refused with; never text.
@@ -739,7 +739,7 @@ class TrustedSaladExecutionStore(RemoteExecutionStore):
         return state
 
     def preflight_authority(self, worker, ident, proposal, action, *, admit=True):
-        with _connect(self.database_path) as db:
+        with _connected(self.database_path) as db:
             # The heartbeat (admit=False) only reads: a deferred read transaction keeps one
             # snapshot without taking the write lock, so another control writer holding it
             # (a runner tick, a campaign cancel) cannot keep the guardian beat waiting. A
