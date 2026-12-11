@@ -123,7 +123,8 @@ through the existing shared reconcile and the existing event, only when all hold
 
 The event carries `settlement_basis` `guardian_absent_fresh_final_bound`, the stored final's
 status and reason, the fresh final's status, reason, estimate and digest, and the sequence and
-digest of both frame reads. The stored final is never overwritten. Refusals are closed codes:
+digest of the frame read (the second read must equal the first, so one pair stands for both).
+The stored final is never overwritten. Refusals are closed codes:
 `absent_fresh_final_unproven`, `absent_fresh_final_unreadable`, `absent_fresh_final_moved`.
 
 Limit: the guardian keeps watching after the settlement. A group created after it is cancelled by

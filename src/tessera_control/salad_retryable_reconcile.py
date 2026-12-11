@@ -439,6 +439,15 @@ class SaladRetryableReconcileStore(ExecutionStore):
             final = reader.read_final(reservation)  # type: ignore[union-attr]
         except Exception:  # noqa: BLE001 - an unreachable guardian refuses
             final = None
+        if final is not None:
+            # the reader already projects the final as the executor records it; anything that
+            # is not exactly that shape is unreadable, not merely unproven
+            from .campaign_store import _GuardianFinal
+
+            try:
+                _GuardianFinal.model_validate(final)
+            except ValidationError:
+                final = None
         second_refusal, second = guardian_read(reader, reservation)
         code: str | None = None
         if type(final) is not dict or second_refusal is not None or second is None:

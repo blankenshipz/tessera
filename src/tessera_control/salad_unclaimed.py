@@ -24,7 +24,7 @@ from pydantic import ValidationError
 from .execution import ExecutionStore, reconcile_grant_row
 from .execution_models import ExecutionRequest, Revision
 from .salad_precreate import sent_launch_effects, unrecorded_refusal_unsent
-from .store import Conflict, StoreError, utc_now
+from .store import Conflict, StoreError, canonical_digest, utc_now
 
 ADAPTER = "kubernetes-job-v1"
 PROOF = "no_create_or_start_claim"
@@ -172,12 +172,51 @@ def unclaimed_proof(
     return None, proof
 
 
-def unclaimed_event(grant_id: str, proof: dict[str, Any], currency: str) -> dict[str, Any]:
+def guardian_frames(
+    connection: sqlite3.Connection, org_id: str, route_ids: list[str]
+) -> list[dict[str, Any]]:
+    """The guardian billable frames these routes held: ``frame_id`` (the digest the Salad client
+    reserves under), the route and the campaign attempt that owns it (None when unknown).
+    Informational only; control's frame-release sweep reads its own attempt records."""
+    frames: list[dict[str, Any]] = []
+    for route_id in route_ids:
+        row = connection.execute(
+            """SELECT payload_json FROM events WHERE org_id=?
+            AND event_type='remote_execution.state' AND json_extract(payload_json,'$.id')=?
+            ORDER BY cursor DESC LIMIT 1""",
+            (org_id, route_id),
+        ).fetchone()
+        try:
+            digest = json.loads(row["payload_json"]).get("proposal_digest") if row else None
+        except (TypeError, ValueError, AttributeError):
+            digest = None
+        if not isinstance(digest, str) or not digest:
+            continue
+        owner = connection.execute(
+            "SELECT attempt_id FROM campaign_salad_attempts WHERE route_id=? LIMIT 1", (route_id,)
+        ).fetchone()
+        frames.append(
+            {
+                "frame_id": canonical_digest([route_id, digest]),
+                "attempt_id": None if owner is None else owner["attempt_id"],
+                "route_id": route_id,
+            }
+        )
+    return sorted(frames, key=lambda frame: frame["route_id"])
+
+
+def unclaimed_event(
+    grant_id: str,
+    proof: dict[str, Any],
+    currency: str,
+    frames: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """The ``execution.grant_reconciled_unclaimed`` payload, for a person or the runner."""
     return {
         "grant_id": grant_id,
         "operation_id": proof["operation_id"],
         "route_ids": proof["route_ids"],
+        **({} if frames is None else {"guardian_frames": frames}),
         "proof": PROOF,
         "settlement_cents": 0,
         "currency": currency,
@@ -244,7 +283,12 @@ class SaladUnclaimedStore(ExecutionStore):
                 grant["task_id"],
                 "execution.grant_reconciled_unclaimed",
                 next_revision,
-                unclaimed_event(grant_id, proof, limits["currency"]),
+                unclaimed_event(
+                    grant_id,
+                    proof,
+                    limits["currency"],
+                    guardian_frames(connection, actor["org_id"], proof["route_ids"]),
+                ),
             )
             return 200, self._grant_response(connection, updated)
 

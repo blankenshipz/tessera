@@ -52,7 +52,7 @@ owner wants the platform to manage backups without manual configuration.
    at least the larger of estimate plus 10% plus the margin, and estimate plus the warn
    threshold (never below the floor), so a scheduled backup never takes the filesystem into the
    warn band; otherwise it prunes once for room, then is refused. The scheduled pass uses
-   `check_backup_room`; `require_room` exists as a helper but has no call site in this change.
+   `check_backup_room`.
    Manual backup, uploads, executor output, leases, money and custody paths
    are untouched; they are future candidates.
 7. **Retention floor.** `backup_min_restorable` (default 2, at least 2) applies to every
@@ -62,7 +62,8 @@ owner wants the platform to manage backups without manual configuration.
    surviving verified bundle (candidates listed as unrestorable are exempt from that
    comparison; only manual runs list them). Verified older-schema bundles, including
    pre-migration snapshots, are kept as rollback points and never deleted by the platform
-   (timer or scheduled) paths. Manual `retention plan/apply` keep their earlier floor.
+   (timer or scheduled) paths, the newest 3 verified per schema version
+   (`ROLLBACK_KEEP_PER_SCHEMA`); older ones of that version are ordinary candidates. Manual `retention plan/apply` keep their earlier floor.
 8. **Daily thinning.** `backup_keep_daily: N` keeps the newest backup of each of the newest N UTC
    days and thins older same-day copies after 24 hours; never floor or protected entries. No
    default thinning is imposed.

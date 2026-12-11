@@ -315,9 +315,26 @@ while the number of other frames that may still bill is at `max_open_billable_fr
 counts until its status is `stopped` or `reconciled` (a create proven absent reconciles); an
 ambiguous create with no provider id still counts. A stopped, reconciled or absent frame frees the
 slot at once, with no wait. Each refusal writes a `fence_refusals` row in the service database (the
-reservation and operation refused, the open count and the limit; no other frame's ids), apart from `events`. The
+reservation and operation refused, the open count, the limit and, in `blockers`, up to 8 blocking frames
+with their owning attempt, status and a closed reason; names only), apart from `events`. The
 total-cap refusal is checked first and is not recorded as a fence refusal. Admin `status` adds
 `max_open_billable_frames` and `unseen_run_gap_seconds`.
+
+**Releasing a frame early (ADR 0287).** Control's Salad sweep asks the guardian to close a frame once it
+has settled that attempt: `release_unclaimed` (a never-bound frame, with control's proof that no create or
+start was claimed) or `close_frame` (a bound frame). Both are requests, never evidence: the guardian fences
+the frame at once, releases a never-bound frame only on its own exact-name 404 and complete project-list read,
+and closes a bound frame only on its own stop or the provider's exact stopped read. Only a frame never
+admitted `ready` is released early. A ready-admitted frame (a create may have been sent) stays open and
+counted until route deadline + `LOST_CREATE_MARGIN_SECONDS`. A frame that was ever bound, allocated or run
+is refused `release_unclaimed` and stays fenced. A refused release is noted once per reason
+(`release_refused`).
+
+**Database locks.** A busy or locked `service.db` does not stop the guardian: the pass is journaled
+(`guardian_db_busy`, class name only), the loop reads unready so admission stays closed, and the next pass
+retries with backoff; 20 busy passes in a row exit 2. A lock inside a frame still fails that frame closed.
+Startup retries a locked database before it fails. Operators: never hold a `service.db` connection open
+while the guardian runs; use the admin `status` call.
 
 With `max_open_billable_frames` above 1 the guardian keeps these rules:
 

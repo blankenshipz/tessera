@@ -123,6 +123,38 @@ class HttpsGuardianRecordReader:
             return None
         return validate_delete_reply(reply, reservation)
 
+    def release(self, reservation: str, kind: str, reason: str) -> dict[str, Any]:
+        """Ask the guardian to close this frame over the admin channel: ``kind`` ``unclaimed``
+        (control closed the attempt with no create ever claimed) or ``close`` (a settled
+        attempt: close now if the provider shows it stopped).
+
+        Never raises. Returns ``{"outcome": "released"|"requested"|"refused"|"unavailable",
+        "code": closed refusal code or None}``; the guardian confirms with its own provider
+        reads, so ``requested`` means it is fenced and waiting on them."""
+        if not _hex(reservation, 64):
+            return {"outcome": "unavailable", "code": None}
+        if kind == "unclaimed":
+            body = {
+                "operation": "release_unclaimed",
+                "reservation": reservation,
+                "proof": {"proof": "no_create_or_start_claim", "reason": reason},
+            }
+        else:
+            body = {"operation": "close_frame", "reservation": reservation}
+        try:
+            reply = self._client._call(body)
+        except Exception as error:  # noqa: BLE001 - only a closed outcome leaves here
+            code = getattr(error, "code", None)
+            code = code if isinstance(code, str) and len(code) <= 64 else None
+            refused = type(error).__name__ == "GuardianRefused"
+            return {"outcome": "refused" if refused else "unavailable", "code": code}
+        status = reply.get("status") if type(reply) is dict else None
+        if status in {"reconciled", "stopped"}:
+            return {"outcome": "released", "code": None}
+        if status in {"reserved", "armed", "unknown"}:
+            return {"outcome": "requested", "code": None}
+        return {"outcome": "unavailable", "code": None}
+
     def read_final(self, reservation: str) -> dict[str, Any] | None:
         """ADR 0212: the guardian's final status for ``reservation``, projected exactly as the
         executor records it (``project_guardian_final``), from the same read-only ``status``
@@ -222,6 +254,12 @@ class GuardianReaderSet:
     def delete_settled_group(self, reservation: str) -> dict[str, Any] | None:
         reader = self.owner(reservation)
         return None if reader is None else reader.delete_settled_group(reservation)
+
+    def release(self, reservation: str, kind: str, reason: str) -> dict[str, Any]:
+        reader = self.owner(reservation)
+        if reader is None:
+            return {"outcome": "unavailable", "code": None}
+        return reader.release(reservation, kind, reason)
 
 
 def load_reader_config(path: Path | str) -> dict[str, Any]:

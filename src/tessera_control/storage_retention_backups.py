@@ -68,6 +68,7 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 _BACKUP_ID = re.compile(r"[0-9a-f]{32}")
 _EXTRA_SERIES = re.compile(r"^backup-extra(\d{1,4})-\d{8}T\d{6}Z$")
 MAIN_SERIES = "control"
+ROLLBACK_KEEP_PER_SCHEMA = 3  # newest verified rollback points kept per schema version
 UNRESTORABLE_KIND = "unrestorable_backup"
 UNRESTORABLE_QUIET = timedelta(hours=24)  # never touch a directory something may still be writing
 MIN_RESTORABLE_FOR_REMOVAL = 2  # the operator's standing rule for removing unrestorable backups
@@ -678,7 +679,7 @@ def plan_backups(
     first, verifying, and protects the newest that many current-schema ``tessera backup``
     bundles are kept with reason ``min_restorable``; every verified control database entry that
     is not a current-schema bundle is kept with reason ``rollback_point`` (never aged out,
-    thinned or taken by disk pressure).
+    thinned or taken by disk pressure), the newest ``ROLLBACK_KEEP_PER_SCHEMA`` per schema version.
     """
     cheap, skipped = list_backups(root, verify=verify_all_bundles, cache=cache)
     ordered = sorted(cheap, key=lambda c: (_parse_time(c.created_at), c.ref), reverse=True)
@@ -706,6 +707,7 @@ def plan_backups(
 
     protected: set[str] = set()
     rollback: set[str] = set()
+    rollback_count: dict[str, int] = {}
     if min_current_main > 0:
         counted: set[str] = set()
         for entry in ordered:
@@ -713,10 +715,13 @@ def plan_backups(
                 continue
             current = is_current_bundle(root, entry)
             if not current:
-                # a verified pre-migration or old-schema bundle is a rollback point: the platform
-                # never deletes it
-                if check(entry):
+                # a verified pre-migration or old-schema bundle is a rollback point: the
+                # platform never deletes it, up to the newest ROLLBACK_KEEP_PER_SCHEMA per
+                # schema version (older ones are ordinary candidates)
+                key = _rollback_schema_key(root, entry)
+                if rollback_count.get(key, 0) < ROLLBACK_KEEP_PER_SCHEMA and check(entry):
                     rollback.add(entry.path)
+                    rollback_count[key] = rollback_count.get(key, 0) + 1
                 continue
             if len(counted) >= min_current_main:
                 continue
@@ -769,6 +774,21 @@ def plan_backups(
         for entry in unverified:
             if not check(entry):
                 pool = [c for c in pool if c.path != entry.path]
+
+
+def _rollback_schema_key(root: Path, candidate: Candidate) -> str:
+    """The schema version a non-current bundle was written at, read from whichever manifest it
+    has (a bundle's ``manifest.json`` or a pre-migration snapshot's ``snapshot-manifest.json``);
+    "unknown" when neither says."""
+    directory = root / candidate.path
+    for read in (_bundle_manifest, _snapshot_manifest):
+        try:
+            schema = read(directory).get("schema_version")
+        except (OSError, ValueError, BackupRetentionError):
+            continue
+        if type(schema) is int:
+            return str(schema)
+    return "unknown"
 
 
 def is_current_bundle(root: Path, candidate: Candidate) -> bool:

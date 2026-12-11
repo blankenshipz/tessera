@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .deploy_check import Finding
-from .store import DATABASE_NAME, StoreError
+from .store import DATABASE_NAME
 
 Usage = Callable[[Path], tuple[int, int, int]]
 Level = Literal["ok", "warn", "floor"]
@@ -31,10 +31,6 @@ _COMPACT_COMMAND = "tessera db compact"
 
 # Tests of other modules may replace this hook; it is used whenever ``usage`` is None.
 _usage: Usage = shutil.disk_usage
-
-
-class DiskFloor(StoreError):
-    """A nonessential write was refused because the filesystem is below the disk floor."""
 
 
 @dataclass(frozen=True)
@@ -112,19 +108,6 @@ def check_backup_room(
         "required_bytes": required,
         "level": current,
     }
-
-
-def require_room(
-    path: Path, purpose: str, policy: Any | None = None, *, usage: Usage | None = None
-) -> None:
-    """Raise ``DiskFloor`` when the filesystem holding ``path`` is below the disk floor."""
-    t = thresholds_from(policy)
-    _total, free = _measure(path, usage)
-    if free < t.floor_free_bytes:
-        raise DiskFloor(
-            f"{purpose} refused: {free} bytes free is below the disk floor "
-            f"{t.floor_free_bytes} bytes"
-        )
 
 
 def _device(path: Path) -> int | None:

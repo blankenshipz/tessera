@@ -386,8 +386,7 @@ How a pass behaves:
   prunes backups once to make room (when pruning is on) and, if still short, records `refused`
   (`disk_insufficient`, or `disk_floor` when free space is already below the floor) and writes
   nothing. A database larger than the byte cap is `refused` (`over_cap`). The pass uses
-  `disk_guard.check_backup_room`; a helper `disk_guard.require_room` (raise below the floor)
-  exists but nothing calls it in this change.
+  `disk_guard.check_backup_room`.
 - Pruning and the quarantine purge still run after a pass that is `up_to_date` or `refused`
   (when enabled). They do not run after a `failed` pass or one that is `stopping`.
 - Pruning by the timer or a scheduled pass never selects the newest `backup_min_restorable`
@@ -397,7 +396,9 @@ How a pass behaves:
   candidate listed as an unrestorable backup is exempt from that age comparison, but the
   minimum must still remain; only a manual run can list those.) Backups of an older schema,
   including pre-migration snapshots, that verify are kept as rollback points and are never
-  deleted by these platform paths, whatever the age, daily or disk-pressure rules say. Manual
+  deleted by these platform paths, whatever the age, daily or disk-pressure rules say, up to
+  the newest 3 verified per schema version (older ones of that version are ordinary
+  candidates). Manual
   `retention plan` and `apply` keep their earlier behavior.
 
 Quarantine: a main-series backup with a manifest whose content is wrong and that has been quiet

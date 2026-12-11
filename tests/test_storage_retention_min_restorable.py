@@ -440,6 +440,33 @@ def test_an_old_pre_migration_snapshot_is_a_rollback_point_for_platform_plans(tm
     assert entry.decision == "keep" and entry.reasons == ["rollback_point"]
 
 
+def test_rollback_points_are_capped_to_the_newest_per_schema(tmp_path):
+    for n, age in ((1, 3), (2, 2)):
+        make_bundle(tmp_path, n, age)
+    cap = sb.ROLLBACK_KEEP_PER_SCHEMA
+    olds = [make_snapshot(tmp_path, 100 + i, configs=False) for i in range(cap + 2)]
+    pol = policy(backup_keep_last=1, backup_max_age_days=30)
+    result = planned(tmp_path, pol, minimum=2)
+    kept = [c for c in result if c.path in {o.name for o in olds} and c.decision == "keep"]
+    assert sum(c.reasons == ["rollback_point"] for c in kept) == cap
+
+
+def test_an_older_schema_rollback_point_survives_newer_same_schema_snapshots(tmp_path):
+    for n, age in ((1, 3), (2, 2)):
+        make_bundle(tmp_path, n, age)
+    cap = sb.ROLLBACK_KEEP_PER_SCHEMA
+    newer = [make_snapshot(tmp_path, 50 + i, schema=70, configs=False) for i in range(cap + 1)]
+    older = make_snapshot(tmp_path, 200, schema=60, configs=False)
+    pol = policy(backup_keep_last=1, backup_max_age_days=30)
+    result = planned(tmp_path, pol, minimum=2)
+    by_path = {c.path: c for c in result}
+    assert by_path[older.name].decision == "keep"
+    assert by_path[older.name].reasons == ["rollback_point"]
+    same = [by_path[n.name] for n in newer]
+    assert sum(c.reasons == ["rollback_point"] for c in same) == cap
+    assert sb._rollback_schema_key(tmp_path, by_path[older.name]) == "60"
+
+
 def test_a_manual_plan_still_ages_out_an_old_snapshot(tmp_path):
     for n, age in ((1, 3), (2, 2)):
         make_bundle(tmp_path, n, age)

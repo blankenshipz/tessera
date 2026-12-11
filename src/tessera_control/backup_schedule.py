@@ -326,7 +326,8 @@ def _quarantine_step(
 ) -> None:
     cache = storage_retention.verify_cache(state_dir, policy, run.now)
     items = plan_quarantine(root, now=run.now, cache=cache)
-    cache.save()
+    if apply:  # a dry run never writes the verify cache
+        cache.save()
     moved: list[dict[str, Any]] = []
     for item in items:
         if not apply:
@@ -498,7 +499,8 @@ def _locked_pass(
     live = deps.watermark(state_dir)
     run.receipt["live_watermark"] = live
     newest = newest_verified_current(root, cache)
-    cache.save()
+    if apply:  # a dry run never writes the verify cache
+        cache.save()
     if newest is not None:
         candidate, manifest = newest
         run.receipt["newest_verified"] = _summary(candidate, manifest)

@@ -6,18 +6,14 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 from tessera_control import disk_guard
 from tessera_control.disk_guard import (
-    DiskFloor,
     DiskThresholds,
     backup_requirement,
     check_backup_room,
     check_disk,
     disk_state,
     level,
-    require_room,
     thresholds_from,
 )
 from tessera_control.store import DATABASE_NAME, initialize_state
@@ -86,19 +82,9 @@ def test_check_backup_room_measures_the_nearest_existing_parent(tmp_path):
     assert seen == [tmp_path]
 
 
-def test_require_room_raises_without_a_path(tmp_path):
-    require_room(tmp_path, "scheduled backup", None, usage=fake(GIB))
-    with pytest.raises(DiskFloor) as raised:
-        require_room(tmp_path, "scheduled backup", None, usage=fake(GIB - 1))
-    text = str(raised.value)
-    assert "scheduled backup refused" in text and "below the disk floor" in text
-    assert str(tmp_path) not in text
-
-
 def test_module_hook_is_used_when_usage_is_none(tmp_path, monkeypatch):
     monkeypatch.setattr(disk_guard, "_usage", fake(10))
-    with pytest.raises(DiskFloor):
-        require_room(tmp_path, "x")
+    assert check_backup_room(tmp_path, 1, T)["reason"] == "disk_floor"
 
 
 def test_disk_state_dedupes_one_filesystem_and_lists_both_roles(tmp_path):

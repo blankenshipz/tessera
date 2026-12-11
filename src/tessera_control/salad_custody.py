@@ -41,7 +41,7 @@ from .salad_workload_contract import (
 CHUNK_RETRY_SLACK = 16
 
 
-def private_database(path: Path) -> sqlite3.Connection:
+def private_database(path: Path, timeout: float = 5) -> sqlite3.Connection:
     """Require pre-provisioned owner-private, non-symlink service state."""
     path = Path(path).absolute()
     for parent in (path.parent, *path.parent.parents):
@@ -63,7 +63,7 @@ def private_database(path: Path) -> sqlite3.Connection:
             raise ValueError("unsafe_state_file") from None
     else:
         os.close(fd)
-    db = sqlite3.connect(path, timeout=5)
+    db = sqlite3.connect(path, timeout=timeout)
     db.execute("PRAGMA trusted_schema=OFF")
     db.execute("PRAGMA synchronous=FULL")
     db.execute("PRAGMA journal_mode=DELETE")

@@ -1,0 +1,235 @@
+"""The guardian's billable-frame fence follows control's settlement of an attempt.
+
+When control settles or terminates a Salad attempt (an unclaimed zero, a human reconcile or
+charge, a guardian-confirmed stop), the guardian may still hold that attempt's reservation open,
+and with ``max_open_billable_frames`` 1 an open frame refuses every later reserve. This module is
+the control half: a bounded, idempotent sweep (run by the provider's ``sweep``, so also after a
+restart) that finds settled Salad attempts whose guardian frame is not yet known closed and asks
+the guardian to close it. The guardian releases only on its own provider reads: a never-bound
+frame on an exact-name 404 plus a complete project-list read, a bound one on an exact stopped
+group. Nothing here releases anything; a sweep that stops asking leaves the frame to the
+guardian's own deadline + margin path (fail closed).
+
+Every ask is receipted as a runner event (frame id, attempt, reason, outcome, closed code, cents,
+``tries``, ``not_before``, ``final``). The latest receipt of an attempt decides whether it is
+asked again:
+
+- ``released`` / ``already_closed``: done.
+- a final refusal (the guardian answered with a closed code that no retry can change, such as
+  ``close_frame_not_applicable`` or ``reservation_missing``): ``final`` true, never asked again.
+- anything else (``requested``, ``unavailable``, another refusal): retried after an exponential
+  backoff (``not_before``); after ``MAX_TRIES`` asks the receipt is ``final`` and the sweep stops.
+
+So every attempt is receipted at most ``MAX_TRIES`` times. Due attempts are asked newest first,
+at most ``limit`` per sweep and within ``budget_seconds`` of guardian-call time, so attempts the
+guardian keeps refusing can never hold the sweep's slots ahead of a newly settled attempt.
+
+Receipts are read incrementally: one query for receipt events after the last cursor seen by this
+runner (a rowid range on ``events``), cached in the runner's provider scratch space, instead of a
+``json_extract`` scan of the event log per candidate attempt.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from .store import canonical_digest
+
+log = logging.getLogger(__name__)
+
+EVENT = "salad.guardian_frame_release_recorded"
+# Attempt phases control has closed: proven unclaimed (zero) or settled.
+CLOSED_PHASES = ("unclaimed", "settled")
+SWEEP_LIMIT = 20
+# Wall-clock bound on guardian calls per sweep (each call is itself bounded by the client).
+SWEEP_BUDGET_SECONDS = 20.0
+# Retry schedule for an outcome that may still change: BASE * 2**(tries-1), capped.
+BACKOFF_BASE_SECONDS = 60
+BACKOFF_MAX_SECONDS = 3600
+MAX_TRIES = 8
+DONE_OUTCOMES = frozenset({"released", "already_closed"})
+# Closed guardian refusal codes that no later ask can change for this frame.
+FINAL_REFUSALS = frozenset(
+    {
+        "close_frame_not_applicable",
+        "release_unclaimed_not_applicable",
+        "reconcile_not_applicable",
+        "reservation_missing",
+        "invalid_admin_request",
+    }
+)
+_STATE_KEY = "salad.guardian_frame_release"
+
+
+def _now(runner: Any) -> datetime:
+    clock = getattr(runner, "now", None)
+    value = clock() if callable(clock) else datetime.now(UTC)
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _latest_receipts(runner: Any) -> dict[str, dict[str, Any]]:
+    """The latest receipt per attempt, read incrementally after the last cursor seen."""
+    state = getattr(runner, "provider_state", None)
+    cache = state.get(_STATE_KEY) if isinstance(state, dict) else None
+    if cache is None:
+        cache = {"cursor": 0, "latest": {}}
+        if isinstance(state, dict):
+            state[_STATE_KEY] = cache
+    for row in runner.rows(
+        "SELECT cursor, payload_json FROM events WHERE cursor>? AND event_type=? ORDER BY cursor",
+        (cache["cursor"], EVENT),
+    ):
+        cache["cursor"] = row["cursor"]
+        try:
+            payload = json.loads(row["payload_json"])
+            cache["latest"][payload["attempt_id"]] = payload
+        except (ValueError, KeyError, TypeError):
+            continue
+    return cache["latest"]
+
+
+def _due(receipt: dict[str, Any] | None, now: datetime) -> bool:
+    if receipt is None:
+        return True
+    if receipt.get("outcome") in DONE_OUTCOMES or receipt.get("final"):
+        return False
+    not_before = receipt.get("not_before")
+    if not not_before:
+        return True
+    try:
+        return now >= datetime.fromisoformat(not_before)
+    except (TypeError, ValueError):
+        return True
+
+
+PAGE = 200
+
+
+def _pending(runner: Any, limit: int, now: datetime) -> list[dict[str, Any]]:
+    """Closed Salad attempts with a route that are due an ask, newest first.
+
+    Candidates are read in keyset pages (newest first) and the scan stops as soon as ``limit``
+    due attempts are found, so receipted-final rows ahead of a new attempt cost only a page
+    read each, never a full load, and can never starve it."""
+    marks = ",".join("?" for _ in CLOSED_PHASES)
+    latest = _latest_receipts(runner)
+    due: list[dict[str, Any]] = []
+    after = ("\U0010ffff", "\U0010ffff")
+    while len(due) < limit:
+        page = runner.rows(
+            f"""SELECT sa.attempt_id, sa.phase, sa.route_id, sa.proposal_digest,
+            sa.updated_at, a.campaign_id, a.settled_cents
+            FROM campaign_salad_attempts sa JOIN campaign_stage_attempts a ON a.id = sa.attempt_id
+            WHERE sa.phase IN ({marks}) AND sa.route_id IS NOT NULL
+            AND sa.proposal_digest IS NOT NULL AND (sa.updated_at, sa.attempt_id) < (?, ?)
+            ORDER BY sa.updated_at DESC, sa.attempt_id DESC LIMIT ?""",  # noqa: S608 - fixed names
+            (*CLOSED_PHASES, after[0], after[1], PAGE),
+        )
+        for row in page:
+            receipt = latest.get(row["attempt_id"])
+            if _due(receipt, now):
+                row["tries"] = int((receipt or {}).get("tries") or (1 if receipt else 0))
+                due.append(row)
+                if len(due) >= limit:
+                    return due
+        if len(page) < PAGE:
+            break
+        after = (page[-1]["updated_at"], page[-1]["attempt_id"])
+    return due
+
+
+def release_settled_frames(
+    runner: Any,
+    reader: Any,
+    limit: int = SWEEP_LIMIT,
+    *,
+    budget_seconds: float = SWEEP_BUDGET_SECONDS,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> int:
+    """Ask the guardian to close each due frame; returns how many receipts were written.
+
+    ``reader`` is the guardian reader (``read`` and ``release``); without one nothing is asked
+    and nothing is receipted. Stops after ``limit`` attempts or once ``budget_seconds`` of
+    ``monotonic`` time has been spent. Never raises out of a guardian call: a failed ask is
+    receipted and retried after its backoff."""
+    from .campaign_runner import _LeaseLost
+
+    release = getattr(reader, "release", None)
+    if reader is None or release is None:
+        return 0
+    started = monotonic()
+    now = _now(runner)
+    written = 0
+    for row in _pending(runner, limit, now):
+        if monotonic() - started >= budget_seconds:
+            break
+        reservation = canonical_digest([row["route_id"], row["proposal_digest"]])
+        unclaimed = row["phase"] == "unclaimed"
+        try:
+            record = reader.read(reservation)
+            if record is not None and record["verdict"] != "open":
+                result = {"outcome": "already_closed", "code": None}
+            else:
+                result = release(
+                    reservation,
+                    "unclaimed" if unclaimed else "close",
+                    "reconcile_unclaimed",
+                )
+        except _LeaseLost:
+            raise
+        except Exception as error:  # noqa: BLE001 - a failed ask is retried after its backoff
+            log.error("guardian frame release ask failed: %s", type(error).__name__)
+            result = {"outcome": "unavailable", "code": None}
+        try:
+            _receipt(runner, row, reservation, unclaimed, result, now)
+            written += 1
+        except _LeaseLost:
+            raise
+        except Exception as error:  # noqa: BLE001 - unreceipted: asked again next sweep
+            log.error("guardian frame release receipt failed: %s", type(error).__name__)
+            continue
+    return written
+
+
+def _schedule(tries: int, result: dict[str, Any], now: datetime) -> tuple[bool, str | None]:
+    """(final, not_before) for an ask that has now been made ``tries`` times."""
+    if result["outcome"] in DONE_OUTCOMES:
+        return False, None
+    if result["outcome"] == "refused" and result.get("code") in FINAL_REFUSALS:
+        return True, None
+    if tries >= MAX_TRIES:
+        return True, None
+    delay = min(BACKOFF_BASE_SECONDS * 2 ** (tries - 1), BACKOFF_MAX_SECONDS)
+    return False, (now + timedelta(seconds=delay)).isoformat()
+
+
+def _receipt(runner, row, reservation, unclaimed, result, now) -> None:
+    tries = row["tries"] + 1
+    final, not_before = _schedule(tries, result, now)
+    payload = {
+        "attempt_id": row["attempt_id"],
+        "frame_id": reservation,
+        "route_id": row["route_id"],
+        "reason": "reconcile_unclaimed" if unclaimed else "attempt_settled",
+        "request": "unclaimed" if unclaimed else "close",
+        "outcome": result["outcome"],
+        "code": result["code"],
+        "tries": tries,
+        "not_before": not_before,
+        "final": final,
+        "settlement_cents": int(row["settled_cents"] or 0),
+        "operational_only": True,
+    }
+    with runner.connection() as connection:
+        hold = getattr(runner, "_hold_lease", None)
+        if callable(hold):
+            hold(connection)
+        campaign = connection.execute(
+            "SELECT * FROM campaigns WHERE id=?", (row["campaign_id"],)
+        ).fetchone()
+        runner.store.record_runner_event(connection, dict(campaign), EVENT, payload)

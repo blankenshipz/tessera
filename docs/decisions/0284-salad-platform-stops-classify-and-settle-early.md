@@ -90,7 +90,8 @@ its live-check child, which can still renew a lapsed lease with the trusted stor
    out, the deadline is 3600 s (`CHARGE_DEADLINE_SECONDS`).
 6. **Who owns a loss.** Each attempt fact has `cause_owner`:
    - `platform` when the stored failure class is infrastructure (`infra_failure`);
-   - `stage` for any other `failed_permanent` attempt with a class;
+   - `stage` for any other `failed_permanent` attempt, with a class or without one (a missing
+     class is never taken as the platform's);
    - otherwise null.
 
    It is derived from the stored class only. A resubmission or rerun gate should count only

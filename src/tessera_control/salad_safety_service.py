@@ -21,6 +21,7 @@ import re
 import selectors
 import signal
 import socket
+import sqlite3
 import ssl
 import stat
 import struct
@@ -829,6 +830,58 @@ REASON_LOST_CREATE_ABSENT = "lost_create_absent"
 REASON_CREATE_REJECTED_ABSENT = "create_rejected_absent"
 REASON_OPERATOR_LOST_CREATE_ABSENT = "operator_lost_create_absent"
 REASON_NEVER_READY_ABSENT = "never_ready_absent"
+# Control's proof that it holds no create or start claim for an operation (a closed set). It is
+# a request, never evidence: the guardian still needs its own exact-name 404 and complete
+# project-list reads to release the frame (``release_unclaimed``).
+UNCLAIMED_PROOF = "no_create_or_start_claim"
+UNCLAIMED_REASONS = frozenset({"reconcile_unclaimed", "auto_unclaimed_close"})
+UNCLAIMED_SOURCE = "control_unclaimed"
+# Most blocking frames a fence refusal names (names and closed tokens only).
+FENCE_BLOCKERS_MAX = 8
+# A locked or busy service database (a reader or writer holding it past the busy timeout) must
+# not fail frames closed nor kill the guardian: the pass is journaled, the loop reads unready
+# (admission stays closed) and the next pass retries after a bounded backoff. A lock that
+# persists this many passes in a row raises, so the process exits visibly.
+DB_BUSY_PASS_LIMIT = 20
+DB_BUSY_BACKOFF_SECONDS = 0.5
+DB_BUSY_BACKOFF_MAX_SECONDS = 5.0
+DB_BUSY_REASON = "guardian_db_busy"
+# Startup attempts of the service build before a busy/locked database counts as a failure.
+DB_BUSY_STARTUP_ATTEMPTS = 20
+_BUSY_CODES = frozenset({5, 6})  # SQLITE_BUSY, SQLITE_LOCKED (extended codes keep the low byte)
+_BUSY_PREFIXES = ("database is locked", "database table is locked", "database is busy")
+
+
+def is_db_busy(error):
+    """True only for a sqlite busy/locked error: by error code, else by the message class."""
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    code = getattr(error, "sqlite_errorcode", None)
+    if type(code) is int:
+        return code & 0xFF in _BUSY_CODES
+    return str(error).lower().startswith(_BUSY_PREFIXES)
+
+
+class GuardianDbBusyLimit(RuntimeError):
+    """The service database stayed busy/locked for ``DB_BUSY_PASS_LIMIT`` loop passes in a row."""
+
+
+def open_with_retry(build, *, attempts=DB_BUSY_STARTUP_ATTEMPTS, sleep=None):
+    """Build the service, retrying only a busy/locked database; any other failure raises at once.
+
+    Startup still fails for genuine prerequisite failures (configuration, credentials, TLS,
+    socket), not because a reader held the database for a moment. A lock that outlasts every
+    attempt raises the last error. A failed build closes its own connections."""
+    sleep = time.sleep if sleep is None else sleep
+    for attempt in range(1, attempts + 1):
+        try:
+            return build()
+        except sqlite3.OperationalError as error:
+            if not is_db_busy(error) or attempt == attempts:
+                raise
+            sleep(min(DB_BUSY_BACKOFF_SECONDS * attempt, DB_BUSY_BACKOFF_MAX_SECONDS))
+
+
 ABSENT_REASONS = frozenset(
     {
         REASON_LOST_CREATE_ABSENT,
@@ -1016,6 +1069,7 @@ class SaladSafetyService(ContainerExitWatch):
         missed_poll_seconds=None,
         restart_resume_seconds=0,
         group_label=None,
+        busy_timeout_seconds=5.0,
     ):
         # Named, validated settings, one validator shared with ``--check-config``: see
         # validate_service_parameters for each range.
@@ -1062,8 +1116,121 @@ class SaladSafetyService(ContainerExitWatch):
         self.organization_ids, self.reference, self.version = organization_ids, reference, version
         self.destination, self.transport_factory = destination, transport_factory
         self.jwt = verifier or SaladWorkloadJWT(clock=clock)
+        if (
+            type(busy_timeout_seconds) not in {int, float}
+            or not math.isfinite(busy_timeout_seconds)
+            or not 0 < busy_timeout_seconds <= 60
+        ):
+            raise ValueError("busy_timeout_seconds")
         self.custody = SaladCustody(root / "custody.db", clock=clock)
-        self.db = private_database(root / "service.db")
+        self.db = self.guardian = None
+        try:
+            # An explicit busy timeout: a reader holding the file delays a write at most this long.
+            self.db = private_database(root / "service.db", timeout=busy_timeout_seconds)
+            self._prepare_database()
+            self._alive_written = None
+            # Read before anything this process does; a frame named here may stay armed.
+            outage, candidates = self._restart_candidates()
+            try:
+                self.guardian = SaladGuardian(
+                    root / "guardian.db",
+                    custody=self.custody,
+                    observe=self._observe,
+                    stop=self._stop,
+                    clock=clock,
+                    allocation_seconds=allocation_deadline_seconds,
+                    provisioning_seconds=provisioning_deadline_seconds,
+                    custody_started=self._custody_started,
+                    custody_work_started=self._custody_work_started,
+                    max_prestart_rebinds=max_prestart_rebinds,
+                    prestart_read_deadline_seconds=prestart_read_deadline_seconds,
+                    service_stop_cause=self._recorded_stop_cause,
+                    # The guardian narrows these to the operations whose own rules still hold.
+                    resume_operations=frozenset(op for op in candidates.values() if op is not None),
+                )
+            except BaseException:
+                # No guardian: nothing resumes, every frame is stop-only, as before.
+                self._restart_settle(outage, set())
+                raise
+            # A bound candidate resumes only if the guardian kept its assignment armed; an
+            # unbound one (no create was ever admitted) has nothing for the guardian to keep.
+            self.restart_resumed = frozenset(
+                reservation
+                for reservation, operation in candidates.items()
+                if operation is None or operation in self.guardian.resumed
+            )
+            self._restart_settle(outage, self.restart_resumed)
+        except BaseException:
+            # A failed build (e.g. a database locked at startup) closes its own connections, so
+            # ``open_with_retry`` never leaks one per attempt.
+            self._close_partial()
+            raise
+        self.db_busy_streak = 0
+        self.busy_unjournaled = []
+        self.busy_sleep = time.sleep
+        self.loop_at = None
+        # Real-time pacing for bounded rate-read retries (tests may replace both).
+        # Idempotent-read retries sleep a jittered share of the backoff (never longer than it,
+        # so the window arithmetic above still holds); tests replace ``retry_sleep`` to see
+        # the exact backoff.
+        self.retry_sleep, self.retry_monotonic = self._jittered_sleep, time.monotonic
+        # Per loop pass: read kind -> start of that kind's retry window (None outside a pass).
+        self.retry_windows = None
+        # Diagnostic writes (read failures, workload refusals) that themselves failed.
+        self.diagnostic_write_failures = 0
+        self.next_poll = {}
+        # The one system-events read per stopped operation runs off the loop thread.
+        self._start_events_done = []
+        self._start_events_threads = []
+        # ADR 0262: redacted stage-output diagnostics (never evidence) in the private state dir.
+        self._diagnostics_dir = root / "diagnostics"
+        self._init_exit_watch()
+        self.next_close_check = {}
+        self.next_rate = {}
+        self.next_absence = {}
+        self._absence_reads_left = LOST_CREATE_READS_PER_PASS
+        # ADR 0228: this pass's shared project group lists, keyed (organization, project), and
+        # when the pass started (absence reads stop at ABSENCE_PASS_BUDGET_SECONDS).
+        self._pass_lists = {}
+        self._pass_started = None
+        self.list_reads = 0  # list reads made by this process (diagnostic, load tests)
+        self._pass_count = 0
+        # Bound frames whose guardian stopped or reconciled them, already closed by one loop
+        # pass of this process: later passes skip them (in memory; a restart re-reads each once).
+        self._closed_frames = set()
+        # ADR 0238: bound frames seen final (guardian ``stopped``/``reconciled``, never re-armed):
+        # their frozen accrual is summed without accounting or a guardian read (``_committed``).
+        self._final_bound = set()
+        # ADR 0238: IPC drained between frames. ``ipc_drain`` is installed by ``serve`` (None:
+        # no listener, nothing to drain); the pass's IPC time and calls bound the drain.
+        self.ipc_drain = None
+        self._pass_ipc_seconds = 0.0
+        self._pass_ipc_calls = 0
+        # Unix calls served in this pass, and the time of its first HTTPS request (the old
+        # one-request slot, recorded but not charged; None while unused).
+        self._pass_unix_calls = 0
+        self._pass_https_slot_seconds = None
+        # ADR 0238: pass-time metrics for guardian health (seconds; None before a pass).
+        self.last_pass_seconds = None
+        self.last_pass_gap_seconds = None
+        self.max_pass_gap_seconds = None
+        self.passes_over_gap = 0
+        self.last_over_gap = None
+        self._last_pass_start = None
+        # ADR 0238: per-frame tick-to-tick intervals (frame rotation can stretch one frame's
+        # interval to about two pass gaps); the start-to-start pass gap never shows that.
+        self._frame_ticks = {}
+        self.last_pass_max_frame_tick_seconds = None
+        self.max_frame_tick_seconds = None
+        self.frame_ticks_over_bound = 0
+        # Exact-name reads of never-bound recovering frames in the needs-operator state: when the
+        # next is due, and the current backoff (ADR 0238; in memory, a restart reads at once).
+        self.next_name_read = {}
+        self._name_read_backoff = {}
+        self._absence_unconfirmed_reason = None
+
+    def _prepare_database(self):
+        """Create or additively upgrade the service schema (``self.db`` is open)."""
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS reservations (
                 reservation TEXT PRIMARY KEY, operation TEXT UNIQUE, tenant TEXT,
@@ -1163,103 +1330,29 @@ class SaladSafetyService(ContainerExitWatch):
             "CREATE TABLE IF NOT EXISTS fence_refusals (sequence INTEGER PRIMARY KEY, "
             "reservation TEXT, operation TEXT, at REAL, open_frames INTEGER, frame_limit INTEGER)"
         )
+        if "blockers" not in {
+            r[1] for r in self.db.execute("PRAGMA table_info(fence_refusals)").fetchall()
+        }:
+            # The open frames that made the reserve a refusal (JSON, names and tokens only).
+            self.db.execute("ALTER TABLE fence_refusals ADD COLUMN blockers TEXT")
         self.db.executescript(FRAME_RECORD_SCHEMA)
         # ADR 0242: this service's own liveness, one row written by loop passes.
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS service_state (name TEXT PRIMARY KEY, value REAL)"
         )
-        self._alive_written = None
-        # Read before anything this process does; a frame named here may stay armed.
-        outage, candidates = self._restart_candidates()
-        try:
-            self.guardian = SaladGuardian(
-                root / "guardian.db",
-                custody=self.custody,
-                observe=self._observe,
-                stop=self._stop,
-                clock=clock,
-                allocation_seconds=allocation_deadline_seconds,
-                provisioning_seconds=provisioning_deadline_seconds,
-                custody_started=self._custody_started,
-                custody_work_started=self._custody_work_started,
-                max_prestart_rebinds=max_prestart_rebinds,
-                prestart_read_deadline_seconds=prestart_read_deadline_seconds,
-                service_stop_cause=self._recorded_stop_cause,
-                # The guardian narrows these to the operations whose own rules still hold.
-                resume_operations=frozenset(op for op in candidates.values() if op is not None),
-            )
-        except BaseException:
-            # No guardian: nothing resumes, every frame is stop-only, as before.
-            self._restart_settle(outage, set())
-            raise
-        # A bound candidate resumes only if the guardian kept its assignment armed; an unbound
-        # one (no create was ever admitted) has nothing for the guardian to keep.
-        self.restart_resumed = frozenset(
-            reservation
-            for reservation, operation in candidates.items()
-            if operation is None or operation in self.guardian.resumed
-        )
-        self._restart_settle(outage, self.restart_resumed)
-        self.loop_at = None
-        # Real-time pacing for bounded rate-read retries (tests may replace both).
-        # Idempotent-read retries sleep a jittered share of the backoff (never longer than it,
-        # so the window arithmetic above still holds); tests replace ``retry_sleep`` to see
-        # the exact backoff.
-        self.retry_sleep, self.retry_monotonic = self._jittered_sleep, time.monotonic
-        # Per loop pass: read kind -> start of that kind's retry window (None outside a pass).
-        self.retry_windows = None
-        # Diagnostic writes (read failures, workload refusals) that themselves failed.
-        self.diagnostic_write_failures = 0
-        self.next_poll = {}
-        # The one system-events read per stopped operation runs off the loop thread.
-        self._start_events_done = []
-        self._start_events_threads = []
-        # ADR 0262: redacted stage-output diagnostics (never evidence) in the private state dir.
-        self._diagnostics_dir = root / "diagnostics"
-        self._init_exit_watch()
-        self.next_close_check = {}
-        self.next_rate = {}
-        self.next_absence = {}
-        self._absence_reads_left = LOST_CREATE_READS_PER_PASS
-        # ADR 0228: this pass's shared project group lists, keyed (organization, project), and
-        # when the pass started (absence reads stop at ABSENCE_PASS_BUDGET_SECONDS).
-        self._pass_lists = {}
-        self._pass_started = None
-        self.list_reads = 0  # list reads made by this process (diagnostic, load tests)
-        self._pass_count = 0
-        # Bound frames whose guardian stopped or reconciled them, already closed by one loop
-        # pass of this process: later passes skip them (in memory; a restart re-reads each once).
-        self._closed_frames = set()
-        # ADR 0238: bound frames seen final (guardian ``stopped``/``reconciled``, never re-armed):
-        # their frozen accrual is summed without accounting or a guardian read (``_committed``).
-        self._final_bound = set()
-        # ADR 0238: IPC drained between frames. ``ipc_drain`` is installed by ``serve`` (None:
-        # no listener, nothing to drain); the pass's IPC time and calls bound the drain.
-        self.ipc_drain = None
-        self._pass_ipc_seconds = 0.0
-        self._pass_ipc_calls = 0
-        # Unix calls served in this pass, and the time of its first HTTPS request (the old
-        # one-request slot, recorded but not charged; None while unused).
-        self._pass_unix_calls = 0
-        self._pass_https_slot_seconds = None
-        # ADR 0238: pass-time metrics for guardian health (seconds; None before a pass).
-        self.last_pass_seconds = None
-        self.last_pass_gap_seconds = None
-        self.max_pass_gap_seconds = None
-        self.passes_over_gap = 0
-        self.last_over_gap = None
-        self._last_pass_start = None
-        # ADR 0238: per-frame tick-to-tick intervals (frame rotation can stretch one frame's
-        # interval to about two pass gaps); the start-to-start pass gap never shows that.
-        self._frame_ticks = {}
-        self.last_pass_max_frame_tick_seconds = None
-        self.max_frame_tick_seconds = None
-        self.frame_ticks_over_bound = 0
-        # Exact-name reads of never-bound recovering frames in the needs-operator state: when the
-        # next is due, and the current backoff (ADR 0238; in memory, a restart reads at once).
-        self.next_name_read = {}
-        self._name_read_backoff = {}
-        self._absence_unconfirmed_reason = None
+
+    def _close_partial(self):
+        """Close whatever a failed build opened; never raises over the build's own error."""
+        for db in (
+            getattr(self.guardian, "db", None),
+            getattr(self.custody, "db", None),
+            self.db,
+        ):
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
 
     def _restart_candidates(self):
         """ADR 0242, before the guardian opens: (outage seconds or None, {reservation: operation
@@ -2037,19 +2130,79 @@ class SaladSafetyService(ContainerExitWatch):
                 # Never let one frame's failure skip the others; the next pass retries.
                 self.diagnostic_write_failures += 1
 
-    def _record_fence_refusal(self, reservation, operation, open_frames):
-        """Durable record of a refused reserve: the count and the limit, nothing else."""
+    def _blocking_frames(self, operation, rows=None):
+        """The open frames that make ``operation``'s reserve a refusal, at most
+        FENCE_BLOCKERS_MAX: reservation (``frame``), owning operation (``attempt``), verdict
+        (``status``) and a closed ``reason`` token. Names only: no proposal, route, tenant or
+        provider value. ``rows`` are the rows the refusal counted (``_open_frames``, so the
+        names agree with the count, ADR 0228 watch frames included); None reads them again
+        without accounting writes."""
+        if rows is None:
+            rows = self._open_frames(operation, account=False)
+        blockers = []
+        for row in rows[:FENCE_BLOCKERS_MAX]:
+            status, reason = self._blocker_state(row)
+            blockers.append(
+                dict(
+                    frame=row["reservation"], attempt=row["operation"], status=status, reason=reason
+                )
+            )
+        return blockers
+
+    def _blocker_state(self, row):
+        """(verdict, closed reason token) of one counted open frame, from its own row (and the
+        guardian's status for a bound frame). Never raises: an unreadable state is named so."""
+        try:
+            branch = self._frame_branch(row)
+            if branch == "lost_create_closed":
+                # Only counted while its late-group watch could not read (ADR 0228).
+                return "reconciled", "watch_needs_operator"
+            if branch == "bound":
+                state = self.guardian.status(row["operation"])
+                reason = state.get("reason")
+                return state["status"], (
+                    reason
+                    if type(reason) is str and re.fullmatch(r"[a-z_][a-z0-9_:]{0,63}", reason)
+                    else "bound"
+                )
+            if not row["recovery"]:
+                return "reserved", "live" if row["last_ready_at"] is None else "create_admitted"
+            if row["absence_needs_operator"]:
+                return "reserved", "absence_needs_operator"
+            if row["create_rejection"] and not row["create_rejection_voided"]:
+                source = json.loads(row["create_rejection"]).get("source")
+                if source == UNCLAIMED_SOURCE:
+                    return "reserved", (
+                        "unclaimed_release_pending"
+                        if row["last_ready_at"] is None
+                        else "unclaimed_waiting_margin"
+                    )
+                return "reserved", "create_rejection_pending"
+            if (
+                self._never_bound(row)
+                and row["last_ready_at"] is None
+                and not row["create_rejection_voided"]
+            ):
+                return "reserved", "never_ready_pending"
+            return "reserved", "lost_create_waiting_margin"
+        except Exception:
+            return "unknown", "state_unreadable"
+
+    def _record_fence_refusal(self, reservation, operation, open_frames, blockers=None):
+        """Durable record of a refused reserve: the count, the limit and the blocking frames
+        (``_blocking_frames``), so a refusal is diagnosable without a session."""
         try:
             with self.db:
                 self.db.execute(
-                    "INSERT INTO fence_refusals(reservation,operation,at,open_frames,frame_limit) "
-                    "VALUES(?,?,?,?,?)",
+                    "INSERT INTO fence_refusals(reservation,operation,at,open_frames,frame_limit,"
+                    "blockers) VALUES(?,?,?,?,?,?)",
                     (
                         reservation,
                         operation,
                         self.clock(),
                         open_frames,
                         self.max_open_billable_frames,
+                        None if blockers is None else json.dumps(blockers, sort_keys=True),
                     ),
                 )
         except Exception:
@@ -2535,10 +2688,20 @@ class SaladSafetyService(ContainerExitWatch):
 
     @staticmethod
     def _rejection_eligible_at(row):
-        """Earliest fast-release instant: settle after max(report, last ready)."""
+        """Earliest fast-release instant: settle after max(report, last ready).
+
+        None means no fast release: only the route deadline + LOST_CREATE_MARGIN_SECONDS path.
+        A control-unclaimed report (``release_unclaimed``) on a frame never admitted ``ready``
+        is eligible at once: no create could have been sent, and the recovery set with the
+        report refuses any later ``ready``. On a ready-admitted frame it gets no fast release:
+        control's "no claim" is not Salad's rejection, and a create our client gave up on can
+        still complete, which is what the deadline margin covers."""
         if not row["create_rejection"] or row["create_rejection_voided"]:
             return None
-        reported = json.loads(row["create_rejection"])["reported_at"]
+        record = json.loads(row["create_rejection"])
+        reported = record["reported_at"]
+        if record.get("source") == UNCLAIMED_SOURCE:
+            return reported if row["last_ready_at"] is None else None
         return max(reported, row["last_ready_at"] or reported) + CREATE_REJECTED_SETTLE_SECONDS
 
     def _fence(self, row):
@@ -2605,6 +2768,137 @@ class SaladSafetyService(ContainerExitWatch):
                     "UPDATE reservations SET recovery=1 WHERE reservation=?", (row["reservation"],)
                 )
         self.custody.close_writers(CustodyBinding(**json.loads(row["binding"])))
+        return self._status(self._row(row["reservation"]))
+
+    def _release_unclaimed(self, row, proof):
+        """Control's report that it holds no create or start claim for this operation.
+
+        Like ``_create_rejected`` it is a request, never evidence: it fences at once (stop-only
+        recovery, writers closed, inputs dropped) and records the proof as a create rejection
+        with source ``control_unclaimed``. A frame never admitted ``ready`` is then released
+        only on the guardian's own exact-name 404 and complete project-list reads
+        (``_resolve_lost_create(rejected=True)``), without waiting for the route deadline. A
+        ready-admitted frame gets no fast release: it stays open and counted until route
+        deadline + LOST_CREATE_MARGIN_SECONDS (``_rejection_eligible_at``). A reservation that
+        was ever bound, allocated, begun, run or output, or whose fast release was voided by a
+        group seen under its name, is fenced and refused: its frame stays open (fail closed).
+        Idempotent: the first report is kept; a released frame answers with its status."""
+        if (
+            type(proof) is not dict
+            or set(proof) != {"proof", "reason"}
+            or proof["proof"] != UNCLAIMED_PROOF
+            or type(proof["reason"]) is not str
+            or proof["reason"] not in UNCLAIMED_REASONS
+        ):
+            raise ValueError("invalid_admin_request")
+        if self._lost_create_closed(row):
+            return self._status(row)
+        if not self._never_bound(row) or row["create_rejection_voided"]:
+            self._fence(row)
+            raise ValueError("release_unclaimed_not_applicable")
+        now = self.clock()
+        record = dict(
+            reported_at=now,
+            status=0,  # control holds no create claim: none was sent by it
+            title=UNCLAIMED_PROOF,
+            detail=proof["reason"],
+            error_fields=[],
+            source=UNCLAIMED_SOURCE,
+        )
+        if self.inputs:
+            self.inputs.drop(row["operation"])
+        with self.db:
+            changed = self.db.execute(
+                "UPDATE reservations SET recovery=1,create_rejection=? WHERE reservation=? "
+                "AND create_rejection IS NULL AND create_rejection_voided=0 "
+                "AND provider_id IS NULL AND allocation IS NULL "
+                "AND machine IS NULL AND lost_create_resolution IS NULL "
+                "AND first_running_at IS NULL AND begun=0 AND output=0 AND seen_running=0 "
+                "AND allocation_uncertain=0",
+                (json.dumps(record, sort_keys=True), row["reservation"]),
+            ).rowcount
+            if changed:
+                self.db.execute(
+                    "INSERT INTO events(reservation,operation,at,kind,detail) VALUES(?,?,?,?,?)",
+                    (
+                        row["reservation"],
+                        row["operation"],
+                        now,
+                        "unclaimed_release_requested",
+                        json.dumps(record, sort_keys=True),
+                    ),
+                )
+                self._frame_note(
+                    row["reservation"],
+                    "unclaimed_release_requested",
+                    {"reason": proof["reason"]},
+                    once=True,
+                )
+            else:
+                self.db.execute(
+                    "UPDATE reservations SET recovery=1 WHERE reservation=?", (row["reservation"],)
+                )
+        self.custody.close_writers(CustodyBinding(**json.loads(row["binding"])))
+        current = self._row(row["reservation"])
+        eligible = self._rejection_eligible_at(current)
+        if eligible is not None and self.clock() >= eligible and not current["provider_id"]:
+            # The guardian's own reads decide now, not the next loop pass.
+            try:
+                self._resolve_lost_create(current, rejected=True)
+            except Exception as error:  # stays reserved and blocking; the loop retries
+                self._note_refusal(row["reservation"], error)
+        return self._status(self._row(row["reservation"]))
+
+    def _note_refusal(self, reservation, error):
+        """Receipt a refused release once per closed reason (frame record); never raises."""
+        try:
+            with self.db:
+                self._frame_note(
+                    reservation,
+                    "release_refused",
+                    {"reason": self._refusal_reason(error)},
+                    once=True,
+                )
+        except Exception:
+            self.diagnostic_write_failures += 1
+
+    @staticmethod
+    def _refusal_reason(error):
+        """A closed reason token: the service's own ValueError code, else a fixed token."""
+        text = str(error)
+        if (
+            type(error) is ValueError
+            and len(text) <= 64
+            and re.fullmatch(r"[a-z_][a-z0-9_]*", text)
+        ):
+            return text
+        return "release_read_failed"
+
+    def _close_frame(self, row):
+        """Control's settle hook for a BOUND frame: stop it and close it now if this service's
+        own exact provider read shows the group stopped, instead of waiting for the loop.
+
+        Fences (stop-only recovery, stop requested; first cause ``control_cancel``), ticks the
+        guardian and tries ``_close_uncertain_stopped``. A group not read as exactly stopped
+        leaves the frame open and fenced, with the refusal receipted once. It never releases a
+        frame with a live or unconfirmed resource. A never-bound frame is refused (use
+        ``release_unclaimed``). Idempotent: a closed frame answers with its status."""
+        if self._lost_create_closed(row):
+            return self._status(row)
+        if self._never_bound(row) or not row["provider_id"]:
+            raise ValueError("close_frame_not_applicable")
+        if self.guardian.status(row["operation"])["status"] in {"stopped", "reconciled"}:
+            return self._status(row)
+        with self.db:
+            self._first_recovery_cause(row["reservation"], "control_cancel")
+        self._fence(row)
+        row = self._row(row["reservation"])
+        try:
+            self.guardian.tick(row["operation"])
+            if self.guardian.status(row["operation"])["status"] not in {"stopped", "reconciled"}:
+                self._close_uncertain_stopped(row)
+        except Exception as error:  # still running, unreadable or ambiguous: stays open
+            self._note_refusal(row["reservation"], error)
         return self._status(self._row(row["reservation"]))
 
     @staticmethod
@@ -3627,6 +3921,8 @@ class SaladSafetyService(ContainerExitWatch):
             fields |= {"name", "seq"}
         elif action == "create_rejected":
             fields |= {"rejection"}
+        elif action == "release_unclaimed":
+            fields |= {"proof"}
         if action == "reserve" and "data_class_sealed" in body:
             # Optional so an older trusted server still reserves (as not sealed); when sent it
             # must be an exact boolean.
@@ -3792,7 +4088,7 @@ class SaladSafetyService(ContainerExitWatch):
             self._open_billable_frames(p.operation_id)
             if self.total_cap_cents is not None:
                 self._committed(exclude=reservation)
-            fenced_at = None
+            fenced_at = fenced_rows = None
             try:
                 with self.db:
                     # The total-cap check, the open-frame count and the insert are one write
@@ -3807,7 +4103,7 @@ class SaladSafetyService(ContainerExitWatch):
                         raise ValueError("total_budget_exhausted")
                     open_rows = self._open_frames(p.operation_id, account=False)
                     if len(open_rows) >= self.max_open_billable_frames:
-                        fenced_at = len(open_rows)
+                        fenced_at, fenced_rows = len(open_rows), open_rows
                         raise ValueError("single_operation_orphan_exposure")
                     if any(self._same_provider_group(o, profile) for o in open_rows):
                         # Only reachable with more than one frame allowed.
@@ -3876,8 +4172,12 @@ class SaladSafetyService(ContainerExitWatch):
             except ValueError:
                 if fenced_at is not None:
                     # Receipted after the rollback; the total-cap refusal, checked first, is
-                    # not a fence refusal.
-                    self._record_fence_refusal(reservation, p.operation_id, fenced_at)
+                    # not a fence refusal. The blockers are the rows that were counted.
+                    try:
+                        blockers = self._blocking_frames(p.operation_id, fenced_rows)
+                    except Exception:
+                        blockers = None  # the count alone is still recorded
+                    self._record_fence_refusal(reservation, p.operation_id, fenced_at, blockers)
                 raise
             # Aggregate operation cap is allocated once. The fixed smoke keeps one
             # undeclared bounded output; workload_v1 binds every declared output
@@ -3967,6 +4267,12 @@ class SaladSafetyService(ContainerExitWatch):
         elif action == "create_rejected":
             # Like cancel, only fences: never gated on loop or budget readiness.
             return self._create_rejected(row, body["rejection"])
+        elif action == "release_unclaimed":
+            # Like create_rejected: fences at once; a release needs this service's own reads.
+            return self._release_unclaimed(row, body["proof"])
+        elif action == "close_frame":
+            # Like cancel: stop-only, never gated on loop or verifier readiness.
+            return self._close_frame(row)
         elif action == "import":
             # A cancelled/unknown guardian is not a terminal provider readback.
             # Sealing here would otherwise close writers and expose retained bytes
@@ -4066,11 +4372,64 @@ class SaladSafetyService(ContainerExitWatch):
         self.retry_windows = {}
         try:
             self._loop_pass()
+            self.db_busy_streak = 0
+            self._journal_pending_busy()
+        except sqlite3.OperationalError as error:
+            if not is_db_busy(error):
+                raise
+            self._loop_db_busy(error)
         finally:
             self.retry_windows = None
             # Outside a pass nothing is shared: an admin read (an operator reconcile) reads fresh.
             self._pass_lists = None
             self._pass_started = None
+
+    def _journal_pending_busy(self):
+        """Write the busy passes not yet journaled (the database itself was what was busy, so
+        the write waits for a pass that completes). Closed reason and class name only."""
+        while self.busy_unjournaled:
+            at, name = self.busy_unjournaled[0]
+            try:
+                with self.db:
+                    self.db.execute(
+                        "INSERT INTO events(reservation,operation,at,kind,detail) "
+                        "VALUES(?,?,?,?,?)",
+                        (None, None, at, DB_BUSY_REASON, name),
+                    )
+            except sqlite3.Error:
+                self.diagnostic_write_failures += 1
+                del self.busy_unjournaled[:-DB_BUSY_PASS_LIMIT]  # bounded memory
+                return
+            self.busy_unjournaled.pop(0)
+
+    def _loop_db_busy(self, error):
+        """A busy/locked service database in one pass: journal a closed reason, read unready,
+        back off. Admission stays fail closed (``guardian_loop_unready``) until a pass
+        completes. Only the error's class name is recorded, never its text. A lock that
+        outlasts DB_BUSY_PASS_LIMIT consecutive passes raises, so the process exits visibly."""
+        self.loop_at = None
+        self.db_busy_streak += 1
+        name = type(error).__name__
+        print(
+            json.dumps(
+                dict(
+                    service="salad-guardian",
+                    state="degraded",
+                    reason=DB_BUSY_REASON,
+                    error_type=name,
+                    streak=self.db_busy_streak,
+                )
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+        self.busy_unjournaled.append((self.clock(), name))
+        self._journal_pending_busy()
+        if self.db_busy_streak >= DB_BUSY_PASS_LIMIT:
+            raise GuardianDbBusyLimit(DB_BUSY_REASON) from None
+        self.busy_sleep(
+            min(DB_BUSY_BACKOFF_SECONDS * self.db_busy_streak, DB_BUSY_BACKOFF_MAX_SECONDS)
+        )
 
     def _absence_pass_open(self):
         """True while this pass may still start an absence or watch read (ADR 0228): always
@@ -4415,6 +4774,7 @@ class SaladSafetyService(ContainerExitWatch):
         self.last_pass_max_frame_tick_seconds = None
         for gone in set(self._frame_ticks) - set(frames):
             del self._frame_ticks[gone]
+        busy = None
         for index, reservation in enumerate(frames):
             if index:
                 # ADR 0238: pending heartbeats and ready calls are answered between frames.
@@ -4429,9 +4789,15 @@ class SaladSafetyService(ContainerExitWatch):
                 # One frame's failure never aborts the pass for the others nor skips the
                 # aggregate cap below: that frame is failed closed and reported.
                 self._loop_frame_failed(reservation, error)
+                if is_db_busy(error):
+                    # ADR 0287: the frame is still failed closed above; a locked service
+                    # database also keeps admission closed (the pass reads unready below).
+                    busy = error
         if self.total_cap_cents is not None:
             # After every frame was accounted and polled: the aggregate over all frames.
             self._enforce_total_cap()
+        if busy is not None:
+            raise busy  # ``loop`` journals it; loop_at is not advanced (admission closed)
         self.loop_at = self.clock()
         self.last_pass_seconds = max(0.0, self.loop_at - self._pass_started)
         self._note_alive(self.loop_at)
@@ -4633,8 +4999,11 @@ class SaladSafetyService(ContainerExitWatch):
                                     now,
                                     self._absence_unconfirmed_reason or "read_failed",
                                 )
-                        except Exception:
-                            pass  # stays reserved and blocking
+                            # The refusal's closed reason is receipted once per reason.
+                            self._note_refusal(reservation, error)
+                        except Exception as error:
+                            # Stays reserved and blocking; the reason is receipted once.
+                            self._note_refusal(reservation, error)
                     return
             else:
                 return
@@ -6048,16 +6417,20 @@ def main(argv=None):
         jwt = SaladWorkloadJWT()
         with alarm_budget(2):
             jwt.refresh()  # Explicit run only; fixed public JWKS, never provider effect.
-        service = SaladSafetyService(
-            cfg["state_directory"],
-            organization_ids=cfg["organization_ids"],
-            resolver=resolver,
-            reference=cfg["credential_reference"],
-            version=cfg["credential_version"],
-            destination=cfg["destination"],
-            verifier=jwt,
-            control_origin=cfg.get("control_origin"),
-            **params,
+        # A database briefly locked at startup (a reader, a backup) is retried with backoff;
+        # every other failure still refuses at once.
+        service = open_with_retry(
+            lambda: SaladSafetyService(
+                cfg["state_directory"],
+                organization_ids=cfg["organization_ids"],
+                resolver=resolver,
+                reference=cfg["credential_reference"],
+                version=cfg["credential_version"],
+                destination=cfg["destination"],
+                verifier=jwt,
+                control_origin=cfg.get("control_origin"),
+                **params,
+            )
         )
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_3

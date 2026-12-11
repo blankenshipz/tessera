@@ -12,6 +12,7 @@ them the provider is registered but refuses every Salad stage ("specified, not e
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -126,6 +127,8 @@ ROUTE_SLOT_SQL = (
 RUNTIME_CUSTODY_REASONS = frozenset({"custody", "input_fetch", "input_unavailable", "output_plan"})
 RUNTIME_ENTRY_REASONS = frozenset({"entry", "entry_timeout"})
 RUNTIME_EXIT_SIGNAL = "runtime_exit"
+
+log = logging.getLogger(__name__)
 
 
 def _provider_moved_final(final: Any) -> bool:
@@ -1996,12 +1999,26 @@ class SaladRouteProvider:
 
     def sweep(self, rt: RunnerServices) -> None:
         """Confirm bounded-hold settlements of terminal campaigns (events only), then ask
-        the guardian to delete a bounded number of settled container groups."""
+        the guardian to delete a bounded number of settled container groups and to close the
+        billable frames of attempts control has settled or proven unclaimed."""
+        from .campaign_runner import _LeaseLost
+
         self.driver(rt).sweep_unconfirmed()
         if self.settled_group_cleanup and self.guardian_reader is not None:
             from .salad_settled_cleanup import sweep_settled_groups
 
             sweep_settled_groups(rt, self.guardian_reader)
+        if self.guardian_reader is not None:
+            # Control settled these attempts; the guardian's billable-frame fence follows
+            # (ADR 0287). A failed sweep releases nothing: the frames stay fenced (fail closed).
+            from .salad_frame_release import release_settled_frames
+
+            try:
+                release_settled_frames(rt, self.guardian_reader)
+            except _LeaseLost:
+                raise
+            except Exception as error:  # noqa: BLE001 - the next sweep asks again
+                log.error("guardian frame release sweep failed: %s", type(error).__name__)
 
     # -- receipts ---------------------------------------------------------------------------
 
