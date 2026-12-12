@@ -51,6 +51,7 @@ from .campaign_models import (
     stage_provider,
 )
 from .campaign_placement_preference import GPU_TAGS
+from .models import MAX_KUBERNETES_ARGV_ITEMS
 from .salad_campaign_profiles import SaladCampaignProfile, SaladCampaignProfiles
 from .salad_workload_contract import (
     GPU_RUNTIME_MANIFEST_SCHEMA,
@@ -80,7 +81,10 @@ MAX_SALAD_SECONDS = 3600
 GUARDIAN_UNSEEN_GAP_SECONDS = 60
 ADMISSION_EXTRA_SECONDS = RESERVED_UPLOAD_GRACE_SECONDS + GUARDIAN_UNSEEN_GAP_SECONDS
 MAX_SALAD_OUTPUTS = 16
-MAX_TEMPLATE_TOKENS = 32
+# The task argv is ``[SALAD_COMMAND, *template]`` and the package allows at most
+# ``MAX_KUBERNETES_ARGV_ITEMS`` items in all, so the template leaves room for the command
+# (ADR 0290: a 32-token template was admitted, leased and then never packaged).
+MAX_TEMPLATE_TOKENS = MAX_KUBERNETES_ARGV_ITEMS - 1
 B64_CHUNK = 250
 LAUNCHER = IMAGE_ENTRIES[0]
 
@@ -554,8 +558,10 @@ def derive_candidate_config(
     if len(template) > MAX_TEMPLATE_TOKENS:
         raise _refuse(
             stage,
-            "the argv is too large to carry in a Salad workload argv (long pinned public_artifact "
-            "URLs, many pinned files or a long stage argv are the usual cause)",
+            f"the argv is too large to carry in a Salad workload argv: {len(template)} template "
+            f"tokens, at most {MAX_TEMPLATE_TOKENS} (the package allows "
+            f"{MAX_KUBERNETES_ARGV_ITEMS} argv items including the command; long pinned "
+            "public_artifact URLs, many pinned files or a long stage argv are the usual cause)",
         )
     try:
         contract = WorkloadContractV1.model_validate(

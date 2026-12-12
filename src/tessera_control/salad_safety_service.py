@@ -670,6 +670,31 @@ def admission_gap_seconds(frames):
     return frame_tick_interval_seconds(frames)
 
 
+def running_window_seconds(argv_binding, max_seconds, remaining):
+    """Billed running window: workload runtime (+ upload grace for workload_v1), never longer
+    than the ``remaining`` route window."""
+    if argv_binding == "workload_v1":
+        return min(max_seconds + RESERVED_UPLOAD_GRACE_SECONDS, remaining)
+    return min(max_seconds, remaining)
+
+
+def admission_billed_bound_seconds(argv_binding, max_seconds, remaining, frames):
+    """Billed seconds the reserve admission charges against a route's ``max_cost_cents``: the
+    running window plus the admission gap for ``frames`` open frames. Allocation and image pull
+    are not billed, so the rest of the route window (the provisioning allowance) is not charged;
+    it still bounds the deadline. ``reserve`` and the live check's pre-create cost check
+    (``salad_live_check.SaladLiveSession.dispatch``) both call this, so the two bounds cannot
+    drift apart (ADR 0291)."""
+    return running_window_seconds(argv_binding, max_seconds, remaining) + admission_gap_seconds(
+        frames
+    )
+
+
+def billed_bound_cents(rate, seconds):
+    """``seconds`` of billed time at ``rate`` USD per hour, in exact (Decimal) cents."""
+    return Decimal(rate) * Decimal(str(seconds)) * 100 / 3600
+
+
 for _frames in range(1, MAX_OPEN_BILLABLE_FRAMES_LIMIT + 1):
     # Every admitted count's default bounds fit its own ceiling, and no ceiling passes the widest.
     assert unseen_run_gap_seconds(_frames) <= frame_tick_interval_seconds(_frames)
@@ -4010,9 +4035,7 @@ class SaladSafetyService(ContainerExitWatch):
     @staticmethod
     def _running_window(execution, request, remaining):
         """Billed running window: workload runtime (+ upload grace for workload_v1)."""
-        if execution.argv_binding == "workload_v1":
-            return min(request["max_seconds"] + RESERVED_UPLOAD_GRACE_SECONDS, remaining)
-        return min(request["max_seconds"], remaining)
+        return running_window_seconds(execution.argv_binding, request["max_seconds"], remaining)
 
     def admin(self, body, accepted_at=None):
         """Administrator request. ``accepted_at`` is the service clock when the
@@ -4214,8 +4237,14 @@ class SaladSafetyService(ContainerExitWatch):
             # With more than one frame allowed, a pass may read every open frame (see
             # unseen_run_gap_seconds), so the gap charged here is the configured one; above
             # four frames it is the per-frame tick interval (admission_gap_seconds).
-            billed = running + self.admission_gap_seconds
-            if rate * Decimal(str(billed)) * 100 / 3600 > profile.execution.max_cost_cents:
+            # The live check's pre-create cost check charges this same bound (ADR 0291).
+            billed = admission_billed_bound_seconds(
+                profile.execution.argv_binding,
+                request["max_seconds"],
+                body["deadline"] - now,
+                self.max_open_billable_frames,
+            )
+            if billed_bound_cents(rate, billed) > profile.execution.max_cost_cents:
                 raise ValueError("budget_insufficient")
             # Accounting writes (it commits), so bring every frame up to date before the
             # transaction; the checks inside it only read.

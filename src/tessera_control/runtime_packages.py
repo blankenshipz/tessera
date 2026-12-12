@@ -11,7 +11,7 @@ from .egress_models import EgressPolicy
 from .execution import ExecutionStore
 from .experiments import admitted_attempt_package_identity, bind_admitted_attempt_package
 from .migrations import plan_payload
-from .models import ExecutionSpec, ImageBuildPlan
+from .models import MAX_KUBERNETES_ARGV_ITEMS, ExecutionSpec, ImageBuildPlan
 from .persistent_output_storage import validate_persistent_output_storage
 from .public_fetch_models import PublicFetchPlan
 from .store import Conflict, NotFound, StoreError, _parse_utc, canonical_digest
@@ -70,7 +70,7 @@ class RuntimePackageStore(ExecutionStore):
         elif spec["profile"] == "kubernetes-opencode":
             argv = spec["argv"]
             if (
-                len(argv) > 32
+                len(argv) > MAX_KUBERNETES_ARGV_ITEMS
                 or plan["max_duration_seconds"] > 3600
                 or any(not item or len(item.encode("utf-8")) > 4096 for item in argv)
             ):

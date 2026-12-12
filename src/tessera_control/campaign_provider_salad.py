@@ -74,7 +74,7 @@ from .campaign_salad_adapter import (
 )
 from .campaign_salad_lease_cap import admission_refusal as lease_cap_admission_refusal
 from .campaign_store import SALAD_REFUSAL
-from .models import ExecutionSpec
+from .models import MAX_KUBERNETES_ARGV_ITEMS, ExecutionSpec
 from .remote_execution_models import salad_route_window_refusal
 from .route_width import ROUTE_WIDTH_ERROR, is_route_width
 from .salad_alternate_profiles import operator_chain, profile_order
@@ -819,8 +819,18 @@ class SaladRouteProvider:
             raise ValueError(f"{label}: declared outputs exceed the custody total")
         # The Kubernetes-job package refuses longer plans or argv; the lease also ends at
         # this duration, so it bounds the time humans have to resolve the attempt's reviews.
-        if stage.max_duration_seconds > 3600 or (not config.adapted and len(stage.argv) > 32):
+        if stage.max_duration_seconds > 3600:
             raise ValueError(f"{label}: max_duration_seconds <= 3600 and at most 32 argv items")
+        # ADR 0290: the package's bound is on the task argv ``execution_spec`` builds, which for
+        # an adapted stage is the command plus the contract's template (not the stage's argv).
+        planned = 1 + len(workload.argv_template) if config.adapted else len(stage.argv)
+        if planned > MAX_KUBERNETES_ARGV_ITEMS:
+            raise ValueError(
+                f"{label}: the task argv would have {planned} items (the Salad command plus "
+                f"{planned - 1} workload argv_template tokens); the Kubernetes-job package "
+                f"allows at most {MAX_KUBERNETES_ARGV_ITEMS}, so argv_template may have at most "
+                f"{MAX_KUBERNETES_ARGV_ITEMS - 1} tokens"
+            )
         if (
             public_pins(stage) is None
             and stage_has_nonpublic_input(stage)

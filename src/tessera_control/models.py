@@ -81,6 +81,13 @@ class ImageBuildPlan(StrictRequest):
     max_transfer_bytes: Annotated[int, Field(strict=True, ge=1, le=32 * 1024**3)]
 
 
+# The fixed ``kubernetes-opencode`` package allowlist (``runtime_packages``): the whole task
+# argv, command included, has at most this many items. A Salad stage's task argv is
+# ``[SALAD_COMMAND, *argv_template]``, so its template holds at most one fewer (ADR 0290); the
+# adapter and the submit check derive their bound from this one constant.
+MAX_KUBERNETES_ARGV_ITEMS = 32
+
+
 class ExecutionSpec(StrictRequest):
     argv: Annotated[list[RawString4000], Field(min_length=1, max_length=128)]
     input_snapshot_digest: Sha256Digest

@@ -202,7 +202,11 @@ It is reviewed profile data, never an execution grant.
   else is substituted and a token containing braces that is not exactly a
   placeholder is refused. The approved spec argv must equal
   `[command, *argv_template]`; `execution.argv` must equal the derived argv on
-  every use.
+  every use. A campaign stage's task argv is that derived argv, and the
+  Kubernetes-job package allows at most 32 items, so a campaign's template
+  (adapted or not) has at most 31 tokens; submit refuses more by name
+  ([ADR 0290](decisions/0290-salad-template-leaves-room-for-command.md)). The
+  contract schema keeps 32 so stored contracts still parse.
 - **Environment.** `env` replaces the PYTHONUNBUFFERED/OMP_NUM_THREADS allowlist
   for these profiles only and must equal `execution.env`. Keys match
   `^[A-Z][A-Z0-9_]{0,63}$`, at most 32 entries, values are 0-512 printable
@@ -653,8 +657,18 @@ ledger state fence new work and trigger narrowly scoped stop/reconciliation.
 The harness consumes authenticated `published_hourly_rate_usd`,
 `estimated_exposure_cents`, `rate_unknown`, `budget_fenced` and
 `escalation_pending` status after fresh enforcing reservation. It independently
-checks accrued estimate plus remaining deadline at that rate against the reviewed
-profile cap. It does not require a nonexistent actual-billing endpoint or trust a
+checks the accrued estimate plus the rate over the guardian's billed bound against the
+reviewed profile cap (ADR 0291). The billed bound is the one the guardian's reserve
+admission charges (`salad_safety_service.admission_billed_bound_seconds`, called by both):
+the workload's running window (its seconds plus the upload grace, never past the route
+deadline) plus the admission gap for the guardian's `max_open_billable_frames`. Allocation
+and image pull are not billed, so the provisioning allowance bounds the deadline and the
+lease but is not charged. Once the status shows a run (`first_running_at`), or when it
+names no valid frame count, the whole remaining deadline is charged instead. A shortfall is
+refused before dispatch as `exposure cap below billed bound: need N c, hold M c` (receipt
+error detail `exposure_cap_below_billed_bound`); `unknown exposure blocks new work` is kept
+for a missing rate or estimate, `rate_unknown`, `budget_fenced`, `escalation_pending`,
+`orphan` and `allocation_uncertain`. It does not require a nonexistent actual-billing endpoint or trust a
 config flag as current usage. Exact cancellation and stop remain available.
 
 `status.retained_output` is a read-only verified metadata projection: exact

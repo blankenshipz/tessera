@@ -543,7 +543,22 @@ def test_concrete_status_never_seals_active_writers(tmp_path, monkeypatch):
     h.server.resolver.close()
 
 
-@pytest.mark.parametrize("case", ["valid-estimate", "unknown-rate", "fenced", "over-cap"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid-estimate",
+        "valid-billed-bound",
+        "unknown-rate",
+        "fenced",
+        "escalation",
+        "orphan",
+        "allocation-uncertain",
+        "no-rate",
+        "no-exposure",
+        "over-cap",
+        "below-billed-bound",
+    ],
+)
 def test_concrete_estimated_exposure_not_fake_invoice_admission(tmp_path, monkeypatch, case):
     session, h, _ = concrete_session(tmp_path, monkeypatch)
     status = dict(
@@ -560,16 +575,42 @@ def test_concrete_estimated_exposure_not_fake_invoice_admission(tmp_path, monkey
         status["rate_unknown"] = True
     elif case == "fenced":
         status["budget_fenced"] = True
+    elif case == "escalation":
+        status["escalation_pending"] = True
+    elif case == "orphan":
+        status["orphan"] = True
+    elif case == "allocation-uncertain":
+        status["allocation_uncertain"] = True
+    elif case == "no-rate":
+        status["published_hourly_rate_usd"] = None
+    elif case == "no-exposure":
+        status["estimated_exposure_cents"] = None
     elif case == "over-cap":
         status["estimated_exposure_cents"] = "2"
+    elif case == "valid-billed-bound":
+        # ADR 0291: a status naming the guardian's frame count takes the guardian's billed
+        # bound (run + admission gap, at most 120 s here: a third of the 1-cent cap).
+        status |= dict(max_open_billable_frames=1, first_running_at=None)
+    elif case == "below-billed-bound":
+        status |= dict(max_open_billable_frames=1, first_running_at=None)
+        status["published_hourly_rate_usd"] = "5"
     monkeypatch.setattr(session.custody, "exchange", lambda body: status)
     calls = []
     monkeypatch.setattr(session.dispatcher, "dispatch", lambda *args: calls.append(args))
-    if case == "valid-estimate":
+    if case in {"valid-estimate", "valid-billed-bound"}:
         session.dispatch(h.route["id"], "create")
         assert calls == [(h.route["id"], "create")]
+    elif case in {"over-cap", "below-billed-bound"}:
+        # A cost shortfall is a known refusal with its own message (ADR 0291), still refused.
+        with pytest.raises(
+            ValueError, match=r"exposure cap below billed bound: need \d+ c, hold 1 c"
+        ) as caught:
+            session.dispatch(h.route["id"], "create")
+        assert "unknown exposure" not in str(caught.value)
+        assert caught.value.detail == "exposure_cap_below_billed_bound"
+        assert calls == []
     else:
-        with pytest.raises(ValueError, match="unknown exposure"):
+        with pytest.raises(ValueError, match="unknown exposure blocks new work"):
             session.dispatch(h.route["id"], "create")
         assert calls == []
     session.close()

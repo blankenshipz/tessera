@@ -579,14 +579,16 @@ class SaladLiveSession:
                 or status.get("escalation_pending") is not False
                 or status.get("orphan") is True
                 or status.get("allocation_uncertain") is True
-                or Decimal(exposure)
-                + Decimal(rate)
-                * Decimal(str(max(0, state["guardian_deadline"] - time.time())))
-                * 100
-                / 3600
-                > execution["max_cost_cents"]
             ):
                 raise ValueError("unknown exposure blocks new work")
+            # ADR 0291: the cost check charges billed time only, by the guardian's own bound.
+            from .salad_safety_service import billed_bound_cents
+
+            need = Decimal(exposure) + billed_bound_cents(
+                rate, _billed_bound_seconds(state, status, time.time())
+            )
+            if need > execution["max_cost_cents"]:
+                raise ExposureCapBelowBilledBound(need, execution["max_cost_cents"])
         # An observe is a read: its tighter bound keeps the next heartbeat inside the
         # guardian's silence bound (a timeout is a skippable read stall in the driver).
         with _calling("RemoteDispatcher.dispatch"):
@@ -1369,6 +1371,59 @@ def _field(value):
 def _count(value):
     """A small non-negative integer from the guardian, else None (never trusted further)."""
     return value if type(value) is int and 0 <= value <= 1_000_000 else None
+
+
+class ExposureCapBelowBilledBound(ValueError):
+    """The route's ``max_cost_cents`` (the stage's hold) is below the accrued estimate plus the
+    published rate over the billed bound (ADR 0291). A known shortfall, not unknown exposure:
+    nothing is unresolved, and waiting does not clear it. ``need`` is rounded up to a cent."""
+
+    detail = "exposure_cap_below_billed_bound"
+
+    def __init__(self, need, hold):
+        self.need_cents = math.ceil(need)
+        self.hold_cents = hold
+        super().__init__(
+            f"exposure cap below billed bound: need {self.need_cents} c, hold {hold} c"
+        )
+
+
+def _billed_bound_seconds(state, status, now):
+    """Worst-case billed seconds still ahead of a create/start, as the guardian bounds them.
+
+    Salad bills only while an instance runs, so before a run is seen the bound is the guardian's
+    own reserve admission bound (``salad_safety_service.admission_billed_bound_seconds``: the
+    workload's running window, the upload grace and the admission gap for the guardian's frame
+    count), computed here from the same proposal by the same functions. The route deadline (which
+    includes the provisioning allowance) still caps the running window; it is not itself charged.
+
+    Fail closed: when the guardian's status already shows a run (``first_running_at``), names no
+    valid frame count, or the proposal does not give the guardian's request, the whole remaining
+    route deadline is charged, as before ADR 0291."""
+    from .remote_execution_models import RemoteProposal
+    from .salad_safety_service import (
+        MAX_OPEN_BILLABLE_FRAMES_LIMIT,
+        SaladSafetyService,
+        admission_billed_bound_seconds,
+    )
+
+    remaining = max(0, state["guardian_deadline"] - now)
+    frames = status.get("max_open_billable_frames")
+    if (
+        status.get("first_running_at") is not None
+        or type(frames) is not int
+        or not 1 <= frames <= MAX_OPEN_BILLABLE_FRAMES_LIMIT
+    ):
+        return remaining
+    try:
+        proposal = RemoteProposal.model_validate(state["proposal"])
+        seconds = SaladSafetyService._request_for(proposal)["max_seconds"]
+        binding = proposal.selection.salad.execution.argv_binding
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return remaining
+    if type(seconds) is not int or seconds < 0:
+        return remaining
+    return admission_billed_bound_seconds(binding, seconds, remaining, frames)
 
 
 def _financial(status):
