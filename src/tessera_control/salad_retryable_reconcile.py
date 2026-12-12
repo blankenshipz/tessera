@@ -26,7 +26,7 @@ from .execution_models import ExecutionRequest, Revision
 from .guardian_record_reader import validate_frame_record
 from .route_state_lookup import ROUTE_LATEST_STATE_SQL
 from .salad_control_evidence import CREATE_ACKNOWLEDGED, acknowledged_create
-from .salad_guardian import REASON_OPERATOR_LOST_CREATE_HELD
+from .salad_guardian import HELD_REASONS
 from .salad_guardian_bound import _final, guardian_bound_refusal, output_kept
 from .store import Conflict, StoreError, _connect, canonical_digest, utc_now
 
@@ -87,7 +87,8 @@ _FRESH_ABSENT_REASONS = frozenset(
 
 def hold_floor(guardian_final_json: str | None) -> bool:
     """ADR 0238 (sent-create rule): True when the recorded guardian final carries the
-    never-0-cent marker (an operator's partial-list lost-create attestation after a ``ready``).
+    never-0-cent marker (an operator's partial-list lost-create attestation after a ``ready``, or
+    ADR 0288's guardian-held close of an unconfirmed frame past its deadline).
     Such an attempt is settled at its hold or refused, never at 0 cents, whatever verdict the
     guardian record reads. An unreadable final is not proof of the marker; it is refused on the
     paths that read it."""
@@ -95,7 +96,7 @@ def hold_floor(guardian_final_json: str | None) -> bool:
         final = json.loads(guardian_final_json or "null")
     except ValueError:
         return False
-    return type(final) is dict and final.get("reason") == REASON_OPERATOR_LOST_CREATE_HELD
+    return type(final) is dict and final.get("reason") in HELD_REASONS
 
 
 def _guardian_reader() -> Any:

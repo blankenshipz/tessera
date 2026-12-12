@@ -10,6 +10,7 @@ import io
 import json
 import logging
 import os
+import random
 import re
 import socket
 import sqlite3
@@ -28,7 +29,14 @@ from .remote_execution_salad import (
     PREFLIGHT_MAX_AGE_SECONDS,
     preflight_refusal,
 )
-from .salad_http import PREFLIGHT_READ_TOTAL_SECONDS, SaladHTTPTransport, not_sent_summary
+from .salad_http import (
+    PREFLIGHT_READ_TOTAL_SECONDS,
+    PREFLIGHT_RETRY_BUDGET_SECONDS,
+    SaladHTTPTransport,
+    connection_class,
+    not_sent_summary,
+    retry_preflight,
+)
 from .salad_proxy import ACTION, GUARDIAN_ONLY_OPERATIONS
 from .salad_proxy_contract import ProxyPolicy, ProxyRequest, ProxyResult
 from .salad_safety_service import (
@@ -73,6 +81,7 @@ def budget_table(**overrides):
         DISPATCH_IPC_SECONDS=DISPATCH_IPC_SECONDS,
         DISPATCH_RECHECK_SECONDS=DISPATCH_RECHECK_SECONDS,
         PREFLIGHT_READ_TOTAL_SECONDS=PREFLIGHT_READ_TOTAL_SECONDS,
+        PREFLIGHT_RETRY_BUDGET_SECONDS=PREFLIGHT_RETRY_BUDGET_SECONDS,
         PREFLIGHT_INTENT_WRITE_SECONDS=PREFLIGHT_INTENT_WRITE_SECONDS,
         PREFLIGHT_INTENT_MAX_AGE_SECONDS=PREFLIGHT_INTENT_MAX_AGE_SECONDS,
         PREFLIGHT_MAX_AGE_SECONDS=PREFLIGHT_MAX_AGE_SECONDS,
@@ -103,6 +112,14 @@ def budget_table(**overrides):
         # ... and the guardian's post-ready recheck allowance, which its lost-create margin
         # (DISPATCH_CHAIN_SECONDS) counts.
         ("PREFLIGHT_READ_TOTAL_SECONDS+USE_TIME_RECHECK_MARGIN_SECONDS", reread,
+         "DISPATCH_RECHECK_SECONDS", c["DISPATCH_RECHECK_SECONDS"]),
+        # ADR 0288: the retried preflight (every attempt keeps its own read total and stamps its
+        # own ``observed_at``, so the age rows above hold per attempt) fits the whole retry
+        # budget, and the budget plus the second recheck fits the same post-ready allowance.
+        ("PREFLIGHT_READ_TOTAL_SECONDS", c["PREFLIGHT_READ_TOTAL_SECONDS"],
+         "PREFLIGHT_RETRY_BUDGET_SECONDS", c["PREFLIGHT_RETRY_BUDGET_SECONDS"]),
+        ("PREFLIGHT_RETRY_BUDGET_SECONDS+USE_TIME_RECHECK_MARGIN_SECONDS",
+         c["PREFLIGHT_RETRY_BUDGET_SECONDS"] + c["USE_TIME_RECHECK_MARGIN_SECONDS"],
          "DISPATCH_RECHECK_SECONDS", c["DISPATCH_RECHECK_SECONDS"]),
         ("ADMIN_LOOP_FRESH_SECONDS", c["ADMIN_LOOP_FRESH_SECONDS"], "READY_TICK_SKEW_SECONDS",
          c["READY_TICK_SKEW_SECONDS"]),
@@ -177,6 +194,31 @@ class ProviderReadUnavailable(Conflict):
     address_family = None
     presend = None
     error_type = None
+    # ADR 0288: the exact HTTP status and Retry-After (whole seconds) of the last failed read, its
+    # connection class (dns, connect, tls, read_timeout, reset) when it had no status, and how
+    # many reads were made inside the retry budget. Closed values only.
+    http_status = None
+    retry_after_seconds = None
+    connection_class = None
+    attempts = None
+
+
+def provider_read_unavailable(result, attempts=1):
+    """The ``ProviderReadUnavailable`` of a failed preflight ``ProxyResult``, with every closed
+    diagnostic the transport recorded (status, Retry-After, connection class, attempts)."""
+    refusal = ProviderReadUnavailable("Fresh provider preflight unavailable.")
+    refusal.failure = refusal.reason = result.reason
+    refusal.detail = result.detail
+    refusal.field = result.field
+    refusal.request_kind = result.request_kind
+    refusal.address_family = result.address_family
+    refusal.presend = result.presend
+    refusal.error_type = result.error_type
+    refusal.http_status = result.http_status
+    refusal.retry_after_seconds = result.retry_after_seconds
+    refusal.connection_class = connection_class(result)
+    refusal.attempts = attempts
+    return refusal
 
 
 def _failed_read_diagnostics(source, state, reallocated=False):
@@ -785,8 +827,12 @@ class TrustedSaladExecutionStore(RemoteExecutionStore):
                 except ValueError:
                     raise Conflict("Salad target has no admission hook; refusing.") from None
                 state["budget_binding"] = hook(db, live, state["proposal"], op)
-                if state["desired"] != "run" or state["reallocated"]:
-                    raise Conflict("Salad execution fenced.")
+                # ADR 0288: the refusal names which route flag fenced it (a stop requested, or a
+                # receipt that recorded a changed allocation), so a receipt can tell them apart.
+                if state["desired"] != "run":
+                    raise Conflict("Salad execution fenced: route stop requested.")
+                if state["reallocated"]:
+                    raise Conflict("Salad execution fenced: route reallocated.")
                 execution = state["proposal"]["selection"]["salad"]["execution"]
                 try:
                     derived_salad_argv(
@@ -911,6 +957,12 @@ class TrustedSaladServer:
         self.store = TrustedSaladExecutionStore(state_dir, policies=[self.policy.target])
         self.store._salad_server = self
         self.transport = SaladHTTPTransport(self.policy.target.selection)
+        # Injectable so tests never sleep: pause, monotonic clock, jitter in [0, 1).
+        self._retry_sleep, self._retry_clock, self._retry_jitter = (
+            time.sleep,
+            time.monotonic,
+            random.random,
+        )
         self.inputs = inputs or ProviderInputStore(state_dir)
         # route_id -> {"expires_at": epoch seconds, "pending": ticket awaiting guardian}.
         # Held in memory only; the trusted server is the sole issuer.
@@ -947,6 +999,7 @@ class TrustedSaladServer:
             # Resolution may stall or revoke authority. Recheck before any API read.
             state = self.store.preflight_authority(self.worker, route_id, proposal, action)
             self._credential()
+            attempts = 1
             if action in {"create", "start"}:
                 if action == "create":
                     # Repeated reservation must preserve its first deadline and
@@ -956,7 +1009,7 @@ class TrustedSaladServer:
                     self.safety.ready(state)
                 state = self.store.preflight_authority(self.worker, route_id, proposal, action)
                 self._credential()
-                result = self.transport.preflight(proposal.selection, secret)
+                result, attempts = self._read_preflight(proposal.selection, secret)
             elif action == "stop":
                 # A narrowly bound stop must survive mutable configuration drift.
                 # Keep credential/authority checks and fresh scope/name/UUID proof;
@@ -970,16 +1023,7 @@ class TrustedSaladServer:
                     "read_group", proposal.selection, state["provider_id"], secret
                 )
         if result.status != "observed" or result.observation is None:
-            refusal = ProviderReadUnavailable("Fresh provider preflight unavailable.")
-            refusal.failure = result.reason
-            refusal.reason = result.reason
-            refusal.detail = result.detail
-            refusal.field = result.field
-            refusal.request_kind = result.request_kind
-            refusal.address_family = result.address_family
-            refusal.presend = result.presend
-            refusal.error_type = result.error_type
-            raise refusal
+            raise provider_read_unavailable(result, attempts)
         observation = result.observation
         preflight = dict(
             observation,
@@ -1114,6 +1158,17 @@ class TrustedSaladServer:
                 return self._refused_before_call(request, state, window, error, failure_reason)
             return ProxyResult(status="unknown", reason=failure_reason)
 
+    def _read_preflight(self, selection, secret):
+        """``(result, attempts)``: the provider preflight, read again inside
+        PREFLIGHT_RETRY_BUDGET_SECONDS while it fails with a 429, a 5xx, a timeout or a connection
+        failure (any other failure returns at once). Reads only: nothing was created or claimed."""
+        return retry_preflight(
+            lambda: self.transport.preflight(selection, secret),
+            sleep=self._retry_sleep,
+            clock=self._retry_clock,
+            jitter=self._retry_jitter,
+        )
+
     def _fresh_after_ready(self, request, state, preflight, secret):
         """The preflight to recheck after ``ready``: the given one while it still has
         USE_TIME_RECHECK_MARGIN_SECONDS of its use-time bound left, else one fresh re-read
@@ -1125,9 +1180,9 @@ class TrustedSaladServer:
             "preflight_stale"
         ):
             return preflight
-        result = self.transport.preflight(self.policy.target.selection, secret)
+        result, attempts = self._read_preflight(self.policy.target.selection, secret)
         if result.status != "observed" or result.observation is None:
-            raise ProviderReadUnavailable("Fresh provider preflight unavailable.")
+            raise provider_read_unavailable(result, attempts)
         observation = result.observation
         fresh = dict(
             observation,

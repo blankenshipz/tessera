@@ -228,6 +228,15 @@ def _prestart_failure(error, default):
             "field": _field(getattr(source, "field", None)),
             "request_kind": _closed_token(getattr(source, "request_kind", None)),
         }
+        # ADR 0288: the exact status, Retry-After, connection class and read count, only when the
+        # transport recorded them (a receipt without them keeps its digest).
+        for key in ("http_status", "retry_after_seconds", "attempts"):
+            value = getattr(source, key, None)
+            if type(value) is int:
+                result["provider_read"][key] = value
+        connection = _closed_token(getattr(source, "connection_class", None))
+        if connection is not None:
+            result["provider_read"]["connection_class"] = connection
     return result
 
 
@@ -1501,10 +1510,18 @@ START_PREFLIGHT_BACKOFF_SECONDS = (2, 4, 8)
 SETTLE_READ_WINDOW_SECONDS = 60
 SETTLE_READ_BACKOFF_SECONDS = (2, 4, 5)
 SETTLE_READ_ATTEMPTS = 20
+# The longest Retry-After a settle read waits for (the window above still bounds the whole wait).
+SETTLE_RETRY_AFTER_CAP_SECONDS = 10
 # Closed vocabulary of the receipt's ``prestart_settle_read`` block.
 SETTLE_READ_CALLS = frozenset({"observe", "keepalive"})
 SETTLE_READ_REASONS = frozenset({"read_unavailable", "conflict_state", "timeout", "other"})
 HTTP_STATUS_CLASSES = frozenset({"2xx", "3xx", "4xx", "5xx", "none"})
+
+
+def _read_http_status(error):
+    """The exact HTTP status a failed fresh provider read recorded (100-599), else None."""
+    status = getattr(error, "http_status", None)
+    return status if type(status) is int and 100 <= status <= 599 else None
 
 
 def _settle_read_failure(error):
@@ -1523,7 +1540,10 @@ def _settle_read_failure(error):
         if match:
             status_class = match.group(1) + "xx"
         reason = "timeout" if detail == "timeout" else "read_unavailable"
-        transient = status_class in {"5xx", "none"} and not is_deterministic_read_failure(error)
+        # A 429 is the provider asking for a pause, not a refusal of this read (ADR 0288).
+        transient = (
+            status_class in {"5xx", "none"} or _read_http_status(error) == 429
+        ) and not is_deterministic_read_failure(error)
     elif isinstance(error, TimeoutError):
         reason, transient = "timeout", True
     elif isinstance(error, Conflict):
@@ -2599,6 +2619,13 @@ def _drive(
             "outcome": "failed",
             "elapsed_seconds": elapsed,
         }
+        # ADR 0288: the exact status beside the class (kept for compatibility), when known.
+        status = _read_http_status(error)
+        if status is not None:
+            receipt["prestart_settle_read"]["http_status"] = status
+        retry_after = getattr(error, "retry_after_seconds", None)
+        if type(retry_after) is int and status is not None:
+            receipt["prestart_settle_read"]["retry_after_seconds"] = retry_after
         return transient
 
     def deliver_inputs_retrying():
@@ -2677,6 +2704,10 @@ def _drive(
                 pause = SETTLE_READ_BACKOFF_SECONDS[
                     min(attempts - 1, len(SETTLE_READ_BACKOFF_SECONDS) - 1)
                 ]
+                # ADR 0288: honour a Retry-After the provider sent, up to a cap.
+                asked = getattr(error, "retry_after_seconds", None)
+                if type(asked) is int:
+                    pause = max(pause, min(asked, SETTLE_RETRY_AFTER_CAP_SECONDS))
                 if (
                     not transient
                     or attempts >= SETTLE_READ_ATTEMPTS

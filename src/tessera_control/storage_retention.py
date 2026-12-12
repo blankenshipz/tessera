@@ -40,6 +40,7 @@ from .storage_retention_models import (
     Candidate,
     Plan,
     RetentionPolicy,
+    disk_pressure_enabled,
     prune_enabled,
     receipt_dir,
     scheduled_enabled,
@@ -132,8 +133,11 @@ def build_plan(
     backups_only: bool = False,
     remove_unrestorable: bool = False,
     min_current_main: int = 0,
+    free_bytes: Callable[[], int] | None = None,
 ):
-    """Dry-run listing of everything the policy would delete or keep, with reasons."""
+    """Dry-run listing of everything the policy would delete or keep, with reasons.
+
+    ``free_bytes`` reads free space on the backup filesystem (default: ``shutil.disk_usage``)."""
     now = now or _now()
     policy = policy or RetentionPolicy()
     candidates: list[Candidate] = []
@@ -151,7 +155,7 @@ def build_plan(
             root,
             policy,
             now=now,
-            free_bytes=lambda: shutil.disk_usage(root).free,
+            free_bytes=free_bytes or (lambda: shutil.disk_usage(root).free),
             cache=cache,
             verify_all_bundles=remove_unrestorable,
             min_restorable_main=MIN_RESTORABLE_FOR_REMOVAL if remove_unrestorable else 0,
@@ -204,6 +208,30 @@ def _reason(error: Exception) -> str:
     return type(error).__name__
 
 
+def free_space_reader(policy: RetentionPolicy) -> Callable[[], int]:
+    """Free bytes on the backup filesystem (its nearest existing ancestor); raises if unread."""
+    from .disk_guard import _measure
+
+    assert policy.backup_root is not None
+    root = Path(policy.backup_root)
+    return lambda: _measure(root, None)[1]
+
+
+def _pressure_refusal(policy: RetentionPolicy, free_bytes: Callable[[], int] | None) -> str | None:
+    """Why a disk-pressure timer apply may not run now, or ``None`` (fail closed)."""
+    if not disk_pressure_enabled(policy):
+        return "disk-pressure pruning is not enabled by this policy"
+    threshold = policy.disk_free_min_bytes
+    assert threshold is not None
+    try:
+        free = int((free_bytes or free_space_reader(policy))())
+    except Exception:  # noqa: BLE001 - unreadable free space never authorizes a deletion
+        return "free disk space could not be read"
+    if free >= threshold:
+        return "free disk space is no longer below disk_free_min_bytes"
+    return None
+
+
 def _write_receipt(directory: Path, name: str, receipt: dict[str, Any]) -> None:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(directory, 0o700)
@@ -231,6 +259,8 @@ def run(
     remove_unrestorable: bool = False,
     min_current_main: int | None = None,
     holding_pass_lock: bool = False,
+    disk_pressure: bool = False,
+    free_bytes: Callable[[], int] | None = None,
 ) -> dict[str, Any]:
     """Plan, and in ``apply`` mode delete; every run leaves a receipt, rewritten per deletion.
 
@@ -248,6 +278,11 @@ def run(
     An ``apply`` holds the retention pass lock from planning to the last deletion and is refused
     (with a receipt) while another pass holds it. ``holding_pass_lock`` is for the scheduled
     backup pass, which already holds it.
+
+    ``disk_pressure`` marks the timer's disk-pressure prune (ADR 0289): a ``backups_only`` timer
+    apply allowed by ``disk_pressure_auto_apply`` while free space on the backup filesystem,
+    read again here through ``free_bytes``, is below ``disk_free_min_bytes``. If free space
+    cannot be read, or is no longer below the threshold, the apply is refused.
     """
     with ExitStack() as stack:
         busy = False
@@ -270,6 +305,8 @@ def run(
             remove_unrestorable=remove_unrestorable,
             min_current_main=min_current_main,
             busy=busy,
+            disk_pressure=disk_pressure,
+            free_bytes=free_bytes,
         )
 
 
@@ -288,11 +325,15 @@ def _run(
     remove_unrestorable: bool,
     min_current_main: int | None,
     busy: bool,
+    disk_pressure: bool = False,
+    free_bytes: Callable[[], int] | None = None,
 ) -> dict[str, Any]:
     if mode not in {"dry_run", "apply"} or trigger not in {"timer", "manual", "agent"}:
         raise RetentionError("mode is dry_run or apply; trigger is timer, manual or agent")
     if remove_unrestorable and trigger != "manual":
         raise RetentionError("removing unrestorable backups is a manual run only")
+    if disk_pressure and (trigger != "timer" or not backups_only or mode != "apply"):
+        raise RetentionError("a disk-pressure prune is a backups-only timer apply")
     policy = load_policy(state_dir)
     if min_current_main is None:
         min_current_main = timer_min_current(policy) if trigger == "timer" else 0
@@ -305,6 +346,7 @@ def _run(
         backups_only=backups_only,
         remove_unrestorable=remove_unrestorable,
         min_current_main=min_current_main,
+        free_bytes=free_bytes,
     )
     receipt: dict[str, Any] = {
         "run_id": run_id,
@@ -323,6 +365,8 @@ def _run(
         "remove_unrestorable": remove_unrestorable,
         "min_current_main": min_current_main,
     }
+    if disk_pressure:
+        receipt["disk_pressure"] = True
     moment = (now or _now()).astimezone(UTC)
     name = f"{moment.strftime('%Y%m%dT%H%M%S%f')}Z-{run_id}.json"
     directory = receipt_dir(state_dir)
@@ -351,11 +395,15 @@ def _run(
             refusal = "no retention policy is configured"
         elif busy:
             refusal = "another retention pass is running; list the plan again when it ends"
+        elif disk_pressure and min_current_main < max(policy.backup_min_restorable, 2):
+            refusal = "a disk-pressure prune needs the restorable-backup floor"
+        elif disk_pressure:
+            refusal = _pressure_refusal(policy, free_bytes)
         elif trigger == "timer" and not (
             policy.auto_apply or (backups_only and prune_enabled(policy))
         ):
             refusal = "auto_apply is not enabled"
-        elif expect_plan_digest != plan.digest():
+        if refusal is None and expect_plan_digest != plan.digest():
             refusal = "the plan changed since it was listed; list it again"
         if refusal is not None:
             # A refused apply is an action too: nothing was deleted, and the receipt says why.
@@ -566,13 +614,20 @@ def tick(
             verify(state_dir, trigger="timer")
     except Exception as error:  # noqa: BLE001 - a failing sweep must never block the plan
         log.error("storage retention sweep failed: %s", type(error).__name__)
+    pruned = False
     if scheduled_enabled(policy):
         try:
             from . import backup_schedule
 
-            backup_schedule.scheduled_pass(state_dir, trigger="timer", stop=stop)
+            scheduled = backup_schedule.scheduled_pass(state_dir, trigger="timer", stop=stop)
+            pruned = isinstance(scheduled, dict) and scheduled.get("retention") is not None
         except Exception as error:  # noqa: BLE001 - a failing backup must never block the plan
             log.error("scheduled backup pass failed: %s", type(error).__name__)
+    # Every tick, not only backup passes: prune backups when free space is below the
+    # policy's threshold (ADR 0289). At most one prune per tick; never raises.
+    from .storage_retention_pressure import pressure_pass
+
+    pressure_pass(state_dir, policy, stop=stop, pruned_this_tick=pruned)
     plan = build_plan(state_dir, policy, min_current_main=timer_min_current(policy))
     if not plan.deletions():
         return None

@@ -26,6 +26,7 @@ from .campaign_infra_retry import (
     INFRA_SALAD_GUARDIAN_UNAVAILABLE,
     INFRA_SALAD_NEVER_ALLOCATED,
     INFRA_SALAD_PROVIDER_READ_FAILED,
+    INFRA_SALAD_PROVIDER_READ_UNAVAILABLE,
     INFRA_SALAD_PROVISIONING_OVERRUN,
     INFRA_SALAD_REALLOCATED,
     INFRA_SALAD_RECONCILED_NO_OUTPUT,
@@ -35,6 +36,7 @@ from .campaign_infra_retry import (
     SALAD_INTERRUPTED,
     closed_stop_cause,
     never_allocated_marked,
+    provider_read_retryable,
     provisioning_overrun,
 )
 from .campaign_models import SALAD_BACKEND, SALAD_RUNTIME, SALAD_TARGET, SaladStageSpec
@@ -1304,6 +1306,21 @@ class SaladRouteProvider:
                 evidence_digest=evidence,
                 manifest_id=attempt.get("manifest_id"),
             )
+        if self._provider_read_unavailable_prestart(rt, attempt):
+            # ADR 0288: the fresh provider preflight failed after its retry budget (429, 5xx,
+            # timeout or connection failure) before any create or start was sent: retried as
+            # infrastructure within ``retry.infra_retries``.
+            return Observation(
+                "failed_transient",
+                failure_class=INFRA_SALAD_PROVIDER_READ_UNAVAILABLE,
+                detail=(
+                    f"{INFRA_SALAD_PROVIDER_READ_UNAVAILABLE}: the provider preflight was "
+                    "unavailable before anything was sent"
+                ),
+                evidence_kind="salad_live_receipt",
+                evidence_digest=evidence,
+                manifest_id=attempt.get("manifest_id"),
+            )
         if deadline is not None and self._executor_lost(attempt):
             # ADR 0212 addendum: the executor died mid-route (route loss reported, no receipt),
             # so nothing collected the run and the guardian's route-deadline stop is the likely
@@ -1472,6 +1489,24 @@ class SaladRouteProvider:
             and record.get("class") in GUARDIAN_UNAVAILABLE_PRESTART_CLASSES
             and record.get("exception") == "GuardianUnavailable"
             and receipt.get("create_rejection") is None
+        )
+
+    def _provider_read_unavailable_prestart(
+        self, rt: RunnerServices, attempt: Mapping[str, Any]
+    ) -> bool:
+        """True only for a failed receipt that proves no start was dispatched (``_prestart_record``)
+        and whose pre-start failure is a retryable provider-read outage
+        (``provider_read_retryable``). Anything else, unreadable or older is False."""
+        if rt is None or attempt.get("id") is None or attempt.get("campaign_id") is None:
+            return False
+        try:
+            receipt = self._prestart_record(rt._one, attempt)
+        except Exception:  # noqa: BLE001 - unreadable evidence is not proof
+            return False
+        return (
+            receipt is not None
+            and receipt.get("create_rejection") is None
+            and provider_read_retryable(receipt.get("prestart_failure"))
         )
 
     @staticmethod

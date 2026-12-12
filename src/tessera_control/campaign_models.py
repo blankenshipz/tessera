@@ -2591,6 +2591,7 @@ FAILURE_CLASSES = (
     "infra_salad_reallocated",
     "infra_salad_provisioning_overrun",
     "infra_salad_guardian_unavailable",
+    "infra_salad_provider_read_unavailable",
     "infra_salad_safety_stop",
     "infra_salad_reconciled_no_output",
     "infra_reconciled_retryable",

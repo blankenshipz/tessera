@@ -155,6 +155,16 @@ service. Enable with
 `systemctl enable --now tessera-health-check-development-poll.timer
 tessera-health-check-salad-executor.timer tessera-health-check-salad-guardian.timer`.
 
+The guardian must run with `--health-file` (both guardian units pass it and create
+`/var/lib/tessera/health` through `StateDirectory=`); without it nothing records its pass gaps.
+Control reads that file for `GET /operator/health` (owner only): put
+`{"path": "/var/lib/tessera/health/salad-guardian.json", "max_age_seconds": 120}` in
+`guardian-health.json` inside the control state directory. The `guardian` section then reports
+`status`, `max_pass_gap_seconds`, `passes_over_gap`, `frame_ticks_over_bound`, `open_frames` and
+the file age. A missing, stale, unreadable or malformed file is reported as such with a critical
+`guardian_health_unavailable` alert, never as healthy; with no config the status is
+`not_configured` and no alert is raised.
+
 The guardian writes its file from its serve loop at most every 5 seconds, so a
 stale file means a stuck loop. Its authenticated endpoint (see
 `docs/salad-safety-service.md`) remains the check of record; `Restart=on-failure`

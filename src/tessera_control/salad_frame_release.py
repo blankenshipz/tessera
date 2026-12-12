@@ -24,6 +24,14 @@ So every attempt is receipted at most ``MAX_TRIES`` times. Due attempts are aske
 at most ``limit`` per sweep and within ``budget_seconds`` of guardian-call time, so attempts the
 guardian keeps refusing can never hold the sweep's slots ahead of a newly settled attempt.
 
+Receipts are written in short batches, never one write transaction per ask and never a write
+transaction held across a guardian call: the guardian is asked first, each answer is kept in
+memory, and every ``RECEIPT_BATCH`` answers (and the rest at the end of the sweep) are receipted
+in one transaction, with a short pause between batches so the first pass over a large settled
+history cannot starve the control writers (heartbeats, lease renewals) that share the database.
+An answer whose batch could not be written is asked again by the next sweep (the guardian's close
+is idempotent), exactly as a failed single receipt was.
+
 Receipts are read incrementally: one query for receipt events after the last cursor seen by this
 runner (a rowid range on ``events``), cached in the runner's provider scratch space, instead of a
 ``json_extract`` scan of the event log per candidate attempt.
@@ -52,6 +60,9 @@ SWEEP_BUDGET_SECONDS = 20.0
 BACKOFF_BASE_SECONDS = 60
 BACKOFF_MAX_SECONDS = 3600
 MAX_TRIES = 8
+# Answers receipted per write transaction, and the pause between two batches of one sweep.
+RECEIPT_BATCH = 10
+BATCH_PAUSE_SECONDS = 0.1
 DONE_OUTCOMES = frozenset({"released", "already_closed"})
 # Closed guardian refusal codes that no later ask can change for this frame.
 FINAL_REFUSALS = frozenset(
@@ -150,6 +161,7 @@ def release_settled_frames(
     *,
     budget_seconds: float = SWEEP_BUDGET_SECONDS,
     monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     """Ask the guardian to close each due frame; returns how many receipts were written.
 
@@ -165,6 +177,25 @@ def release_settled_frames(
     started = monotonic()
     now = _now(runner)
     written = 0
+    batch: list[tuple[dict[str, Any], str, bool, dict[str, Any]]] = []
+    flushed = 0
+
+    def flush() -> None:
+        nonlocal written, flushed
+        if not batch:
+            return
+        if flushed:
+            sleep(BATCH_PAUSE_SECONDS)  # yield to other control writers between batches
+        flushed += 1
+        entries = list(batch)
+        batch.clear()
+        try:
+            written += _receipt_batch(runner, entries, now)
+        except _LeaseLost:
+            raise
+        except Exception as error:  # noqa: BLE001 - unreceipted: asked again next sweep
+            log.error("guardian frame release receipt failed: %s", type(error).__name__)
+
     for row in _pending(runner, limit, now):
         if monotonic() - started >= budget_seconds:
             break
@@ -185,14 +216,10 @@ def release_settled_frames(
         except Exception as error:  # noqa: BLE001 - a failed ask is retried after its backoff
             log.error("guardian frame release ask failed: %s", type(error).__name__)
             result = {"outcome": "unavailable", "code": None}
-        try:
-            _receipt(runner, row, reservation, unclaimed, result, now)
-            written += 1
-        except _LeaseLost:
-            raise
-        except Exception as error:  # noqa: BLE001 - unreceipted: asked again next sweep
-            log.error("guardian frame release receipt failed: %s", type(error).__name__)
-            continue
+        batch.append((row, reservation, unclaimed, result))
+        if len(batch) >= RECEIPT_BATCH:
+            flush()
+    flush()
     return written
 
 
@@ -208,10 +235,10 @@ def _schedule(tries: int, result: dict[str, Any], now: datetime) -> tuple[bool, 
     return False, (now + timedelta(seconds=delay)).isoformat()
 
 
-def _receipt(runner, row, reservation, unclaimed, result, now) -> None:
+def _payload(row, reservation, unclaimed, result, now) -> dict[str, Any]:
     tries = row["tries"] + 1
     final, not_before = _schedule(tries, result, now)
-    payload = {
+    return {
         "attempt_id": row["attempt_id"],
         "frame_id": reservation,
         "route_id": row["route_id"],
@@ -225,11 +252,27 @@ def _receipt(runner, row, reservation, unclaimed, result, now) -> None:
         "settlement_cents": int(row["settled_cents"] or 0),
         "operational_only": True,
     }
+
+
+def _receipt_batch(runner, entries, now) -> int:
+    """Receipt every answer of ``entries`` in ONE short transaction (all or none); returns how
+    many were written. Nothing is asked of the guardian while the transaction is open."""
+    payloads = [(row, _payload(row, *rest, now)) for row, *rest in entries]
     with runner.connection() as connection:
         hold = getattr(runner, "_hold_lease", None)
         if callable(hold):
             hold(connection)
-        campaign = connection.execute(
-            "SELECT * FROM campaigns WHERE id=?", (row["campaign_id"],)
-        ).fetchone()
-        runner.store.record_runner_event(connection, dict(campaign), EVENT, payload)
+        campaigns: dict[str, dict[str, Any] | None] = {}
+        count = 0
+        for row, payload in payloads:
+            campaign_id = row["campaign_id"]
+            if campaign_id not in campaigns:
+                found = connection.execute(
+                    "SELECT * FROM campaigns WHERE id=?", (campaign_id,)
+                ).fetchone()
+                campaigns[campaign_id] = None if found is None else dict(found)
+            if campaigns[campaign_id] is None:
+                continue  # no campaign to attribute it to: unreceipted, asked again
+            runner.store.record_runner_event(connection, campaigns[campaign_id], EVENT, payload)
+            count += 1
+    return count

@@ -34,6 +34,7 @@ import shutil
 import sqlite3
 import stat
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -41,6 +42,7 @@ from typing import Any
 
 from tessera_control.migrations import LATEST_SCHEMA_VERSION
 from tessera_control.recovery import MAX_MANIFEST_BYTES as _MAX_BUNDLE_MANIFEST_BYTES
+from tessera_control.recovery import bundle_hold
 from tessera_control.storage_retention_models import (
     MIN_KEEP,
     Candidate,
@@ -610,16 +612,22 @@ def delete_backup(root: Path, candidate: Candidate) -> dict[str, Any]:
         raise BackupRetentionError("backup is not a plain directory")
     if directory.resolve().parent != root.resolve():
         raise BackupRetentionError("backup is not a direct child of the backup root")
-    try:
-        manifest = _manifest(directory)
-        if manifest["backup_id"] != candidate.ref or manifest["sha256"] != candidate.sha256:
-            raise BackupRetentionError("manifest changed since planning")
-        _verify_restorable(directory, manifest)
-    except (OSError, ValueError) as error:
-        raise BackupRetentionError(f"backup no longer verifies: {_why(error)}") from error
-    companion = _companion(root, name)
-    companion_bytes = _tree_bytes(companion) if companion is not None else 0
-    shutil.rmtree(directory)  # does not follow symlinks
+    with ExitStack() as stack:
+        try:
+            # A restore holds the bundle shared; it is never removed from under one.
+            stack.enter_context(bundle_hold(directory, exclusive=True))
+        except BlockingIOError:
+            raise BackupRetentionError("backup is in use by a restore") from None
+        try:
+            manifest = _manifest(directory)
+            if manifest["backup_id"] != candidate.ref or manifest["sha256"] != candidate.sha256:
+                raise BackupRetentionError("manifest changed since planning")
+            _verify_restorable(directory, manifest)
+        except (OSError, ValueError) as error:
+            raise BackupRetentionError(f"backup no longer verifies: {_why(error)}") from error
+        companion = _companion(root, name)
+        companion_bytes = _tree_bytes(companion) if companion is not None else 0
+        shutil.rmtree(directory)  # does not follow symlinks
     result = {
         "ref": candidate.ref,
         "path": name,

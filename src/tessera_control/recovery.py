@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
@@ -11,7 +12,7 @@ import sqlite3
 import stat
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
@@ -852,16 +853,44 @@ def _read_manifest(backup: Path) -> dict[str, Any]:
     return manifest
 
 
+@contextmanager
+def bundle_hold(backup: Path, *, exclusive: bool):
+    """Hold a backup bundle against removal while it is restored (ADR 0289).
+
+    A restore holds its bundle's manifest shared; retention holds it exclusively from its last
+    re-verification to the removal. Neither waits: whoever comes second is refused with
+    ``BlockingIOError``. A bundle without a readable manifest is not held (restore then fails
+    on the manifest and retention never deletes it)."""
+    try:
+        descriptor = os.open(
+            Path(backup) / BACKUP_MANIFEST, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+        )
+    except OSError:
+        yield
+        return
+    try:
+        fcntl.flock(descriptor, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(descriptor)  # closing releases the lock
+
+
 def restore_state(
     backup: Path, state_dir: Path, *, max_bytes: int | None = None
 ) -> tuple[Path, Path]:
     """Create a new held restore with all prior authority revoked.
 
-    ``max_bytes`` must cover the backup's size (the bound it was taken with)."""
+    ``max_bytes`` must cover the backup's size (the bound it was taken with). The bundle is held
+    against retention removal for the whole restore."""
     require_sqlite_runtime()
     token = _BYTE_LIMIT.set(backup_byte_limit(max_bytes))
     try:
-        return _restore_state(backup, state_dir)
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(bundle_hold(backup, exclusive=False))
+            except BlockingIOError:
+                raise StoreError("Backup is being removed by storage retention.") from None
+            return _restore_state(backup, state_dir)
     finally:
         _BYTE_LIMIT.reset(token)
 

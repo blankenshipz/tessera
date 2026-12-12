@@ -326,7 +326,11 @@ start was claimed) or `close_frame` (a bound frame). Both are requests, never ev
 the frame at once, releases a never-bound frame only on its own exact-name 404 and complete project-list read,
 and closes a bound frame only on its own stop or the provider's exact stopped read. Only a frame never
 admitted `ready` is released early. A ready-admitted frame (a create may have been sent) stays open and
-counted until route deadline + `LOST_CREATE_MARGIN_SECONDS`. A frame that was ever bound, allocated or run
+counted until `LOST_CREATE_MARGIN_SECONDS` after its last `ready` (ADR 0288; never later than route
+deadline + that margin). A never-bound recovering frame whose absence stays unprovable (reads failing or a
+partial list, never a group seen) through its needs-operator clock is closed by the guardian at route
+deadline + `UNCONFIRMED_HELD_CLOSE_MARGIN_SECONDS` as `reconciled` / `unconfirmed_deadline_held`, billed at
+its per-run cap (settled at its hold, never 0 cents); the late-group watch keeps reading its name. A frame that was ever bound, allocated or run
 is refused `release_unclaimed` and stays fenced. A refused release is noted once per reason
 (`release_refused`).
 
@@ -884,3 +888,12 @@ write); control uses it to pick the guardian that holds a frame (`salad_guardian
 (for example 4500 cents each for five guardians under a 22500-cent program); deploy-check
 refuses labels that are missing or repeated and caps that sum above the program budget.
 
+## Reading pass gaps from control
+
+Start the guardian with `--health-file`; its `guardian_passes` object (ADR 0238) carries
+`max_pass_gap_seconds`, `passes_over_gap`, `frame_ticks_over_bound` and `open_frames`. Control
+reads the file read-only (bounded, no symlinks) from the path named in `guardian-health.json` in
+its state directory (`{"path": ..., "max_age_seconds": ...}`) and shows it under `guardian` in
+`GET /operator/health`. A missing, stale, non-running, unreadable or malformed file is reported
+with a critical `guardian_health_unavailable` alert; passes over the admitted gap raise a warning.
+This is a finding only: it never stops or releases a frame.

@@ -1,0 +1,308 @@
+"""Disk-pressure backup prune, checked on every storage retention timer tick (ADR 0289).
+
+The scheduled backup pass prunes only on the passes that take a backup (about once a day), so
+when free space on the backup filesystem fell below the policy's ``disk_free_min_bytes`` between
+those passes, an operator had to list a backups-only plan and apply it by hand. This step does
+the same on every tick, through the same code path:
+
+1. Cheap check: read free space on the backup filesystem. At or above the threshold the tick
+   does nothing else and writes nothing (unless the last pressure receipt was a refusal or a
+   failure: then one ``cleared`` receipt ends the alert).
+2. Below it: take the maintenance lock shared (a restore, compaction or other exclusive
+   maintenance makes the step wait for the next tick) and the retention pass lock (a manual or
+   agent apply, or the scheduled pass, makes it wait too), build the backups-only plan under
+   the ``backup_min_restorable`` floor, and apply exactly that plan with its digest through
+   ``storage_retention.run`` (re-verification right before the first deletion, per-backup
+   reasons such as ``disk_pressure`` and a retention receipt).
+3. Fail closed: free space that cannot be read, a plan that cannot be built, a floor that
+   cannot be proven or nothing left to remove ends in a ``refused`` pressure receipt, which
+   operator health reports. Nothing is deleted.
+
+At most one prune runs per tick: the step does not run when the scheduled pass already pruned
+in this tick, nor when ``auto_apply`` is set (the tick's own apply already covers disk pressure).
+A repeated identical refusal or skip updates the newest pressure receipt instead of adding one.
+The step never raises.
+
+Receipts are ``<stamp>Z-<run id>.pressure.json`` in the retention receipt directory; the newest
+``PRESSURE_KEEP`` are kept.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import uuid
+from collections.abc import Callable
+from contextlib import ExitStack
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from . import maintenance_lock, storage_retention
+from .storage_retention_models import (
+    RetentionPolicy,
+    disk_pressure_enabled,
+    receipt_dir,
+)
+
+log = logging.getLogger(__name__)
+
+PRESSURE_SUFFIX = ".pressure.json"
+PRESSURE_KEEP = 90
+KIND = "disk_pressure_prune"
+# A repeated refusal or skip refreshes the newest receipt for this long, then a new one is written.
+REPEAT_WINDOW = timedelta(hours=24)
+_RECEIPT_BYTES = 1 << 20
+ALERTING = frozenset({"refused", "failed"})
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _receipts(state_dir: Path) -> list[Path]:
+    try:
+        return sorted(
+            (p for p in receipt_dir(state_dir).glob(f"*{PRESSURE_SUFFIX}") if p.is_file()),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+    except OSError:
+        return []
+
+
+def _read(path: Path) -> dict[str, Any] | None:
+    try:
+        if path.stat().st_size > _RECEIPT_BYTES:
+            return None
+        value = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(value, dict) or value.get("kind") != KIND:
+        return None
+    if not isinstance(value.get("status"), str):
+        return None
+    return value
+
+
+def latest(state_dir: Path) -> tuple[Path, dict[str, Any]] | None:
+    """The newest readable pressure receipt and its path, or ``None``."""
+    for path in _receipts(state_dir)[:5]:
+        value = _read(path)
+        if value is not None:
+            return path, value
+    return None
+
+
+def _parse(value: Any) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+class _Step:
+    def __init__(self, state_dir: Path, policy: RetentionPolicy, now: datetime) -> None:
+        self.state_dir, self.now = state_dir, now
+        self.run_id = uuid.uuid4().hex
+        stamp = now.astimezone(UTC).strftime("%Y%m%dT%H%M%S%f")
+        self.name = f"{stamp}Z-{self.run_id}{PRESSURE_SUFFIX}"
+        self.receipt: dict[str, Any] = {
+            "run_id": self.run_id,
+            "kind": KIND,
+            "trigger": "timer",
+            "started_at": now.isoformat(),
+            "finished_at": None,
+            "last_seen_at": now.isoformat(),
+            "repeat_count": 1,
+            "status": "started",
+            "reason": None,
+            "policy_digest": storage_retention.policy_digest(policy),
+            "threshold_bytes": policy.disk_free_min_bytes,
+            "min_restorable": policy.backup_min_restorable,
+            "free_bytes": None,
+            "free_after_bytes": None,
+            "plan_digest": None,
+            "retention_run_id": None,
+            "deleted": [],
+            "failed": [],
+            "bytes_freed": 0,
+            "alerts": [],
+        }
+
+    def finish(self, status: str, reason: str | None = None) -> dict[str, Any]:
+        self.receipt.update(status=status, reason=reason, finished_at=_now().isoformat())
+        if status in ALERTING:
+            self.receipt["alerts"] = [f"disk_pressure_prune_{status}"]
+        try:
+            if status in {"refused", "skipped"} and self._refresh_repeat():
+                return self.receipt
+            storage_retention._write_receipt(receipt_dir(self.state_dir), self.name, self.receipt)
+            for old in _receipts(self.state_dir)[PRESSURE_KEEP:]:
+                old.unlink(missing_ok=True)
+        except Exception as error:  # noqa: BLE001 - a receipt problem must not raise out
+            log.error("disk pressure receipt not written: %s", type(error).__name__)
+        return self.receipt
+
+    def _refresh_repeat(self) -> bool:
+        """Fold a repeat of the newest receipt's refusal or skip into it (no receipt spam)."""
+        found = latest(self.state_dir)
+        if found is None:
+            return False
+        path, previous = found
+        same = all(
+            previous.get(key) == self.receipt.get(key)
+            for key in ("status", "reason", "plan_digest", "policy_digest")
+        )
+        started = _parse(previous.get("started_at"))
+        if not same or started is None or self.now - started > REPEAT_WINDOW:
+            return False
+        count = previous.get("repeat_count")
+        previous["repeat_count"] = (count if isinstance(count, int) else 1) + 1
+        previous["last_seen_at"] = self.now.isoformat()
+        previous["free_bytes"] = self.receipt["free_bytes"]
+        storage_retention._write_receipt(receipt_dir(self.state_dir), path.name, previous)
+        self.receipt = previous
+        return True
+
+
+def _disabled_reason(policy: RetentionPolicy | None) -> str:
+    if policy is None:
+        return "no_policy"
+    if policy.backup_root is None or policy.disk_free_min_bytes is None:
+        return "no_threshold"
+    if policy.scheduled_backup_prune is False:
+        return "scheduled_backup_prune_false"
+    if policy.disk_pressure_auto_apply is False:
+        return "disk_pressure_auto_apply_false"
+    return "pruning_not_enabled"
+
+
+def pressure_pass(
+    state_dir: Path,
+    policy: RetentionPolicy | None = None,
+    *,
+    now: datetime | None = None,
+    free_bytes: Callable[[], int] | None = None,
+    stop: threading.Event | None = None,
+    pruned_this_tick: bool = False,
+) -> dict[str, Any]:
+    """Check free space and, under pressure, prune backups once; returns a summary, never raises.
+
+    ``free_bytes`` reads free space on the backup filesystem (tests inject it); the same reader
+    is used to plan and, inside the apply, to confirm the pressure right before deleting."""
+    state_dir = Path(state_dir)
+    try:
+        if policy is None:
+            policy = storage_retention.load_policy(state_dir)
+        if policy is None or not disk_pressure_enabled(policy):
+            # Report-only: the tick's dry run lists the plan; nothing is deleted (ADR 0289).
+            return {"kind": KIND, "status": "disabled", "reason": _disabled_reason(policy)}
+        if policy.auto_apply:
+            # The tick's own apply plans backups with disk pressure under the same floor.
+            return {"kind": KIND, "status": "covered_by_auto_apply"}
+        return _pressure(state_dir, policy, now or _now(), free_bytes, stop, pruned_this_tick)
+    except Exception as error:  # noqa: BLE001 - the timer must survive anything
+        log.error("disk pressure prune failed: %s", type(error).__name__)
+        return {"kind": KIND, "status": "failed", "reason": type(error).__name__}
+
+
+def _pressure(
+    state_dir: Path,
+    policy: RetentionPolicy,
+    now: datetime,
+    free_bytes: Callable[[], int] | None,
+    stop: threading.Event | None,
+    pruned_this_tick: bool,
+) -> dict[str, Any]:
+    reader = free_bytes or storage_retention.free_space_reader(policy)
+    threshold = policy.disk_free_min_bytes
+    assert threshold is not None
+    step = _Step(state_dir, policy, now)
+    try:
+        free = int(reader())
+    except Exception as error:  # noqa: BLE001 - fail closed: no reading, no deletion
+        log.error("disk pressure check could not read free space: %s", type(error).__name__)
+        return step.finish("refused", "disk_unreadable")
+    step.receipt["free_bytes"] = free
+    if free >= threshold:
+        found = latest(state_dir)
+        if found is not None and found[1].get("status") in ALERTING:
+            return step.finish("cleared", "free_space_above_threshold")
+        return {"kind": KIND, "status": "ok", "free_bytes": free}
+    if pruned_this_tick:
+        return {"kind": KIND, "status": "skipped", "reason": "pruned_this_tick"}
+    if stop is not None and stop.is_set():
+        return {"kind": KIND, "status": "skipped", "reason": "stopping"}
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(maintenance_lock.shared(state_dir))
+        except maintenance_lock.MaintenanceBusy:
+            return step.finish("skipped", "maintenance_busy")
+        try:
+            stack.enter_context(storage_retention.pass_lock(state_dir))
+        except BlockingIOError:
+            return step.finish("skipped", "pass_busy")
+        return _locked(state_dir, policy, step, reader)
+
+
+def _locked(
+    state_dir: Path, policy: RetentionPolicy, step: _Step, reader: Callable[[], int]
+) -> dict[str, Any]:
+    floor = storage_retention.timer_min_current(policy)
+    try:
+        plan = storage_retention.build_plan(
+            state_dir,
+            policy,
+            now=step.now,
+            backups_only=True,
+            min_current_main=floor,
+            free_bytes=reader,
+        )
+    except Exception as error:  # noqa: BLE001 - restorability not proven: nothing is deleted
+        return step.finish("refused", f"plan_failed: {storage_retention._reason(error)}")
+    step.receipt["plan_digest"] = plan.digest()
+    if not plan.deletions():
+        return step.finish("refused", "nothing_removable_above_floor")
+    try:
+        result = storage_retention.run(
+            state_dir,
+            mode="apply",
+            trigger="timer",
+            expect_plan_digest=plan.digest(),
+            now=step.now,
+            backups_only=True,
+            min_current_main=floor,
+            holding_pass_lock=True,
+            disk_pressure=True,
+            free_bytes=reader,
+        )
+    except Exception as error:  # noqa: BLE001 - refused with its own retention receipt
+        return step.finish("refused", storage_retention._reason(error))
+    step.receipt["retention_run_id"] = result.get("run_id")
+    step.receipt["deleted"] = [
+        {
+            "path": item.get("path"),
+            "backup_id": item.get("ref"),
+            "size_bytes": item.get("size_bytes"),
+            "reasons": item.get("reasons"),
+        }
+        for item in result.get("deleted", [])
+    ]
+    step.receipt["failed"] = [
+        {"backup_id": item.get("ref"), "reason": item.get("reason")}
+        for item in result.get("failed", [])
+    ]
+    step.receipt["bytes_freed"] = result.get("bytes_freed", 0)
+    try:
+        step.receipt["free_after_bytes"] = int(reader())
+    except Exception:  # noqa: BLE001 - informational only
+        step.receipt["free_after_bytes"] = None
+    if result.get("status") == "complete":
+        return step.finish("complete")
+    return step.finish("failed", "some_deletions_failed")
+
+
+__all__ = ["KIND", "PRESSURE_KEEP", "PRESSURE_SUFFIX", "latest", "pressure_pass"]

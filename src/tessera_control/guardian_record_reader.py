@@ -93,6 +93,57 @@ def validate_delete_reply(value: object, reservation: str) -> dict[str, Any] | N
     return dict(value)
 
 
+GROUP_STATE_OUTCOMES = frozenset({"exists", "stopped", "absent", "unreadable"})
+GROUP_STATE_STATUSES = frozenset(
+    {"pending", "running", "stopped", "succeeded", "failed", "deploying"}
+)
+
+
+def validate_group_state_reply(value: object, reservation: str) -> dict[str, Any] | None:
+    """The closed ``group_state`` reply for exactly this reservation, else None. ``absent``
+    must carry the guardian's proof token and a recorded identity must be a 32-hex group id;
+    no free text passes (``detail`` is a closed identifier)."""
+    from .salad_group_state import REPLY_KEYS
+
+    if type(value) is not dict or set(value) != REPLY_KEYS:
+        return None
+    count, status, detail = value["instance_count"], value["provider_status"], value["detail"]
+    label, name = value["group_label"], value["group_name"]
+    if (
+        value["reservation"] != reservation
+        or value["outcome"] not in GROUP_STATE_OUTCOMES
+        or value["identity_used"] not in {"provider_id", "group_name"}
+        or type(value["identity_recorded"]) is not bool
+        or value["identity_recorded"] != (value["identity_used"] == "provider_id")
+        or not (
+            _hex(value["provider_id"], 32)
+            if value["identity_recorded"]
+            else value["provider_id"] is None
+        )
+        or type(name) is not str
+        or not 0 < len(name) <= 200
+        or not (count is None or (type(count) is int and count >= 0))
+        or value["instance_counts_complete"] not in (None, True, False)
+        or not (status is None or status in GROUP_STATE_STATUSES)
+        or type(value["read_at"]) not in {int, float}
+        or value["read_at"] < 0
+        or type(value["provider_reads"]) is not int
+        or not 0 <= value["provider_reads"] <= 3
+        or not (detail is None or (type(detail) is str and _token_ok(detail)))
+        or not (label is None or _label_ok(label))
+        or (value["outcome"] == "absent" and detail != "name_404_list_complete")
+        or (value["outcome"] == "stopped" and status != "stopped")
+    ):
+        return None
+    return dict(value)
+
+
+def _token_ok(value: str) -> bool:
+    import re
+
+    return re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value) is not None
+
+
 class HttpsGuardianRecordReader:
     """Reads ``frame_record`` from the guardian's status reply over a pinned TLS client."""
 
@@ -193,6 +244,25 @@ class HttpsGuardianRecordReader:
             return None
         return reply["held"], reply["group_label"]
 
+    def group_state(self, reservation: str) -> dict[str, Any]:
+        """The guardian's read-only provider read of ``reservation``'s container group (its
+        ``group_state`` admin action, ``salad_group_state``). Never raises. Returns
+        ``{"outcome": "answered", "reply": <validated reply>}``, or ``{"outcome": "refused" |
+        "unavailable" | "malformed", "code": closed code or None}``."""
+        if not _hex(reservation, 64):
+            return {"outcome": "unavailable", "code": None}
+        try:
+            reply = self._client._call({"operation": "group_state", "reservation": reservation})
+        except Exception as error:  # noqa: BLE001 - only a closed outcome leaves here
+            code = getattr(error, "code", None)
+            code = code if isinstance(code, str) and len(code) <= 64 else None
+            refused = type(error).__name__ == "GuardianRefused"
+            return {"outcome": "refused" if refused else "unavailable", "code": code}
+        valid = validate_group_state_reply(reply, reservation)
+        if valid is None:
+            return {"outcome": "malformed", "code": None}
+        return {"outcome": "answered", "reply": valid}
+
 
 HOLDS_REPLY_KEYS = frozenset({"reservation", "held", "group_label"})
 MIN_GUARDIAN_READERS = 2
@@ -254,6 +324,13 @@ class GuardianReaderSet:
     def delete_settled_group(self, reservation: str) -> dict[str, Any] | None:
         reader = self.owner(reservation)
         return None if reader is None else reader.delete_settled_group(reservation)
+
+    def group_state(self, reservation: str) -> dict[str, Any]:
+        """Asked only of the one guardian that holds ``reservation`` (ADR 0280)."""
+        reader = self.owner(reservation)
+        if reader is None:
+            return {"outcome": "unavailable", "code": "guardian_owner_unresolved"}
+        return reader.group_state(reservation)
 
     def release(self, reservation: str, kind: str, reason: str) -> dict[str, Any]:
         reader = self.owner(reservation)

@@ -62,6 +62,7 @@ from .salad_guardian import (
     MIN_PROVISIONING_SECONDS,
     POSTSTART_READ_WINDOW_SECONDS,
     REASON_OPERATOR_LOST_CREATE_HELD,
+    REASON_UNCONFIRMED_DEADLINE_HELD,
     RECONCILE_OPERATOR,
     RECONCILE_PROVIDER,
     SERVICE_STOP_CAUSES,
@@ -553,6 +554,22 @@ LOST_CREATE_NEEDS_OPERATOR_MAX_BACKOFF_SECONDS = 300
 assert LOST_CREATE_WATCH_INTERVAL_SECONDS <= LOST_CREATE_NEEDS_OPERATOR_MAX_BACKOFF_SECONDS
 assert LOST_CREATE_NEEDS_OPERATOR_MAX_BACKOFF_SECONDS < LOST_CREATE_UNCONFIRMED_CLOCK_SECONDS
 LOST_CREATE_STATES = ("waiting", "unconfirmed", "needs_operator")
+# ADR 0288: a never-bound recovering frame that stays in the needs-operator lost-create state
+# (its absence unprovable because reads fail or the list is partial, never because a group was
+# seen) is closed by the guardian itself once route deadline + this margin has passed on its own
+# clock: ``reconciled`` as ``unconfirmed_deadline_held``, billed at the frame's per-run cap (its
+# hold, the most the route window could spend), never at 0 cents. Control's say-so never closes
+# it. The margin covers the lost-create margin and one whole unconfirmed clock after it.
+UNCONFIRMED_HELD_CLOSE_MARGIN_SECONDS = 3600
+assert (
+    UNCONFIRMED_HELD_CLOSE_MARGIN_SECONDS
+    >= LOST_CREATE_MARGIN_SECONDS + LOST_CREATE_UNCONFIRMED_CLOCK_SECONDS
+)
+# Closed reasons of an unproven absence that may end in that held close: the provider could not
+# be read or listed completely. ``group_seen`` and ``group_listed`` (a group under the name) never.
+UNCONFIRMED_HELD_REASONS = frozenset(
+    {"read_failed", "list_partial", "list_unavailable", "malformed"}
+)
 # ADR 0238: IPC (heartbeat, ready, status, ...) on the unix admin socket is drained between
 # frames of a pass and after it, not one call per pass. The first call of a pass is always
 # served (the old one-call slot); a further call starts only while the pass's IPC time is under
@@ -830,6 +847,8 @@ REASON_LOST_CREATE_ABSENT = "lost_create_absent"
 REASON_CREATE_REJECTED_ABSENT = "create_rejected_absent"
 REASON_OPERATOR_LOST_CREATE_ABSENT = "operator_lost_create_absent"
 REASON_NEVER_READY_ABSENT = "never_ready_absent"
+# ADR 0288: the lost-create resolution kind of the guardian's held close.
+UNCONFIRMED_HELD_KIND = "unconfirmed_deadline_held"
 # Control's proof that it holds no create or start claim for an operation (a closed set). It is
 # a request, never evidence: the guardian still needs its own exact-name 404 and complete
 # project-list reads to release the frame (``release_unclaimed``).
@@ -1223,6 +1242,7 @@ class SaladSafetyService(ContainerExitWatch):
         self.last_pass_max_frame_tick_seconds = None
         self.max_frame_tick_seconds = None
         self.frame_ticks_over_bound = 0
+        self.last_pass_open_frames = None
         # Exact-name reads of never-bound recovering frames in the needs-operator state: when the
         # next is due, and the current backoff (ADR 0238; in memory, a restart reads at once).
         self.next_name_read = {}
@@ -2071,12 +2091,16 @@ class SaladSafetyService(ContainerExitWatch):
             if account:
                 self._account(self._row(other))
             row = self._row(other)
-            if self._frame_verdict(row) not in {"stopped", "reconciled"} or (
-                # ADR 0228: a watch that could not read for its whole clock counts again.
-                self._lost_create_closed(row) and row["watch_needs_operator"]
-            ):
+            if self._counts_open(row):
                 rows.append(row)
         return rows
+
+    def _counts_open(self, row):
+        """True when ``row`` counts against ``max_open_billable_frames``."""
+        return self._frame_verdict(row) not in {"stopped", "reconciled"} or bool(
+            # ADR 0228: a watch that could not read for its whole clock counts again.
+            self._lost_create_closed(row) and row["watch_needs_operator"]
+        )
 
     @staticmethod
     def _same_provider_group(row, profile):
@@ -2275,6 +2299,7 @@ class SaladSafetyService(ContainerExitWatch):
                     "automatic": REASON_LOST_CREATE_ABSENT,
                     "create_rejected": REASON_CREATE_REJECTED_ABSENT,
                     "never_ready": REASON_NEVER_READY_ABSENT,
+                    UNCONFIRMED_HELD_KIND: REASON_UNCONFIRMED_DEADLINE_HELD,
                 }.get(
                     record["kind"],
                     REASON_OPERATOR_LOST_CREATE_HELD
@@ -2300,7 +2325,7 @@ class SaladSafetyService(ContainerExitWatch):
             status = dict(status="reserved", quarantine=True)
             if row["recovery"] and not row["allocation"]:
                 # Fail closed until this instant; then absence must be proven.
-                status["lost_create_eligible_at"] = row["deadline"] + LOST_CREATE_MARGIN_SECONDS
+                status["lost_create_eligible_at"] = self._lost_create_eligible_at(row)
             if row["create_rejection"]:
                 status["create_rejection"] = json.loads(row["create_rejection"])
                 status["create_rejected_eligible_at"] = self._rejection_eligible_at(row)
@@ -2320,6 +2345,9 @@ class SaladSafetyService(ContainerExitWatch):
                     unconfirmed_since=row["absence_unconfirmed_since"],
                     reason=row["absence_unconfirmed_reason"],
                     clock_seconds=LOST_CREATE_UNCONFIRMED_CLOCK_SECONDS,
+                    # ADR 0288: when the guardian's own held close may apply (it still needs
+                    # the needs-operator state and an unreadable, never a seen, group).
+                    held_close_eligible_at=row["deadline"] + UNCONFIRMED_HELD_CLOSE_MARGIN_SECONDS,
                 )
         status["input_delivery"] = (
             self.inputs.status(row["operation"]) if self.inputs else dict(ticket_held=False)
@@ -2673,6 +2701,106 @@ class SaladSafetyService(ContainerExitWatch):
                 )
 
     @staticmethod
+    def _lost_create_eligible_at(row):
+        """Earliest instant the lost-create absence reads may make a never-bound frame terminal.
+
+        The route deadline + LOST_CREATE_MARGIN_SECONDS bounds the last create the trusted server
+        could have been admitted to send, because ``ready`` is refused at the stop deadline.
+        ADR 0288: ``ready`` is also refused once recovery is set, and recovery is never cleared,
+        so for a recovering frame its recorded ``last_ready_at`` is the last admission there can
+        ever be. The same margin after it covers the same dispatch chain and late provider
+        materialisation, without waiting out a long route window the stop has already ended.
+        Never earlier than the deadline path for a frame that is not recovering."""
+        anchor = row["deadline"]
+        if row["recovery"] and row["last_ready_at"] is not None:
+            anchor = min(anchor, row["last_ready_at"])
+        return anchor + LOST_CREATE_MARGIN_SECONDS
+
+    def _unconfirmed_held_refusal(self, row, now):
+        """ADR 0288: None when the guardian may close this frame held; else the closed reason.
+
+        Only a never-bound recovering frame in the needs-operator lost-create state (its absence
+        unprovable for the whole unconfirmed clock) whose last unconfirmed reason is a failed or
+        incomplete read, never a group seen or listed under its name, whose fast release was
+        never voided by such a sighting, and only on the guardian's clock past route deadline +
+        UNCONFIRMED_HELD_CLOSE_MARGIN_SECONDS."""
+        if not self._never_bound(row) or not row["recovery"]:
+            return "held_close_not_applicable"
+        if row["create_rejection_voided"]:
+            return "held_close_group_seen"
+        if not row["absence_needs_operator"]:
+            return "held_close_clock_running"
+        if row["absence_unconfirmed_reason"] not in UNCONFIRMED_HELD_REASONS:
+            return "held_close_group_seen"
+        if now < row["deadline"] + UNCONFIRMED_HELD_CLOSE_MARGIN_SECONDS:
+            return "held_close_margin_pending"
+        if self._listed_present(row):
+            return "held_close_group_seen"
+        return None
+
+    def _close_unconfirmed_held(self, row, now):
+        """ADR 0288: close a never-bound recovering frame whose absence stayed unprovable.
+
+        Recorded as a lost-create resolution of kind ``unconfirmed_deadline_held`` (verdict
+        ``reconciled``, reason ``unconfirmed_deadline_held``) carrying the never-0-cent marker:
+        the billing bound is the frame's per-run cap (its hold), never an amount anyone names,
+        and the hold stays committed (``_late_watch_held``). The late-group watch keeps reading
+        the reserved name: a group seen later voids the close and is bound and stopped as any
+        late group, and a watch that cannot read for its clock counts the frame open again.
+        Returns True when it closed; refusals are noted once per reason and change nothing."""
+        refusal = self._unconfirmed_held_refusal(row, now)
+        if refusal is not None:
+            if refusal not in {"held_close_clock_running", "held_close_margin_pending"}:
+                self._note_refusal(row["reservation"], ValueError(refusal))
+            return False
+        cap = row["cost_cap"]
+        if cap is None:
+            proposal = RemoteProposal.model_validate_json(row["proposal"])
+            cap = proposal.selection.salad.execution.max_cost_cents
+        record = dict(
+            kind=UNCONFIRMED_HELD_KIND,
+            attestation=UNCONFIRMED_HELD_KIND,
+            resolved_at=now,
+            deadline=row["deadline"],
+            margin_seconds=UNCONFIRMED_HELD_CLOSE_MARGIN_SECONDS,
+            name_read="unconfirmed",
+            list_read="unconfirmed",
+            unconfirmed_reason=row["absence_unconfirmed_reason"],
+            accrued_cents=row["accrued_cents"],
+            absence_unconfirmed_since=row["absence_unconfirmed_since"],
+            needs_operator=True,
+            last_ready_at=row["last_ready_at"],
+            zero_cost_refused=True,
+            settle_floor="hold",
+            billing_bound="per_run_cap",
+            billing_bound_cents=str(cap),
+        )
+        detail = json.dumps(record, sort_keys=True)
+        with self.db:
+            changed = self.db.execute(
+                "UPDATE reservations SET lost_create_resolution=?,absence_unconfirmed_since=NULL,"
+                "absence_needs_operator=0 WHERE reservation=? AND recovery=1 "
+                "AND absence_needs_operator=1 AND create_rejection_voided=0 "
+                "AND provider_id IS NULL AND allocation IS NULL AND machine IS NULL "
+                "AND lost_create_resolution IS NULL AND first_running_at IS NULL "
+                "AND begun=0 AND output=0 AND seen_running=0 AND allocation_uncertain=0",
+                (detail, row["reservation"]),
+            ).rowcount
+            if changed != 1:
+                return False
+            self.db.execute(
+                "INSERT INTO events(reservation,operation,at,kind,detail) VALUES(?,?,?,?,?)",
+                (row["reservation"], row["operation"], now, "unconfirmed_deadline_held", detail),
+            )
+            self._frame_note(
+                row["reservation"], "lost_create_held", {"kind": UNCONFIRMED_HELD_KIND}, once=True
+            )
+        if self.inputs:
+            self.inputs.drop(row["operation"])
+        self.custody.close_writers(CustodyBinding(**json.loads(row["binding"])))
+        return True
+
+    @staticmethod
     def _never_bound(row):
         return not (
             row["provider_id"]
@@ -2965,7 +3093,7 @@ class SaladSafetyService(ContainerExitWatch):
 
         Automatic (attestation None) and operator paths share every precondition:
         recovery set, no provider_id/allocation/machine/begin/run/output ever
-        recorded, now >= route deadline + LOST_CREATE_MARGIN_SECONDS, and a fresh
+        recorded, now >= ``_lost_create_eligible_at`` (ADR 0288), and a fresh
         authenticated read of the exact reserved name returning a definite 404. That
         404's body is the same for a missing project, so both paths also need a
         project group-list read (HTTP 200, well-formed) without the name: a complete
@@ -2999,7 +3127,7 @@ class SaladSafetyService(ContainerExitWatch):
                 raise ValueError("reconcile_not_applicable")
             if now < eligible:
                 raise ValueError("create_rejection_settle_pending")
-        elif now < row["deadline"] + LOST_CREATE_MARGIN_SECONDS:
+        elif now < self._lost_create_eligible_at(row):
             raise ValueError("lost_create_margin_pending")
         # ADR 0238: the closed reason of an unconfirmed absence, for the loop's clock.
         self._absence_unconfirmed_reason = "read_failed"
@@ -3961,6 +4089,12 @@ class SaladSafetyService(ContainerExitWatch):
             return dict(
                 reservation=reservation, held=held is not None, group_label=self.group_label
             )
+        if action == "group_state":
+            # Read-only provider read of the frame's group for an operator (provider GETs
+            # only; no write, no frame fence, no verdict): ``salad_group_state``.
+            from .salad_group_state import group_state
+
+            return group_state(self, reservation)
         now = self.clock()
         if action == "reserve":
             from .experiment_budget_models import SaladBudgetBinding
@@ -4702,6 +4836,9 @@ class SaladSafetyService(ContainerExitWatch):
             max_frame_tick_seconds=self.max_frame_tick_seconds,
             frame_tick_bound_seconds=self.missed_poll_seconds,
             frame_ticks_over_bound=self.frame_ticks_over_bound,
+            # Open billable frames counted at the end of the last pass (None before one).
+            open_frames=self.last_pass_open_frames,
+            max_open_billable_frames=self.max_open_billable_frames,
         )
 
     def _note_frame_tick(self, reservation, at):
@@ -4796,6 +4933,15 @@ class SaladSafetyService(ContainerExitWatch):
         if self.total_cap_cents is not None:
             # After every frame was accounted and polled: the aggregate over all frames.
             self._enforce_total_cap()
+        if busy is None:
+            # Guardian health (pass metrics): the frames this pass counts as open, judged as
+            # the reserve fence judges them. Only this pass's frames: closed ones are final.
+            try:
+                self.last_pass_open_frames = sum(
+                    1 for reservation in frames if self._counts_open(self._row(reservation))
+                )
+            except Exception:  # noqa: BLE001 - a metric never fails the pass
+                self.last_pass_open_frames = None
         if busy is not None:
             raise busy  # ``loop`` journals it; loop_at is not advanced (admission closed)
         self.loop_at = self.clock()
@@ -4963,7 +5109,7 @@ class SaladSafetyService(ContainerExitWatch):
                 except Exception:
                     self.custody.close_writers(CustodyBinding(**json.loads(row["binding"])))
                     row = self._row(reservation)
-                    margin = now >= row["deadline"] + LOST_CREATE_MARGIN_SECONDS
+                    margin = now >= self._lost_create_eligible_at(row)
                     eligible = self._rejection_eligible_at(row)
                     rejected = eligible is not None and now >= eligible
                     never_ready = self._never_ready_eligible(row, now)
@@ -5001,6 +5147,9 @@ class SaladSafetyService(ContainerExitWatch):
                                 )
                             # The refusal's closed reason is receipted once per reason.
                             self._note_refusal(reservation, error)
+                            # ADR 0288: past route deadline + the held-close margin, an absence
+                            # that stayed unprovable closes held at the cap (never 0 cents).
+                            self._close_unconfirmed_held(self._row(reservation), self.clock())
                         except Exception as error:
                             # Stays reserved and blocking; the reason is receipted once.
                             self._note_refusal(reservation, error)

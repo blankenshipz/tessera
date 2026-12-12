@@ -101,6 +101,14 @@ RECONCILE_PROVIDER = "provider_confirmed_exact_group_stopped"
 # billed). Never an absence: the frame verdict is ``reconciled``, the guardian keeps its hold
 # committed, and control settles such an attempt at its hold or refuses, never at 0 cents.
 REASON_OPERATOR_LOST_CREATE_HELD = "operator_lost_create_held"
+# ADR 0288: the reconciled reason of the guardian's own close of a never-bound recovering frame
+# whose absence it could not prove (reads failing or the group list partial, never a group seen)
+# for its whole unconfirmed clock and past route deadline + UNCONFIRMED_HELD_CLOSE_MARGIN_SECONDS.
+# Never an absence: like the operator's held attestation, the hold stays committed and control
+# settles the attempt at its hold or refuses, never at 0 cents.
+REASON_UNCONFIRMED_DEADLINE_HELD = "unconfirmed_deadline_held"
+# Every reconciled reason that carries the never-0-cent marker.
+HELD_REASONS = frozenset({REASON_OPERATOR_LOST_CREATE_HELD, REASON_UNCONFIRMED_DEADLINE_HELD})
 # reason -> guardian event kind
 RECONCILE_REASONS = {
     RECONCILE_OPERATOR: "operator_reconciled",

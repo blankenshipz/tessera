@@ -16,6 +16,8 @@ from .storage_retention_models import POLICY_FILE, RetentionPolicy, receipt_dir
 RECEIPT_WINDOW = 30
 SCHEDULE_SUFFIX = ".backup.json"  # scheduled-backup receipts share the receipt directory
 SCHEDULE_WINDOW = 100
+PRESSURE_SUFFIX = ".pressure.json"  # disk-pressure prune receipts (ADR 0289), same directory
+PRESSURE_WINDOW = 5
 QUARANTINE_WINDOW = timedelta(days=7)
 _MAX_BYTES = 16 * 1024 * 1024
 
@@ -184,6 +186,74 @@ def schedule_status(state_dir: Path, *, now: datetime | None = None) -> dict[str
     }
 
 
+def _pressure_receipt(path: Path) -> dict[str, Any] | None:
+    try:
+        if path.stat().st_size > _MAX_BYTES:
+            return None
+        receipt = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(receipt, dict) or receipt.get("kind") != "disk_pressure_prune":
+        return None
+    if not isinstance(receipt.get("status"), str):
+        return None
+    return receipt
+
+
+def pressure_status(state_dir: Path) -> dict[str, Any]:
+    """Closed summary of the newest disk-pressure prune receipt (ADR 0289); never raises.
+
+    ``status`` is ``none`` when no tick ever found the backup filesystem under pressure."""
+    enabled = False
+    try:
+        policy = _policy(state_dir)
+        if policy is not None:
+            from .storage_retention_models import disk_pressure_enabled
+
+            enabled = bool(disk_pressure_enabled(policy)) and not policy.auto_apply
+    except Exception:
+        enabled = False
+    try:
+        paths = sorted(
+            (p for p in receipt_dir(state_dir).glob(f"*{PRESSURE_SUFFIX}") if p.is_file()),
+            key=lambda p: p.name,
+            reverse=True,
+        )[:PRESSURE_WINDOW]
+    except OSError:
+        paths = []
+    newest = None
+    unreadable = 0
+    for path in paths:
+        newest = _pressure_receipt(path)
+        if newest is not None:
+            break
+        unreadable += 1
+    if newest is None:
+        return {
+            "enabled": enabled,
+            "status": "none",
+            "reason": None,
+            "finished_at": None,
+            "last_seen_at": None,
+            "repeat_count": 0,
+            "deleted_count": 0,
+            "bytes_freed": 0,
+            "unreadable_receipts": unreadable,
+        }
+    deleted = newest.get("deleted")
+    return {
+        "enabled": enabled,
+        "status": _text(newest["status"], 20),
+        "reason": _text(newest.get("reason"), 120),
+        "finished_at": _text(newest.get("finished_at"), 40),
+        "last_seen_at": _text(newest.get("last_seen_at"), 40),
+        "repeat_count": _int(newest.get("repeat_count")),
+        "deleted_count": len(deleted) if isinstance(deleted, list) else 0,
+        "bytes_freed": _int(newest.get("bytes_freed")),
+        "unreadable_receipts": unreadable,
+    }
+
+
 def retention_status(state_dir: Path) -> dict[str, Any]:
     policy = _policy(state_dir)
     try:
@@ -191,7 +261,9 @@ def retention_status(state_dir: Path) -> dict[str, Any]:
             (
                 p
                 for p in receipt_dir(state_dir).glob("*.json")
-                if p.is_file() and not p.name.endswith(SCHEDULE_SUFFIX)
+                if p.is_file()
+                and not p.name.endswith(SCHEDULE_SUFFIX)
+                and not p.name.endswith(PRESSURE_SUFFIX)
             ),
             key=lambda p: p.name,
             reverse=True,
@@ -249,4 +321,5 @@ def retention_status(state_dir: Path) -> dict[str, Any]:
         },
         "unreadable_receipts": unreadable,
         "scheduled": schedule_status(state_dir),
+        "disk_pressure": pressure_status(state_dir),
     }

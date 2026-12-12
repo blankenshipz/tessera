@@ -304,7 +304,7 @@ The newest verified backup is never deleted, and no artifact that a live campaig
 manifest, checkpoint or unreleased hold references (or that is held). Apply deletes only what
 the listed plan contained. Each run writes a private receipt under `storage-retention/` with the
 size and digest of every deletion. `tessera serve` reports a changed plan on a timer and applies
-only when `auto_apply` is true. Status: `GET /storage-retention/status`, MCP
+only when `auto_apply` is true, except the backups-only disk-pressure prune described below. Status: `GET /storage-retention/status`, MCP
 `tessera_storage_retention_status`.
 
 `tessera retention verify` re-hashes every backup with restore's own validation and receipts which would not restore; the serve timer runs it daily (`backup_verify_interval_hours`) and status reports the last sweep.
@@ -350,6 +350,7 @@ copies after 24 hours). Artifacts, large artifacts and test scratch still need `
 | `scheduled_backup_interval_hours` | 24 | 1 to 720; how often a backup is due |
 | `scheduled_backup_max_bytes` | null | 1 GiB to 64 GiB; null means 64 GiB. The disk guard, not this cap, protects free space |
 | `scheduled_backup_prune` | null | null: prune after a backup when `auto_apply` or `scheduled_backup` is true |
+| `disk_pressure_auto_apply` | null | below `disk_free_min_bytes`, every tick prunes backups only, under the floor (ADR 0289). null: only when the scheduled pass may prune; `true`: also without `auto_apply`; `scheduled_backup_prune: false` always wins |
 | `backup_min_restorable` | 2 | 2 to 100; the timer never deletes below this many restorable current-schema backups |
 | `backup_keep_daily` | null | 1 to 3650; keep the newest backup of each of the newest N UTC days |
 | `backup_quarantine` | true | move provably bad backups and abandoned staging directories aside instead of leaving them |
@@ -434,3 +435,47 @@ backup updates the operator backup health only after the fresh bundle verifies (
 failure when the backup or its verification fails). A policy file with these keys
 is rejected by a release that predates them, and the plan digest of an earlier listing changes
 once after upgrading, so list the plan again.
+
+### Disk-pressure prune on every tick
+
+Since ADR 0289, when `disk_free_min_bytes` is set and free space on the `backup_root`
+filesystem is below it, every serve retention tick (not only the daily backup pass) prunes
+backups the way `tessera retention plan --backups-only` followed by `apply --plan-digest` would,
+with no operator step. Unset, `disk_pressure_auto_apply` follows the scheduled pass's pruning
+authority (`auto_apply`, `scheduled_backup: true` or `scheduled_backup_prune: true`), so an
+existing policy gains no deletion; set it to `true` to turn the step on even with `auto_apply`
+false, or `false` to keep the tick a report. An explicit `scheduled_backup_prune: false` always
+keeps it off. When it is off the tick stays report-only under pressure (its dry run lists the
+plan). With `auto_apply: true` the tick's own apply already covers disk pressure and this step
+stands aside.
+The step applies the whole backups-only plan: the policy's `max_age` and daily rules run too,
+and disk pressure adds the oldest remaining backups until the threshold is met.
+
+- A tick with enough free space only reads free space and writes nothing.
+- Under pressure the step takes the maintenance lock shared and the retention pass lock (both
+  without waiting; a busy lock records `skipped` with `maintenance_busy` or `pass_busy` and the
+  next tick tries again), lists the backups-only plan under the `backup_min_restorable` floor
+  and applies exactly that plan by its digest. The apply reads free space again and refuses if
+  it can no longer be read or is no longer below the threshold. Deletions carry their reasons
+  (`disk_pressure`, or the policy's own `max_age` / `beyond_daily`) on the ordinary retention
+  receipt, marked `disk_pressure: true`.
+- At most one prune runs per tick: the step does not run when the scheduled pass already
+  pruned in the same tick.
+- It never deletes below `backup_min_restorable` (at least 2) restorable current-schema
+  backups, never a backup newer than the newest surviving verified one, never one that does not
+  verify (it is skipped), never a rollback point, and never one a running `tessera restore` is
+  reading (a restore holds the bundle's manifest; the deletion of that bundle fails and is
+  receipted).
+- Fail closed: free space that cannot be read, a plan that cannot be built or a floor that
+  cannot be proven removes nothing and records `refused`; so does pressure with nothing left
+  above the floor (`nothing_removable_above_floor`).
+
+Each pressure outcome writes `<stamp>Z-<run id>.pressure.json` under `storage-retention/` (newest
+90 kept). A repeat of the same refusal or skip within 24 hours updates that receipt's
+`last_seen_at` and `repeat_count` instead of adding one. When free space recovers after a
+refusal or failure, one `cleared` receipt is written. Health shows
+`backups.scheduled.disk_pressure` and raises `disk_pressure_prune_refused` or
+`disk_pressure_prune_failed` (warnings) while the newest receipt says so; retention status has
+the same summary under `disk_pressure`. Once `auto_apply` is true (`covered_by_auto_apply`) or
+the step is off, the summary shows `enabled: false` and an earlier refusal receipt no longer
+raises an alert.

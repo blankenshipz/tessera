@@ -78,6 +78,43 @@ GUARDIAN_UNAVAILABLE_PRESTART_CLASSES = frozenset(
     {"ticket_mint_failed", "input_delivery_unconfirmed"}
 )
 
+# ADR 0288: the fresh provider preflight in front of a create or start (reads only) still failed
+# after its retry budget with a 429, a 5xx, a timeout or a connection failure, so no create or
+# start was sent: the provider API's availability, never the stage's logic. Retried within
+# ``retry.infra_retries``. Only a receipt that proves no start was dispatched, with a pre-start
+# failure at the create or start step raised by the provider read (``ProviderReadUnavailable``,
+# or its stale-preflight subclass) and a retryable status or connection class, selects it; any
+# other 4xx (403, 404 ...), a malformed or mismatched read or an unrecorded status does not.
+INFRA_SALAD_PROVIDER_READ_UNAVAILABLE = "infra_salad_provider_read_unavailable"
+PROVIDER_READ_UNAVAILABLE_PRESTART_CLASSES = frozenset({"create_failed", "start_failed"})
+PROVIDER_READ_UNAVAILABLE_EXCEPTIONS = frozenset({"ProviderReadUnavailable", "PreflightStale"})
+PROVIDER_READ_CONNECTION_CLASSES = frozenset({"dns", "connect", "tls", "read_timeout", "reset"})
+
+
+def provider_read_retryable(record: object) -> bool:
+    """True for a receipt's ``prestart_failure`` record that is a retryable provider-read outage
+    (see ``INFRA_SALAD_PROVIDER_READ_UNAVAILABLE``); never for a non-429 4xx."""
+    if type(record) is not dict:
+        return False
+    if (
+        record.get("class") not in PROVIDER_READ_UNAVAILABLE_PRESTART_CLASSES
+        or record.get("exception") not in PROVIDER_READ_UNAVAILABLE_EXCEPTIONS
+    ):
+        return False
+    read = record.get("provider_read")
+    if type(read) is not dict or read.get("reason") not in {"provider_unavailable", "timeout"}:
+        return False
+    status = read.get("http_status")
+    if type(status) is int:
+        return status == 429 or 500 <= status <= 599
+    if read.get("reason") == "timeout" and read.get("detail") is None:
+        return True  # the stale-preflight timeout: no status, never sent
+    connection = read.get("connection_class")
+    return connection in PROVIDER_READ_CONNECTION_CLASSES or read.get("detail") in {
+        "timeout",
+        "reset",
+    }
+
 
 # The Salad safety plane (guardian or safety service) stopped the route for its own health, not
 # for anything the stage did: control fell silent, the service restarted, the provider or the
@@ -167,6 +204,7 @@ PLACEMENT_RETRY_CLASSES = frozenset(
         INFRA_SALAD_REALLOCATED,
         INFRA_SALAD_PROVISIONING_OVERRUN,
         INFRA_SALAD_GUARDIAN_UNAVAILABLE,
+        INFRA_SALAD_PROVIDER_READ_UNAVAILABLE,
         INFRA_SALAD_SAFETY_STOP,
         INFRA_SALAD_RECONCILED_NO_OUTPUT,
         INFRA_SALAD_EXECUTOR_LOST,

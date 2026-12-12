@@ -49,6 +49,8 @@ _FAILURES = {
     "out",
     "infra_salad_guardian_unavailable": "the cloud safety service was briefly unavailable "
     "before the run started",
+    "infra_salad_provider_read_unavailable": "the cloud provider's API was unavailable or "
+    "rate limiting before the run was sent",
     "infra_salad_reallocated": "the cloud provider moved the run to another machine",
     "infra_salad_safety_stop": "the cloud safety service stopped the run for its own health "
     "(not because of the stage)",
@@ -96,6 +98,7 @@ _RETRY_ENDED = frozenset(
         "infra_salad_create_not_sent",
         "infra_salad_provisioning_overrun",
         "infra_salad_guardian_unavailable",
+        "infra_salad_provider_read_unavailable",
         "infra_salad_reallocated",
         "infra_salad_safety_stop",
         "infra_salad_reconciled_no_output",

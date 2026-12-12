@@ -368,6 +368,14 @@ def _add_campaign_commands(subcommands: argparse._SubParsersAction) -> None:
     retryable.add_argument("--grant-id", required=True)
     retryable.add_argument("--expected-revision", type=int, required=True)
     common(retryable, mutating=True)
+    group_state = actions.add_parser(
+        "salad-group-state",
+        help="read-only: the Salad provider's read of one attempt's container group (exists, "
+        "stopped, absent or unreadable; instance count, provider status, read time, identity "
+        "used), made by the guardian that holds it; changes nothing, receipted",
+    )
+    group_state.add_argument("--attempt-id", required=True, help="the campaign attempt id")
+    common(group_state, mutating=True, optional_key=True)
     replay = actions.add_parser(
         "replay-bookkeeping",
         help="ADR 0237: one more try of a verified run's held bookkeeping step past its "
@@ -700,6 +708,12 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
             grant = quote(arguments.grant_id, safe="")
             body = {"expected_revision": arguments.expected_revision}
             call = ("POST", f"/execution-grants/{grant}/reconcile-retryable-salad", body, key)
+        elif action == "salad-group-state":
+            if not key:
+                # A fresh key per call: every call is a fresh guardian read (and receipt).
+                key = "salad-group-state-" + uuid.uuid4().hex
+            attempt = quote(arguments.attempt_id, safe="")
+            call = ("POST", f"/campaign-attempts/{attempt}/salad-group-state", {}, key)
         elif action == "replay-bookkeeping":
             body = {
                 "stage_key": arguments.stage_key,

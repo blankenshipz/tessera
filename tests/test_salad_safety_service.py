@@ -2583,8 +2583,12 @@ def test_lost_create_blocks_until_deadline_plus_margin(tmp_path):
     try:
         status = s.admin(dict(operation="status", reservation=b["reservation"]))
         assert status["status"] == "reserved"
-        assert status["lost_create_eligible_at"] == b["deadline"] + LOST_CREATE_MARGIN_SECONDS
-        clock[0] = b["deadline"] + LOST_CREATE_MARGIN_SECONDS - 1
+        # ADR 0288: a recovering frame's last ``ready`` (never after recovery) anchors the
+        # margin when it is earlier than the route deadline.
+        row = s._row(b["reservation"])
+        anchor = min(b["deadline"], row["last_ready_at"] or b["deadline"])
+        assert status["lost_create_eligible_at"] == anchor + LOST_CREATE_MARGIN_SECONDS
+        clock[0] = anchor + LOST_CREATE_MARGIN_SECONDS - 1
         s.loop()
         assert _absence_reads(provider) == 0
         assert s._status(s._row(b["reservation"]))["status"] == "reserved"

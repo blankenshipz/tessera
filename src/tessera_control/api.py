@@ -571,6 +571,16 @@ def create_app(
         {"POST /execution-grants/{grant_id}/reconcile-retryable-salad": "owner"},
     )
     app.include_router(salad_retryable_router)
+    from .salad_group_state_api import SaladGroupStateStore
+    from .salad_group_state_api import router as salad_group_state_router
+
+    # Read-only operator read of an attempt's Salad group, made by its guardian; receipted.
+    app.state.salad_group_state = SaladGroupStateStore(state_dir)
+    declare_routes(
+        salad_group_state_router,
+        {"POST /campaign-attempts/{attempt_id}/salad-group-state": "owner"},
+    )
+    app.include_router(salad_group_state_router)
     app.include_router(artifact_router)
     app.include_router(large_artifact_router)
     app.include_router(artifact_disposition_router)

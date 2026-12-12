@@ -56,6 +56,13 @@ class RetentionPolicy(BaseModel):
     test_scratch_root: str | None = None
     # The timer only reports (dry run) unless this is true; a person can always apply by hand.
     auto_apply: bool = False
+    # One narrow class the timer applies without ``auto_apply`` (ADR 0289): when free space on
+    # the backup filesystem is below ``disk_free_min_bytes``, every timer tick plans backups
+    # only, under the ``backup_min_restorable`` floor, and applies that plan. Artifacts, large
+    # artifacts and scratch are never touched by it. None: follow ``prune_enabled`` (so an
+    # existing policy gains no deletion); ``true`` opts in; ``false`` leaves the tick a report.
+    # An explicit ``scheduled_backup_prune: false`` always wins.
+    disk_pressure_auto_apply: bool | None = None
     # How often the timer fully re-hashes every backup (restore's own validation) and receipts
     # which ones would no longer restore, including ones a plan never reads (young bundles).
     backup_verify_interval_hours: int = Field(default=24, ge=1, le=8760)
@@ -103,6 +110,21 @@ def prune_enabled(policy: RetentionPolicy) -> bool:
     if policy.scheduled_backup_prune is not None:
         return policy.scheduled_backup_prune
     return policy.auto_apply or policy.scheduled_backup is True
+
+
+def disk_pressure_enabled(policy: RetentionPolicy) -> bool:
+    """The timer may prune backups on its own when the backup filesystem is under pressure.
+
+    Needs a ``backup_root`` and a ``disk_free_min_bytes`` threshold. An explicit
+    ``scheduled_backup_prune: false`` always refuses; an explicit ``disk_pressure_auto_apply``
+    decides next; unset, it follows ``prune_enabled`` so an existing policy gains no deletion."""
+    if policy.backup_root is None or policy.disk_free_min_bytes is None:
+        return False
+    if policy.scheduled_backup_prune is False:
+        return False
+    if policy.disk_pressure_auto_apply is not None:
+        return policy.disk_pressure_auto_apply
+    return prune_enabled(policy)
 
 
 def retention_rule_set(policy: RetentionPolicy) -> bool:

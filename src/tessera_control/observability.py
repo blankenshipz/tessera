@@ -221,6 +221,20 @@ def _scheduled_backup_health(
             alerts.append({"code": "backup_quarantined", "severity": "warning"})
         if scheduled["enabled"] and not scheduled["retention_rule_set"]:
             alerts.append({"code": "backup_retention_unset", "severity": "warning"})
+        try:
+            from .storage_retention_status import pressure_status
+
+            pressure = pressure_status(state_dir)
+        except Exception:
+            pressure = {"status": "unknown"}
+        scheduled = {**scheduled, "disk_pressure": pressure}
+        if not pressure.get("enabled"):
+            pass  # a stale receipt from before the knob was turned off raises nothing
+        elif pressure.get("status") == "refused":
+            # Free space is below the policy threshold and the platform did not prune (ADR 0289).
+            alerts.append({"code": "disk_pressure_prune_refused", "severity": "warning"})
+        elif pressure.get("status") == "failed":
+            alerts.append({"code": "disk_pressure_prune_failed", "severity": "warning"})
         explains_stale = False
         if scheduled["status"] == "up_to_date":
             try:
@@ -490,9 +504,14 @@ class OperatorObservabilityStore(Store):
             if HOST_ALARM.active() is not None:
                 # The campaign runner paused on a host fault (disk full, read-only, I/O).
                 alerts.append({"code": "runner_host_fault", "severity": "critical"})
+            from . import guardian_health
+
+            guardian = guardian_health.guardian_status(self.database_path.parent)
+            alerts.extend(guardian_health.alerts(guardian))
             return {
                 "projection_at": utc_now(),
                 "alerts": alerts,
+                "guardian": guardian,
                 "credentials": credentials,
                 "worker_enrollments": worker_enrollments,
                 "database": database,

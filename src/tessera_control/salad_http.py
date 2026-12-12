@@ -11,6 +11,7 @@ owns SecretBuffer lifetime. Python/http.client necessarily copy the header value
 import http.client
 import json
 import logging
+import random
 import re
 import socket
 import threading
@@ -230,6 +231,19 @@ REQUEST_TIMEOUT_SECONDS = READ_DEADLINE_SECONDS
 # it is judged against (``remote_execution_salad.PREFLIGHT_INTENT_MAX_AGE_SECONDS``; the budget
 # table is asserted in ``salad_server``). Each read still has its own READ_DEADLINE_SECONDS.
 PREFLIGHT_READ_TOTAL_SECONDS = READ_DEADLINE_SECONDS
+# ADR 0288: a fresh preflight that fails with a 429, a 5xx, a timeout or a connection failure is
+# read again, inside ONE total budget (the first attempt included). Each attempt keeps its own
+# PREFLIGHT_READ_TOTAL_SECONDS, a new attempt starts only when it (and its pause) still fits the
+# budget, and every attempt stamps its own ``observed_at``, so a success is as fresh as any single
+# preflight and the ADR 0235 age bounds hold per attempt. The budget plus the use-time recheck
+# margin must fit ``DISPATCH_RECHECK_SECONDS`` (asserted in ``salad_server.budget_table``).
+# Pauses grow exponentially with jitter; a Retry-After the provider sent is honoured up to a cap.
+PREFLIGHT_RETRY_BUDGET_SECONDS = 5.0
+PREFLIGHT_RETRY_BASE_SECONDS = 0.25
+PREFLIGHT_RETRY_MAX_PAUSE_SECONDS = 1.0
+PREFLIGHT_RETRY_AFTER_CAP_SECONDS = 2.0
+# Longest Retry-After (seconds) a failure record keeps; a larger or non-numeric value is dropped.
+RETRY_AFTER_RECORD_MAX_SECONDS = 3600
 # The current thread's preflight connection, if any (never shared across threads).
 _SESSIONS = threading.local()
 
@@ -252,6 +266,99 @@ def _mismatch(field, reason="identity_mismatch"):
 READ_OPERATIONS = frozenset({"read_group", "read_instance"})
 
 
+def _retry_after_seconds(value):
+    """A Retry-After header as whole seconds (delta-seconds form only), else None."""
+    if type(value) is not str or not re.fullmatch(r"[0-9]{1,5}", value.strip()):
+        return None
+    seconds = int(value.strip())
+    return seconds if seconds <= RETRY_AFTER_RECORD_MAX_SECONDS else None
+
+
+_CONNECTION_CLASSES = (
+    ("dns", (salad_presend.DNS_FAILURE, salad_presend.DNS_TIMEOUT)),
+    (
+        "connect",
+        (
+            salad_presend.CONNECT_TIMEOUT,
+            *salad_presend.FAMILY_TOKENS.values(),
+            salad_presend.CONNECT_REFUSED,
+            salad_presend.NET_UNREACHABLE,
+            salad_presend.CONNECT_ERROR,
+        ),
+    ),
+    ("tls", (salad_presend.TLS_TIMEOUT, salad_presend.TLS_VERIFY_FAILED, salad_presend.TLS_ERROR)),
+)
+
+
+def connection_class(result):
+    """Closed class of a failed read that carried no HTTP status: ``dns``, ``connect``, ``tls``,
+    ``read_timeout`` (the request was sent and the deadline passed), ``reset`` or None."""
+    if getattr(result, "http_status", None) is not None:
+        return None
+    presend = getattr(result, "presend", None)
+    for name, tokens in _CONNECTION_CLASSES:
+        if presend in tokens:
+            return name
+    detail = getattr(result, "detail", None)
+    if detail == "timeout":
+        return "read_timeout"
+    return "reset" if detail == "reset" else None
+
+
+def retryable_read_failure(result):
+    """True for a failed read a later identical read may pass: HTTP 429, any 5xx, a timeout, a
+    reset or a DNS/connect/TLS failure. Never another 4xx (403, 404 ...), a malformed or
+    mismatched answer, or a platform fault (certificate verification, local fault)."""
+    if getattr(result, "status", None) == "observed" or result.reason != "provider_unavailable":
+        return False
+    status = result.http_status
+    if status is not None:
+        return status == 429 or 500 <= status <= 599
+    if salad_presend.platform_fault(result.presend):
+        return False
+    return connection_class(result) is not None
+
+
+def retry_preflight(
+    read,
+    *,
+    sleep=time.sleep,
+    clock=time.monotonic,
+    jitter=None,
+    budget=None,
+):
+    """``read()`` (one preflight, a ``ProxyResult``), repeated while it fails retryably.
+
+    Returns ``(result, attempts)`` where ``result`` is the first observed result or the last
+    failure and ``attempts`` the number of reads made. A new read starts only when its pause and
+    its own PREFLIGHT_READ_TOTAL_SECONDS still fit PREFLIGHT_RETRY_BUDGET_SECONDS from the first
+    read, so the whole loop never exceeds the budget. The pause is exponential with jitter
+    (between half and all of it), at least the provider's Retry-After capped at
+    PREFLIGHT_RETRY_AFTER_CAP_SECONDS. ``sleep``, ``clock`` and ``jitter`` (a callable returning a
+    float in [0, 1)) are injectable so tests never sleep. A failure that is not retryable returns
+    at once."""
+    budget = PREFLIGHT_RETRY_BUDGET_SECONDS if budget is None else budget
+    if jitter is None:
+        jitter = random.random
+    started = clock()
+    attempts = 0
+    while True:
+        result = read()
+        attempts += 1
+        if result.status == "observed" or not retryable_read_failure(result):
+            return result, attempts
+        pause = min(
+            PREFLIGHT_RETRY_MAX_PAUSE_SECONDS,
+            PREFLIGHT_RETRY_BASE_SECONDS * 2 ** (attempts - 1),
+        )
+        pause *= 0.5 + 0.5 * jitter()
+        if result.retry_after_seconds is not None:
+            pause = max(pause, min(result.retry_after_seconds, PREFLIGHT_RETRY_AFTER_CAP_SECONDS))
+        if clock() - started + pause + PREFLIGHT_READ_TOTAL_SECONDS > budget:
+            return result, attempts
+        sleep(pause)
+
+
 def _unexpected(error):
     """The closed failure for an unexpected parsing error (a missing key names the key)."""
     field = _field_name(error.args[0]) if isinstance(error, KeyError) and error.args else None
@@ -259,8 +366,27 @@ def _unexpected(error):
 
 
 class _Failure(Exception):
-    def __init__(self, reason, observation=None, *, detail=None, field=None):
+    def __init__(
+        self,
+        reason,
+        observation=None,
+        *,
+        detail=None,
+        field=None,
+        http_status=None,
+        retry_after=None,
+    ):
         self.reason = reason
+        # The exact HTTP status of a non-2xx answer (100-599) and its Retry-After in whole
+        # seconds, when the provider sent one. Never a body, header text or URL.
+        self.http_status = (
+            http_status if type(http_status) is int and 100 <= http_status <= 599 else None
+        )
+        self.retry_after = (
+            retry_after
+            if type(retry_after) is int and 0 <= retry_after <= RETRY_AFTER_RECORD_MAX_SECONDS
+            else None
+        )
         # Closed diagnostics only (see ProxyResult.detail / .field); never values.
         self.detail = detail if type(detail) is str and DETAIL_NAME.fullmatch(detail) else None
         self.field = _field_name(field)
@@ -635,6 +761,10 @@ class SaladHTTPTransport:
             if status not in {200, 201}:
                 raise _Failure(
                     "provider_unavailable",
+                    http_status=status,
+                    retry_after=_retry_after_seconds(
+                        getheader("Retry-After") if callable(getheader) else None
+                    ),
                     # A 429 on the one events read is Salad's daily log-query quota (ADR 0196);
                     # every other request keeps the status-class token its readers parse.
                     detail="rate_limited"
@@ -849,6 +979,8 @@ class SaladHTTPTransport:
             reason=error.reason,
             detail=error.detail,
             field=error.field,
+            http_status=error.http_status,
+            retry_after_seconds=error.retry_after,
             request_kind=getattr(self, "_request_kind", None),
             presend=getattr(error, "presend", None),
             error_type=getattr(error, "error_type", None),
@@ -1322,12 +1454,14 @@ class SaladHTTPTransport:
                     status, data = self._request("GET", self._group, secret, absent_ok=True)
                 except _Failure as failure:
                     if failure.reason == "malformed_response" and self._last_status == 404:
-                        raise _Failure("provider_unavailable", detail="non_2xx_4xx") from None
+                        raise _Failure(
+                            "provider_unavailable", detail="non_2xx_4xx", http_status=404
+                        ) from None
                     raise
                 if status == 404:
                     if _group_gone_body(data):
                         raise _Failure("group_gone")
-                    raise _Failure("provider_unavailable", detail="non_2xx_4xx")
+                    raise _Failure("provider_unavailable", detail="non_2xx_4xx", http_status=404)
             else:
                 _, data = self._request("GET", self._group, secret)
             # Stop only the bound tenant/project/name/UUID even if mutable

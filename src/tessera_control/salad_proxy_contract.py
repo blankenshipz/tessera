@@ -110,6 +110,10 @@ class ProxyResult(Frozen):
     # value, a body, a status text, or an organization/project/group path.
     detail: Annotated[str | None, Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")] = None
     field: Annotated[str | None, Field(pattern=r"^[a-z][a-z_.\-]{0,47}$")] = None
+    # The exact HTTP status of a failed read's non-2xx answer and its Retry-After in whole seconds
+    # when sent (ADR 0288); ``detail`` keeps the status-class token. Never a body or header text.
+    http_status: Annotated[int | None, Field(ge=100, le=599)] = None
+    retry_after_seconds: Annotated[int | None, Field(ge=0, le=3600)] = None
     # Which provider request failed: list, quotas, gpu_classes, availability, read_group,
     # read_instance, create or other (closed vocabulary; never a path).
     request_kind: (

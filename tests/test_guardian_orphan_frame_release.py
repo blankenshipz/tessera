@@ -180,12 +180,15 @@ def test_a_ready_admitted_unclaimed_frame_stays_open_until_deadline_plus_margin(
         assert status["status"] == "reserved"
         assert status["create_rejection"]["source"] == "control_unclaimed"
         assert status["create_rejected_eligible_at"] is None
-        assert status["lost_create_eligible_at"] == b["deadline"] + LOST_CREATE_MARGIN_SECONDS
+        # ADR 0288: recovery refuses any later ``ready``, so the last one anchors the margin
+        # when it is earlier than the route deadline.
+        anchor = min(b["deadline"], s._row(b["reservation"])["last_ready_at"])
+        assert status["lost_create_eligible_at"] == anchor + LOST_CREATE_MARGIN_SECONDS
         assert s._row(b["reservation"])["recovery"] == 1  # fenced at once
         assert _absence_reads(provider) == 0
         for at in (
             100 + CREATE_REJECTED_SETTLE_SECONDS,
-            b["deadline"] + LOST_CREATE_MARGIN_SECONDS - 1,
+            anchor + LOST_CREATE_MARGIN_SECONDS - 1,
         ):
             clock[0] = at
             s.loop()
@@ -197,7 +200,7 @@ def test_a_ready_admitted_unclaimed_frame_stays_open_until_deadline_plus_margin(
             "SELECT blockers FROM fence_refusals ORDER BY sequence DESC LIMIT 1"
         ).fetchone()[0]
         assert json.loads(refusal)[0]["reason"] == "unclaimed_waiting_margin"
-        clock[0] = b["deadline"] + LOST_CREATE_MARGIN_SECONDS
+        clock[0] = anchor + LOST_CREATE_MARGIN_SECONDS
         s.loop()
         assert _absence_reads(provider) == 1
         done = s.admin(dict(operation="status", reservation=b["reservation"]))

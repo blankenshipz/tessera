@@ -28,7 +28,7 @@ BREAKS = [
 def test_the_real_table_passes_and_has_every_row():
     rows = budget_table()
     check_budget_nesting(rows)
-    assert len(rows) == 6
+    assert len(rows) == 8
     assert all(inner <= outer for _, inner, _, outer in rows)
 
 
