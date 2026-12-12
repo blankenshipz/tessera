@@ -568,27 +568,7 @@ class SaladLiveSession:
             with _wall_bound(15):
                 self.server.safety.reserve(state)
             status = self._exchange(self._body(route, "status"))
-            financial = _financial(status)
-            rate = financial["published_hourly_rate_usd"]
-            exposure = financial["estimated_exposure_cents"]
-            if (
-                rate is None
-                or exposure is None
-                or status.get("rate_unknown") is not False
-                or status.get("budget_fenced") is not False
-                or status.get("escalation_pending") is not False
-                or status.get("orphan") is True
-                or status.get("allocation_uncertain") is True
-            ):
-                raise ValueError("unknown exposure blocks new work")
-            # ADR 0291: the cost check charges billed time only, by the guardian's own bound.
-            from .salad_safety_service import billed_bound_cents
-
-            need = Decimal(exposure) + billed_bound_cents(
-                rate, _billed_bound_seconds(state, status, time.time())
-            )
-            if need > execution["max_cost_cents"]:
-                raise ExposureCapBelowBilledBound(need, execution["max_cost_cents"])
+            _require_exposure_within_cap(state, status, execution["max_cost_cents"], time.time())
         # An observe is a read: its tighter bound keeps the next heartbeat inside the
         # guardian's silence bound (a timeout is a skippable read stall in the driver).
         with _calling("RemoteDispatcher.dispatch"):
@@ -1388,6 +1368,34 @@ class ExposureCapBelowBilledBound(ValueError):
         )
 
 
+def _require_exposure_within_cap(state, status, max_cost_cents, now):
+    """The create/start cost check on the guardian's ``status`` reply for this route's frame.
+
+    Unknown or unresolved exposure refuses as ``unknown exposure blocks new work``. Otherwise the
+    accrued estimate plus the published rate over the guardian's billed bound
+    (``_billed_bound_seconds``) must fit ``max_cost_cents`` (ADR 0291, ADR 0292), else
+    ``ExposureCapBelowBilledBound``. Returns the exact need in cents."""
+    financial = _financial(status)
+    rate = financial["published_hourly_rate_usd"]
+    exposure = financial["estimated_exposure_cents"]
+    if (
+        rate is None
+        or exposure is None
+        or status.get("rate_unknown") is not False
+        or status.get("budget_fenced") is not False
+        or status.get("escalation_pending") is not False
+        or status.get("orphan") is True
+        or status.get("allocation_uncertain") is True
+    ):
+        raise ValueError("unknown exposure blocks new work")
+    from .salad_safety_service import billed_bound_cents
+
+    need = Decimal(exposure) + billed_bound_cents(rate, _billed_bound_seconds(state, status, now))
+    if need > max_cost_cents:
+        raise ExposureCapBelowBilledBound(need, max_cost_cents)
+    return need
+
+
 def _billed_bound_seconds(state, status, now):
     """Worst-case billed seconds still ahead of a create/start, as the guardian bounds them.
 
@@ -1397,24 +1405,36 @@ def _billed_bound_seconds(state, status, now):
     count), computed here from the same proposal by the same functions. The route deadline (which
     includes the provisioning allowance) still caps the running window; it is not itself charged.
 
-    Fail closed: when the guardian's status already shows a run (``first_running_at``), names no
-    valid frame count, or the proposal does not give the guardian's request, the whole remaining
-    route deadline is charged, as before ADR 0291."""
+    Once the status shows accrual (``first_running_at``), the bound is the guardian's own
+    ``billed_remaining_seconds`` (what its ``_budget`` charges at "ready" and on each heartbeat)
+    plus the admission gap, never more than the remaining route deadline (ADR 0292). For a frame
+    accruing over a pulling instance the guardian reports the whole deadline, so that is charged.
+
+    Fail closed: when the status shows accrual without a finite ``billed_remaining_seconds`` in
+    ``[0, remaining]`` (an older guardian, a malformed reply), names no valid frame count, or the
+    proposal does not give the guardian's request, the whole remaining route deadline is charged,
+    as before ADR 0291."""
     from .remote_execution_models import RemoteProposal
     from .salad_safety_service import (
         MAX_OPEN_BILLABLE_FRAMES_LIMIT,
         SaladSafetyService,
         admission_billed_bound_seconds,
+        admission_gap_seconds,
     )
 
     remaining = max(0, state["guardian_deadline"] - now)
     frames = status.get("max_open_billable_frames")
-    if (
-        status.get("first_running_at") is not None
-        or type(frames) is not int
-        or not 1 <= frames <= MAX_OPEN_BILLABLE_FRAMES_LIMIT
-    ):
+    if type(frames) is not int or not 1 <= frames <= MAX_OPEN_BILLABLE_FRAMES_LIMIT:
         return remaining
+    if status.get("first_running_at") is not None:
+        ahead = status.get("billed_remaining_seconds")
+        if (
+            type(ahead) not in {int, float}
+            or not math.isfinite(ahead)
+            or not 0 <= ahead <= remaining
+        ):
+            return remaining
+        return min(remaining, ahead + admission_gap_seconds(frames))
     try:
         proposal = RemoteProposal.model_validate(state["proposal"])
         seconds = SaladSafetyService._request_for(proposal)["max_seconds"]

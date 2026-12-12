@@ -337,14 +337,16 @@ def test_no_egress_contract_requires_empty_network():
 # --- safety service ----------------------------------------------------------
 
 
-def workload_reservation(work=None, seconds=300, now=100, operation=OPERATION, output_paths=None):
+def workload_reservation(
+    work=None, seconds=300, now=100, operation=OPERATION, output_paths=None, hold=10
+):
     work = contract() if work is None else work
     value = selection().model_dump(mode="json")
     value["resources"]["max_seconds"] = seconds
-    value["salad"]["execution"] = execution(work)
+    value["salad"]["execution"] = execution(work, max_cost_cents=hold)
     model = WorkloadContractV1.model_validate(work)
     plan = dict(
-        budget_cents=10,
+        budget_cents=hold,
         max_duration_seconds=seconds,
         execution_spec=dict(
             argv=["/tessera/bin/run", *work["argv_template"]],
@@ -370,7 +372,7 @@ def workload_reservation(work=None, seconds=300, now=100, operation=OPERATION, o
         plan_digest=canonical_digest(plan),
         pinned_image=value["manifests"]["image"],
         snapshot_digest=value["manifests"]["data"],
-        hard_expires_at=datetime.datetime.fromtimestamp(now + 3600, datetime.UTC)
+        hard_expires_at=datetime.datetime.fromtimestamp(now + max(3600, seconds), datetime.UTC)
         .isoformat()
         .replace("+00:00", "Z"),
     )
@@ -413,12 +415,12 @@ def workload_reservation(work=None, seconds=300, now=100, operation=OPERATION, o
             admitted_attempt_id="attempt",
             grant_id="grant",
             authorization_revision=1,
-            reservation_digest=canonical_digest(["experiment", "attempt", "grant", 1, 10]),
+            reservation_digest=canonical_digest(["experiment", "attempt", "grant", 1, hold]),
             operation_id=operation,
             lease_id="lease",
             epoch=1,
             package_digest=canonical_digest(runtime),
-            max_exposure_cents=10,
+            max_exposure_cents=hold,
             expires_at=runtime["hard_expires_at"],
         ),
         deadline=now + seconds,

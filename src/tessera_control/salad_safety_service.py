@@ -1362,9 +1362,20 @@ class SaladSafetyService(ContainerExitWatch):
             # and its served/refund budgets live in memory only, so such a frame never resumes
             # after a restart. Only ever set.
             "input_ticket_installed": "INTEGER DEFAULT 0",
+            # ADR 0292: first "ready" admission of a frame that was already bound, the only
+            # admission a provider start can follow. NULL: no start can have been sent, so a
+            # stopped empty read is the created-but-never-started group, not a run that stopped
+            # between two polls. Only ever set, never cleared or moved later.
+            "start_admitted_at": "REAL",
         }.items():
             if name not in columns:
                 self.db.execute(f"ALTER TABLE reservations ADD COLUMN {name} {declaration}")
+                if name == "start_admitted_at":
+                    # A frame bound before this column existed may already have been started:
+                    # it keeps the old backdate (0 is no lower bound on it).
+                    self.db.execute(
+                        "UPDATE reservations SET start_admitted_at=0 WHERE provider_id IS NOT NULL"
+                    )
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY, "
             "reservation TEXT, operation TEXT, at REAL, kind TEXT, detail TEXT)"
@@ -2426,6 +2437,10 @@ class SaladSafetyService(ContainerExitWatch):
             exposure_pending=True,
             budget_fenced=bool(row["budget_fenced"]),
             first_running_at=row["first_running_at"],
+            # ADR 0292: the worst-case billed seconds still ahead that ``_budget`` charges at
+            # "ready" and on every heartbeat, and whether a start was ever admitted.
+            billed_remaining_seconds=max(0, self._billed_remaining(row)),
+            start_admitted_at=row["start_admitted_at"],
             total_cap_cents=self.total_cap_cents,
             allocation_deadline_seconds=self.allocation_deadline_seconds,
             max_open_billable_frames=self.max_open_billable_frames,
@@ -3924,16 +3939,23 @@ class SaladSafetyService(ContainerExitWatch):
                     ),
                 )
         elif row["first_running_at"] is None:
+            backdated = 0
             if terminal and row["provider_id"]:
-                # Stopped without ever being observed running: it may have run and
-                # stopped between two polls. Charge at least one poll gap.
+                # Stopped without ever being observed running: once a start was admitted it may
+                # have run and stopped between two polls. Charge at least one poll gap, but
+                # never from before that admission: no start can have been sent earlier.
+                # ADR 0292: with no start admitted (``start_admitted_at`` NULL, decided in this
+                # statement, not from the row read before the provider read) this is the
+                # created, never-started autostart=false group: nothing ran, nothing is charged.
                 with self.db:
-                    self.db.execute(
-                        "UPDATE reservations SET first_running_at=MIN(?, "
-                        "COALESCE(last_unseen_at,?)) WHERE reservation=? "
-                        "AND first_running_at IS NULL",
+                    backdated = self.db.execute(
+                        "UPDATE reservations SET first_running_at=MAX(start_admitted_at,"
+                        "MIN(?, COALESCE(last_unseen_at,?))) WHERE reservation=? "
+                        "AND first_running_at IS NULL AND start_admitted_at IS NOT NULL",
                         (now - self.admission_gap_seconds, now, row["reservation"]),
-                    )
+                    ).rowcount
+            if backdated:
+                pass
             elif _positively_not_running(observation):
                 # Only positive evidence that nothing runs yet may advance this;
                 # an empty or ambiguous read must never shrink the backdated window.
@@ -4523,9 +4545,14 @@ class SaladSafetyService(ContainerExitWatch):
             # A create may follow this admission; a rejection report must come after it.
             admitted = self.clock()
             with self.db:
+                # ADR 0292: a "ready" on a bound frame is the admission a start may follow
+                # (the trusted server asks before every start); the first one is kept. Decided
+                # on the stored binding, in the transaction that records the admission.
                 self.db.execute(
-                    "UPDATE reservations SET last_ready_at=? WHERE reservation=?",
-                    (admitted, reservation),
+                    "UPDATE reservations SET last_ready_at=?,start_admitted_at=CASE WHEN "
+                    "provider_id IS NOT NULL THEN COALESCE(start_admitted_at,?) "
+                    "ELSE start_admitted_at END WHERE reservation=?",
+                    (admitted, admitted, reservation),
                 )
                 self._frame_note(reservation, "ready", {"create_admitted_at": admitted})
         return dict(reservation=reservation, state="ready", observed_at=self.loop_at)

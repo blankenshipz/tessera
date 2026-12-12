@@ -2398,10 +2398,18 @@ def test_stopped_without_being_seen_running_is_charged_a_poll_gap(tmp_path):
         )
         assignment = s._assignment(s._row(b["reservation"]))
         clock[0] += 20
-        provider.state = "stopped"  # ran and stopped between two polls
+        provider.state = "stopped"
+        # ADR 0292: no start was admitted, so this is the created, never-started group.
+        s._observe(assignment)
+        assert s._row(b["reservation"])["first_running_at"] is None
+        s.loop()
+        s.admin(dict(operation="ready", reservation=b["reservation"]))  # a start may follow
+        admitted = clock[0]
+        clock[0] += 20  # ran and stopped between two polls
         s._observe(assignment)
         first = s._row(b["reservation"])["first_running_at"]
-        assert first is not None and first <= clock[0] - UNSEEN_RUN_GAP_SECONDS
+        # Backdated by the gap, but never to before the start was admitted.
+        assert first == max(admitted, clock[0] - UNSEEN_RUN_GAP_SECONDS) == admitted
         s._account(s._row(b["reservation"]), force=True)
         assert Decimal(s._row(b["reservation"])["accrued_cents"]) > 0
     finally:

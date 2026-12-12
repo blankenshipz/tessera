@@ -663,8 +663,11 @@ admission charges (`salad_safety_service.admission_billed_bound_seconds`, called
 the workload's running window (its seconds plus the upload grace, never past the route
 deadline) plus the admission gap for the guardian's `max_open_billable_frames`. Allocation
 and image pull are not billed, so the provisioning allowance bounds the deadline and the
-lease but is not charged. Once the status shows a run (`first_running_at`), or when it
-names no valid frame count, the whole remaining deadline is charged instead. A shortfall is
+lease but is not charged. Once the status shows accrual (`first_running_at`), the bound is
+the guardian's own `billed_remaining_seconds` plus the admission gap, never more than the
+remaining deadline (ADR 0292). When that field is missing, not a finite number or outside
+the remaining deadline, or the status names no valid frame count, the whole remaining
+deadline is charged instead. A shortfall is
 refused before dispatch as `exposure cap below billed bound: need N c, hold M c` (receipt
 error detail `exposure_cap_below_billed_bound`); `unknown exposure blocks new work` is kept
 for a missing rate or estimate, `rate_unknown`, `budget_fenced`, `escalation_pending`,

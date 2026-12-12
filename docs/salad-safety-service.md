@@ -294,6 +294,10 @@ from the approved argv's `MAX_SECONDS` (never longer than the route window),
 and `first_running_at`, set when the service first observes the bound instance
 running. The guardian stops the run at `min(deadline, first_running_at +
 running_seconds)`, or at `deadline` if the instance is never seen running.
+A bound group that reads `stopped` with no instances is charged as a run that may have
+stopped between two polls only after a start was admitted (`start_admitted_at`, the first
+`ready` on the bound frame), and never from before that admission; before it, the group is
+the created, never-started one and nothing accrues (ADR 0292).
 Pre-create admission requires `rate * running_seconds <= max_cost_cents`.
 
 **Total cap.** On `reserve` with `total_cap_cents` set, `committed` is the sum
@@ -301,7 +305,9 @@ over all other reservations of their accrued estimate when stopped/reconciled,
 else `max(accrued, per-run cap)`, plus this reservation's `max_cost_cents`;
 `committed > total_cap_cents` fails with `total_budget_exhausted`. Admin
 `status` adds `total_cap_cents`, `total_committed_cents` and
-`total_remaining_cents` (null without a cap), plus `first_running_at`.
+`total_remaining_cents` (null without a cap), plus `first_running_at`,
+`start_admitted_at` and `billed_remaining_seconds` (the worst-case billed seconds still
+ahead that the budget check charges at `ready` and on every heartbeat).
 
 **Per-frame isolation and the lost-create hold (ADR 0191).** Each open frame runs in its own guarded step of the loop pass. If it
 raises, the service records an event and a frame note of kind `loop_frame_failed` (the exception type name only), fails that frame closed
