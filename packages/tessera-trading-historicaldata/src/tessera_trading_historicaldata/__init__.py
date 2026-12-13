@@ -15,6 +15,10 @@ Scope: registers under ``tessera.trading.connectors``, never core's
 ``tessera.research_connectors``; Tessera core never imports it; both connectors refuse to be
 built for the control API unless the ``trading`` module is enabled. Data class is always
 ``private_derived`` (licensed vendor data). Ships no link, key or data.
+
+``status.py`` is a read-only archive check (manifest verification and coverage counts;
+hashes and counts only), exposed as a Trading plugin route, MCP tool and
+``tessera trading historicaldata-status`` (``status_surfaces.py``).
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ from ._common import (
 from .archive import ArchiveRequest, HistoricalDataArchiveConnector
 from .discovery import TRADING_CONNECTOR_GROUP, discover_trading_connectors
 from .remote import HistoricalDataHttpConnector, SyncRequest, manifest_path
+from .status import ArchiveStatusError, archive_status
 
 __all__ = [
     "DATA_CLASS",
@@ -38,9 +43,11 @@ __all__ = [
     "TRADING_CONNECTOR_GROUP",
     "TRADING_MODULE_ID",
     "ArchiveRequest",
+    "ArchiveStatusError",
     "HistoricalDataArchiveConnector",
     "HistoricalDataHttpConnector",
     "SyncRequest",
+    "archive_status",
     "discover_trading_connectors",
     "manifest_path",
     "require_trading_scope",

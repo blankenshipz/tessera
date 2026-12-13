@@ -805,7 +805,12 @@ def test_from_operator_builds_inside_the_trading_scope(tmp_path, trading_on, mon
 def test_package_registers_only_in_the_trading_group_never_cores():
     meta = tomllib.loads((PKG / "pyproject.toml").read_text())
     groups = meta["project"]["entry-points"]
-    assert set(groups) == {"tessera.trading.connectors"}
+    assert set(groups) == {
+        "tessera.trading.connectors",
+        "tessera.trading.routers",
+        "tessera.trading.mcp_tools",
+        "tessera.trading.cli",
+    }
     assert "tessera.research_connectors" not in groups
     assert hd.TRADING_CONNECTOR_GROUP == "tessera.trading.connectors"
 

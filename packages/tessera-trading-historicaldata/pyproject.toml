@@ -19,6 +19,18 @@ dependencies = ["tessera-control", "tessera-trading", "httpx>=0.27,<1"]
 historicaldata_archive = "tessera_trading_historicaldata:HistoricalDataArchiveConnector"
 historicaldata_http = "tessera_trading_historicaldata:HistoricalDataHttpConnector"
 
+# Read-only vendor archive status (status.py): a route, an MCP tool and a CLI verb, mounted
+# by core's Trading plugin hooks only. The route and tool read only the operator-configured
+# root and refuse or register nothing off-scope; the CLI reads a local path the operator names.
+[project.entry-points."tessera.trading.routers"]
+historicaldata_status = "tessera_trading_historicaldata.status_surfaces:build_router"
+
+[project.entry-points."tessera.trading.mcp_tools"]
+historicaldata_status = "tessera_trading_historicaldata.status_surfaces:register_status_tools"
+
+[project.entry-points."tessera.trading.cli"]
+historicaldata_status = "tessera_trading_historicaldata.status_surfaces:add_parser"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["tessera_trading_historicaldata"]
