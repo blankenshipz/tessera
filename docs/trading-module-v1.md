@@ -504,8 +504,14 @@ A module with no split policy and a plan with no `gate_stage` behaves as before:
 come from any gate stage. A diagnostic score is unaffected (see "Diagnostics"). The evidence
 series is bound to the same attempt as the returns, so it follows the scored stage.
 
-Known limit: a campaign that lacks the plan's `gate_stage` is admitted and runs, and is refused
-only when scored (`score_stage_not_planned`). An admission-time check is not implemented.
+**Checked at admission.** When the campaign's module requires `purged_walk_forward` (a strict
+module with a split policy) and the locked plan sets `scoring.gate_stage`, submit and approval
+also refuse a campaign whose spec has no gate stage with that key, or whose named stage does not
+measure exactly the plan's fold locks (the full lock set; the single fold lock for a one-year
+plan). The refusal is `score_stage_not_planned` (HTTP 409), the code a gate score would get
+later, so such a campaign is refused before it runs. A plan without `gate_stage`, or whose
+scoring terms cannot be read, is admitted as before; the gate score still applies both rules
+above. Test: `tests/test_planned_stage_admission.py`.
 
 ## Licensed data
 
