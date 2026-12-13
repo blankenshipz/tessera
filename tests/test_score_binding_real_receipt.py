@@ -10,6 +10,7 @@ only; no provider or paid call."""
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -23,7 +24,7 @@ from test_research_experiments import content as plan_content
 from test_research_module_governance import DESKTOP_OWNER_LABEL, _approve, _post
 from test_research_split_checks import PLAN, _fold, _lock, _locked, _world
 
-from tessera_control import availability
+from tessera_control import attempt_ledger_commands, availability
 from tessera_control.api import create_app
 from tessera_control.campaign_models import normalize, parse_spec_json
 from tessera_control.evaluation_models import reset_metric_categories
@@ -39,6 +40,7 @@ from tessera_control.score_terms import (
     declaration_digest,
     periods_bytes,
     periods_digest,
+    plan_scoring_terms,
     producing_attempt,
     series_bytes,
     series_digest,
@@ -216,6 +218,29 @@ def test_a_real_receipt_gate_score_is_accepted(tmp_path):
     scored = real.score(cid)
     assert scored.status_code == 201, scored.text
     assert scored.json()["binding"]["plan_digest"] == real.plan[1]
+
+
+def test_gate_output_binds_a_real_receipt_output_path(tmp_path, monkeypatch):
+    # The gate stage declares two outputs; only the plan's gate_output path is the returns.
+    # The receipt is real, so this pins the recorded output ``path`` the check compares.
+    real = Real(tmp_path)
+
+    # The synthetic plan model predates the field; the route reads the parsed terms.
+    def terms(connection, module_id):
+        read = plan_scoring_terms(connection, module_id)
+        return dataclasses.replace(read, gate_output="periods.json")
+
+    monkeypatch.setattr(attempt_ledger_commands, "plan_scoring_terms", terms)
+    other = [{**item, "turnover": 0.2} for item in WINNING]
+    spec = real.spec(gate_files=(("alternative", "alternative.json"),))
+    files = {**_outputs(), "alternative.json": periods_bytes(other).decode("ascii")}
+    cid = real.run(spec, [(0, files)])
+    assert real.world.status(cid) == "succeeded", dump(real.world, cid)
+    refused = real.score(cid, other, key="alt")
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_output_unbound")
+    assert "'periods.json'" in refused.json()["detail"]
+    scored = real.score(cid)
+    assert scored.status_code == 201, scored.text
 
 
 def _experimental_snapshot(real: Real) -> dict:
