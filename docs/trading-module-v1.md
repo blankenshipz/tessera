@@ -174,17 +174,22 @@ the plan has none. The rules are in core and name no module:
 5. **Once, in any scope.** A claim on a sealed digest by any other campaign, in any claim scope
    and any project, refuses a second one. A claim that ended without a score (`spent`) still
    counts. This is checked at submit, at approval and inside the transaction that opens the
-   claim; a re-approval of the claiming campaign is not refused by its own claim. The bytes,
-   not the digest, open once: the authorised holdout stage is also refused
-   `holdout_already_claimed` at submit, at approval and before input release when another
-   campaign holds a claim, in any scope and any project, on a different partition that shares a
-   non-empty file with the pinned snapshot (a claimed artifact with that sha256, or a stored
-   snapshot whose inventory lists it). So re-locking a plan to pin a byte-identical copy of an
-   already-claimed sealed snapshot (composed or re-registered under a new id) opens nothing.
-   The other claim need not be on a sealed snapshot: an ordinary holdout claim, in any project,
-   on a partition that shares only a common file (a README, say) with the pinned snapshot
-   blocks the pinned holdout the same way. When that claim is in another project, the shared-file
-   reason names no campaign.
+   claim; a re-approval of the claiming campaign is not refused by its own claim. Inside that
+   transaction a stage that already holds its claim is handed it back only after the plan checks
+   pass again. When the claim on the sealed digest is in another project, the reason names no
+   campaign, scope, status or partition prefix, and neither does the runner's detail for a claim
+   it finds inside the claim transaction. The bytes, not the digest, open once: the authorised
+   holdout stage is also refused `holdout_already_claimed` at submit, at approval, before input
+   release and inside the transaction that opens the claim when another campaign holds a claim,
+   in any scope and any project, on a different partition that shares a non-empty file with the
+   pinned snapshot (a claimed artifact with that sha256, or a stored snapshot whose inventory
+   lists it). So re-locking a plan to pin a byte-identical copy of an already-claimed sealed
+   snapshot (composed or re-registered under a new id) opens nothing. The other claim need not
+   be on a sealed snapshot: an ordinary holdout claim, in any project, on a partition that
+   shares only a common file (a README, say) with the pinned snapshot blocks the pinned holdout
+   the same way. When that claim is in another project, the shared-file reason names no
+   campaign. The release re-check and the claim transaction check in one order: seal state, then
+   authority, then occupancy; when two refusals apply, the earlier one is reported.
 6. **Fail closed.** A hook that raises or returns anything but a list of
    `{name, snapshot_id, digest}` entries refuses submit, approval and input release, and the
    data route is treated as sealed.
