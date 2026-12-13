@@ -905,12 +905,12 @@ class ControlClient:
 
     async def split_lock(self, lock_id):
         """One split lock with its leakage audits (read only)."""
-        return await self._request("GET", f"/split-locks/{segment(lock_id)}")
+        return await self._request("GET", f"/gate-evidence/split-locks/{segment(lock_id)}")
 
     async def attempt_split_binding(self, attempt_id):
         """The split lock an admitted attempt is bound to (read only)."""
         return await self._request(
-            "GET", f"/experiment-attempts/{segment(attempt_id)}/split-binding"
+            "GET", f"/gate-evidence/experiment-attempts/{segment(attempt_id)}/split-binding"
         )
 
     async def _pinned_get(self, path, as_of_cursor):

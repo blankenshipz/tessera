@@ -46,7 +46,7 @@ ROUTER_MODULES = (
     "tessera_control.research_data_api",
     "tessera_control.plan_seals_api",
     "tessera_control.research_experiment_validate_api",
-    "tessera_control.gate_evidence_api",
+    "tessera_control.gate_evidence_read_api",
 )
 MCP_MODULES = {
     "tessera_mcp.module_tools": ("MODULE_TOOL_SCOPES", "register_module_tools"),
@@ -56,22 +56,14 @@ MCP_MODULES = {
     "tessera_mcp.gate_read_tools": ("GATE_READ_TOOL_SCOPES", "register_gate_read_tools"),
 }
 # Routers whose other operations are not research tools: only these operations are listed.
-# The gate-evidence writes (split locks, leakage audits, bindings) stay human-only routes.
-ROUTE_SUBSETS: dict[str, frozenset[tuple[str, str]]] = {
-    "tessera_control.gate_evidence_api": frozenset(
-        {
-            ("GET", "/split-locks/{lock_id}"),
-            ("GET", "/experiment-attempts/{attempt_id}/split-binding"),
-        }
-    ),
-}
+ROUTE_SUBSETS: dict[str, frozenset[tuple[str, str]]] = {}
 # Output models for listed reads whose route returns an undeclared dict (module, name).
 OUTPUT_MODELS: dict[tuple[str, str], tuple[str, str]] = {
-    ("GET", "/split-locks/{lock_id}"): (
+    ("GET", "/gate-evidence/split-locks/{lock_id}"): (
         "tessera_control.gate_evidence_read_models",
         "SplitLockOut",
     ),
-    ("GET", "/experiment-attempts/{attempt_id}/split-binding"): (
+    ("GET", "/gate-evidence/experiment-attempts/{attempt_id}/split-binding"): (
         "tessera_control.gate_evidence_read_models",
         "AttemptSplitBindingOut",
     ),
@@ -152,8 +144,8 @@ OPERATIONS: dict[tuple[str, str], Permission] = {
     ("POST", "/data/licence-policies/{policy_id}/reject"): OWN,
     ("POST", "/data/licence-policies/{policy_id}/revoke"): OWN,
     ("GET", "/projects/{project_id}/plan-seals"): R,
-    ("GET", "/split-locks/{lock_id}"): R,
-    ("GET", "/experiment-attempts/{attempt_id}/split-binding"): R,
+    ("GET", "/gate-evidence/split-locks/{lock_id}"): R,
+    ("GET", "/gate-evidence/experiment-attempts/{attempt_id}/split-binding"): R,
     ("POST", "/experiments/validate"): R,
     ("GET", "/experiment-schema"): R,
 }
@@ -230,8 +222,11 @@ TOOL_ROUTES: dict[str, tuple[str, str]] = {
     "tessera_data_propose_cut": ("POST", "/data/cuts"),
     "tessera_data_withdraw": ("POST", "/data/requests/{request_id}/withdraw"),
     "tessera_plan_seals": ("GET", "/projects/{project_id}/plan-seals"),
-    "tessera_split_lock": ("GET", "/split-locks/{lock_id}"),
-    "tessera_attempt_split_binding": ("GET", "/experiment-attempts/{attempt_id}/split-binding"),
+    "tessera_split_lock": ("GET", "/gate-evidence/split-locks/{lock_id}"),
+    "tessera_attempt_split_binding": (
+        "GET",
+        "/gate-evidence/experiment-attempts/{attempt_id}/split-binding",
+    ),
     "tessera_experiment_validate": ("POST", "/experiments/validate"),
     "tessera_experiment_schema": ("GET", "/experiment-schema"),
 }

@@ -1,7 +1,8 @@
 """Dry-run plan validation and the experiment schema read (both read-only).
 
-``POST /experiment-definitions/validate`` checks a plan or gate document (the experiment content
-with its module ``extensions``) the way a create or a new version would, and stores nothing:
+``POST /experiments/validate`` (alias ``/experiment-definitions/validate``) checks a plan or
+gate document (the experiment content with its module ``extensions``) the way a create or a
+new version would, and stores nothing:
 no experiment, no version, no event, no idempotency record. It is a POST only because the
 document travels in the body; like the binding check and the judge it needs
 ``experiments:read`` (or a person), not ``experiments:propose``. The answer is
@@ -178,6 +179,7 @@ def experiment_validation(request: Request) -> ExperimentValidateStore:
 Validation = Annotated[ExperimentValidateStore, Depends(experiment_validation)]
 
 
+@router.post("/experiments/validate", response_model=PlanValidationOut)
 @router.post("/experiment-definitions/validate", response_model=PlanValidationOut)
 def validate_plan(body: ValidatePlan, actor: Actor, store: Validation) -> dict[str, Any]:
     """Read-only: field errors in a plan or gate document, or the digest it would have.

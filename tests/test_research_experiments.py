@@ -875,11 +875,10 @@ def test_mcp_experiment_tools_read_a_version_and_withdraw():
     assert {"tessera_experiment_version_get", "tessera_experiment_version_withdraw"} <= names
     two_step = {"tessera_experiment_lock_preview", "tessera_experiment_lock_commit"}
     assert two_step <= names  # preview (read) and commit under its digest (propose)
-    # No experiment lock/reject tool (owner-only); gate reads such as tessera_split_lock are
-    # not experiment decisions.
-    experiment_tools = {name for name in names if name.startswith("tessera_experiment_")}
-    decisions = {n for n in experiment_tools - two_step if "lock" in n or "reject" in n}
-    assert not decisions
+    # No lock/reject tool (owner-only). tessera_split_lock is a read of a gate split lock,
+    # not a lock decision; it is the only name allowed past this check.
+    reads = {"tessera_split_lock"}
+    assert not {name for name in names - two_step - reads if "lock" in name or "reject" in name}
 
 
 # -- review 2, H-6 / D-7: the owner CLI reads and decides on the headless server ---------------

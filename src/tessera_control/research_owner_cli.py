@@ -377,9 +377,12 @@ def _call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bool]:
         path = f"/projects/{quote(arguments.project_id, safe='')}/plan-seals"
         return "GET", path, None, False
     if action == "split-lock":
-        return "GET", "/split-locks/" + quote(arguments.lock_id, safe=""), None, False
+        return "GET", "/gate-evidence/split-locks/" + quote(arguments.lock_id, safe=""), None, False
     if action == "split-binding":
-        path = f"/experiment-attempts/{quote(arguments.attempt_id, safe='')}/split-binding"
+        path = (
+            "/gate-evidence/experiment-attempts/"
+            f"{quote(arguments.attempt_id, safe='')}/split-binding"
+        )
         return "GET", path, None, False
     if action == "validate":
         return "POST", "/experiment-definitions/validate", {"content": _plan(arguments)}, False

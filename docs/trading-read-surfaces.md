@@ -32,17 +32,19 @@ spend or admit anything.
 | Surface | Route | MCP tool | Scope |
 | --- | --- | --- | --- |
 | Plan seals | `GET /projects/{project_id}/plan-seals` | `tessera_plan_seals` | `experiments:read` |
-| Split lock | `GET /split-locks/{lock_id}` (existing route) | `tessera_split_lock` | `experiments:read` |
-| Attempt split binding | `GET /experiment-attempts/{attempt_id}/split-binding` (existing route) | `tessera_attempt_split_binding` | `experiments:read` |
-| Plan validation (dry run) | `POST /experiment-definitions/validate` | `tessera_experiment_validate` | `experiments:read` |
+| Split lock | `GET /gate-evidence/split-locks/{lock_id}` | `tessera_split_lock` | `experiments:read` |
+| Attempt split binding | `GET /gate-evidence/experiment-attempts/{attempt_id}/split-binding` | `tessera_attempt_split_binding` | `experiments:read` |
+| Plan validation (dry run) | `POST /experiments/validate` (alias `/experiment-definitions/validate`) | `tessera_experiment_validate` | `experiments:read` |
 | Plan schema | `GET /experiment-schema?namespace=` | `tessera_experiment_schema` | `experiments:read` |
 | Vendor archive status | `GET /trading/data/historicaldata/archive-status` | `tessera_trading_historicaldata_archive_status` | `data:read` |
 
 A human of the instance can call any of these routes, as with the existing
 reads. An MCP tool is registered only when the credential holds its scope.
 Workers are refused. `experiments:propose` on its own does not grant validation.
-The tool manifest lists the validation route under its canonical path
-`/experiments/validate`. The archive-status tool comes from the Trading plugin
+The two split reads return the same payload as the owner-only
+`GET /split-locks/{lock_id}` and `GET /experiment-attempts/{attempt_id}/split-binding`,
+with the same project filter, but also admit an enrolled agent holding
+`experiments:read`; a lock or attempt in another project is `not_found`. The archive-status tool comes from the Trading plugin
 and is not in the core manifest.
 
 ### Plan seals
@@ -145,8 +147,8 @@ authenticate with `--owner-header <file>`.
 | Verb | Request |
 | --- | --- |
 | `tessera experiments plan-seals --project-id <id>` | `GET /projects/{id}/plan-seals` |
-| `tessera experiments split-lock <lock_id>` | `GET /split-locks/{lock_id}` |
-| `tessera experiments split-binding <attempt_id>` | `GET /experiment-attempts/{id}/split-binding` |
+| `tessera experiments split-lock <lock_id>` | `GET /gate-evidence/split-locks/{lock_id}` |
+| `tessera experiments split-binding <attempt_id>` | `GET /gate-evidence/experiment-attempts/{id}/split-binding` |
 | `tessera experiments validate <file or ->` | `POST /experiment-definitions/validate` (dry run) |
 | `tessera experiments schema [--namespace <ns>]` | `GET /experiment-schema` |
 | `tessera ledger programs` | `GET /attempt-programs` |

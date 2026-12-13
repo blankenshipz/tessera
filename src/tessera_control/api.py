@@ -286,6 +286,12 @@ def create_app(
     # Read-only: dry-run plan validation and the experiment/extension schemas; stores nothing.
     app.state.experiment_validation = ExperimentValidateStore(state_dir)
     app.include_router(experiment_validate_router)
+    from .gate_evidence_read_api import GateEvidenceReadStore
+    from .gate_evidence_read_api import router as gate_evidence_read_router
+
+    # Read-only: split locks and attempt split bindings for a person or an enrolled agent.
+    app.state.gate_evidence_reads = GateEvidenceReadStore(state_dir)
+    app.include_router(gate_evidence_read_router)
     from .attempt_ledger_api import router as attempt_ledger_router
     from .attempt_ledger_commands import AttemptLedgerStore
 

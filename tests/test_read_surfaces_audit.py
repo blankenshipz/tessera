@@ -27,6 +27,7 @@ from test_plan_seals_api import HERE, _clean_modules, _lock_pin, _path, _world  
 from test_trading_historicaldata_status import _archive
 
 from tessera_control import research_modules
+from tessera_control.gate_evidence_read_api import router as gate_reads_router
 from tessera_control.plan_seals_api import router as plan_seals_router
 from tessera_control.research_data_config import write_private
 from tessera_control.research_experiment_validate_api import router as validate_router
@@ -46,7 +47,12 @@ def trading(monkeypatch):
 
 
 def _new_routes() -> set[tuple[str, str]]:
-    routes = [*plan_seals_router.routes, *validate_router.routes, *build_router().routes]
+    routes = [
+        *plan_seals_router.routes,
+        *validate_router.routes,
+        *gate_reads_router.routes,
+        *build_router().routes,
+    ]
     return {
         (method, route.path)
         for route in routes
@@ -102,12 +108,17 @@ def test_every_new_route_is_a_read_or_the_validation_post():
     assert VALIDATE in routes and ("GET", ARCHIVE_STATUS) in routes
     assert ("GET", "/projects/{project_id}/plan-seals") in routes
     assert ("GET", "/experiment-schema") in routes
-    assert {r for r in routes if r[0] != "GET"} == {VALIDATE}
+    assert {r for r in routes if r[0] != "GET"} == {VALIDATE, ("POST", "/experiments/validate")}
+    assert ("GET", "/gate-evidence/split-locks/{lock_id}") in routes
 
 
 def test_every_new_route_refuses_a_caller_without_credentials(tmp_path, trading):
     env, client, _owner = _instance(tmp_path)
-    for method, path, body in _calls(env):
+    split_reads = [
+        ("GET", f"/gate-evidence/split-locks/{LOCK}", None),
+        ("GET", f"/gate-evidence/experiment-attempts/{ATTEMPT}/split-binding", None),
+    ]
+    for method, path, body in [*_calls(env), *split_reads]:
         answer = client.request(method, path, json=body)
         assert answer.status_code in {401, 403}, (method, path, answer.text)
 

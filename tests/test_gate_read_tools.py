@@ -191,3 +191,94 @@ def test_the_owner_cli_validates_a_plan_file_and_reads_the_schema(tmp_path, caps
     assert run_research_owner(parser().parse_args(argv), transport_factory=Through) == 0
     assert json.loads(capsys.readouterr().out)["extensions"][0]["namespace"] == "synthetic"
     assert _state(env) == before
+
+
+# -- review: an enrolled agent reads split locks and bindings like the owner -----------------
+
+
+def _enrolled(world, actions, project_id=None):
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    token = "synthetic_agent_" + uuid4().hex + "y" * 16
+    world.post(
+        "/credentials",
+        {
+            "token": token,
+            "kind": "agent",
+            "audience": "control",
+            "project_id": project_id or world.project["id"],
+            "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+            "external_agent": {"actions": actions, "destination": "planner.local"},
+        },
+    )
+    return {"Authorization": "Bearer " + token, "X-Agent-Destination": "planner.local"}
+
+
+def _bound(world):
+    lock = _lock(world, _body(["a", "b"], ["c"]))
+    attempt = world.admitted_attempt()
+    world.post(
+        f"/experiment-attempts/{attempt}/split-binding",
+        {"expected_revision": 1, "split_lock_id": lock["id"], "seed": 0, "metrics": METRICS},
+    )
+    return lock, attempt
+
+
+def test_an_enrolled_reader_gets_the_owners_payload_from_both_tools(tmp_path):
+    world = GateWorld(tmp_path)
+    lock, attempt = _bound(world)
+    agent = _enrolled(world, ["experiments:read"])
+    owner_lock = world.get(f"/split-locks/{lock['id']}")
+    owner_binding = world.get(f"/experiment-attempts/{attempt}/split-binding")
+    # The agent is refused by the owner-audience routes, which is why the tools use their own.
+    world.get(f"/split-locks/{lock['id']}", headers=agent, status=403)
+    client = _Through(world.client, agent, world.project["id"])
+    assert _call(client, READ, "tessera_split_lock", {"lock_id": lock["id"]}) == owner_lock
+    binding = _call(client, READ, "tessera_attempt_split_binding", {"attempt_id": attempt})
+    assert binding == owner_binding and binding["split_lock_id"] == lock["id"]
+    assert client.methods == ["GET", "GET"]
+
+
+def test_an_agent_without_experiments_read_is_refused(tmp_path):
+    world = GateWorld(tmp_path)
+    lock, attempt = _bound(world)
+    agent = _enrolled(world, ["experiments:propose"])
+    world.get(f"/gate-evidence/split-locks/{lock['id']}", headers=agent, status=403)
+    path = f"/gate-evidence/experiment-attempts/{attempt}/split-binding"
+    world.get(path, headers=agent, status=403)
+
+
+def test_another_projects_lock_and_binding_are_not_readable(tmp_path):
+    world = GateWorld(tmp_path)
+    lock, attempt = _bound(world)
+    other = world.post("/projects", {"name": "Synthetic other project"})
+    agent = _enrolled(world, ["experiments:read"], project_id=other["id"])
+    world.get(f"/gate-evidence/split-locks/{lock['id']}", headers=agent, status=404)
+    path = f"/gate-evidence/experiment-attempts/{attempt}/split-binding"
+    world.get(path, headers=agent, status=404)
+    # The same agent credential reads a lock in its own project.
+    own = world.post(f"/projects/{other['id']}/split-locks", _body(["x"], ["y"], name="own"))
+    read = world.get(f"/gate-evidence/split-locks/{own['id']}", headers=agent)
+    assert read["project_id"] == other["id"]
+
+
+def test_every_gate_read_tool_path_is_routed_for_its_method(tmp_path):
+    from starlette.routing import Match
+
+    from tessera_mcp.tool_manifest import TOOL_ROUTES
+
+    world = GateWorld(tmp_path)
+    for name in GATE_READ_TOOL_SCOPES:
+        method, path = TOOL_ROUTES[name]
+        concrete = path.replace("{", "x_").replace("}", "")
+        scope = {"type": "http", "path": concrete, "method": method}
+        matches = [r.matches(scope)[0] for r in world.client.app.routes]
+        assert Match.FULL in matches, (name, method, path)
+    # The canonical validation path answers, not 404/405.
+    from test_experiment_validate_api import plan
+
+    answer = world.client.post(
+        "/experiments/validate", json={"content": plan()}, headers=world.headers
+    )
+    assert answer.status_code not in {404, 405}, answer.text
