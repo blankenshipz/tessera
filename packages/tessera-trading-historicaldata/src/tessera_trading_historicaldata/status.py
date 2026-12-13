@@ -60,9 +60,9 @@ STATUSES = (
 DEFAULT_MAX_LISTED = 1000
 MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 _CHUNK = 1024 * 1024
-_SHA = re.compile(r"^[a-f0-9]{64}$")
-_DATE = re.compile(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})(?:$|[T ])")
-_NAME_CHARS = re.compile(r"^[A-Za-z0-9._/-]+$")
+_SHA = re.compile(r"[a-f0-9]{64}")  # fullmatch: ``$`` would admit a trailing newline
+_DATE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})(?:\Z|[T ])")  # \Z: not before a newline
+_NAME_CHARS = re.compile(r"[A-Za-z0-9._/-]+")  # fullmatch
 _MAX_ON_DISK = 1024
 _SYMBOL_IN_NAME = re.compile(r"^([A-Za-z0-9][A-Za-z0-9.\-]{0,31})_(day|minute)")
 _DATE_COLUMNS = ("date", "timestamp")
@@ -87,7 +87,7 @@ class _Entry:
 
 def _safe_name(text: Any, limit: int = 255) -> bool:
     """Letters, digits, ``._-/`` only; relative; no empty, ``.`` or ``..`` segment."""
-    if not isinstance(text, str) or not 0 < len(text) <= limit or not _NAME_CHARS.match(text):
+    if not isinstance(text, str) or not 0 < len(text) <= limit or not _NAME_CHARS.fullmatch(text):
         return False
     return not text.startswith("/") and all(part not in ("", ".", "..") for part in text.split("/"))
 
@@ -188,7 +188,7 @@ def _manifest_entries(root: Path, manifest: str, path: Path) -> tuple[list[_Entr
         size, digest = item.get("bytes"), item.get("sha256")
         relative = f"{base}/{name}" if base else name
         sized = isinstance(size, int) and not isinstance(size, bool) and size >= 0
-        hashed = isinstance(digest, str) and bool(_SHA.match(digest))
+        hashed = isinstance(digest, str) and bool(_SHA.fullmatch(digest))
         if not (sized and hashed):
             entries.append(_Entry(relative, None, None, "invalid_entry"))
             continue

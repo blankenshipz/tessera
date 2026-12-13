@@ -30,6 +30,8 @@ from tessera_trading_historicaldata.status_surfaces import (
 from tessera_control import research_modules
 from tessera_control.api import create_app
 from tessera_control.research_data_config import write_private
+from tessera_control.store import _connect, initialize_state, utc_now
+from tessera_control.trading_plugins import configure_for_state
 
 DAY_HEADER = "date,open,high,low,close,volume\n"
 AAA_DAY = DAY_HEADER + "2020-01-02,10.5,11.25,10.0,11.0,1000\n2020-01-03,11,12,10.75,11.5,900\n"
@@ -202,6 +204,49 @@ def test_the_cli_refuses_when_the_trading_module_is_off(tmp_path, capsys, tradin
     assert captured.out == "" and captured.err.startswith("trading_module_disabled:")
 
 
+def _skipped_audit_rows(database) -> int:
+    connection = _connect(database)
+    try:
+        return connection.execute(
+            "SELECT COUNT(*) FROM operator_audit_events WHERE event_type=?",
+            ("research_module.activation_skipped",),
+        ).fetchone()[0]
+    finally:
+        connection.close()
+
+
+def _dump(database) -> list[str]:
+    connection = _connect(database)
+    try:
+        return list(connection.iterdump())
+    finally:
+        connection.close()
+
+
+def test_the_cli_writes_no_audit_row_when_a_module_cannot_activate(tmp_path, capsys, trading):
+    database, _header = initialize_state(tmp_path / "state")
+    connection = _connect(database)
+    try:  # enabled, but no such module is installed: it cannot activate
+        connection.execute(
+            """INSERT INTO research_module_state
+            (module_id, enabled, module_version, module_digest, config_json,
+             config_digest, revision, updated_at, updated_by)
+            VALUES (?, 1, ?, ?, ?, ?, 1, ?, ?)""",
+            ("tessera.absent", "0.0.0", "a" * 64, "{}", "b" * 64, utc_now(), "test"),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    before = _dump(database)
+    root = _archive(tmp_path)
+    assert main(_cli(tmp_path, root)) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "ok"
+    assert _skipped_audit_rows(database) == 0 and _dump(database) == before
+    # The same state does record the skip on the default (control service) path.
+    configure_for_state(tmp_path / "state")
+    assert _skipped_audit_rows(database) == 1
+
+
 # -- malformed archive content fails closed, per file, with fixed codes ---------------------
 
 
@@ -225,6 +270,7 @@ def _entry(status, index=2) -> dict:
         "a//b.csv",
         "./a.csv",
         "",
+        "day_by_symbol/AAA_day.csv\n",  # ``$`` alone would admit the trailing newline
     ],
 )
 def test_a_manifest_name_outside_the_pattern_is_invalid_and_not_echoed(tmp_path, name):
@@ -259,6 +305,13 @@ def test_an_entry_without_bytes_or_a_wellformed_sha256_is_invalid_entry(tmp_path
     item = _files(status)["day_by_symbol/CCC_day.csv"]
     assert item["status"] == "invalid_entry" and item["actual_sha256"] is None
     assert status["counts"]["invalid_entry"] == 1 and status["counts"]["digest_mismatch"] == 0
+
+
+def test_a_digest_with_a_trailing_newline_is_an_invalid_entry(tmp_path):
+    status = _one(tmp_path, {"name": "CCC_day.csv", "bytes": 1, "sha256": "0" * 64 + "\n"})
+    item = _files(status)["day_by_symbol/CCC_day.csv"]
+    assert item["status"] == "invalid_entry" and item["actual_sha256"] is None
+    assert status["counts"]["invalid_entry"] == 1
 
 
 def test_a_deeply_nested_or_undecodable_manifest_is_invalid_not_an_error(tmp_path):
@@ -322,6 +375,19 @@ def test_a_date_that_is_not_a_calendar_date_is_ignored(tmp_path):
     (root / "day_by_symbol" / "CCC_day.csv").write_bytes(body)
     coverage = archive_status(root)["coverage"]["day_by_symbol"]
     assert coverage["last_date"] == "2021-06-01" and coverage["rows"] == 5
+
+
+def test_a_date_with_a_trailing_newline_is_not_counted(tmp_path):
+    root = _archive(tmp_path)
+    body = (DAY_HEADER + '"2030-01-02\n",1,1,1,1,1\n2030-01-03 ,1,1,1,1,1\n').encode()
+    (root / "day_by_symbol" / "CCC_day.csv").write_bytes(body)
+    coverage = archive_status(root)["coverage"]["day_by_symbol"]
+    assert coverage["rows"] == 5 and coverage["last_date"] == "2030-01-03"
+    (root / "day_by_symbol" / "CCC_day.csv").write_bytes(
+        (DAY_HEADER + '"2030-01-02\n",1,1,1,1,1\n').encode()
+    )
+    coverage = archive_status(root)["coverage"]["day_by_symbol"]
+    assert coverage["rows"] == 4 and coverage["last_date"] == "2021-06-01"
 
 
 def test_the_listed_problems_are_capped_and_flagged(tmp_path):

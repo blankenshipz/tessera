@@ -14,7 +14,9 @@ Exposed only through the Trading plugin entry points core reads in
   <archive-path> [--state-dir DIR]``, run locally by the operator on their own path. Like the
   securitymaster CLI it loads the instance's enabled modules from ``--state-dir`` (default
   ``$TESSERA_STATE_DIR`` or ``.``) and refuses with ``trading_module_disabled`` unless the
-  trading module is enabled there.
+  trading module is enabled there. Unlike the control service it records no
+  ``research_module.activation_skipped`` audit row for a module that cannot activate
+  (``audit_skips=False``), so the verb writes nothing to the state database.
 
 The route and tool take **no path**: they read only the ``local_root`` the operator set for
 the ``trading.historicaldata.archive`` connector in ``research-data.json``, so a caller cannot
@@ -229,7 +231,8 @@ def run(arguments: argparse.Namespace) -> int:
     from tessera_control.trading_plugins import configure_for_state
 
     state_dir = getattr(arguments, "state_dir", None)
-    configure_for_state(Path(state_dir or os.environ.get("TESSERA_STATE_DIR", ".")))
+    state = Path(state_dir or os.environ.get("TESSERA_STATE_DIR", "."))
+    configure_for_state(state, audit_skips=False)  # read-only: no activation-skip audit row
     problem = trading_scope_problem()
     if problem is not None:
         print(f"trading_module_disabled: {problem}", file=sys.stderr)

@@ -695,12 +695,16 @@ def reconcile_enabled_modules(connection: sqlite3.Connection) -> list[dict[str, 
     return result
 
 
-def configure_modules(*, database_path: Path | str | None = None) -> tuple[str, ...]:
+def configure_modules(
+    *, database_path: Path | str | None = None, audit_skips: bool = True
+) -> tuple[str, ...]:
     """Discover installed modules and register only those enabled for this instance.
 
     With no database path, or with no enabled rows, nothing is registered. A row that
     cannot activate (not installed, digest or config mismatch, failed registration) is
-    skipped and recorded as a ``research_module.activation_skipped`` operator audit event.
+    skipped and recorded as a ``research_module.activation_skipped`` operator audit event,
+    unless ``audit_skips`` is False: a read-only caller (a local status CLI) then writes
+    nothing, and the control service still records the skip when it starts.
     """
     if database_path is None or not Path(database_path).exists():
         # No instance database yet means no enabled rows; never create one here.
@@ -716,7 +720,7 @@ def configure_modules(*, database_path: Path | str | None = None) -> tuple[str, 
             active, problem = reconcile_module(connection, row["module_id"])
             if not active and problem is not None:
                 skipped.append((row["module_id"], problem))
-        if skipped:
+        if skipped and audit_skips:
             from . import provider_trust
 
             try:

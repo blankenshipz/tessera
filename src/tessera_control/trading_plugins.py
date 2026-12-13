@@ -178,10 +178,11 @@ def run_trading_cli(arguments: Any) -> int:
     return int(handler(arguments))
 
 
-def configure_for_state(state_dir: Any) -> None:
+def configure_for_state(state_dir: Any, *, audit_skips: bool = True) -> None:
     """Load the instance's enabled modules from its state directory (for plugin CLIs that run
-    on the control host without ``tessera serve``)."""
+    on the control host without ``tessera serve``). ``audit_skips=False`` writes no
+    ``research_module.activation_skipped`` audit row for a module that cannot activate."""
     from .research_modules import configure_modules
     from .store import _database_path
 
-    configure_modules(database_path=_database_path(state_dir))
+    configure_modules(database_path=_database_path(state_dir), audit_skips=audit_skips)

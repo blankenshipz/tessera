@@ -145,6 +145,37 @@ def test_enabled_row_activates_the_module_and_a_digest_mismatch_does_not(tmp_pat
     assert "config_refused:experiment_missing" in rows[1][0]
 
 
+def test_configure_modules_can_skip_the_activation_audit(tmp_path: Path):
+    database, _header = initialize_state(tmp_path / "state")
+    connection = _connect(database)
+    try:  # enabled, but no such module is installed: it cannot activate
+        connection.execute(
+            """INSERT INTO research_module_state
+            (module_id, enabled, module_version, module_digest, config_json,
+             config_digest, revision, updated_at, updated_by)
+            VALUES (?, 1, ?, ?, ?, ?, 1, ?, ?)""",
+            ("tessera.absent", "0.0.0", "a" * 64, "{}", "b" * 64, utc_now(), "test"),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    def skipped() -> int:
+        connection = _connect(database)
+        try:
+            return connection.execute(
+                "SELECT COUNT(*) FROM operator_audit_events WHERE event_type=?",
+                ("research_module.activation_skipped",),
+            ).fetchone()[0]
+        finally:
+            connection.close()
+
+    assert configure_modules(database_path=database, audit_skips=False) == ()
+    assert skipped() == 0
+    assert configure_modules(database_path=database) == ()
+    assert skipped() == 1
+
+
 def test_unpinned_spec_omits_config_digest():
     dumped = parse_spec(_spec2(_stage2("a"))).model_dump(mode="json")
     assert "config_digest" not in dumped

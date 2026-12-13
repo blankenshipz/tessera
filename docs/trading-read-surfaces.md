@@ -202,7 +202,11 @@ authenticate with `--owner-header <file>`.
   operator names. Like the securitymaster CLI, it first loads the instance's
   enabled modules from `--state-dir` (default `$TESSERA_STATE_DIR`, then the
   current directory) and refuses with `trading_module_disabled` unless the
-  trading module is enabled there. It exits with:
+  trading module is enabled there. It loads those modules without recording a
+  skipped activation: an enabled module that cannot activate gets no
+  `research_module.activation_skipped` audit row from this verb (the control
+  service still records one when it starts), so the verb writes nothing to the
+  state database. It exits with:
   - 0 when every file verifies;
   - 1 on any mismatch;
   - 2 when the trading module is not enabled, or the archive or its manifest is
