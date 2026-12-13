@@ -60,7 +60,8 @@ gap is therefore refused on a wide guardian (`budget_insufficient`): size holds 
 The configuration is a closed set. Required: `state_directory`, `credential_directory`,
 `credential_reference`, `credential_version`, `organization_ids`, `destination`, `listen_host`,
 `listen_port`, `tls_certificate`, `tls_key`, `admin_token_file`. Optional: `total_cap_cents`,
-`allocation_deadline_seconds`, `provisioning_deadline_seconds`, `control_origin`,
+`allocation_deadline_seconds`, `provisioning_deadline_seconds`, `first_call_deadline_seconds`,
+`control_origin`,
 `max_open_billable_frames`, `max_prestart_rebinds`, `prestart_read_deadline_seconds`,
 `unix_socket` and `proxy_uid` (given together), and `group_label` (see **Several guardians on
 one organization**). Any other key (a misspelt `total_cap_cent`, say),
@@ -151,7 +152,10 @@ certificate_sha256=...).exchange(envelope)` posts to `/v1/admin`.
 5. Workload `POST /v1/workload/begin-once` contains `binding=asdict(Request)` and
    `Authorization: Bearer <IMDS JWT>`. Exact provider-derived group/machine identity
    and exact retained argv are checked. Operation-wide consumption commits before
-   granting computation; a lost response cannot regrant computation.
+   granting computation; a lost response cannot regrant computation. An optional `key`
+   (32 lowercase hex, ADR 0293) is stored with the begin; a replay of the same key on the
+   frame it began is answered `granted` again without being applied twice, while a keyless
+   begin, another key or a replacement container stays refused.
 6. Workload `POST /v1/workload/output` contains `binding`, `sha256`, and `output`
    JSON. Canonical bytes/checksum/caps are verified and atomically retained under
    private quarantine. No overwrite, additional filename or unbounded upload is
@@ -342,7 +346,7 @@ is refused `release_unclaimed` and stays fenced. A refused release is noted once
 
 **Database locks.** A busy or locked `service.db` does not stop the guardian: the pass is journaled
 (`guardian_db_busy`, class name only), the loop reads unready so admission stays closed, and the next pass
-retries with backoff; 20 busy passes in a row exit 2. A lock inside a frame still fails that frame closed.
+retries with backoff; 20 busy passes in a row exit 1 (`RUNTIME_FAILURE`). A lock inside a frame still fails that frame closed.
 Startup retries a locked database before it fails. Operators: never hold a `service.db` connection open
 while the guardian runs; use the admin `status` call.
 
@@ -453,6 +457,25 @@ in the request body, so a caller that knows an operation id can influence the re
 It is a diagnostic hint, not evidence of container behavior, and no stop, budget or custody
 decision reads it. A recorded cause that is not a closed token is reported as `invalid_code`
 on the receipt rather than dropped.
+
+ADR 0293: a frame's own authenticated begin-once or retain call (token verified for the bound
+machine) is counted on that frame as `workload_late` (with `workload_late_at`) when the guardian
+served it in an HTTPS drain that began after the loop had left its listener unattended, on its
+own frame and provider work, for more than 10 s in one stretch, or refused it on a stale control
+heartbeat. Time spent serving HTTPS (any request, any frame's) is attended time, and so is a
+drain point skipped because the pass's budget was spent, so flooding the listener cannot make a
+call look late. Only the first request such a drain serves can be recorded (it waited through the stretch, or
+arrived within the after-pass drain's first wait of up to `server.timeout`, about 0.2 s), a
+begin-once only while the frame is not yet begun, and a retain only on the frame's first retain
+attempt (`retain_attempted`); a first retain that is refused or answered on time spends the
+frame's only chance of a late record, so a later late retain adds nothing (fails closed).
+`workload_late_last` says no later authenticated call was served on
+time since the latest late call (approximately the frame's last authenticated call: a later call
+of unknown wait clears nothing, and the 360 s lead bound limits that); while it holds, `workload_late_lead_seconds` gives the whole seconds from it to
+the guardian's first recorded stop of the frame (non-zero exit seen or stop requested). Both
+counts are in `status`; the executor's guardian final keeps `workload_late` and the lead. Control
+classes a runtime `custody` exit as `infra_salad_guardian_late` only when the lead is at most
+360 s, no output was kept and no status line names `entry`.
 Pending 202/outage/orphan exposure continues accruing past the deadline and may
 exceed the estimate cap; `escalation_pending` then remains durable. Single-operation
 capacity fences a new reservation while a prior operation remains unresolved.
@@ -594,6 +617,25 @@ database, so neither a failed read nor a read that does not say can hold it off.
 was assigned (a slow image pull) latches the evidence and is never cut by it. An assignment armed
 before this setting existed has no arming instant and never triggers it.
 
+A machine that was assigned but whose container never makes a custody call is bounded by a
+first-call deadline (ADR 0299): `first_call_deadline_seconds` in the service configuration
+(default 900, bounds 300 to 3600, JSON null turns it off; an invalid value refuses at startup),
+counted from the first exact, fresh read that showed a machine assigned (persisted as the
+guardian's `instance_seen_at`; a row latched without that instant, by an older build or before
+a resume, starts the clock at its next tick, never earlier). When it passes and the adapter
+positively says no custody work began (no begin-once, no input served or requested, no output
+requested or written; unknown or raising never qualifies), the guardian stops the group through
+the ordinary stop path with the first stop cause `start_silent` and its status carries
+`start_silent` (`elapsed_seconds`, `deadline_seconds`, `instance_seen`, `first_running`). The
+setting only adds an earlier stop. Control records the attempt as the retryable
+`infra_salad_start_silent` when its receipt also positively says no custody work began, no
+output was kept and no exit code was recorded; anything else keeps the class it had before. It
+settles like any failed attempt (the bounded hold or a recorded charge). A `deadline` stop whose
+`route_deadline` record says no custody work began (an older guardian, or a run limit shorter
+than the first-call deadline) is classified `infra_salad_provisioning_overrun` under the same
+receipt conditions, whatever its `limit` and `running_seconds`; only the narrow record (route
+limit, at most 60 s running) settles at the guardian's estimate.
+
 The same never-placed state also gives a `deadline` stop its `allocation_timeout` evidence
 (elapsed seconds since the group was seen started, else since arming) when no fresh zero-count
 read was available, so the route limit of a group that never ran is the retryable
@@ -722,6 +764,21 @@ read: it returns `open_billable_frames` (counted as the reserve counts them) and
 defers the launch while the limit is full or the answer is unreadable
 ([ADR 0207](decisions/0207-salad-runtime-retry-and-lease-window.md)).
 
+The answer also carries an additive `provider_reads` block, the guardian's service-level record
+of its own Salad reads ([ADR 0298](decisions/0298-salad-read-outage-is-a-wait.md)):
+`last_success_at` (wall-clock seconds of the last exact read, `null` until one), the
+`consecutive_failures` since it, `failures_in_window` over the last `window_seconds` (120) and
+`now`. Every read through the bounded read retry moves it. The executor defers the launch with
+`provider_unreadable` (nothing marked) when a failure falls in the window and either two or more
+reads failed in a row or the last exact read is more than 30 s old; a malformed block defers and
+an answer without the block (an older guardian) checks nothing.
+
+A reserve whose fresh rate read gave up on a transient failure (timeouts, `provider_unknown`)
+answers the closed refusal `rate_unreadable`; control records `provider_unreadable` on the
+receipt and waits the outage out. Every other rate read failure at the reserve (a credential
+refusal, a stale or mismatched observation, any unmarked error) still answers `rate_unknown`,
+which control classifies at once as an ordinary never-sent create.
+
 ## Read budget, late-group watch clock and settled-group delete
 
 From [ADR 0228](decisions/0228-guardian-read-budget-settled-cleanup.md):
@@ -773,7 +830,7 @@ writers and stops the exact group through the ordinary stop-only path; the provi
 still confirms the stop. A kill that came first (`[137, 1]`) keeps today's handling. Once the
 watch recorded the events, the post-stop events read is not sent again. Control classifies the
 attempt `failed_permanent` / `salad_container_exited_nonzero` with the exit code in its detail,
-whatever stop cause the guardian recorded, so it never spends `retry.infra_retries`. The one exception is an exit on a frame the provider moved whose runtime status line names a custody or input refusal (or, with no status line, custody never began): that is `failed_transient` / `infra_salad_reallocated` and spends one (ADR 0224). Since ADR 0264, an exit whose log tail could not be read at all (unavailable, empty or not recorded) is also `infra_salad_reallocated` (signal `tail_unreadable_reallocated`) when the guardian's final shows that move record, two or more machines in its system-events read, or an `allocation_changed` stop reason; a readable tail is classified as before, and no move evidence stays permanent. Two more exits are retried as infrastructure (ADR 0227): one where the service's own status records `workload_read_failures` of at least 1 (authenticated input reads refused because its fresh provider read failed or timed out), the last call it refused was such a read (`last_refusal_read_failure`), and the runtime's last failed status line names `input_fetch` or `input_unavailable` (`infra_salad_provider_read_failed`; a `custody` or upload exit stays permanent), and one after a safety-plane stop such as `provider_unavailable` whose status line names `input_fetch`, `input_unavailable` or `custody` (`infra_salad_safety_stop`); an `entry` line, any other reason or no status line stays permanent. A group
+whatever stop cause the guardian recorded, so it never spends `retry.infra_retries`. The one exception is an exit on a frame the provider moved whose runtime status line names a custody or input refusal (or, with no status line, custody never began): that is `failed_transient` / `infra_salad_reallocated` and spends one (ADR 0224). Since ADR 0264, an exit whose log tail could not be read at all (unavailable, empty or not recorded) is also `infra_salad_reallocated` (signal `tail_unreadable_reallocated`) when the guardian's final shows that move record, two or more machines in its system-events read, or an `allocation_changed` stop reason; a readable tail is classified as before, and no move evidence stays permanent. Two more exits are retried as infrastructure (ADR 0227): one where the service's own status records `workload_read_failures` of at least 1 (authenticated input reads refused because its fresh provider read failed or timed out), the last call it refused was such a read (`last_refusal_read_failure`), and the runtime's last failed status line names `input_fetch` or `input_unavailable` (`infra_salad_provider_read_failed`; a `custody` or upload exit stays permanent), and one after a safety-plane stop such as `provider_unavailable` whose status line names `input_fetch`, `input_unavailable` or `custody` (`infra_salad_safety_stop`); an `entry` line, any other reason or no status line stays permanent. One exit is a startup failure instead (ADR 0300): exit code 1 (later codes only 1 or 143) with at most one machine in the guardian's read events record, the guardian's first stop cause `allocation_changed` or `container_exited_nonzero`, its frame `stopped` or `reconciled`, the receipt's `custody_work_begun` (the service's own status: nothing begun, served, requested or written) exactly false, no output kept and no `entry` status line. It is `failed_transient` / `infra_salad_exit_before_custody` whichever of the two stop causes the guardian saw first, is checked after the read-failure and safety-stop rules and before the move rule, and spends the stage's startup pool (`max_reallocation_retries + startup_retries`) with the 1/3/10-minute backoff, never `retry.infra_retries`; two or more machines keep `infra_salad_reallocated`. A group
 whose guardian already stopped (a reported workload failure included) is not watched.
 
 After a recorded non-zero exit (from the watch or the post-stop read) the service sends one

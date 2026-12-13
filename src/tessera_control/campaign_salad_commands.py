@@ -92,6 +92,16 @@ class _RouteDeadline(BaseModel):
     custody_work_begun: Literal[False] | None = None
 
 
+class _StartSilent(BaseModel):
+    """ADR 0299: the guardian stopped an assigned container that never made a custody call."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    elapsed_seconds: Annotated[int, Field(ge=0, le=86400)]
+    deadline_seconds: Annotated[int, Field(ge=1, le=86400)]
+    instance_seen: bool
+    first_running: bool
+
+
 class _PrestartRebind(BaseModel):
     """One re-bind of the guardian to a new allocation before anything ran (bounded text)."""
 
@@ -157,6 +167,8 @@ class _GuardianFinal(BaseModel):
     allocation_timeout: _AllocationTimeout | None = None
     # Present only for a deadline stop after an instance was seen (and which limit fired).
     route_deadline: _RouteDeadline | None = None
+    # Present only for a group stopped at its first-call deadline (stop cause ``start_silent``).
+    start_silent: _StartSilent | None = None
     # Present only when the guardian re-bound its allocation before anything ran.
     prestart_rebinds: _PrestartRebinds | None = None
     # Present only for a group stopped as a suspected start-failure loop / after an events read.
@@ -194,6 +206,13 @@ class _GuardianFinal(BaseModel):
     # Present (True) only when the last bound-workload call the guardian refused was such an
     # input read failure (a later refusal for any other reason clears it).
     last_refusal_read_failure: Literal[True] | None = None
+    # ADR 0293: present only when the guardian recorded that it answered at least one
+    # authenticated bound-workload call of this frame late (``workload_late``).
+    workload_late: Annotated[int, Field(strict=True, ge=1, le=1_000_000)] | None = None
+    # ADR 0293: present only with ``workload_late`` while the latest late custody call is still
+    # the frame's last authenticated call: whole seconds from it to the guardian's first
+    # recorded stop of the frame (non-zero exit seen, or stop requested).
+    workload_late_lead_seconds: Annotated[int, Field(strict=True, ge=0, le=1_000_000)] | None = None
     # Present only when the guardian recorded a first stop cause for the frame: the cause of its
     # first stop decision (``status()['stop_cause']``), kept as one closed token. A live receipt
     # keeps only the last cause its run read, which may be from before the stop.
@@ -232,6 +251,7 @@ def _stored_final(final: _GuardianFinal) -> str:
                 "allocation_timeout",
                 "prestart_rebinds",
                 "route_deadline",
+                "start_silent",
                 "start_failure",
                 "start_events",
                 "safety_stop_cause",
@@ -240,6 +260,8 @@ def _stored_final(final: _GuardianFinal) -> str:
                 "container_log",
                 "workload_read_failures",
                 "last_refusal_read_failure",
+                "workload_late",
+                "workload_late_lead_seconds",
                 "stop_cause",
             )
             or value is not None

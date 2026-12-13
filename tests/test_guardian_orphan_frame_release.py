@@ -563,6 +563,20 @@ def test_a_lock_that_persists_raises_after_the_pass_limit(tmp_path):
         s.close()
 
 
+def test_the_busy_pass_limit_exits_with_the_runtime_failure_code(monkeypatch):
+    # ADR 0287: main's generic handler turns the limit into RUNTIME_FAILURE (1), never 2
+    from tessera_control import salad_safety_service as service_module
+    from tessera_control.exit_codes import CONFIG_REFUSED, RUNTIME_FAILURE
+
+    def busy(_path):
+        raise GuardianDbBusyLimit(service_module.DB_BUSY_REASON)
+
+    monkeypatch.setattr(service_module, "prepare_guardian_startup", busy)
+    code = service_module.main(["--run", "--config", "ignored.json"])
+    assert code == RUNTIME_FAILURE == 1
+    assert code != CONFIG_REFUSED
+
+
 def test_only_a_busy_or_locked_error_is_absorbed(tmp_path):
     assert is_db_busy(sqlite3.OperationalError("database is locked"))
     assert is_db_busy(sqlite3.OperationalError("database table is locked"))

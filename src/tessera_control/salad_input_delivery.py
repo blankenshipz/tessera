@@ -57,6 +57,19 @@ MAX_REFUNDS_PER_TICKET = 16
 # Counters carried across a ticket drop and re-install (expiry, revoke) per operation,
 # so a new ticket for the same snapshot never resets the served and refund budgets.
 MAX_CARRIED_OPERATIONS = 256
+# A restart-safe record of one operation's input budgets (ADR 0297): no bearer token.
+BUDGET_RECORD_SCHEMA = "tessera.salad.input-budget.v1"
+_BUDGET_RECORD_KEYS = frozenset(
+    {
+        "schema",
+        "snapshot_id",
+        "snapshot_digest",
+        "chunks_served",
+        "bytes_served",
+        "refunds",
+        "failures",
+    }
+)
 
 
 class _Session:
@@ -160,6 +173,77 @@ class GuardianInputs:
             session.token = None
             session.snapshot = None
             session.cached = None
+
+    # ---- restart persistence (ADR 0297, persistence half; not yet used for resume) ---------
+    def budget_record(self, operation: str) -> dict[str, Any] | None:
+        """The operation's input budgets as a JSON-safe record a restarted guardian could
+        restore, or ``None`` when nothing was installed. Never contains the bearer token,
+        the verified snapshot or cached bytes: only what must never reset across a restart
+        (snapshot identity, served chunks/bytes, refunds, failure counters)."""
+        session = self._sessions.get(operation)
+        if session is not None:
+            values = (
+                session.snapshot_id, session.digest, session.chunks_served,
+                session.bytes_served, session.refunds, session.failures,
+            )  # fmt: skip
+        elif operation in self._carried:
+            values = self._carried[operation]
+        else:
+            return None
+        snapshot_id, digest, chunks, served, refunds, failures = values
+        return {
+            "schema": BUDGET_RECORD_SCHEMA,
+            "snapshot_id": snapshot_id,
+            "snapshot_digest": digest,
+            "chunks_served": chunks,
+            "bytes_served": served,
+            "refunds": refunds,
+            "failures": sorted(([key, count] for key, count in failures.items()), key=repr),
+        }
+
+    def restore_budget(self, operation: str, record: Any) -> None:
+        """Seed the carried budgets from ``budget_record`` output (a restarted guardian), so
+        a re-installed ticket for the same snapshot continues them. Holds no ticket: the
+        operation serves nothing until a fresh ``install``. A malformed record raises
+        ``ValueError("invalid_budget_record")`` and changes nothing (the caller must then not
+        resume the frame). Counters only ever go up: a record below what this process already
+        carries for the same snapshot (chunks, bytes, refunds, or any failure counter, compared
+        key by key) is refused."""
+        try:
+            if type(record) is not dict or set(record) != _BUDGET_RECORD_KEYS:
+                raise ValueError
+            if record["schema"] != BUDGET_RECORD_SCHEMA:
+                raise ValueError
+            snapshot_id, digest = record["snapshot_id"], record["snapshot_digest"]
+            if type(snapshot_id) is not str or not snapshot_id or type(digest) is not str:
+                raise ValueError
+            numbers = (record["chunks_served"], record["bytes_served"], record["refunds"])
+            if any(type(n) is not int or n < 0 for n in numbers):
+                raise ValueError
+            failures: dict[Any, int] = {}
+            for item in record["failures"]:
+                key, count = item
+                if type(key) not in {str, int} or type(count) is not int or count < 0:
+                    raise ValueError
+                if key in failures:
+                    raise ValueError
+                failures[key] = count
+        except (ValueError, TypeError, KeyError):
+            raise ValueError("invalid_budget_record") from None
+        if operation in self._sessions:
+            raise ValueError("invalid_budget_record")
+        existing = self._carried.get(operation)
+        if existing is not None and existing[:2] == (snapshot_id, digest):
+            if any(a < b for a, b in zip(numbers, existing[2:5], strict=True)):
+                raise ValueError("invalid_budget_record")
+            # Failure counters too, key by key: a key carried here but missing from the record
+            # counts as zero in the record, so it is a lowering.
+            if any(failures.get(key, 0) < count for key, count in existing[5].items()):
+                raise ValueError("invalid_budget_record")
+        self._carried.pop(operation, None)
+        self._carried[operation] = (snapshot_id, digest, *numbers, failures)
+        while len(self._carried) > MAX_CARRIED_OPERATIONS:
+            self._carried.pop(next(iter(self._carried)))
 
     def served(self, operation: str) -> bool:
         """True once any workload fetch for the operation was served (held or carried over a

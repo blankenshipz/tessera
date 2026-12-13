@@ -18,7 +18,7 @@ from typing import Any
 from . import license_labels
 from .agent_stage_status import salad_profile_views
 from .campaign_holdout import campaign_claims, project_claims
-from .campaign_infra_retry import infra_attempts, is_infra_class
+from .campaign_infra_retry import STARTUP_POOL_CLASSES, infra_attempts, is_infra_class
 from .campaign_models import TERMINAL_CAMPAIGN, normalize, parse_spec_json
 from .campaign_read_scope import own_clause, reads_every_campaign
 from .campaign_rerun import custody_released
@@ -346,8 +346,18 @@ class AgentCampaignReads(CampaignStore):
                         "infra_exit_codes": list(policy.retry.infra_exit_codes),
                         "reroute_providers": list(policy.retry.reroute_providers),
                         "provider": policy.provider,
+                        # Only failures that spent ``infra_retries``; the startup-pool classes
+                        # (ADR 0179, ADR 0300) spend the startup pool and are listed apart.
                         "infra_failures": [
-                            a for a in attempts if is_infra_class(a["failure_class"])
+                            a
+                            for a in attempts
+                            if is_infra_class(a["failure_class"])
+                            and (a["failure_class"] or "") not in STARTUP_POOL_CLASSES
+                        ],
+                        "startup_failures": [
+                            a
+                            for a in attempts
+                            if (a["failure_class"] or "") in STARTUP_POOL_CLASSES
                         ],
                         "attempts": len(attempts),
                     }

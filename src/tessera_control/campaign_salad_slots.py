@@ -511,7 +511,7 @@ def project_ledgers(store: Any, principal: Any, project_id: str) -> dict[str, An
                 visible.append(held)
             else:
                 elsewhere[held["reason"]] = elsewhere.get(held["reason"], 0) + 1
-        entry["held"] = visible
+        entry["held"] = describe_holders(connection, visible, now=utcnow())
         entry["held_elsewhere"] = dict(sorted(elsewhere.items()))
         return {"project_id": project_id, "providers": [entry]}
     finally:
@@ -566,3 +566,77 @@ def width_below_control_refusal(state_dir: Any) -> str | None:
         f"{sum(widths)}, below control's salad_max_concurrent_routes {width}; set control's "
         "width to at most the executor's, or raise the executor's"
     )
+
+
+# ADR 0294: plain words for each held slot (who holds it, why it counts, since when).
+_REASON_WORDS = {
+    HELD_LIVE: "a live route",
+    HELD_UNKNOWN: "an attempt whose outcome is unknown and whose route end control has not "
+    "confirmed",
+    HELD_OPEN_FRAME: "a guardian frame that still reads open although the attempt has ended",
+}
+
+
+def _age_words(seconds: float) -> str:
+    seconds = max(int(seconds), 0)
+    if seconds >= 2 * 86400:
+        return f"{seconds // 86400} days"
+    if seconds >= 2 * 3600:
+        return f"{seconds // 3600} hours"
+    if seconds >= 120:
+        return f"{seconds // 60} minutes"
+    return f"{seconds} seconds"
+
+
+def describe_holders(
+    connection: Any, held: list[dict[str, Any]], *, now: datetime
+) -> list[dict[str, Any]]:
+    """Each holder with its attempt number, grant, campaign status, ``held_since`` (the
+    attempt's creation), ``age_seconds`` and a plain-words ``explanation``. Read-only; a holder
+    whose rows cannot be read keeps its fields and gets a shorter explanation."""
+    reader = _Reader(connection)
+    described = []
+    for holder in held:
+        row = reader.one(
+            """SELECT a.attempt, a.status, a.grant_id, a.created_at, c.status AS campaign_status,
+            g.revision AS grant_revision
+            FROM campaign_stage_attempts a JOIN campaigns c ON c.id=a.campaign_id
+            LEFT JOIN execution_grants g ON g.id=a.grant_id WHERE a.id=?""",
+            (holder["attempt_id"],),
+        )
+        entry = dict(holder)
+        why = _REASON_WORDS.get(holder["reason"], holder["reason"])
+        who = f"{holder.get('campaign_id')} ({holder.get('stage_key')})"
+        if row is None:
+            entry["explanation"] = f"slot held by {who}: {why}"
+            described.append(entry)
+            continue
+        since = row["created_at"]
+        try:
+            age = (now - _parse(since)).total_seconds()
+        except (TypeError, ValueError):
+            age = None
+        entry.update(
+            attempt=row["attempt"],
+            attempt_status=row["status"],
+            campaign_status=row["campaign_status"],
+            held_since=since,
+            age_seconds=None if age is None else int(age),
+        )
+        ended = row["campaign_status"] in ("succeeded", "stopped", "failed", "cancelled")
+        run = f"{row['campaign_status']} run" if ended else "run"
+        text = f"slot held by {run} {who} attempt {row['attempt']} since {str(since)[:10]}"
+        if age is not None:
+            text += f" ({_age_words(age)})"
+        text += f": {why}"
+        if holder["reason"] == HELD_UNKNOWN and row["grant_id"] is not None:
+            text += (
+                f". Check the container with `tessera campaign salad-group-state --attempt-id "
+                f"{holder['attempt_id']}`; if the group is gone, the guardian final is settled "
+                "and the run has ended, it is safe to release with `tessera campaign "
+                f"reconcile-retryable --grant-id {row['grant_id']} --expected-revision "
+                f"{row['grant_revision']} --dry-run` (ADR 0294), then without --dry-run"
+            )
+        entry["explanation"] = text
+        described.append(entry)
+    return described

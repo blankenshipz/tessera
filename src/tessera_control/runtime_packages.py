@@ -16,6 +16,32 @@ from .persistent_output_storage import validate_persistent_output_storage
 from .public_fetch_models import PublicFetchPlan
 from .store import Conflict, NotFound, StoreError, _parse_utc, canonical_digest
 
+KUBERNETES_MAX_DURATION_SECONDS = 3600
+KUBERNETES_MAX_ARGV_ITEM_BYTES = 4096
+
+
+def kubernetes_package_refusal(argv: list[str], max_duration_seconds: int) -> str | None:
+    """Why the Kubernetes-job package's fixed adapter allowlist refuses a plan, else None.
+
+    Pure: the package (``RuntimePackageStore._package``) refuses exactly when this names a
+    reason, and the offline rehearsal (ADR 0296) calls the same function on the task argv
+    ``SaladRouteProvider.execution_spec`` builds, so neither can drift from the other."""
+    if len(argv) > MAX_KUBERNETES_ARGV_ITEMS:
+        return f"the task argv has {len(argv)} items (at most {MAX_KUBERNETES_ARGV_ITEMS})"
+    if max_duration_seconds > KUBERNETES_MAX_DURATION_SECONDS:
+        return (
+            f"max_duration_seconds {max_duration_seconds} exceeds {KUBERNETES_MAX_DURATION_SECONDS}"
+        )
+    for index, item in enumerate(argv):
+        if not item:
+            return f"task argv item {index} is empty"
+        size = len(item.encode("utf-8"))
+        if size > KUBERNETES_MAX_ARGV_ITEM_BYTES:
+            return (
+                f"task argv item {index} is {size} bytes (at most {KUBERNETES_MAX_ARGV_ITEM_BYTES})"
+            )
+    return None
+
 
 class RuntimePackageStore(ExecutionStore):
     def _package(
@@ -68,12 +94,7 @@ class RuntimePackageStore(ExecutionStore):
             profile_version = "local-cpu-v1"
             operation_seed = "tessera-cpu-v1"
         elif spec["profile"] == "kubernetes-opencode":
-            argv = spec["argv"]
-            if (
-                len(argv) > MAX_KUBERNETES_ARGV_ITEMS
-                or plan["max_duration_seconds"] > 3600
-                or any(not item or len(item.encode("utf-8")) > 4096 for item in argv)
-            ):
+            if kubernetes_package_refusal(spec["argv"], plan["max_duration_seconds"]):
                 raise Conflict("Kubernetes workload exceeds the fixed adapter allowlist.")
             adapter_version = "kubernetes-job-v1"
             profile_version = "development-minikube-opencode-v1"

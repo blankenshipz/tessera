@@ -82,12 +82,14 @@ from .campaign_infra_retry import (
     INFRA_CONTAINER_KILLED,
     INFRA_RECONCILED_RETRYABLE,
     INFRA_RESOURCE_LIMIT,
+    INFRA_SALAD_EXIT_BEFORE_CUSTODY,
     INFRA_SALAD_STOPPED_NO_OUTPUT,
     PLACEMENT_RETRY_CLASSES,
     REALLOCATED_PRECUSTODY,
     RESOURCE_LIMIT_CLASSES,
     RETRYABLE_RECONCILE_EVENT,
     SALAD_INTERRUPTED,
+    STARTUP_POOL_CLASSES,
     infra_attempts,
     is_infra_class,
     reallocation_attempts,
@@ -189,6 +191,7 @@ from .campaign_steps import (
 from .campaign_store import CampaignStore, LicenseRefused
 from .campaign_unclaimed import Refused, Unclaimed, automatic_count
 from .campaign_unclaimed import assess as assess_unclaimed
+from .campaign_unclaimed_recovery import request as unclaimed_request
 from .campaign_unclaimed_recovery import requested as unclaimed_requested
 from .code_approval import snapshot_code_approval
 from .data_class import DataClassRefused
@@ -2751,12 +2754,13 @@ class CampaignRunner:
             )
             startup_used = startup_retry.startup_used(attempts, exit1_ids)
             if (
-                latest["failure_class"] == REALLOCATED_PRECUSTODY
+                latest["failure_class"] in STARTUP_POOL_CLASSES
                 and startup_used > spec_stage.retry.startup_pool
             ):
                 # ADR 0179: the bound on fresh attempts after a pre-custody reallocation; since
-                # ADR 0270 one pool with the startup exit-1 retries and ``startup_retries``.
-                return self._stage_failed(ctx, key, f"{REALLOCATED_PRECUSTODY}_exhausted")
+                # ADR 0270 one pool with the startup exit-1 retries and ``startup_retries``, and
+                # since ADR 0300 with exits before custody too.
+                return self._stage_failed(ctx, key, f"{latest['failure_class']}_exhausted")
             # A sibling's failure ends scientific retries, not this stage's own 0 cent
             # infrastructure retries: those keep their approved bound (infra_retries was
             # already compared when the attempt was classified, max_class_fallbacks just
@@ -2784,20 +2788,25 @@ class CampaignRunner:
                     return self._stage_failed(ctx, key, f"{NOT_STARTED}_campaign_stopped")
                 return self._stage_failed(ctx, key, f"{latest['failure_class']}_exhausted")
             if (
-                latest["failure_class"] == REALLOCATED_PRECUSTODY
-                and spec_stage.retry.startup_retries > 0
-                and not startup_retry.backoff_due(
-                    self._startup_ended_at(ctx, key, latest), startup_used, self.now()
+                latest["failure_class"] == INFRA_SALAD_EXIT_BEFORE_CUSTODY
+                or (
+                    latest["failure_class"] == REALLOCATED_PRECUSTODY
+                    and spec_stage.retry.startup_retries > 0
                 )
+            ) and not startup_retry.backoff_due(
+                self._startup_ended_at(ctx, key, latest), startup_used, self.now()
             ):
                 # ADR 0270: a stage that opted into startup retries backs off 1, 3, 10 minutes
                 # from the failure's recorded end (a spec without them keeps its approved
-                # immediate retry).
+                # immediate retry). ADR 0300: an exit before custody always backs off (the class
+                # is new, so no approved immediate retry exists to keep; it only delays).
                 self._actions.append(f"startup_backoff:{key}:{latest['attempt']}")
                 return False
             if self._lease_cap_waiting(ctx, key, spec_stage, latest):
                 return False
             if self._queue_wait_holding(ctx, key, latest):
+                return False
+            if self._provider_wait_holding(ctx, key):
                 return False
             return self._place_and_reserve(ctx, key)
         try:
@@ -3595,7 +3604,12 @@ class CampaignRunner:
         if refused is not None:
             return refused
         hold = spec_stage.max_exposure_cents
-        if attempts and is_infra_class(attempts[-1]["failure_class"]):
+        if (
+            attempts
+            and is_infra_class(attempts[-1]["failure_class"])
+            and attempts[-1]["failure_class"] not in STARTUP_POOL_CLASSES
+        ):
+            # ADR 0300: a startup-pool class spends no infra retry, so it is no infra retry.
             self.emit_once(
                 ctx,
                 "campaign.stage_infra_retry",
@@ -5114,6 +5128,17 @@ class CampaignRunner:
             {"attempt_id": latest["id"], **record},
         )
         self._actions.append(f"waiting:{key}:queue_wait")
+        return True
+
+    def _provider_wait_holding(self, ctx: _Ctx, key: str) -> bool:
+        """ADR 0298: True while the latest attempt was released because Salad's reads failed
+        before its create and its 1/3/10-minute backoff has not passed."""
+        from . import campaign_salad_provider_wait as provider_wait
+
+        until = provider_wait.hold_until(self._attempts(ctx, key))
+        if until is None or self.now() >= until:
+            return False
+        self._actions.append(f"waiting:{key}:provider_unreadable")
         return True
 
     def _lease_cap_waiting(
@@ -7436,7 +7461,10 @@ class CampaignRunner:
                 return again
             if again.digest != verdict.digest:
                 return False  # the records moved: judge them afresh next tick
-            asked = unclaimed_requested(connection, ctx.campaign, attempt["id"], again.digest)
+            asking = unclaimed_request(connection, ctx.campaign, attempt["id"], again.digest)
+            asked = None if asking is None else asking["requested_by_principal_id"]
+            # ADR 0295 addendum: a request control's stuck step made is still automatic.
+            by_step = asking is not None and asking.get("automatic") is True
             if asked is None and self._unclaimed_limit(connection, ctx, key)[0] is not None:
                 return False
             grant = connection.execute(
@@ -7492,8 +7520,9 @@ class CampaignRunner:
                     "proof": verdict.proof,
                     "settlement_cents": 0,
                     "currency": None if limits is None else limits["currency"],
-                    "automatic": asked is None,
+                    "automatic": asked is None or by_step,
                     **({} if asked is None else {"requested_by_principal_id": asked}),
+                    **({"requested_by": asking.get("requested_by")} if by_step else {}),
                     "provider_termination_inferred": False,
                     "operational_only": True,
                 },
@@ -7514,8 +7543,9 @@ class CampaignRunner:
                     "settlement_cents": 0,
                     "released_hold_cents": grant["max_exposure_cents"],
                     "consumed_scientific_retry": False,
-                    "automatic": asked is None,
+                    "automatic": asked is None or by_step,
                     **({} if asked is None else {"requested_by_principal_id": asked}),
+                    **({"requested_by": asking.get("requested_by")} if by_step else {}),
                     "is_evidence": False,
                 },
                 task_id=grant["task_id"],

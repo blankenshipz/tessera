@@ -28,6 +28,14 @@ from .route_state_lookup import ROUTE_LATEST_STATE_SQL
 from .salad_control_evidence import CREATE_ACKNOWLEDGED, acknowledged_create
 from .salad_guardian import HELD_REASONS
 from .salad_guardian_bound import _final, guardian_bound_refusal, output_kept
+from .salad_settled_absent import REFUSALS as SETTLED_ABSENT_REFUSALS
+from .salad_settled_absent import (
+    SETTLED_ABSENT_BASIS,
+    frame_open,
+    prior_absent_read,
+    provider_read,
+    settled_absent_refusal,
+)
 from .store import Conflict, StoreError, _connect, canonical_digest, utc_now
 
 PATH = "/execution-grants/{grant_id}/reconcile-retryable-salad"
@@ -71,12 +79,16 @@ REFUSALS = {
     # group, allocation or machine for the attempt, its operations or its routes.
     CREATE_ACKNOWLEDGED: "The guardian reads the frame absent, but control's own records show a "
     "provider resource for this attempt; nothing was reconciled.",
+    # ADR 0294: an ended run whose group is gone and whose guardian final is settled.
+    **SETTLED_ABSENT_REFUSALS,
 }
 # Guardian record verdicts that mean the frame is closed (control's own read, ADR 0041 s7.1).
 _CLOSED_VERDICTS = frozenset({"stopped", "reconciled"})
 # q-2768/q-2767: the guardian's own "absent" verdict (a frame it never reserved: no create was
 # ever acknowledged) is also closed, and settles at 0 only with no output and no accrued cost.
 _ABSENT_VERDICT = "absent"
+# ADR 0294: the 0-cent absent refusals the settled-absent path (at the hold, never 0) may lift.
+_SETTLED_ABSENT_ENTRY = frozenset({"absent_accrual_unproven", CREATE_ACKNOWLEDGED})
 # The settlement basis of an absent attempt settled at its hold on the guardian's fresh final.
 FRESH_FINAL_BASIS = "guardian_absent_fresh_final_bound"
 # Fresh-final reasons that prove absence by the guardian's own reads (never an operator's).
@@ -130,6 +142,8 @@ class ReconcileRetryableSalad(ExecutionRequest):
     """Only the revision: the settlement is the guardian's bound, never the caller's."""
 
     expected_revision: Revision
+    # ADR 0294: judge only; report what would happen and change nothing.
+    dry_run: bool = False
 
 
 def retryable_refusal(
@@ -319,6 +333,7 @@ class SaladRetryableReconcileStore(ExecutionStore):
         )
 
         fresh = self._fresh_final(grant_id, reservation, record)
+        provider = self._provider_absence(grant_id, reservation, record, fresh)
 
         def command(
             connection: sqlite3.Connection, actor: dict[str, Any]
@@ -349,12 +364,43 @@ class SaladRetryableReconcileStore(ExecutionStore):
                 if refusal is None:
                     fresh_basis = True
                     bound = int(attempt.get("hold_cents") or 0)
+            settled_basis = False
+            if (
+                refusal in _SETTLED_ABSENT_ENTRY
+                and absent
+                and not fresh_basis
+                and attempt is not None
+                and provider is not None
+            ):
+                settled = self._settled_absent_refusal(
+                    connection, actor, grant, attempt, provider, entry=refusal
+                )
+                if settled is None:
+                    settled_basis = True
+                    bound = int(attempt.get("hold_cents") or 0)
+                    refusal = None
+                elif settled != "campaign_not_terminal":
+                    refusal = settled
             if refusal is None and bound > int(grant["max_exposure_cents"]):
                 refusal = "hold_above_grant"
             if refusal is None and (
                 read_refusal is not None or self._reservation(grant_id, connection) != reservation
             ):
                 refusal = read_refusal or "guardian_unreadable"
+            if payload.get("dry_run"):
+                code = refusal or ("no_unknown_attempt" if attempt is None else None)
+                return 200, {
+                    "dry_run": True,
+                    "grant_id": grant_id,
+                    "would_reconcile": code is None,
+                    "refusal": code,
+                    "message": None if code is None else REFUSALS[code],
+                    "settlement_cents": None if code is not None else bound,
+                    "settlement_basis": None
+                    if code is not None
+                    else self._basis(fresh_basis, settled_basis, absent),
+                    "provider_read": provider,
+                }
             if refusal is not None or attempt is None:
                 raise Conflict(REFUSALS[refusal or "no_unknown_attempt"])
             limits = self._limit(connection, actor, grant["project_id"])
@@ -391,9 +437,7 @@ class SaladRetryableReconcileStore(ExecutionStore):
                     "attempt": attempt["attempt"],
                     "attempt_id": attempt["id"],
                     "settlement_cents": bound,
-                    "settlement_basis": FRESH_FINAL_BASIS
-                    if fresh_basis
-                    else ("guardian_absent_zero" if absent else "guardian_bound"),
+                    "settlement_basis": self._basis(fresh_basis, settled_basis, absent),
                     "settlement_supplied_by_caller": False,
                     "currency": limits["currency"],
                     "termination_evidence": {
@@ -408,11 +452,98 @@ class SaladRetryableReconcileStore(ExecutionStore):
                     },
                     "operational_only": True,
                     **(self._fresh_evidence(final, fresh) if fresh_basis and fresh else {}),
+                    **(
+                        {
+                            "provider_absence": provider,
+                            "guardian_final_estimate_cents": final.get("estimated_exposure_cents"),
+                            "guardian_final_billed_cents": final.get("actual_billed_cost_cents"),
+                        }
+                        if settled_basis
+                        else {}
+                    ),
                 },
             )
             return 200, self._grant_response(connection, updated)
 
         return self._mutate(principal, key, "POST", path, digest, command)
+
+    @staticmethod
+    def _basis(fresh_basis: bool, settled_basis: bool, absent: bool) -> str:
+        if fresh_basis:
+            return FRESH_FINAL_BASIS
+        if settled_basis:
+            return SETTLED_ABSENT_BASIS
+        return "guardian_absent_zero" if absent else "guardian_bound"
+
+    def _provider_absence(
+        self,
+        grant_id: str,
+        reservation: str | None,
+        record: dict[str, Any] | None,
+        fresh: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """ADR 0294, before the write transaction: control's fresh provider read of the group,
+        only when the guardian reads absent, the 0-cent path refuses on accrued cost and the
+        stale-final path does not apply. None when no read applies."""
+        if (
+            reservation is None
+            or record is None
+            or record["verdict"] != _ABSENT_VERDICT
+            or fresh is not None
+        ):
+            return None
+        connection = _connect(self.database_path)
+        try:
+            refusal, attempt, _ = retryable_refusal(connection, grant_id, absent=True)
+        finally:
+            connection.close()
+        if refusal not in _SETTLED_ABSENT_ENTRY or attempt is None:
+            return None
+        return provider_read(reservation)
+
+    def _settled_absent_refusal(
+        self,
+        connection: sqlite3.Connection,
+        actor: dict[str, Any],
+        grant: dict[str, Any],
+        attempt: dict[str, Any],
+        provider: dict[str, Any],
+        *,
+        entry: str | None,
+    ) -> str | None:
+        """The in-transaction half of ADR 0294's settled-absent path (``settled_absent_refusal``),
+        read from control's own records in the write transaction. ``entry`` is the 0-cent
+        refusal being lifted: after ``create_acknowledged`` (control's records show a provider
+        resource ran) only the guardian's own close bounds it, never an operator's attested
+        reconcile."""
+        from datetime import UTC, datetime
+
+        row = {
+            "guardian_final_json": attempt["guardian_final_json"],
+            "live_receipt_json": attempt["live_receipt_json"],
+            "manifest_id": attempt["salad_manifest_id"],
+        }
+        campaign = connection.execute(
+            "SELECT status FROM campaigns WHERE id=? AND project_id=?",
+            (attempt["campaign_id"], grant["project_id"]),
+        ).fetchone()
+        refusal = settled_absent_refusal(
+            campaign_status=None if campaign is None else campaign["status"],
+            bound_refusal=guardian_bound_refusal(
+                attempt, row, attested=entry != CREATE_ACKNOWLEDGED
+            ),
+            kept=output_kept(connection, attempt, row),
+            open_frame=frame_open(connection, attempt["id"]),
+            fresh_outcome=provider.get("outcome"),
+            prior_read_at=prior_absent_read(
+                connection, actor["org_id"], attempt["id"], datetime.now(UTC)
+            ),
+        )
+        if refusal is None and int(attempt.get("hold_cents") or 0) > int(
+            grant["max_exposure_cents"]
+        ):
+            return "hold_above_grant"
+        return refusal
 
     def _fresh_final(
         self, grant_id: str, reservation: str | None, record: dict[str, Any] | None

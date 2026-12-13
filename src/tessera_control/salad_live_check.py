@@ -2017,7 +2017,10 @@ def _error_detail(error):
 
 
 def _budget_code(code):
-    return type(code) is str and (code.startswith("budget_") or code == "rate_unknown")
+    # ``rate_unreadable`` (ADR 0298) is the reserve's transient-cause rate_unknown.
+    return type(code) is str and (
+        code.startswith("budget_") or code in {"rate_unknown", "rate_unreadable"}
+    )
 
 
 def _drive(

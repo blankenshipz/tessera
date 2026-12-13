@@ -177,6 +177,25 @@ CLAIM_REFUSAL_STAGE = "use_time_recheck"
 CLAIM_REFUSAL_OPERATIONS = frozenset({"create_stopped", "start"})
 
 
+_ABSENT = object()
+
+
+class CapacityAnswer(tuple):
+    """``(open frames, max_open_billable_frames)``, still unpacked as a pair, carrying the
+    guardian's additive ``provider_reads`` block (ADR 0298). ``provider_reads`` is the module's
+    ``_ABSENT`` marker when an older guardian sent none; any other value is passed on as sent so
+    the executor judges (and defers on) a malformed block."""
+
+    def __new__(cls, count, limit, provider_reads=_ABSENT):
+        answer = super().__new__(cls, (count, limit))
+        answer.provider_reads = provider_reads
+        return answer
+
+    @property
+    def provider_reads_present(self):
+        return self.provider_reads is not _ABSENT
+
+
 class ProviderReadUnavailable(Conflict):
     """A fresh provider read timed out or failed; nothing was changed (still a 409).
 
@@ -482,7 +501,8 @@ class SaladSafetyClient:
         limit = result.get("max_open_billable_frames")
         if type(count) is not int or type(limit) is not int or count < 0 or limit < 1:
             raise ValueError("independent service unavailable")
-        return count, limit
+        # ADR 0298: an additive read-health block rides along (absent from an older guardian).
+        return CapacityAnswer(count, limit, result.get("provider_reads", _ABSENT))
 
     def import_retained(self, state, destination=None, partial=False):
         """Import sealed custody after confirmed stop and verify it against the profile.

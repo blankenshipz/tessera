@@ -37,7 +37,6 @@ from tessera_worker.provider_inputs import _origin
 from tessera_worker.service_loop import HEALTH_SCHEMA, write_health
 
 from .address_family import configured_preference
-from .salad_presend import PRESEND_DETAILS
 from .exit_codes import CONFIG_CHECK_SCHEMA, CONFIG_REFUSED, OK, RUNTIME_FAILURE
 from .models import ExecutionSpec
 from .remote_execution_models import (
@@ -53,12 +52,15 @@ from .salad_exit_watch import ContainerExitWatch, nonzero_exit_codes
 from .salad_guardian import (
     ACCOUNTING_UNAVAILABLE_CAUSE,
     DEFAULT_ALLOCATION_SECONDS,
+    DEFAULT_FIRST_CALL_SECONDS,
     DEFAULT_PRESTART_READ_DEADLINE_SECONDS,
     MAX_ALLOCATION_SECONDS,
+    MAX_FIRST_CALL_SECONDS,
     MAX_PRESTART_READ_DEADLINE_SECONDS,
     MAX_PRESTART_REBINDS_LIMIT,
     MAX_PROVISIONING_SECONDS,
     MIN_ALLOCATION_SECONDS,
+    MIN_FIRST_CALL_SECONDS,
     MIN_PROVISIONING_SECONDS,
     POSTSTART_READ_WINDOW_SECONDS,
     REASON_OPERATOR_LOST_CREATE_HELD,
@@ -76,6 +78,7 @@ from .salad_guardian import (
 )
 from .salad_http import CREATE_DEADLINE_SECONDS, REQUEST_TIMEOUT_SECONDS, SaladHTTPTransport
 from .salad_input_delivery import GuardianInputs
+from .salad_presend import PRESEND_DETAILS
 from .salad_secret_files import PrivateFileSecretResolver
 from .salad_workload_contract import (
     INPUT_RANGE_BYTES,
@@ -261,6 +264,11 @@ PROVIDER_READ_BACKOFF_SECONDS = (0.2, 0.4)
 PROVIDER_READ_ATTEMPTS = len(PROVIDER_READ_BACKOFF_SECONDS) + 1
 PROVIDER_READ_SECONDS = float(REQUEST_TIMEOUT_SECONDS)
 PROVIDER_READ_BUDGET_SECONDS = 4.5
+# ADR 0298: the service-level record of this guardian's Salad reads (``provider_reads`` in the
+# read-only capacity answer) keeps failures for this long; the executor defers a launch on it.
+# ADR 0298: the reserve's refusal when its fresh rate read gave up on a transient failure.
+RATE_UNREADABLE = "rate_unreadable"
+PROVIDER_READ_HEALTH_WINDOW_SECONDS = 120
 # A refused workload call, and a failed provider read, record their closed code at most
 # this often per code (per reservation).
 WORKLOAD_REFUSAL_DEDUP_SECONDS = 60
@@ -430,6 +438,23 @@ def read_failure_diagnostics(error):
     return None, None, None, None
 
 
+def reserve_rate_refusal(error):
+    """ADR 0298: the reserve's refusal for a failed fresh rate read.
+
+    A read that gave up on a transient failure (timeouts, ``provider_unknown``; the bounded
+    read retry marks it ``transient_read``) answers RATE_UNREADABLE so control can wait the
+    outage out. A deterministic cause (credential refusal, stale or mismatched observation) or
+    any unmarked error is returned unchanged (``rate_unknown`` and others), classified at once.
+    """
+    if (
+        isinstance(error, ValueError)
+        and error.args == ("rate_unknown",)
+        and getattr(error, "transient_read", False) is True
+    ):
+        return ValueError(RATE_UNREADABLE)
+    return error
+
+
 def refusal_code(error):
     """Closed refusal code for the trusted unix admin socket.
 
@@ -595,6 +620,23 @@ assert (
 # below (ADR 0238): heartbeats are now answered between frames, so a live controller's last
 # heartbeat is never this old at the pass end where workload requests are served.
 WORKLOAD_HEARTBEAT_FRESH_SECONDS = 30
+# ADR 0293: the shortest custody-call client timeout a shipped GPU runtime uses (10 s; newer
+# images allow 30 s per call). The guardian records a frame's own begin-once or retain call late
+# (``workload_late``) when it served that call in an HTTPS drain that began after the loop had
+# left its listener unattended, on its own frame and provider work, for longer than this in one
+# contiguous stretch (or when it refused the call because the platform's own heartbeat was
+# stale). Time spent serving HTTPS (any request, any frame's) and passes whose HTTPS budget was
+# spent never count, so a workload flooding the listener cannot make its own call look late.
+# Only the first request such a drain serves can be recorded (it waited through the stretch, or
+# arrived within the after-pass drain's first wait of up to ``server.timeout``, about 0.2 s), a
+# begin-once only while the frame is not yet begun, and a retain only on the frame's first retain
+# attempt. A finding only: it never refuses or stops anything.
+WORKLOAD_CLIENT_TIMEOUT_SECONDS = 10.0
+# ADR 0293: the once-only custody calls whose lateness is recorded (begin-once, legacy retain).
+LATE_RECORDED_PATHS = frozenset({"/v1/workload/begin-once", "/v1/workload/output"})
+# ADR 0293: a begin-once idempotency key (the runtime's per-process random token): a replay of
+# the same key on an already begun frame is answered granted again, never applied twice.
+BEGIN_ONCE_KEY_PATTERN = re.compile(r"[0-9a-f]{32}")
 # At most this many IPC calls in one pass, whatever their speed.
 IPC_PASS_CALL_LIMIT = 64
 # HTTPS requests (workload custody calls and the HTTPS admin channel) are drained between frames
@@ -1013,6 +1055,7 @@ def validate_service_parameters(
     prestart_read_deadline_seconds=DEFAULT_PRESTART_READ_DEADLINE_SECONDS,
     restart_resume_seconds=0,
     group_label=None,
+    first_call_deadline_seconds=DEFAULT_FIRST_CALL_SECONDS,
 ):
     """Refuse (ValueError, a closed message naming the setting) a service parameter out of range.
 
@@ -1041,6 +1084,14 @@ def validate_service_parameters(
         or provisioning_deadline_seconds < allocation_deadline_seconds
     ):
         raise ValueError("invalid_provisioning_deadline")
+    # ADR 0299: first-call deadline (seconds from the first read that showed a machine assigned,
+    # 300..3600, default 900; None turns it off): an assigned container that has begun no custody
+    # work by then is stopped as ``start_silent``. It only adds an earlier stop.
+    if first_call_deadline_seconds is not None and (
+        type(first_call_deadline_seconds) is not int
+        or not MIN_FIRST_CALL_SECONDS <= first_call_deadline_seconds <= MAX_FIRST_CALL_SECONDS
+    ):
+        raise ValueError("invalid_first_call_deadline")
     # ADR 0041 resolved question 4b: an operator setting, an integer from 1 to
     # MAX_OPEN_BILLABLE_FRAMES_LIMIT (bool refused).
     # Every per-frame invariant holds per frame; the total cap is checked in aggregate with
@@ -1114,6 +1165,7 @@ class SaladSafetyService(ContainerExitWatch):
         restart_resume_seconds=0,
         group_label=None,
         busy_timeout_seconds=5.0,
+        first_call_deadline_seconds=DEFAULT_FIRST_CALL_SECONDS,
     ):
         # Named, validated settings, one validator shared with ``--check-config``: see
         # validate_service_parameters for each range.
@@ -1128,7 +1180,9 @@ class SaladSafetyService(ContainerExitWatch):
             missed_poll_seconds=missed_poll_seconds,
             restart_resume_seconds=restart_resume_seconds,
             group_label=group_label,
+            first_call_deadline_seconds=first_call_deadline_seconds,
         )
+        self.first_call_deadline_seconds = first_call_deadline_seconds
         self.group_label = group_label
         # ADR 0238: liveness clocks sized to the admitted pass gap for the frame count.
         self.heartbeat_silence_seconds, self.missed_poll_seconds = liveness_bounds(
@@ -1184,6 +1238,7 @@ class SaladSafetyService(ContainerExitWatch):
                     clock=clock,
                     allocation_seconds=allocation_deadline_seconds,
                     provisioning_seconds=provisioning_deadline_seconds,
+                    first_call_seconds=first_call_deadline_seconds,
                     custody_started=self._custody_started,
                     custody_work_started=self._custody_work_started,
                     max_prestart_rebinds=max_prestart_rebinds,
@@ -1220,8 +1275,19 @@ class SaladSafetyService(ContainerExitWatch):
         self.retry_sleep, self.retry_monotonic = self._jittered_sleep, time.monotonic
         # Per loop pass: read kind -> start of that kind's retry window (None outside a pass).
         self.retry_windows = None
+        # ADR 0298: service-level health of this guardian's Salad reads (never per frame).
+        self.provider_read_last_success = None
+        self.provider_read_consecutive_failures = 0
+        self.provider_read_failure_times = []
         # Diagnostic writes (read failures, workload refusals) that themselves failed.
         self.diagnostic_write_failures = 0
+        # ADR 0293: when the loop last attended its HTTPS listener (the end of a drain, or a
+        # drain point skipped because the pass's budget was spent; None before any), and the
+        # contiguous unattended seconds before the drain now running (None outside a drain).
+        self._https_attended_at = None
+        self._https_unattended_seconds = None
+        # Requests the drain now running has finished: only its first may be recorded late.
+        self._https_drain_served = 0
         self.next_poll = {}
         # The one system-events read per stopped operation runs off the loop thread.
         self._start_events_done = []
@@ -1352,6 +1418,21 @@ class SaladSafetyService(ContainerExitWatch):
             # was such an input read failure: 1, or 0 for a refusal for any other reason;
             # NULL before any refusal. A later refusal for another reason resets it to 0.
             "last_refusal_read_failure": "INTEGER",
+            # ADR 0293: the frame's own begin-once/retain calls the platform answered late
+            # (served after an unattended listener stretch over WORKLOAD_CLIENT_TIMEOUT_SECONDS,
+            # or refused on a stale heartbeat); only ever increases. With the time of the latest
+            # one, and whether no later authenticated call was served on time since (1) or one
+            # was (0). A later call whose wait is unknown clears nothing, so 1 approximates
+            # "the frame's last authenticated call"; the lead window (360 s) bounds it.
+            "workload_late": "INTEGER DEFAULT 0",
+            "workload_late_at": "REAL",
+            "workload_late_last": "INTEGER DEFAULT 0",
+            # ADR 0293: the idempotency key of the begin-once that began this frame (NULL for a
+            # keyless begin-once from an older runtime, which is never replayable).
+            "begun_key": "TEXT",
+            # ADR 0293: an authenticated legacy retain (``/v1/workload/output``) call reached this
+            # frame at least once; only its first can be recorded late. Only ever set.
+            "retain_attempted": "INTEGER DEFAULT 0",
             # ADR 0238: first unconfirmed lost-create absence attempt of a never-bound
             # recovering frame (None until one, and after a resolution), the named
             # needs-operator state its clock leads to, and the closed reason.
@@ -1785,8 +1866,9 @@ class SaladSafetyService(ContainerExitWatch):
         try:
             for attempt in range(PROVIDER_READ_ATTEMPTS):
                 try:
-                    return read()
+                    value = read()
                 except (ValueError, TimeoutError) as error:
+                    self._note_provider_read(False)
                     transient = (
                         isinstance(error, TimeoutError) or str(error) == "provider_unknown"
                     ) and not is_deterministic_read_failure(error)
@@ -1815,6 +1897,9 @@ class SaladSafetyService(ContainerExitWatch):
                         raise
                     retries += 1
                     self.retry_sleep(backoff)
+                    continue
+                self._note_provider_read(True)
+                return value
             raise give_up or ValueError("provider_unknown")
         finally:
             if retries and row.get("reservation"):
@@ -1823,6 +1908,34 @@ class SaladSafetyService(ContainerExitWatch):
                         f"UPDATE reservations SET {column}={column}+? WHERE reservation=?",
                         (retries, row["reservation"]),
                     )
+
+    def _note_provider_read(self, succeeded):
+        """ADR 0298: move the service-level read record (exact success, or one failed read)."""
+        now = self.clock()
+        if succeeded:
+            self.provider_read_last_success = now
+            self.provider_read_consecutive_failures = 0
+            return
+        self.provider_read_consecutive_failures += 1
+        window = now - PROVIDER_READ_HEALTH_WINDOW_SECONDS
+        self.provider_read_failure_times = [
+            at for at in self.provider_read_failure_times if at > window
+        ] + [now]
+
+    def provider_reads(self):
+        """ADR 0298: the additive ``provider_reads`` block of the read-only capacity answer.
+
+        Wall-clock seconds; ``last_success_at`` is None until this process has made one exact
+        read. Failures older than PROVIDER_READ_HEALTH_WINDOW_SECONDS are not counted."""
+        now = self.clock()
+        window = now - PROVIDER_READ_HEALTH_WINDOW_SECONDS
+        return dict(
+            last_success_at=self.provider_read_last_success,
+            consecutive_failures=self.provider_read_consecutive_failures,
+            failures_in_window=sum(1 for at in self.provider_read_failure_times if at > window),
+            window_seconds=PROVIDER_READ_HEALTH_WINDOW_SECONDS,
+            now=now,
+        )
 
     def _rate(self, row):
         """Fresh published rate; a fast transient read failure is retried (bounded).
@@ -2417,6 +2530,11 @@ class SaladSafetyService(ContainerExitWatch):
                 else bool(row["last_refusal_read_failure"])
             ),
             last_workload_refusal=self._last_workload_refusal(row["reservation"]),
+            # ADR 0293: the platform's own record that it answered this frame's workload late.
+            workload_late=row["workload_late"] or 0,
+            workload_late_at=row["workload_late_at"],
+            workload_late_last=bool(row["workload_late_last"]),
+            workload_late_lead_seconds=self._workload_late_lead(row),
             # Most recent ever (never cleared by later successful reads), with its time.
             last_rate_read_failure=self._last_event_detail(row["reservation"], "rate_read_failed"),
             last_rate_read_failure_at=self._last_event_at(row["reservation"], "rate_read_failed"),
@@ -4120,6 +4238,7 @@ class SaladSafetyService(ContainerExitWatch):
                 open_billable_frames=len(self._open_frames(own[0] if own else "", account=False)),
                 max_open_billable_frames=self.max_open_billable_frames,
                 observed_at=self.loop_at,
+                provider_reads=self.provider_reads(),
             )
         if action == "holds":
             # Read-only ownership answer for control's reader of several guardians: whether
@@ -4251,7 +4370,10 @@ class SaladSafetyService(ContainerExitWatch):
             )
             serialized = p.model_dump_json()
             self._require_stop_coverage(body["deadline"])
-            rate, rate_at = self._rate({"proposal": serialized})
+            try:
+                rate, rate_at = self._rate({"proposal": serialized})
+            except ValueError as error:
+                raise reserve_rate_refusal(error) from None
             # Only billed (running) time is charged: the window is the workload's
             # own runtime argument, never longer than the route window.
             running = self._running_window(profile.execution, request, body["deadline"] - now)
@@ -4866,6 +4988,11 @@ class SaladSafetyService(ContainerExitWatch):
         if self.ipc_drain is None or self.loop_at is None:
             return
         if not (self.ipc_may_start() or self.https_may_start()):
+            # ADR 0293: a drain point skipped because the pass's budget is spent counts as
+            # attended listener time, so a flood that spends the budget never stretches the
+            # unattended gap a late record needs. (Defense in depth: nothing is served again
+            # until the after-pass drain, which itself ends the stretch.)
+            self.end_https_drain()
             return
         saved = (self.retry_windows, self._pass_lists, self._pass_started)
         self.retry_windows = self._pass_lists = self._pass_started = None
@@ -5306,6 +5433,98 @@ class SaladSafetyService(ContainerExitWatch):
         except Exception:  # noqa: BLE001 - a diagnostic write never masks the refusal
             self.diagnostic_write_failures += 1
 
+    def _note_workload_timing(self, row, path, late):
+        """ADR 0293: after a call is authenticated for this frame. A late begin-once/retain is
+        counted on this frame only (``workload_late`` +1, ``workload_late_at``,
+        ``workload_late_last``=1); a begin-once counts only while the frame is not yet begun, and
+        a retain only on the frame's first retain attempt (``retain_attempted``, set by any
+        authenticated retain whatever its timing), so repeated begins or retains can never fish
+        for a slow stretch. A first retain refused or answered on time spends the frame's only
+        chance of a late record (fails closed). Any call served on time (``late`` False) clears
+        ``workload_late_last`` (the client reached the guardian after the late one); ``late``
+        None (the wait is unknown) records and clears nothing. Never raises (a diagnostic write
+        never masks the call's own answer)."""
+        try:
+            first_retain = False
+            if path == "/v1/workload/output":
+                with self.db:
+                    first_retain = (
+                        self.db.execute(
+                            "UPDATE reservations SET retain_attempted=1 WHERE reservation=? "
+                            "AND COALESCE(retain_attempted,0)=0",
+                            (row["reservation"],),
+                        ).rowcount
+                        == 1
+                    )
+            if late and (
+                first_retain or (path == "/v1/workload/begin-once" and not row.get("begun"))
+            ):
+                with self.db:
+                    self.db.execute(
+                        "UPDATE reservations SET workload_late=COALESCE(workload_late,0)+1,"
+                        "workload_late_at=?,workload_late_last=1 WHERE reservation=?",
+                        (self.clock(), row["reservation"]),
+                    )
+            elif late is False and row.get("workload_late_last"):
+                with self.db:
+                    self.db.execute(
+                        "UPDATE reservations SET workload_late_last=0 WHERE reservation=?",
+                        (row["reservation"],),
+                    )
+        except Exception:  # noqa: BLE001 - a diagnostic write never masks the answer
+            self.diagnostic_write_failures += 1
+
+    def _workload_late_lead(self, row):
+        """ADR 0293: whole seconds from the frame's latest late custody call to the guardian's
+        first recorded stop of the frame (its non-zero exit seen, or a stop requested), only
+        while no later authenticated call was served on time since that late call (approximately
+        the frame's last authenticated call: a later call of unknown wait clears nothing, and
+        control's 360 s lead window bounds that); else None. Both
+        times are the guardian's own clock, so control can require the late call to fall
+        shortly before the exit it would explain."""
+        late_at = row.get("workload_late_at")
+        if late_at is None or not row.get("workload_late_last"):
+            return None
+        found = self.db.execute(
+            "SELECT MIN(at) FROM frame_records WHERE reservation=? "
+            "AND kind IN ('container_exited_nonzero','stop_requested')",
+            (row["reservation"],),
+        ).fetchone()
+        if found is None or found[0] is None or found[0] < late_at:
+            return None
+        return int(found[0] - late_at)
+
+    def _https_served_late(self):
+        """ADR 0293: whether the HTTPS drain now running began after the loop left its listener
+        unattended, on its own frame and provider work, for more than the client timeout in one
+        stretch. Time spent serving HTTPS never counts (a drain is attended time, however many
+        requests it serves), so neither a flood nor another frame's calls can make it true."""
+        gap = self._https_unattended_seconds
+        if gap is None or gap <= WORKLOAD_CLIENT_TIMEOUT_SECONDS:
+            return False
+        # Only the first request the drain serves can be recorded: it waited through the
+        # stretch, or arrived within the after-pass drain's first wait (up to server.timeout,
+        # about 0.2 s), which still counts it against the stretch before that wait. A later one
+        # may have been sent after the drain started (for example by a workload that timed a
+        # probe to find a slow pass), so its wait is unknown.
+        return True if self._https_drain_served == 0 else None
+
+    def begin_https_drain(self):
+        """ADR 0293: an HTTPS drain starts now: keep how long the listener went unattended."""
+        attended = self._https_attended_at
+        self._https_unattended_seconds = None if attended is None else self.clock() - attended
+        self._https_drain_served = 0
+
+    def note_https_request_served(self):
+        """ADR 0293: the running drain finished one request (of any kind, any frame's)."""
+        self._https_drain_served += 1
+
+    def end_https_drain(self):
+        """ADR 0293: an HTTPS drain ended (listener empty, budget spent, or a vanished
+        connection): the listener was attended until now."""
+        self._https_attended_at = self.clock()
+        self._https_unattended_seconds = None
+
     def _note_last_refusal(self, reservation, read_failure):
         """Record whether the frame's latest refused bound call was an input read failure."""
         try:
@@ -5489,6 +5708,10 @@ class SaladSafetyService(ContainerExitWatch):
                 raise ValueError("workload_rejected")
             candidate = normalized_uuid(instance["machine_id"])
             verify(candidate)
+            if self.clock() - row["heartbeat"] >= WORKLOAD_HEARTBEAT_FRESH_SECONDS:
+                # ADR 0293: authenticated for this frame and about to be refused on the
+                # platform's stale heartbeat (a call that binds is judged once, below).
+                self._note_workload_timing(row, path, True)
             if (
                 self.clock() >= self._stop_deadline(row)
                 or self.clock() - row["heartbeat"] >= WORKLOAD_HEARTBEAT_FRESH_SECONDS
@@ -5519,6 +5742,16 @@ class SaladSafetyService(ContainerExitWatch):
             or machine != row["machine"]
         ):
             raise ValueError("workload_rejected")
+        # ADR 0293: the call is authenticated and bound to this frame; record whether the
+        # platform answered it late (served after an unattended listener stretch past the client
+        # timeout, or a stale heartbeat it is about to be refused on). Never changes the answer.
+        self._note_workload_timing(
+            row,
+            path,
+            True
+            if self.clock() - row["heartbeat"] >= WORKLOAD_HEARTBEAT_FRESH_SECONDS
+            else self._https_served_late(),
+        )
         if (
             self.clock() >= self._stop_deadline(row)
             or self.clock() - row["heartbeat"] >= WORKLOAD_HEARTBEAT_FRESH_SECONDS
@@ -5537,23 +5770,40 @@ class SaladSafetyService(ContainerExitWatch):
             return self._failed(row, request, body)
         if path == "/v1/workload/begin-once":
             self._budget(row, refresh=True)
-            if set(body) != {"binding"}:
+            key = body.get("key")
+            if set(body) - {"key"} != {"binding"} or (
+                "key" in body
+                and (type(key) is not str or not BEGIN_ONCE_KEY_PATTERN.fullmatch(key))
+            ):
                 raise ValueError("workload_rejected")
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 changed = self.db.execute(
-                    "UPDATE reservations SET begun=1,"
+                    "UPDATE reservations SET begun=1,begun_key=?,"
                     "first_running_at=COALESCE(first_running_at,last_unseen_at,?),"
                     "seen_running_at=COALESCE(seen_running_at,?) "
                     "WHERE operation=? AND begun=0 AND recovery=0",
                     (
+                        key,
                         self.clock() - self.admission_gap_seconds,
                         self.clock(),
                         row["operation"],
                     ),
                 ).rowcount
                 if changed != 1:
-                    raise ValueError("operation_consumed")
+                    # ADR 0293: a replay of the same keyed begin-once (its answer was lost to
+                    # a client timeout) is answered granted again and changes nothing; any
+                    # other second begin (no key, another key, a replacement) stays refused.
+                    replay = (
+                        key is not None
+                        and self.db.execute(
+                            "SELECT 1 FROM reservations WHERE operation=? AND begun=1 "
+                            "AND recovery=0 AND begun_key=?",
+                            (row["operation"], key),
+                        ).fetchone()
+                    )
+                    if not replay:
+                        raise ValueError("operation_consumed")
             return dict(
                 schema="tessera.begin-once.v1",
                 granted=True,
@@ -6209,23 +6459,35 @@ def drain_https(service, server, prepare=None, wait=0.0):
     before each request, since the loop is live and between frames. Returns the number served."""
     served = 0
     clock = getattr(service, "clock", time.monotonic)
-    while service.https_may_start():
-        if not server.request_pending(wait if served == 0 else 0.0):
-            break
-        if served == 0 and prepare is not None:
+    # ADR 0293: the drain is attended listener time; only the stretch before it can be late.
+    begin = getattr(service, "begin_https_drain", None)
+    end = getattr(service, "end_https_drain", None)
+    served_one = getattr(service, "note_https_request_served", None)
+    if begin is not None:
+        begin()
+    try:
+        while service.https_may_start():
+            if not server.request_pending(wait if served == 0 else 0.0):
+                break
+            if served == 0 and prepare is not None:
+                try:
+                    prepare()
+                except Exception as error:  # noqa: BLE001 - the request is refused, not lost
+                    log_unclosed_refusal(error, "https")
+            started = clock()
+            service.mark_loop_live()
             try:
-                prepare()
-            except Exception as error:  # noqa: BLE001 - the request is then refused, not lost
-                log_unclosed_refusal(error, "https")
-        started = clock()
-        service.mark_loop_live()
-        try:
-            answered = server.serve_pending_request()
-        finally:
-            service.note_https(clock() - started)
-        if answered is False:
-            break  # The ready connection was gone by accept: nothing is pending.
-        served += 1
+                answered = server.serve_pending_request()
+            finally:
+                service.note_https(clock() - started)
+                if served_one is not None:
+                    served_one()  # ADR 0293: only a drain's first request can be late
+            if answered is False:
+                break  # The ready connection was gone by accept: nothing is pending.
+            served += 1
+    finally:
+        if end is not None:
+            end()
     return served
 
 
@@ -6297,6 +6559,8 @@ GUARDIAN_CONFIG_OPTIONAL = {
     "total_cap_cents": "int",
     "allocation_deadline_seconds": "int",
     "provisioning_deadline_seconds": "int",
+    # ADR 0299: 300..3600, default DEFAULT_FIRST_CALL_SECONDS; null turns it off.
+    "first_call_deadline_seconds": "int",
     "control_origin": "text",
     "max_open_billable_frames": "int",
     "max_prestart_rebinds": "int",
@@ -6317,6 +6581,7 @@ GUARDIAN_CONFIG_NULLABLE = frozenset(
     {
         "total_cap_cents",
         "provisioning_deadline_seconds",
+        "first_call_deadline_seconds",
         "control_origin",
         "unix_socket",
         "group_label",
@@ -6395,6 +6660,9 @@ def validate_guardian_config(cfg):
         "heartbeat_silence_seconds": cfg.get("heartbeat_silence_seconds"),
         "missed_poll_seconds": cfg.get("missed_poll_seconds"),
         "restart_resume_seconds": cfg.get("restart_resume_seconds", DEFAULT_RESTART_RESUME_SECONDS),
+        "first_call_deadline_seconds": cfg.get(
+            "first_call_deadline_seconds", DEFAULT_FIRST_CALL_SECONDS
+        ),
     }
     if cfg.get("group_label") is not None:
         # Passed only when set, so an unlabelled config builds exactly today's service.

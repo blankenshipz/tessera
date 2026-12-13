@@ -57,7 +57,8 @@ the loop outside a frame and stopped the guardian.
    taken from the same rows the refusal counted. Names only.
 4. **A locked database does not stop the guardian.** A busy or locked `service.db` in a pass is
    journaled (`guardian_db_busy`, class name only), the loop reads unready so admission stays
-   closed, and the next pass retries with backoff; 20 busy passes in a row exit 2. A lock inside
+   closed, and the next pass retries with backoff; 20 busy passes in a row exit 1
+   (`RUNTIME_FAILURE`, through `main`'s generic handler). A lock inside
    a frame still fails that frame closed exactly as before (`_loop_frame_failed`). Startup
    retries only a busy or locked database and closes the connections of each failed attempt.
    The busy timeout is explicit (`busy_timeout_seconds`, default 5 s).

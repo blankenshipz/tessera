@@ -81,6 +81,16 @@ MIN_PROVISIONING_SECONDS, MAX_PROVISIONING_SECONDS = 120, 7200
 # and backs off), three distinct nodes failing before the first call-in is the image or its
 # command. One machine that stays downloading or creating is a slow pull and never counts.
 START_FAILURE_REASON = "start_failure_suspected"
+# ADR 0299: first-call deadline. A machine was assigned (the first exact, fresh read that showed
+# one, persisted as ``instance_seen_at``) but the workload never began custody work (no
+# begin-once, no input served or requested, no output requested or written) by this many
+# seconds after it: the group is stopped through the ordinary stop path with the first stop
+# cause ``start_silent`` and the record below is kept. It only adds an earlier stop; it never
+# extends a run or lifts a limit. None (a direct embedding's default) turns it off.
+START_SILENT_REASON = "start_silent"
+START_SILENT_PREFIX = "start_silent:"
+MIN_FIRST_CALL_SECONDS, MAX_FIRST_CALL_SECONDS = 300, 3600
+DEFAULT_FIRST_CALL_SECONDS = 900
 START_FAILURE_PREFIX = "start_failure:"
 DEFAULT_START_FAILURE_MACHINES = 3
 MIN_START_FAILURE_MACHINES, MAX_START_FAILURE_MACHINES = 2, 10
@@ -346,6 +356,7 @@ class SaladGuardian:
         custody_work_started: Callable[[str], bool] | None = None,
         service_stop_cause: Callable[[str], str | None] | None = None,
         provisioning_seconds: int | None = None,
+        first_call_seconds: int | None = None,
         resume_operations: frozenset[str] | set[str] = frozenset(),
     ):
         if provisioning_seconds is not None and (
@@ -356,6 +367,13 @@ class SaladGuardian:
             raise ValueError("invalid_provisioning_seconds")
         # Not part of the stored assignment either: changing it never mismatches a re-arm.
         self.provisioning_seconds = provisioning_seconds
+        if first_call_seconds is not None and (
+            type(first_call_seconds) is not int
+            or not MIN_FIRST_CALL_SECONDS <= first_call_seconds <= MAX_FIRST_CALL_SECONDS
+        ):
+            raise ValueError("invalid_first_call_seconds")
+        # ADR 0299: None turns the first-call deadline off (today's behaviour).
+        self.first_call_seconds = first_call_seconds
         # ``service_stop_cause(operation)``: the closed cause the composing safety service
         # recorded when it put the frame into stop-only recovery (or None). Asked only when a
         # stop-only arm or a cancel is the first stop decision of an operation.
@@ -443,6 +461,11 @@ class SaladGuardian:
             # counts from here; an assignment armed by an older build has none and never
             # triggers it.
             self.db.execute("ALTER TABLE assignments ADD COLUMN armed_at REAL")
+        if "instance_seen_at" not in columns:
+            # ADR 0299: when the first exact, fresh read showed a machine assigned (absolute).
+            # The first-call deadline counts from here. A row latched before this column (an
+            # older build, a resume) gets the first later tick's clock: later, never earlier.
+            self.db.execute("ALTER TABLE assignments ADD COLUMN instance_seen_at REAL")
         # Every process recovery is stop-only, even if a prior owner died before recording an
         # effect, except a bounded resume (ADR 0242): an operation the composing service names
         # in ``resume_operations`` (it already judged its own outage bound and in-memory state)
@@ -732,6 +755,14 @@ class SaladGuardian:
         if timeout is not None:
             # Additive: present only for a group cancelled because nothing was ever allocated.
             result["allocation_timeout"] = timeout
+        silent = (
+            self._start_silent_record(operation)
+            if result["stop_cause"] == START_SILENT_REASON
+            else None
+        )
+        if silent is not None:
+            # Additive (ADR 0299): present only for a group stopped at its first-call deadline.
+            result["start_silent"] = silent
         if (
             timeout is None
             and deadline_run is None
@@ -1086,6 +1117,63 @@ class SaladGuardian:
             return None
         return (found[4] if found[1] is None else found[1]), found[4]
 
+    def _latch_assigned_at(self, operation: str, now: float) -> None:
+        """Persist the first instant an exact, fresh read showed a machine assigned (ADR 0299).
+        Set once; never moved."""
+        with self.db:
+            self.db.execute(
+                "UPDATE assignments SET instance_seen_at=? "
+                "WHERE operation=? AND instance_seen_at IS NULL",
+                (now, operation),
+            )
+
+    def _start_silent_expired(self, operation: str, now: float) -> dict | None:
+        """The ``start_silent`` record when the first-call deadline has passed (ADR 0299): a
+        machine was seen assigned at least ``first_call_seconds`` ago and the adapter positively
+        says no custody work began; None otherwise (deadline off, no adapter, an adapter that
+        cannot say or raises, nothing assigned yet). A row that shows an assignment but has no
+        latch instant (latched by an older build or before a resume) starts its clock now."""
+        if self.first_call_seconds is None or self.custody_work_started is None:
+            return None
+        found = self.db.execute(
+            "SELECT instance_seen,assigned_allocation,first_running,instance_seen_at "
+            "FROM assignments WHERE operation=?",
+            (operation,),
+        ).fetchone()
+        if found is None:
+            return None
+        assigned_at = found[3]
+        if assigned_at is None:
+            if found[0] or found[1] or found[2] is not None:
+                self._latch_assigned_at(operation, now)
+            return None
+        elapsed = now - assigned_at
+        if elapsed < self.first_call_seconds:
+            return None
+        if self.custody_work_started(operation) is not False:
+            return None
+        return {
+            "elapsed_seconds": int(elapsed),
+            "deadline_seconds": self.first_call_seconds,
+            "instance_seen": bool(found[0]) or bool(found[1]),
+            "first_running": found[2] is not None,
+        }
+
+    def _start_silent_record(self, operation: str) -> dict | None:
+        found = self._event_json(operation, START_SILENT_PREFIX)
+        if type(found) is not dict:
+            return None
+        try:
+            record = {
+                "elapsed_seconds": int(found["elapsed_seconds"]),
+                "deadline_seconds": int(found["deadline_seconds"]),
+                "instance_seen": found["instance_seen"] is True,
+                "first_running": found["first_running"] is True,
+            }
+        except (KeyError, TypeError, ValueError):
+            return None
+        return record
+
     def _provisioning_expired(self, operation: str, now: float) -> float | None:
         """Seconds since arming when the provisioning bound has passed for a group that never
         ran (``_never_ran``); None otherwise or when the bound is off."""
@@ -1367,6 +1455,17 @@ class SaladGuardian:
                     change_detail = _change_detail(o, allocation)
             else:
                 terminal = o.state == "stopped" and not uncertain
+            if (
+                exact
+                and fresh
+                and (
+                    allocation != "unallocated"
+                    or o.allocation_id != "unallocated"
+                    or first_running is not None
+                    or (o.instance_count or 0) > 0
+                )
+            ):
+                self._latch_assigned_at(operation, now)
             if reason is None and not stopping and not terminal and exact and fresh:
                 allocated = allocation != "unallocated" or o.allocation_id != "unallocated"
                 waited = self._allocation_waited(
@@ -1430,6 +1529,16 @@ class SaladGuardian:
                 provisioning = None  # cannot tell: never a timeout
             if provisioning is not None:
                 reason, stopping, allocation_waited = ALLOCATION_TIMEOUT_REASON, True, provisioning
+        start_silent = None
+        if reason is None and not stopping and not terminal:
+            # ADR 0299: a machine was assigned but the workload never called in. Database state
+            # and the adapter's positive ``custody_work_started is False`` only.
+            try:
+                start_silent = self._start_silent_expired(operation, self.clock())
+            except Exception:
+                start_silent = None  # cannot tell: never a stop of this kind
+            if start_silent is not None:
+                reason, stopping = START_SILENT_REASON, True
         if reason == "deadline" and never_allocated is None and first_running is None:
             # The route limit reached a group that never ran: without a fresh zero-instance read
             # (a failed read, counts not said, the clock never started) the same never-placed
@@ -1486,6 +1595,16 @@ class SaladGuardian:
                             now,
                             START_FAILURE_PREFIX
                             + json.dumps({"machines": start_failure}, separators=(",", ":")),
+                        ),
+                    )
+                if reason == START_SILENT_REASON and start_silent is not None:
+                    self.db.execute(
+                        "INSERT INTO events(operation,at,kind) VALUES(?,?,?)",
+                        (
+                            operation,
+                            now,
+                            START_SILENT_PREFIX
+                            + json.dumps(start_silent, sort_keys=True, separators=(",", ":")),
                         ),
                     )
                 if reason == "deadline" and never_allocated is not None:

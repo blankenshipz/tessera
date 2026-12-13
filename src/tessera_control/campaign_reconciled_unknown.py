@@ -177,6 +177,7 @@ def _settle(runner: CampaignRunner, row: dict[str, Any]) -> bool:
     waits (a charge, a basis)."""
     from .campaign_runner import _Waiting
     from .salad_control_evidence import absent_reconcile_basis
+    from .salad_settled_absent import SETTLED_ABSENT_BASIS, settled_absent_reconciled
 
     ctx = runner._load(row["campaign_id"])
     if ctx is None:
@@ -218,7 +219,12 @@ def _settle(runner: CampaignRunner, row: dict[str, Any]) -> bool:
         runner._settle(connection, row["id"], cents, basis)
         reconcile_basis = absent_reconcile_basis(
             connection, row["project_id"], row["grant_id"], row["id"]
-        ) or ("guardian_bound" if retryable else "human")
+        ) or (
+            SETTLED_ABSENT_BASIS
+            if retryable
+            and settled_absent_reconciled(connection, row["project_id"], row["grant_id"], row["id"])
+            else ("guardian_bound" if retryable else "human")
+        )
         runner.store.record_runner_event(
             connection,
             dict(campaign),

@@ -156,6 +156,15 @@ class UpgradePlan(_Closed):
     backup_dir: _Path
     receipt_dir: _Path
     max_backup_bytes: int | None = None
+    # "full" (default): always copy. "auto" (opt-in, or ``--auto-backup`` for one run): when
+    # the stored schema already equals the new release's and a verified scheduled backup
+    # (ADR 0285) is at most ``scheduled_backup_max_age_hours`` old, take the lightweight
+    # checkpoint (WAL empty, header and size, optional quick_check, schema digest) instead of
+    # copying the database; anything in doubt falls back to the full backup (ADR 0297).
+    # ``--full-backup`` forces "full" for one run.
+    backup_mode: Literal["auto", "full"] = "full"
+    checkpoint_quick_check: bool = True
+    scheduled_backup_max_age_hours: Annotated[int, Field(ge=1, le=336)] = 26
     source_revision: _Revision | None = None
     # Focused tests for the upgrade range (from_revision..source_revision), run in the preflight
     # from the repository checkout at repo_root (default: the working directory).
@@ -178,6 +187,12 @@ class UpgradePlan(_Closed):
     # covers a typical stop-install-start and is below the 150 s lease, so it passes only when
     # every lease was just renewed. Set 150 or more to refuse whenever any lease is held.
     expected_downtime_seconds: Annotated[int, Field(ge=5, le=3600)] = 120
+    # Opt-in (ADR 0297): a plan whose every service is positively recognised as not the guardian
+    # (named "control" or "salad-executor", config_check.program not "salad-guardian", no
+    # guardian unit or name in its commands) may run while Salad attempts execute: the guardian
+    # keeps every frame and the restarted executor re-adopts each live-check child from its
+    # marker (ADR 0242). The lease-lapse gate still applies. Any other service: still refused.
+    readopt_executing_salad: bool = False
 
     @field_validator(
         "state_dir", "backup_dir", "receipt_dir", "providers_file", "repo_root", "install_source"

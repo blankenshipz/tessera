@@ -3,9 +3,10 @@
 A busy guardian serves one HTTPS request per pass, so a custody call can time out or a gateway
 can answer 502/503/504/429. An idempotent call (the output plan read, the replayable failure
 report) is tried again, at most CUSTODY_POST_ATTEMPTS times in all, inside the custody deadline;
-the once-only begin-once (and the legacy single output) only when the request provably never
-reached the guardian (connection refused). A definite refusal (another status, an oversize or a
-malformed reply) is never tried again. Chunk and input-range callers keep their own attempt
+the once-only begin-once (and the legacy single output) carry ADR 0293's keyed retry: any
+transport failure is tried again with exponential backoff and jitter inside a 90 s budget, 30 s
+per attempt. A definite refusal (another status, an oversize or a malformed reply) is never
+tried again. Chunk and input-range callers keep their own attempt
 bounds and only pause briefly after a transport failure. Fakes only: no network.
 """
 
@@ -57,6 +58,8 @@ def _custody(monkeypatch, script, *, until=None):
     custody.deadline = deadline() if until is None else until
     custody.context = None
     custody.token, custody.token_expires = "aaa.bbb.ccc", time.time() + 600
+    custody.begin_key = "0" * 32
+    monkeypatch.setattr(rt, "CUSTODY_JITTER", lambda: 1.0)
     return custody, sent, sleeps
 
 
@@ -145,13 +148,54 @@ def test_a_definite_refusal_is_never_retried(monkeypatch, definite):
     [TimeoutError("timed out"), ConnectionResetError(), Reply(503, b""), Reply(502, b"")],
     ids=["timeout", "reset", "503", "502"],
 )
-def test_begin_once_is_not_retried_when_the_request_may_have_reached_the_guardian(
+def test_begin_once_is_retried_when_the_request_may_have_reached_the_guardian(
     monkeypatch, maybe_sent
 ):
+    # ADR 0293: the begin is keyed, so a replay the guardian already applied is granted again.
     custody, sent, sleeps = _custody(monkeypatch, [maybe_sent, Reply(200, BEGUN)])
+    assert custody.begin_once() is True
+    assert sent == ["/v1/workload/begin-once"] * 2 and sleeps == [1.0]
+
+
+def test_keyed_retry_backs_off_exponentially_with_jitter_inside_its_budget(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(rt.time, "monotonic", lambda: clock[0])
+    timeouts = []
+    custody, sent, sleeps = _custody(monkeypatch, [TimeoutError()] * 50, until=clock[0] + 10_000)
+    real = rt.http.client.HTTPSConnection
+
+    def conn(host, port, timeout=None, context=None):
+        timeouts.append(timeout)
+        clock[0] += timeout  # each attempt waits its whole timeout
+        return real(host, port, timeout=timeout, context=context)
+
+    monkeypatch.setattr(rt.http.client, "HTTPSConnection", conn)
+    monkeypatch.setattr(
+        rt, "CUSTODY_SLEEP", lambda s: (sleeps.append(s), clock.__setitem__(0, clock[0] + s))
+    )
+    monkeypatch.setattr(rt, "CUSTODY_JITTER", lambda: 0.5)
     with pytest.raises(rt.Failure):
         custody.begin_once()
-    assert sent == ["/v1/workload/begin-once"] and sleeps == []
+    assert timeouts[0] == rt.CUSTODY_KEYED_TIMEOUT_SECONDS == 30
+    assert sum(timeouts) + sum(sleeps) <= rt.CUSTODY_KEYED_BUDGET_SECONDS == 90
+    assert sleeps == [0.75, 1.5]  # base 1, 2 (x0.75 jitter); the next no longer fits
+    assert len(sent) == 3
+
+
+def test_begin_once_sends_its_idempotency_key(monkeypatch):
+    bodies = []
+    custody, sent, _ = _custody(monkeypatch, [Reply(200, BEGUN)])
+    monkeypatch.setattr(custody, "_post_once", lambda p, b, c, t: (bodies.append(b), BEGUN)[1])
+    assert custody.begin_once() is True
+    assert bodies == [{"binding": custody.binding, "key": "0" * 32}]
+
+
+@pytest.mark.parametrize("definite", [Reply(400, b"{}"), Reply(401, b""), Reply(200, b"[]")])
+def test_a_refused_begin_once_is_never_retried(monkeypatch, definite):
+    custody, sent, sleeps = _custody(monkeypatch, [definite, Reply(200, BEGUN)])
+    with pytest.raises(rt.Failure):
+        custody.begin_once()
+    assert len(sent) == 1 and sleeps == []
 
 
 def test_begin_once_is_retried_when_the_connection_was_refused(monkeypatch):

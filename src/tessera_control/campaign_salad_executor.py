@@ -111,6 +111,48 @@ _CONFIG_ERROR = (
 )
 
 
+# ADR 0298: a Salad read outage seen by the guardian defers a launch (nothing is marked).
+PROVIDER_READ_STALE_SECONDS = 30
+PROVIDER_READ_FAILURE_LIMIT = 2
+
+
+def provider_reads_unreadable(block: Any) -> dict[str, int | str] | None:
+    """Deferral detail when the guardian's ``provider_reads`` block says its Salad reads are
+    failing now, else None. A malformed block is unreadable (defer, never launch).
+
+    Failing now: a failure inside the guardian's window and either two or more consecutive
+    failures or no exact success in the last PROVIDER_READ_STALE_SECONDS. A guardian whose
+    reads all succeeded (or that has had no failure inside its window, e.g. an idle one) passes,
+    so the gate can never hold launches forever once failures age out."""
+    if type(block) is not dict:
+        return {"cause": "malformed"}
+    now = block.get("now")
+    last = block.get("last_success_at")
+    consecutive = block.get("consecutive_failures")
+    recent = block.get("failures_in_window")
+    if (
+        type(now) not in (int, float)
+        or not math.isfinite(now)
+        or (last is not None and (type(last) not in (int, float) or not math.isfinite(last)))
+        or type(consecutive) is not int
+        or type(recent) is not int
+        or consecutive < 0
+        or recent < 0
+    ):
+        return {"cause": "malformed"}
+    if recent == 0:
+        return None
+    age = None if last is None else now - last
+    stale = age is None or age > PROVIDER_READ_STALE_SECONDS
+    if consecutive >= PROVIDER_READ_FAILURE_LIMIT or stale:
+        return {
+            "consecutive": consecutive,
+            "recent": recent,
+            "age_seconds": -1 if age is None else int(age),
+        }
+    return None
+
+
 class _Closed(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
@@ -2031,6 +2073,11 @@ class SaladCampaignExecutor:
         if count >= limit:
             self._defer(attempt, "guardian_frame_limit", open=count, limit=limit)
             return False
+        if getattr(answer, "provider_reads_present", False):
+            unreadable = provider_reads_unreadable(answer.provider_reads)
+            if unreadable is not None:
+                self._defer(attempt, "provider_unreadable", **unreadable)
+                return False
         return True
 
     # -- concurrent mode (``max_concurrent_paid_routes`` above 1) ---------------------------
@@ -3395,6 +3442,20 @@ def project_guardian_final(
         if cut.get("custody_work_begun") is False:
             # Additive: the workload never began custody work before the route limit cut it.
             projected["route_deadline"]["custody_work_begun"] = False
+    silent = status.get("start_silent")
+    if (
+        status.get("stop_cause") == "start_silent"
+        and type(silent) is dict
+        and type(silent.get("elapsed_seconds")) is int
+        and type(silent.get("deadline_seconds")) is int
+        and type(silent.get("instance_seen")) is bool
+        and type(silent.get("first_running")) is bool
+    ):
+        # Additive (ADR 0299): the guardian stopped an assigned container that never called in.
+        projected["start_silent"] = {
+            key: silent[key]
+            for key in ("elapsed_seconds", "deadline_seconds", "instance_seen", "first_running")
+        }
     if (
         status.get("never_allocated") is True
         and status.get("status") in {"stopped", "reconciled"}
@@ -3451,6 +3512,15 @@ def project_guardian_final(
         if status.get("last_refusal_read_failure") is True:
             # Additive: the last refused call was one of them (nothing refused it since).
             projected["last_refusal_read_failure"] = True
+    late = status.get("workload_late")
+    if type(late) is int and 1 <= late <= 1_000_000:
+        # Additive (ADR 0293): workload calls the platform itself answered late.
+        projected["workload_late"] = late
+        lead = status.get("workload_late_lead_seconds")
+        if type(lead) is int and 0 <= lead <= 1_000_000:
+            # Additive (ADR 0293): seconds from the latest late custody call, still the
+            # frame's last authenticated call, to the guardian's first recorded stop.
+            projected["workload_late_lead_seconds"] = lead
     try:
         _GuardianFinal.model_validate(projected)
     except ValidationError:

@@ -47,10 +47,23 @@ class ReconcileUnclaimedAttempts(BaseModel):
     dry_run: bool = False
 
 
+# The marker the control service's automatic stuck step (ADR 0295 addendum) writes into the
+# request event, in the request's own transaction: no person decided this request.
+AUTOMATIC_REQUESTER = "campaign_stuck_act"
+
+
 def requested(
     connection: sqlite3.Connection, campaign: Mapping[str, Any], attempt_id: str, digest: str
 ) -> str | None:
     """The requesting principal when the owner asked for this attempt at this evidence digest."""
+    found = request(connection, campaign, attempt_id, digest)
+    return None if found is None else found["requested_by_principal_id"]
+
+
+def request(
+    connection: sqlite3.Connection, campaign: Mapping[str, Any], attempt_id: str, digest: str
+) -> dict[str, Any] | None:
+    """The newest request event payload for this attempt at this evidence digest."""
     row = connection.execute(
         """SELECT payload_json FROM events WHERE project_id=? AND event_type=?
         AND json_extract(payload_json,'$.campaign_id')=?
@@ -59,7 +72,7 @@ def requested(
         ORDER BY cursor DESC LIMIT 1""",
         (campaign["project_id"], REQUEST_EVENT, campaign["id"], attempt_id, digest),
     ).fetchone()
-    return None if row is None else json.loads(row["payload_json"])["requested_by_principal_id"]
+    return None if row is None else json.loads(row["payload_json"])
 
 
 def _provider(connection: sqlite3.Connection, attempt: Mapping[str, Any]) -> Any:
@@ -139,8 +152,10 @@ class UnclaimedRecovery:
         }
 
     def reconcile_unclaimed_attempts(
-        self, principal, campaign_id: str, key: str, digest: str, payload
+        self, principal, campaign_id: str, key: str, digest: str, payload, *, automatic=False
     ) -> tuple[int, dict[str, Any]]:
+        """``automatic`` is set only by control's stuck step (never by a route): each request
+        event then says no person decided it (ADR 0295 addendum, amending ADR 0216)."""
         try:
             body = ReconcileUnclaimedAttempts.model_validate(payload)
         except ValidationError as error:
@@ -184,6 +199,11 @@ class UnclaimedRecovery:
                         "evidence_digest": entry["evidence_digest"],
                         "reason": body.reason,
                         "requested_by_principal_id": live["id"],
+                        **(
+                            {"automatic": True, "requested_by": AUTOMATIC_REQUESTER}
+                            if automatic
+                            else {}
+                        ),
                         "settlement_cents": 0,
                         "provider_termination_inferred": False,
                     },

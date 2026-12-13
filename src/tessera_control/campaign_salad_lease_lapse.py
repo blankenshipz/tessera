@@ -305,6 +305,8 @@ QUEUE_WAIT_DEFERRALS = frozenset(
         "executor_route_limit",
         "guardian_frame_limit",
         "guardian_limit_unknown",
+        # ADR 0298: the guardian's own Salad reads are failing; a launch waits the outage out.
+        "provider_unreadable",
     }
 )
 # The unambiguous token this module writes into the detail of a queue-wait release.

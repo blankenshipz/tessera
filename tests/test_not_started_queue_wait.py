@@ -65,6 +65,7 @@ def test_the_capacity_tokens_are_exactly_the_executor_queue_waits():
         "executor_route_limit",
         "guardian_frame_limit",
         "guardian_limit_unknown",
+        "provider_unreadable",  # ADR 0298
     }
 
 

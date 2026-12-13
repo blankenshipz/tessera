@@ -124,9 +124,13 @@ PAGE = 200
 def _pending(runner: Any, limit: int, now: datetime) -> list[dict[str, Any]]:
     """Closed Salad attempts with a route that are due an ask, newest first.
 
-    Candidates are read in keyset pages (newest first) and the scan stops as soon as ``limit``
-    due attempts are found, so receipted-final rows ahead of a new attempt cost only a page
-    read each, never a full load, and can never starve it."""
+    Candidates are read in keyset pages of ``PAGE`` rows (newest first) and the scan stops as
+    soon as ``limit`` due attempts are found. Receipted-final rows ahead of a new attempt can
+    never starve it, but they are not free: each is skipped only after it is read, so a sweep
+    that finds fewer than ``limit`` due attempts pages through every closed attempt (one query
+    per ``PAGE`` rows). The receipt lookup is cached in ``runner.provider_state`` and read
+    incrementally; when that is not a dict nothing is kept, and every sweep rereads all
+    receipts from the start."""
     marks = ",".join("?" for _ in CLOSED_PHASES)
     latest = _latest_receipts(runner)
     due: list[dict[str, Any]] = []

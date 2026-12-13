@@ -113,31 +113,27 @@ estimate_above_hold = _final(estimated_exposure_cents="9999")
 @pytest.mark.parametrize(
     "arrange",
     [
-        _final(rate_unknown=True),
-        _final(budget_fenced=True),
         _final(orphan=True),
         _final(escalation_pending=True),
-        _final(published_hourly_rate_usd=None),
         estimate_above_hold,
-        _final(actual_billed_cost_cents=1),
+        _final(actual_billed_cost_cents=HOLD + 1),
+        _final(status="reconciled", reason="operator_attested"),
         _open_verdict,
         _unconfirm_termination,
         _unreadable,
     ],
     ids=[
-        "rate_unknown",
-        "budget_fenced",
         "orphan",
         "escalation_pending",
-        "rate_none",
         "estimate_above_hold",
-        "billed",
+        "billed_above_hold",
+        "attested_reconcile",
         "verdict_open",
         "termination_unconfirmed",
         "read_final_none",
     ],
 )
-def test_anything_unclean_or_unread_keeps_waiting_for_a_charge(tmp_path, arrange):
+def test_anything_unclean_or_unread_keeps_waiting_for_a_charge(tmp_path, arrange, request):
     world = _waiting_world(tmp_path)
     arrange(world)
     if arrange is _unconfirm_termination:
@@ -147,10 +143,75 @@ def test_anything_unclean_or_unread_keeps_waiting_for_a_charge(tmp_path, arrange
     _later(world, 120)
     world.tick(4)
     assert _first(world)["settled_cents"] is None and world.events(EARLY) == []
-    if arrange is not estimate_above_hold:
+    if arrange is not estimate_above_hold and "billed_above" not in request.node.name:
         # Inside the deadline nothing else changes either. (An estimate above the hold is the
         # guardian's overrun, which blocks the attempt for a person exactly as it always did.)
         assert world.phase() == "awaiting_charge" and world.events("campaign.blocked") == []
+
+
+# -- ADR 0294 part b: a closed final the clean-guardian check refuses ---------------------------
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(rate_unknown=True),
+        dict(budget_fenced=True),
+        dict(published_hourly_rate_usd=None),
+        dict(actual_billed_cost_cents=1),
+        dict(actual_billed_cost_cents=HOLD),
+        dict(
+            reason="rate_unknown",
+            budget_fenced=True,
+            rate_unknown=True,
+            published_hourly_rate_usd=None,
+            estimated_exposure_cents=None,
+        ),
+    ],
+    ids=["rate_unknown", "budget_fenced", "rate_none", "billed", "billed_at_hold", "fenced"],
+)
+def test_a_closed_final_settles_at_the_hold_before_the_deadline(tmp_path, change):
+    """The deadline would settle these at the hold after an hour on the same evidence; control's
+    own closed read and the route's confirmed termination settle them at once, at the hold
+    (never below the final's estimate or bill)."""
+    world = _waiting_world(tmp_path)
+    world.guardian.read_final = lambda r, c=dict(CLEAN_STOPPED, **change): dict(c)
+    _later(world, 120)
+    world.tick_until(lambda: world.status() == "succeeded")
+    first = _first(world)
+    assert (first["settled_cents"], first["settlement_basis"]) == (HOLD, "guardian_bounded_hold")
+    (event,) = world.events(EARLY)
+    assert event["settlement_cents"] == HOLD and event["rule"] == campaign_salad.CLOSED_FINAL_RULE
+    assert world.events(CHARGE_DEADLINE_SETTLED_EVENT) == []
+
+
+def test_an_executor_recorded_closed_final_settles_without_a_refresh(tmp_path):
+    """The executor stored the terminal final itself (no refresh needed): the same rule."""
+    world = SaladWorld(tmp_path)
+    world.guardian.read_final = lambda r: dict(FENCED)
+    world.to_route_started()
+    world.run_to_outcome(guardian_final=FENCED)
+    world.tick_until(lambda: world.status() == "succeeded")
+    first = _first(world)
+    assert (first["settled_cents"], first["settlement_basis"]) == (HOLD, "guardian_bounded_hold")
+    (event,) = world.events(EARLY)
+    assert event["rule"] == campaign_salad.CLOSED_FINAL_RULE
+    assert world.events(campaign_salad.GUARDIAN_FINAL_REFRESHED_EVENT) == []
+
+
+def test_a_closed_final_with_unconfirmed_termination_waits_for_the_deadline(tmp_path):
+    world = SaladWorld(tmp_path)
+    world.guardian.read_final = lambda r: dict(FENCED)
+    world.guardian.verdict = "open"  # held until the attempt waits for its charge
+    world.to_route_started()
+    world.run_to_outcome(guardian_final=FENCED)
+    world.tick_until_phase("awaiting_charge")
+    _unconfirm_termination(world)
+    world.guardian.verdict = "stopped"
+    _later(world, 120)
+    world.tick(4)
+    assert _first(world)["settled_cents"] is None and world.events(EARLY) == []
+    assert world.phase() == "awaiting_charge"
 
 
 def test_a_recorded_charge_still_wins(tmp_path):
@@ -183,9 +244,13 @@ def test_the_configured_deadline_applies(tmp_path):
         world.profiles, guardian_reader=world.guardian, charge_deadline_seconds=600
     )
     assert world.driver.charge_deadline_seconds == 600
+    world.guardian.verdict = "open"  # held until the attempt waits for its charge
     world.to_route_started()
     world.run_to_outcome(guardian_final=FENCED)
     world.tick_until_phase("awaiting_charge")
+    # The route's termination is unconfirmed, so only the deadline can settle it (ADR 0294 b).
+    _unconfirm_termination(world)
+    world.guardian.verdict = "stopped"
     _later(world, 540)
     world.tick(3)
     assert world.phase() == "awaiting_charge" and world.events(CHARGE_DEADLINE_SETTLED_EVENT) == []

@@ -2590,6 +2590,7 @@ FAILURE_CLASSES = (
     "infra_allocation_timeout",
     "infra_salad_reallocated",
     "infra_salad_provisioning_overrun",
+    "infra_salad_start_silent",
     "infra_salad_guardian_unavailable",
     "infra_salad_provider_read_unavailable",
     "infra_salad_safety_stop",
@@ -2597,7 +2598,10 @@ FAILURE_CLASSES = (
     "infra_reconciled_retryable",
     "infra_salad_executor_lost",
     "infra_salad_provider_read_failed",
+    "infra_salad_guardian_late",
     "infra_salad_never_allocated",
+    # ADR 0300: an exit 1 before any custody work, on the guardian's own record.
+    "infra_salad_exit_before_custody",
     # ADR 0278: a not-passed Salad run whose exact group the provider confirmed stopped, with
     # no output kept, in a stage that opted in (``retry.retry_salad_stopped_no_output``).
     "infra_salad_stopped_no_output",

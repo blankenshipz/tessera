@@ -27,7 +27,7 @@ from typing import Any
 
 from .campaign_autoreconcile import not_started_count
 from .campaign_class_fallback import prestart_attempts
-from .campaign_infra_retry import infra_attempts
+from .campaign_infra_retry import infra_attempts, reallocation_attempts
 from .campaign_models import normalize, parse_spec_json
 from .execution import MAX_OBSERVATION_FUTURE_SKEW, UNRESOLVED_GRANT_STATUSES, ExecutionStore
 from .stage_watch import OBSERVATION_PROOF, WatchRefused
@@ -119,8 +119,15 @@ def _retry_bounds(
     ).fetchall()
     used = stage_row["attempts_used"]
     infra_used = infra_attempts(attempts)
-    # A move to the next class after a pre-start failure is not a scientific retry either.
-    scientific_used = used - not_started_count(attempts) - infra_used - prestart_attempts(attempts)
+    # A move to the next class after a pre-start failure is not a scientific retry either, nor
+    # is a startup-pool attempt (pre-custody reallocation, ADR 0179; exit before custody, ADR 0300).
+    scientific_used = (
+        used
+        - not_started_count(attempts)
+        - infra_used
+        - reallocation_attempts(attempts)
+        - prestart_attempts(attempts)
+    )
     facts = {
         "stage_key": attempt["stage_key"],
         "attempt": attempt["attempt"],

@@ -59,13 +59,21 @@ class CampaignStuckStore(ExternalAgentStore):
             actor = self._actor(connection, principal)
             self._may(connection, actor, "campaign:read")
             self._project(connection, actor, project_id)
+            # Audit O-05: an agent lists findings on its own campaigns only.
+            findings = stuck.list_findings(
+                connection, actor["org_id"], project_id, status, limit, reader=_reader(actor)
+            )
+            # ADR 0295 addendum: the acting step's newest record at each finding's occurrence.
+            from .campaign_stuck_act import last_actions
+
+            actions = last_actions(connection, project_id, findings)
+            for finding in findings:
+                if finding["id"] in actions:
+                    finding["last_action"] = actions[finding["id"]]
             return {
                 "project_id": project_id,
                 "settings": stuck.get_settings(connection, actor["org_id"], project_id),
-                # Audit O-05: an agent lists findings on its own campaigns only.
-                "findings": stuck.list_findings(
-                    connection, actor["org_id"], project_id, status, limit, reader=_reader(actor)
-                ),
+                "findings": findings,
             }
         finally:
             connection.close()

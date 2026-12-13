@@ -39,9 +39,16 @@ one slow read, and the guardian's pass metrics could not be read without a host 
    passed: verdict `reconciled`, reason `unconfirmed_deadline_held`, resolution kind of the
    same name. The record carries the never-0-cent marker (`zero_cost_refused`,
    `settle_floor: hold`) and `billing_bound_cents`, the frame's per-run cap. It is never closed
-   when a group was seen or listed under its name, when such a sighting voided its fast release,
-   before the needs-operator clock has run, or before the margin; refusals are noted once per
-   reason. Control's request never closes it. The hold stays committed (`_late_watch_held`),
+   when the frame is bound or recorded any sighting of a group (provider id, allocation,
+   machine, running or output), when such a sighting voided its fast release, when the latest
+   unconfirmed reason is not one of the four failed-read reasons, when the shared project list
+   of the pass making the decision names the group, before the needs-operator clock has run,
+   or before the margin; refusals are noted once per reason. There is no sticky "ever listed"
+   flag: the check sees only the frame's latest absence reason and the current pass's list. A
+   group listed on an earlier pass and missing from later reads is caught by the late-group
+   watch, which voids the close, not by the close check. Control's request never closes it.
+   The close frees a `max_open_billable_frames` slot (a closed frame no longer counts as open)
+   until the watch re-flags it. The hold stays committed (`_late_watch_held`),
    and the late-group watch keeps reading the name: a group seen later voids the close and is
    bound and stopped, and a watch that cannot read for its clock counts the frame open again.
    Control's existing final refresh (ADR 0212) records the terminal final; `hold_floor`

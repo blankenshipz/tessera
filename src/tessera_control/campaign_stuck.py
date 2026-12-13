@@ -1303,8 +1303,13 @@ class ScannerHandle:
             self._thread.join(timeout)
 
 
-def start_background(database_path, interval_seconds: float) -> ScannerHandle:
-    """The periodic scanner: one ``scan_all`` pass every ``interval_seconds`` (0 disables)."""
+def start_background(
+    database_path, interval_seconds: float, after_pass: Callable[[], None] | None = None
+) -> ScannerHandle:
+    """The periodic scanner: one ``scan_all`` pass every ``interval_seconds`` (0 disables).
+
+    ``after_pass`` (the optional acting step, ``campaign_stuck_act``; None unless the operator
+    turned it on) runs after each pass, in this thread, and never stops the scanner."""
     import threading
 
     stop = threading.Event()
@@ -1319,6 +1324,11 @@ def start_background(database_path, interval_seconds: float) -> ScannerHandle:
                 scan_all(database_path, failures=failures)
             except Exception:  # noqa: BLE001 - never crash the service; log no payloads
                 pass
+            if after_pass is not None:
+                try:
+                    after_pass()
+                except Exception:  # noqa: BLE001 - never crash the service; log no payloads
+                    pass
 
     thread = threading.Thread(target=loop, name="campaign-stuck-scanner", daemon=True)
     thread.start()

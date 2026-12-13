@@ -1,8 +1,10 @@
 # Stuck campaign detector
 
 Contract: [ADR 0091](decisions/0091-campaign-stuck-detector.md). The control plane notices
-campaigns that need attention and records why. It never acts on them: no cancel, resume, resolve
-or retry. A person, or what existing policy and the standing agent loop already allow, decides.
+campaigns that need attention and records why. The detector itself never acts on them: no
+cancel, resume, resolve or retry. A person, or what existing policy and the standing agent loop
+already allow, decides. The one exception is the optional acting step (off by default, see
+[Acting on safe findings](#acting-on-safe-findings)), which runs two sanctioned reconcile commands.
 
 ## What is flagged
 
@@ -82,6 +84,43 @@ Each change is a recorded event with a `receipt_sha256` of the canonical evidenc
 Per project, set by a human only: `unchanged_seconds` (default 3600) and `lease_grace_seconds`
 (default 300), each from 60 seconds to 30 days. They are heuristics: tune them to how long your
 stages and reviews really take.
+
+## Seeing findings
+
+`tessera status --project-id P --owner-header H` ([ADR 0295](decisions/0295-tessera-status-plain-view.md))
+lists the open findings in plain words next to the campaigns and cloud slots they concern, with how
+long each has been seen and its next step; `--watch SECONDS` prints only when something changed.
+It only reads: showing a finding does not acknowledge or act on it. Each finding also shows the
+operator command to run, and the acting step's last record when the step is on.
+
+## Acting on safe findings
+
+[ADR 0295](decisions/0295-tessera-status-plain-view.md) addendum. `tessera serve
+--campaign-stuck-act off|dry-run|on` (default `off`) and `--campaign-stuck-act-limit N` (1-10,
+default 2). After each scan pass, the control service looks at up to 20 `open` findings with code
+`attempt_outcome_unknown` or `stale_execution_lease` whose attempt is still `unknown`. For each one
+it checks whether the existing operator command would accept. It runs only one of them:
+
+| class | command | when | what the step does |
+|---|---|---|---|
+| `unclaimed_zero` | `reconcile-unclaimed-attempts` | the campaign is not finished and the attempt's verdict is `reconcilable` | `on`: runs the command's own code. The request event is marked `automatic: true`, `requested_by: campaign_stuck_act` in the same transaction; the runner unwinds at 0, releases the hold, requeues the stage under its own caps and records the unwind as automatic |
+| `retryable_infra` | `reconcile-retryable` | control's records pass, control's own guardian read shows the frame closed (or `absent`), no output kept | never runs it, in any mode: records `record_only` (`closed_frame_needs_a_person`) with the guardian's bound. That reconcile stays a person's (ADR 0216, as amended by ADR 0295) |
+
+- It acts as the principal the runner already acts as (the campaign's approver), and only when
+  that principal is an owner. It uses no new key and is not the on-platform agent.
+- `off` is the kill switch: no reads, no writes. `dry-run` records `would_act` and changes nothing
+  else. At most `N` findings per pass are acted on (or would be); the rest wait for the next pass.
+- Every outcome is a `campaign.stuck_action` event: finding id and occurrence, code, mode, class,
+  command, outcome (`acted`, `would_act`, `refused`, `record_only`), reason, attempt, grant and
+  settlement, `automatic: true`. A refusal by the step's own checks, or a `record_only`
+  outcome, is recorded once per occurrence and reason and re-checked each pass. A refusal by the
+  command itself is recorded once and the command is not called again at that occurrence.
+- In `on`, only an `acted` record stops a finding at that occurrence; a `would_act` from an earlier
+  `dry-run` does not, so switching from `dry-run` to `on` acts on what the preview listed.
+- A lapsed lease on a live attempt, an acknowledged finding and every other code are left for a
+  person (`record_only` or not considered). `tessera status` shows each finding's operator
+  command and the step's last record. `GET .../campaign-stuck` gives that record as `last_action`.
+- Changing the mode needs a control restart. Try `dry-run` first and read its records.
 
 ## Running it
 

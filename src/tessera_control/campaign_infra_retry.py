@@ -41,6 +41,16 @@ RESOURCE_LIMIT_CLASSES = frozenset({INFRA_CONTAINER_KILLED, INFRA_RESOURCE_LIMIT
 # ``retry.max_reallocation_retries``, and every attempt keeps its own hold under the budget cap.
 REALLOCATED_PRECUSTODY = "provider_reallocated_before_custody"
 
+# ADR 0300: its sibling. The container exited with code 1 before any custody work, on the
+# guardian's own positive word (custody never began, nothing served or written), with the frame
+# closed, no output kept and at most one machine in the events record, whichever stop cause the
+# guardian saw first (``allocation_changed`` or ``container_exited_nonzero``). A startup failure:
+# it counts against the stage's startup pool (``retry.startup_pool``) with the 1/3/10-minute
+# backoff, never against ``retry.infra_retries``.
+INFRA_SALAD_EXIT_BEFORE_CUSTODY = "infra_salad_exit_before_custody"
+# Failure classes that spend the stage's startup pool, never ``retry.infra_retries``.
+STARTUP_POOL_CLASSES = frozenset({REALLOCATED_PRECUSTODY, INFRA_SALAD_EXIT_BEFORE_CUSTODY})
+
 
 # ADR (post-start interruption): the provider moved or interrupted the instance AFTER custody
 # work began and its own read confirmed the stop. Outputs of that attempt are never accepted
@@ -67,6 +77,17 @@ INFRA_SALAD_REALLOCATED = "infra_salad_reallocated"
 # settled at the guardian's accrued estimate like a never-placed group.
 INFRA_SALAD_PROVISIONING_OVERRUN = "infra_salad_provisioning_overrun"
 PROVISIONING_OVERRUN_RUNNING_SECONDS = 60
+
+# ADR 0299: the guardian stopped a group whose machine was assigned but whose workload made no
+# custody call within the first-call deadline (stop cause ``start_silent``). The stage's code
+# cannot run before its first custody call, so this is infrastructure: retried within
+# ``retry.infra_retries`` with the startup backoff, settled as any failed attempt (the bounded
+# hold or the recorded charge), never at an accrued estimate.
+INFRA_SALAD_START_SILENT = "infra_salad_start_silent"
+START_SILENT_CAUSE = "start_silent"
+_START_SILENT_KEYS = frozenset(
+    {"elapsed_seconds", "deadline_seconds", "instance_seen", "first_running"}
+)
 
 # The guardian's IPC was unavailable (a restart) while the trusted server minted the input ticket
 # or confirmed its delivery, so the live check failed before any start effect: an outage of our
@@ -187,6 +208,14 @@ EXECUTOR_LOST_REASON = "live_check_lost_no_receipt"
 # not fail; a fresh attempt may retry within ``retry.infra_retries``. Settlement is unchanged (the
 # whole bounded hold on a clean final, or a recorded charge).
 INFRA_SALAD_PROVIDER_READ_FAILED = "infra_salad_provider_read_failed"
+# ADR 0293: the GPU runtime exited non-zero at a custody call (reason ``custody``, never
+# ``entry``) on a frame the provider did not move, no output was kept, and the guardian's own
+# record says it answered the run's own begin-once/retain call late (``workload_late``: served
+# after the loop left its listener unattended on its own work past the client timeout), no later
+# call was served on time since and it fell at most 360 s before the exit
+# (``workload_late_lead_seconds``). The stage's code did not fail; a fresh attempt may retry
+# within ``retry.infra_retries``. Settlement is unchanged (the whole bounded hold on a clean final).
+INFRA_SALAD_GUARDIAN_LATE = "infra_salad_guardian_late"
 # ADR 0278: a not-passed Salad run whose exact group the provider confirmed stopped, which kept no
 # output and whose stop was not the stage's own, in a stage that opted in
 # (``retry.retry_salad_stopped_no_output``). Infrastructure: a fresh attempt retries it within
@@ -209,8 +238,10 @@ PLACEMENT_RETRY_CLASSES = frozenset(
         INFRA_SALAD_RECONCILED_NO_OUTPUT,
         INFRA_SALAD_EXECUTOR_LOST,
         INFRA_SALAD_PROVIDER_READ_FAILED,
+        INFRA_SALAD_GUARDIAN_LATE,
         INFRA_SALAD_NEVER_ALLOCATED,
         INFRA_SALAD_STOPPED_NO_OUTPUT,
+        INFRA_SALAD_START_SILENT,
     }
 )
 
@@ -228,6 +259,73 @@ def provisioning_overrun(route_deadline: object) -> bool:
         and route_deadline.get("limit") == "route_deadline"
         and type(route_deadline.get("running_seconds")) is int
         and 0 <= route_deadline["running_seconds"] <= PROVISIONING_OVERRUN_RUNNING_SECONDS
+        and route_deadline.get("custody_work_begun") is False
+    )
+
+
+def start_silent_record(final: object) -> dict | None:
+    """The recorded guardian final's ``start_silent`` record (ADR 0299), closed and
+    uncontradicted: exactly its four keys, the first stop cause ``start_silent`` when the cause
+    was kept, and no record of a run that got going (route-deadline, allocation-timeout,
+    start-failure, container log, retained output). Anything else is None."""
+    if type(final) is not dict:
+        return None
+    record = final.get("start_silent")
+    if (
+        type(record) is not dict
+        or set(record) != _START_SILENT_KEYS
+        or type(record["elapsed_seconds"]) is not int
+        or type(record["deadline_seconds"]) is not int
+        or not 0 < record["deadline_seconds"] <= record["elapsed_seconds"]
+        or type(record["instance_seen"]) is not bool
+        or type(record["first_running"]) is not bool
+    ):
+        return None
+    if final.get("stop_cause") not in (None, START_SILENT_CAUSE):
+        return None
+    if any(
+        final.get(key) is not None
+        for key in (
+            "route_deadline",
+            "allocation_timeout",
+            "start_failure",
+            "container_log",
+            "retained_before_move",
+        )
+    ):
+        return None
+    return record
+
+
+def receipt_nothing_ran(receipt: object) -> bool:
+    """The live receipt positively says no custody work began, no output was kept and no exit
+    code was recorded. Unknown (a missing receipt or key) is False: today's class keeps it.
+
+    A Salad live receipt carries a recorded non-zero exit as ``guardian_container_exit``
+    (``salad_exit_watch.container_exit_receipt``); any value under that key, even a malformed
+    one, means something may have run (fail closed). ``exit_code`` and ``workload_exit_code``
+    are checked as well (stricter, harmless when absent)."""
+    return (
+        type(receipt) is dict
+        and receipt.get("custody_work_begun") is False
+        and not receipt.get("outputs")
+        and not receipt.get("output_bytes")
+        and "guardian_container_exit" not in receipt
+        and receipt.get("exit_code") is None
+        and receipt.get("workload_exit_code") is None
+    )
+
+
+def stalled_before_first_call(route_deadline: object) -> bool:
+    """ADR 0299 widening of ``provisioning_overrun`` for classification only: the guardian's
+    route-limit record says no custody work began (positive False), whatever its ``limit``
+    and ``running_seconds`` say (an old guardian, or a run limit shorter than the first-call
+    deadline). Settlement keeps reading the narrow ``provisioning_overrun``."""
+    return (
+        type(route_deadline) is dict
+        and route_deadline.get("limit") in ("route_deadline", "running_cap")
+        and type(route_deadline.get("running_seconds")) is int
+        and route_deadline["running_seconds"] >= 0
         and route_deadline.get("custody_work_begun") is False
     )
 
@@ -298,13 +396,20 @@ def is_infra_class(failure_class: object) -> bool:
 
 
 def reallocation_attempts(attempts: Sequence[Mapping[str, Any]]) -> int:
-    """Attempts of a stage that ended on a reallocation before custody began."""
-    return sum(1 for a in attempts if (a["failure_class"] or "") == REALLOCATED_PRECUSTODY)
+    """Attempts of a stage that ended on a startup failure before custody began (a pre-custody
+    reallocation, or an exit before custody, ADR 0300)."""
+    return sum(1 for a in attempts if (a["failure_class"] or "") in STARTUP_POOL_CLASSES)
 
 
 def infra_attempts(attempts: Sequence[Mapping[str, Any]]) -> int:
-    """Attempts of a stage that ended for an infrastructure reason."""
-    return sum(1 for a in attempts if is_infra_class(a["failure_class"]))
+    """Attempts of a stage that spent ``retry.infra_retries``: an infrastructure reason, except
+    the startup-pool classes (ADR 0300), which spend the startup pool instead."""
+    return sum(
+        1
+        for a in attempts
+        if is_infra_class(a["failure_class"])
+        and (a["failure_class"] or "") not in STARTUP_POOL_CLASSES
+    )
 
 
 def resource_limit_stop(

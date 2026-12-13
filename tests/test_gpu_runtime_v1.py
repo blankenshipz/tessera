@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -476,7 +477,8 @@ def test_custody_posts_binding_and_protocol(monkeypatch):
     assert custody.retain(b'{"a":1}', sha(b'{"a":1}')) is True
     assert [s[2] for s in sent] == ["/v1/token", "/v1/workload/begin-once", "/v1/workload/output"]
     assert sent[0][0] == "169.254.169.254" and sent[1][0] == "custody.example.com"
-    assert json.loads(sent[1][3]) == {"binding": binding}
+    assert json.loads(sent[1][3]) == {"binding": binding, "key": custody.begin_key}  # ADR 0293
+    assert re.fullmatch(r"[0-9a-f]{32}", custody.begin_key)
     assert sent[1][4]["Authorization"].startswith("Bearer aaa.")
 
 

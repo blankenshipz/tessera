@@ -47,6 +47,8 @@ _FAILURES = {
     "infra_salad_create_not_sent": "the cloud create was refused before it was sent",
     "infra_salad_provisioning_overrun": "the cloud machine was still starting when the time ran "
     "out",
+    "infra_salad_start_silent": "the cloud machine was assigned but the run never called in, "
+    "so it was stopped early",
     "infra_salad_guardian_unavailable": "the cloud safety service was briefly unavailable "
     "before the run started",
     "infra_salad_provider_read_unavailable": "the cloud provider's API was unavailable or "
@@ -65,8 +67,12 @@ _FAILURES = {
     "infra_salad_provider_read_failed": "the cloud safety service could not read the cloud "
     "provider while the run fetched its input or saved its work, so the run stopped before its "
     "own code failed",
+    "infra_salad_guardian_late": "the cloud safety service answered the run's storage call too "
+    "late, so the run stopped before its own code failed and before any output was kept",
     "infra_salad_never_allocated": "the cloud provider never gave it a machine before the "
     "route ended (nothing ran)",
+    "infra_salad_exit_before_custody": "the container exited as it started, before any of its "
+    "work began (no output was kept)",
     "start_failure_suspected": "the container failed to start on several cloud machines",
     "salad_container_exited_nonzero": "the container process exited with a failing code",
     "salad_interrupted": "the cloud provider interrupted the run after it had started",
@@ -97,6 +103,7 @@ _RETRY_ENDED = frozenset(
     {
         "infra_salad_create_not_sent",
         "infra_salad_provisioning_overrun",
+        "infra_salad_start_silent",
         "infra_salad_guardian_unavailable",
         "infra_salad_provider_read_unavailable",
         "infra_salad_reallocated",
@@ -105,7 +112,9 @@ _RETRY_ENDED = frozenset(
         "infra_reconciled_retryable",
         "infra_salad_executor_lost",
         "infra_salad_provider_read_failed",
+        "infra_salad_guardian_late",
         "infra_salad_never_allocated",
+        "infra_salad_exit_before_custody",
         "provider_reallocated_before_custody",
     }
 )

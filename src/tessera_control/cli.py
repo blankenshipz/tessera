@@ -367,6 +367,12 @@ def _add_campaign_commands(subcommands: argparse._SubParsersAction) -> None:
     )
     retryable.add_argument("--grant-id", required=True)
     retryable.add_argument("--expected-revision", type=int, required=True)
+    retryable.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="ADR 0294: report whether the reconcile would apply, its amount and basis; "
+        "change nothing",
+    )
     common(retryable, mutating=True)
     group_state = actions.add_parser(
         "salad-group-state",
@@ -422,6 +428,9 @@ def _add_campaign_commands(subcommands: argparse._SubParsersAction) -> None:
         "--out", type=Path, help="write the derived spec here, ready for `campaign submit`"
     )
     common(preflight, mutating=False)
+    from .campaign_rehearse import add_rehearse_parser
+
+    add_rehearse_parser(actions)
 
 
 def _add_standing_commands(actions, common) -> None:
@@ -575,6 +584,10 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
         approve_payload,
     )
 
+    if arguments.campaign_action == "rehearse":
+        from .campaign_rehearse import run as run_rehearse
+
+        return run_rehearse(arguments)
     if arguments.campaign_action == "launch":
         # Never the owner credential and never an owner label: its own client (ADR 0272).
         from .delegated_launch import run_launch
@@ -707,6 +720,8 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
         elif action == "reconcile-retryable":
             grant = quote(arguments.grant_id, safe="")
             body = {"expected_revision": arguments.expected_revision}
+            if arguments.dry_run:
+                body["dry_run"] = True
             call = ("POST", f"/execution-grants/{grant}/reconcile-retryable-salad", body, key)
         elif action == "salad-group-state":
             if not key:
@@ -821,6 +836,9 @@ def parser() -> argparse.ArgumentParser:
 
     add_agent_proposal_commands(subcommands)
     _add_campaign_commands(subcommands)
+    from .status_cli import add_status_command
+
+    add_status_command(subcommands)
     from .authority_cli import add_authority_commands
 
     add_authority_commands(subcommands)
@@ -954,6 +972,25 @@ def parser() -> argparse.ArgumentParser:
         type=float,
         default=300.0,
         help="how often to scan campaigns for stuck conditions, 0 disables (default 300)",
+    )
+    serve.add_argument(
+        "--campaign-stuck-act",
+        choices=("off", "dry-run", "on"),
+        default="off",
+        help=(
+            "after each stuck scan, act on unclaimed unknown attempts through "
+            "reconcile-unclaimed-attempts, marked automatic (a closed frame is only recorded "
+            "for a person): off (default; the kill switch), dry-run (record what it would do), "
+            "on (ADR 0295)"
+        ),
+    )
+    serve.add_argument(
+        "--campaign-stuck-act-limit",
+        type=int,
+        choices=range(1, 11),
+        default=2,
+        metavar="1-10",
+        help="most findings the stuck acting step acts on per scan pass (default 2)",
     )
     serve.add_argument(
         "--campaign-unclaimed-autoreconcile-limit",
@@ -1862,6 +1899,10 @@ def main(argv: list[str] | None = None) -> int:
         return run_mcp(arguments)
     if arguments.command == "campaign":
         return run_campaign(arguments)
+    if arguments.command == "status":
+        from .status_cli import run_status
+
+        return run_status(arguments)
     if arguments.command == "authority":
         from .authority_cli import run_authority
 
@@ -2074,6 +2115,7 @@ def main(argv: list[str] | None = None) -> int:
             return not cleanup_failed
 
         try:
+            from .campaign_stuck_act import ActSettings
             from .provider_trust import install_policy, record_at_start
             from .store import _database_path
 
@@ -2088,6 +2130,9 @@ def main(argv: list[str] | None = None) -> int:
                 campaign_stuck_scan_seconds=max(0.0, arguments.campaign_stuck_scan_seconds),
                 campaign_unclaimed_autoreconcile_limit=(
                     arguments.campaign_unclaimed_autoreconcile_limit
+                ),
+                campaign_stuck_act_settings=ActSettings(
+                    mode=arguments.campaign_stuck_act, limit=arguments.campaign_stuck_act_limit
                 ),
                 review_single_owner=arguments.review_single_owner,
                 storage_retention=True,

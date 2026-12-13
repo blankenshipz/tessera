@@ -55,6 +55,7 @@ def test_minimal_validates_with_todays_defaults():
         "heartbeat_silence_seconds": None,
         "missed_poll_seconds": None,
         "restart_resume_seconds": service.DEFAULT_RESTART_RESUME_SECONDS,
+        "first_call_deadline_seconds": service.DEFAULT_FIRST_CALL_SECONDS,
     }
 
 

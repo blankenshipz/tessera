@@ -426,6 +426,14 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
   admitted like the stage's own provider at submit, approval and again at reservation (a
   rerouted attempt drops the stage's `provider_config`). `tessera_campaign_retries` shows the state and
   `tessera_cancel_campaign` stops it.
+- **Exit before custody (ADR 0300).** A Salad container that exits with code 1 before its first
+  custody call, on the guardian's own record (custody never began, frame closed, no output kept,
+  at most one machine), is `infra_salad_exit_before_custody` whether the guardian first saw the
+  exit or the new instance id. Like `provider_reallocated_before_custody` it spends the stage's
+  startup pool (`max_reallocation_retries + startup_retries`), never `infra_retries`, and the next
+  attempt waits 1, 3 then 10 minutes; with the pool spent the stage fails as
+  `infra_salad_exit_before_custody_exhausted`. Each attempt keeps its own hold within
+  `hold_attempts`.
 - **Resource-limit stops (ADR 0067).** A stage that stopped on a resource limit is an
   infrastructure failure: an attempt that succeeded but whose stop metric (listed in
   `retry.resource_limit_metrics`, a metric of the stage) is above zero, a kill at the time limit,
@@ -447,6 +455,13 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
   `GET /projects/{id}/campaign-report` and the MCP tool `tessera_campaign_report` give the same
   as data plus `text`. Figures that are not recorded yet are said so, and model-call spend is the
   project's for the period, not attributed to the campaign.
+- **Project status (ADR 0295).** `tessera status --project-id P --owner-header H` reads the
+  campaign list, each active campaign's report and limits, the Salad slot ledger, the open stuck
+  findings and (owner only) `/operator/health`, and prints one plain-words view: each active
+  campaign running or waiting (why, and what unblocks it), stages, spend against caps, each held
+  cloud slot with its holder (including an unconfirmed run of a finished campaign, with its age and
+  next step), and stuck items. It only reads; `--json` gives the data, and `--watch SECONDS`
+  prints only on change.
 - **Confirmed exits (ADR 0053).** An `admitted`, `running` or `unknown` attempt whose worker
   confirmed the exit, with no contradicting observation, is resolved by the runner on its next tick:
   the grant and its slot are released and the cost recorded (never above the hold), the attempt becomes
@@ -547,10 +562,41 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
   unconfirmed keeps its status but is held in the `unknown` phase
   (`campaign.terminal_attempt_held_unknown`): it keeps its route slot, settles at its grant's
   reconcile with its status kept, and is named the same way after 4 h while unreconciled.
+  **Settled-absent release (ADR 0294).** When the 0-cent absent path refuses
+  (`absent_accrual_unproven` or `create_acknowledged`) the same route settles the attempt at its
+  hold (basis `guardian_absent_settled_final_bound`, never below the guardian's final) only when
+  the campaign is terminal, the stored guardian final is closed with no orphan, no pending
+  escalation and estimate and bill within the hold, no output was kept, no frame of the attempt
+  reads `open`, and the provider shows the group absent twice: an earlier
+  `tessera campaign salad-group-state --attempt-id ID` read with outcome `absent` at least 300 s
+  old, and a fresh read the reconcile makes itself. Any other answer refuses
+  (`provider_absence_unrepeated`, `provider_absence_unconfirmed`, `settled_absent_frame_open`
+  or the final's own refusal). Add `--dry-run` (`"dry_run": true`) to see whether it would apply,
+  its amount and basis without changing the grant. The dry run still stores an idempotency row and makes a live provider read, so use a NEW idempotency key for the real call (a reused key replays the dry-run result or is refused as a conflict). The reconciled grant frees the slot at once;
+  the runner's unknown-attempt sweep then settles the attempt (`failed_permanent`,
+  `infra_reconciled_retryable`, at the hold) and releases the campaign hold
+  (`campaign.reconciled_unknown_settled`, `reconcile_basis`
+  `guardian_absent_settled_final_bound`). When the refused 0-cent path was
+  `create_acknowledged` (control's records show a provider resource), only the guardian's own
+  close qualifies, never an operator-attested reconcile.
+- **Held slots in plain words (ADR 0294).** `tessera campaign limits` (`in_flight.
+  held_slot_holders`) and `GET /projects/{id}/salad-slots` list each held Salad slot with its
+  reason (`live_route`, `unknown_unreconciled`, `open_frame_no_live_attempt`), attempt, campaign
+  status, `held_since`, `age_seconds` and an `explanation`; an unknown holder's explanation names
+  the check and release commands. `limits` names only its own campaign's holders; other
+  campaigns of the project show reason, age and words, other projects a count.
 - **Charge deadline and cancel at the hold (ADR 0216).** A Salad attempt still waiting for its
-  compute charge an hour after a person was asked settles at its hold (provisional
+  compute charge `salad_charge_deadline_seconds` (default 3600; 300 to 86400, ADR 0284; ADR 0294
+  recommends 600 as a deploy-time setting) after a person was asked settles at its hold (provisional
   `guardian_bounded_hold`) when the guardian's own record shows the frame closed; otherwise the
-  campaign blocks once (`charge_overdue`) until the charge is recorded, which resumes it. A
+  campaign blocks once (`charge_overdue`) until the charge is recorded, which resumes it.
+  It does not wait for the deadline when the same evidence is already there: once control's
+  route record confirms termination, the stored guardian final is closed (`stopped`, or the
+  safety service's provider-confirmed `reconciled`) with no orphan, no pending escalation and
+  estimate and bill within the hold, and control's own frame-record read is closed, the attempt
+  settles at its hold at once (ADR 0284, extended by ADR 0294 to finals with a budget fence, an
+  unknown rate or a bill within the hold; `campaign.salad_charge_early_settled`, `rule`
+  `guardian_closed_final`). Anything unproven still waits for the deadline. A
   cancel finishes past an `unknown` attempt: its route is cancelled and its grant revoked, and
   its hold stays held, unsettled, for a person's reconcile (`campaign.cancel_held_unknown`).
 - **Held bookkeeping after verification (ADR 0237).** Once an attempt is verified (its
@@ -658,6 +704,22 @@ spec cannot be scored, sealed, named as a predecessor or pinned as an artifact i
 mount a claimed holdout partition. A standing approval or approved submission cannot ask for a
 preflight yet. Its spend counts against the program
 budget like any campaign's.
+
+## Offline rehearsal (ADR 0296)
+
+`tessera campaign rehearse --spec FILE --rate USD_PER_H --frames N` checks an expanded campaign
+spec's Salad stages offline, before a paid smoke: the Salad submit check against the package's
+own allowlist (argv items, bytes per item, `max_duration_seconds`) on the plan's real execution
+spec, and the create and start cost checks of the live check on the status of a real
+guardian run in-process at `N` frames (`max_open_billable_frames`) with a fake Salad transport
+at the given published rate. No network, no control API and no spend. It prints each check with
+PASS/FAIL and the cents (`cents: create X vs start Y vs hold Z`), marks one layer admitting what
+another refuses as `MISMATCH`, and exits 0 (all pass), 1 (a check failed, a guardian error
+included) or 2 (unusable input).
+`--json` prints the report. Adapter requests are not expanded offline: rehearse the stored spec.
+It does not run approval, admission or the trusted server's create/start flow (the guardian's
+reserve body is a local copy with placeholder resources), and a pass is not evidence that
+anything ran.
 
 ## Window requirement
 

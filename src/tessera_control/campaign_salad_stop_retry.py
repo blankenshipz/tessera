@@ -112,6 +112,7 @@ _EXITED_NONZERO = "container_exited_nonzero"
 _OTHER_CLASS_RECORDS = (
     "route_deadline",
     "allocation_timeout",
+    "start_silent",
     "start_failure",
     "container_log",
     "retained_before_move",

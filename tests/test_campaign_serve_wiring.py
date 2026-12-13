@@ -204,3 +204,38 @@ def test_a_zero_interval_starts_no_scan_thread(tmp_path):
     handle = campaign_stuck.start_background(tmp_path / "x.sqlite3", 0)
     assert handle._thread is None  # the real scanner: 0 disables it
     handle.stop()
+
+
+def test_the_stuck_acting_step_is_off_by_default_and_the_flags_reach_the_app(monkeypatch):
+    from tessera_control.campaign_stuck_act import ActSettings
+
+    _, captured = _serve(monkeypatch)
+    assert captured["campaign_stuck_act_settings"] == ActSettings(mode="off", limit=2)
+    _, captured = _serve(
+        monkeypatch, "--campaign-stuck-act", "dry-run", "--campaign-stuck-act-limit", "3"
+    )
+    assert captured["campaign_stuck_act_settings"] == ActSettings(mode="dry-run", limit=3)
+
+
+def test_the_scanner_gets_the_acting_step_only_when_it_is_on(tmp_path, monkeypatch):
+    from tessera_control import campaign_stuck
+    from tessera_control.campaign_stuck_act import ActSettings
+
+    seen = []
+
+    class Handle:
+        def stop(self, timeout=10.0):
+            pass
+
+    def fake_start(database_path, interval_seconds, after_pass=None):
+        seen.append(after_pass)
+        return Handle()
+
+    monkeypatch.setattr(campaign_stuck, "start_background", fake_start)
+    state = tmp_path / "state"
+    initialize_state(state)
+    with TestClient(create_app(state)):
+        pass
+    with TestClient(create_app(state, campaign_stuck_act_settings=ActSettings(mode="dry-run"))):
+        pass
+    assert seen[0] is None and callable(seen[1])

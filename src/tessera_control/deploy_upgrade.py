@@ -57,8 +57,105 @@ SNAPSHOT_NAME = "snapshot.sqlite3"
 SNAPSHOT_MANIFEST = "snapshot-manifest.json"
 
 
-def take_backup(state_dir: Path, output: Path, *, max_bytes: int | None = None) -> dict[str, Any]:
+CHECKPOINT_KIND = "schema-unchanged-checkpoint"
+CHECKPOINT_MANIFEST = "checkpoint-manifest.json"
+BACKUP_MODES = ("auto", "full")
+_SQLITE_HEADER = b"SQLite format 3\x00"
+
+
+class CheckpointRefused(ValueError):
+    """The lightweight checkpoint cannot vouch for the database: take the full backup."""
+
+
+def take_checkpoint(state_dir: Path, output: Path, *, quick_check: bool = True) -> dict[str, Any]:
+    """The lightweight safety record for a deploy that changes no schema (ADR 0297).
+
+    Taken only when the stored schema already equals this release's ``LATEST_SCHEMA_VERSION``,
+    so no migration runs and the previous release can start against the database unchanged
+    (rollback is starting the old release; there is nothing to restore). With the services
+    stopped it proves the WAL is empty, the file is a whole SQLite database (header, and
+    ``page_size * page_count`` equals the file size), optionally runs ``PRAGMA quick_check``,
+    and records the schema version, size, page counts and a digest of ``sqlite_schema`` in a
+    private manifest. Any doubt raises ``CheckpointRefused`` (the caller then takes the full
+    backup); a live WAL raises the same ``StoreError`` the full backup would."""
+    from .db_journal import require_no_live_wal
+
+    database = state_dir / DATABASE_NAME
+    require_no_live_wal(database)
+    try:
+        current = deploy_state._read_schema_version(state_dir)
+    except Exception as error:
+        raise CheckpointRefused(
+            f"stored schema version unreadable ({type(error).__name__})"
+        ) from None
+    if current != LATEST_SCHEMA_VERSION:
+        raise CheckpointRefused(
+            f"stored schema v{current} is not this release's v{LATEST_SCHEMA_VERSION}"
+        )
+    if output.exists() or output.is_symlink() or not output.parent.is_dir():
+        raise ValueError("The backup output must be a new directory under an existing directory.")
+    stat = os.lstat(database)
+    with open(database, "rb") as handle:
+        if handle.read(len(_SQLITE_HEADER)) != _SQLITE_HEADER:
+            raise CheckpointRefused("the database header is not SQLite format 3")
+    try:
+        connection = sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error as error:
+        raise CheckpointRefused(f"database not openable ({type(error).__name__})") from None
+    try:
+        page_size = int(connection.execute("PRAGMA page_size").fetchone()[0])
+        page_count = int(connection.execute("PRAGMA page_count").fetchone()[0])
+        freelist = int(connection.execute("PRAGMA freelist_count").fetchone()[0])
+        rows = connection.execute(
+            "SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_master ORDER BY type, name"
+        ).fetchall()
+        check = "skipped"
+        if quick_check:
+            results = [row[0] for row in connection.execute("PRAGMA quick_check")]
+            if results != ["ok"]:
+                raise CheckpointRefused("PRAGMA quick_check did not return ok")
+            check = "ok"
+    except sqlite3.Error as error:
+        raise CheckpointRefused(f"database not readable ({type(error).__name__})") from None
+    finally:
+        connection.close()
+    if page_size * page_count != stat.st_size:
+        raise CheckpointRefused("the file size does not equal page_size * page_count")
+    if os.lstat(database).st_mtime_ns != stat.st_mtime_ns:
+        raise CheckpointRefused("the database changed while it was checked")
+    schema_digest = hashlib.sha256(
+        json.dumps(rows, separators=(",", ":"), ensure_ascii=True).encode()
+    ).hexdigest()
+    output.mkdir(mode=0o700)
+    manifest = {
+        "kind": CHECKPOINT_KIND,
+        "schema_version": current,
+        "bytes": stat.st_size,
+        "page_size": page_size,
+        "page_count": page_count,
+        "freelist_count": freelist,
+        "sqlite_schema_sha256": schema_digest,
+        "quick_check": check,
+    }
+    deploy_check.write_private_json(output / CHECKPOINT_MANIFEST, manifest)
+    return manifest
+
+
+def take_backup(
+    state_dir: Path,
+    output: Path,
+    *,
+    max_bytes: int | None = None,
+    mode: str = "full",
+    quick_check: bool = True,
+) -> dict[str, Any]:
     """The backup this command takes before it migrates.
+
+    ``mode="auto"`` first tries the lightweight checkpoint (``take_checkpoint``, ADR 0297) and
+    takes it when the stored schema is already this release's; anything it cannot vouch for
+    falls back to the full backup below, with the reason recorded as ``checkpoint_refused``.
+    ``mode="full"`` (the default here, and the plan's ``backup_mode: "full"`` or
+    ``--full-backup``) always takes the full backup.
 
     ``tessera backup`` only accepts a database already at this release's schema, so it cannot
     back up the old-schema database an upgrade starts from. A current database gets that validated
@@ -71,11 +168,22 @@ def take_backup(state_dir: Path, output: Path, *, max_bytes: int | None = None) 
     # or one did not stop cleanly, and the copy would be of a moving target.
     from .db_journal import require_no_live_wal
 
+    if mode not in BACKUP_MODES:
+        raise ValueError(f"unknown backup mode {mode!r}")
+    refused: str | None = None
+    if mode == "auto":
+        try:
+            return take_checkpoint(state_dir, output, quick_check=quick_check)
+        except CheckpointRefused as error:
+            refused = str(error)
     require_no_live_wal(state_dir / DATABASE_NAME)
     current = deploy_state._read_schema_version(state_dir)
     if current == LATEST_SCHEMA_VERSION:
         manifest = recovery.backup_state(state_dir, output, max_bytes=max_bytes)
-        return {"kind": "validated", "schema_version": current, "manifest": bool(manifest)}
+        made = {"kind": "validated", "schema_version": current, "manifest": bool(manifest)}
+        if refused is not None:
+            made["checkpoint_refused"] = refused
+        return made
     limit = recovery.backup_byte_limit(max_bytes)
     database = state_dir / DATABASE_NAME
     size = os.lstat(database).st_size
@@ -103,6 +211,8 @@ def take_backup(state_dir: Path, output: Path, *, max_bytes: int | None = None) 
         "sha256": digest,
     }
     deploy_check.write_private_json(output / SNAPSHOT_MANIFEST, manifest)
+    if refused is not None:
+        return {**manifest, "checkpoint_refused": refused}
     return manifest
 
 
@@ -640,6 +750,104 @@ def executing_salad_attempts(state_dir: Path) -> int:
     return salad_lease_snapshot(state_dir, now=datetime.now(UTC), downtime_seconds=0).executing
 
 
+def latest_scheduled_backup(state_dir: Path, now: datetime) -> dict[str, Any] | None:
+    """The newest verified, complete scheduled backup (ADR 0285) by its pass receipt, with its
+    age; ``None`` when there is none. Reads only the receipt files, never the database."""
+    from .backup_schedule import SCHEDULE_KEEP, latest_receipts
+
+    for receipt in latest_receipts(Path(state_dir), SCHEDULE_KEEP):
+        backup = receipt.get("backup")
+        if (
+            receipt.get("mode") != "apply"
+            or receipt.get("status") != "complete"
+            or not isinstance(backup, dict)
+            or backup.get("verified") is not True
+        ):
+            continue
+        try:
+            finished = _parse_utc(str(receipt.get("finished_at")))
+        except (TypeError, ValueError):
+            continue
+        age = (now - finished).total_seconds()
+        if age < 0:
+            continue  # a receipt from the future cannot vouch for anything
+        return {
+            "name": backup.get("name"),
+            "finished_at": finished.isoformat().replace("+00:00", "Z"),
+            "age_hours": round(age / 3600, 2),
+        }
+    return None
+
+
+def scheduled_backup_freshness(plan: Any, now: datetime) -> dict[str, Any]:
+    """Whether a recent enough scheduled backup exists for ``backup_mode: "auto"`` (ADR 0297):
+    a checkpoint leaves no fresh restore point, so the newest scheduled backup must be younger
+    than ``scheduled_backup_max_age_hours``; otherwise auto falls back to the full backup."""
+    bound = int(getattr(plan, "scheduled_backup_max_age_hours", 26))
+    try:
+        latest = latest_scheduled_backup(Path(plan.state_dir), now)
+    except Exception as error:  # noqa: BLE001 - unreadable receipts cannot vouch: fall back
+        latest, unreadable = None, type(error).__name__
+    else:
+        unreadable = None
+    fresh = latest is not None and latest["age_hours"] <= bound
+    view: dict[str, Any] = {"latest": latest, "max_age_hours": bound, "fresh": fresh}
+    if not fresh:
+        view["reason"] = (
+            f"scheduled backup receipts unreadable ({unreadable})"
+            if unreadable
+            else f"no verified scheduled backup newer than {bound} h (ADR 0285)"
+            if latest is None
+            else f"the newest verified scheduled backup is {latest['age_hours']} h old, "
+            f"over {bound} h (ADR 0285)"
+        )
+    return view
+
+
+GUARDIAN_SERVICE = "salad-safety"
+# The only services readopt_executing_salad accepts: each must be positively recognised as not
+# the guardian (ADR 0297). Service names are free-form, so anything else may be the guardian.
+NON_GUARDIAN_SERVICES = frozenset({"control", "salad-executor"})
+_GUARDIAN_MARKERS = ("salad-safety", "salad_safety", "guardian")
+
+
+def _guardian_marked(service: Any) -> bool:
+    """The service's name, program or stop/restart commands point at the guardian."""
+    check = getattr(service, "config_check", None)
+    if service.name == GUARDIAN_SERVICE or getattr(check, "program", None) == "salad-guardian":
+        return True
+    argv = [*service.restart_argv, *(getattr(service, "stop_argv", None) or [])]
+    return any(marker in item.lower() for item in argv for marker in _GUARDIAN_MARKERS)
+
+
+def recognised_non_guardian(service: Any) -> bool:
+    """Positively not the guardian: an allow-listed name, no guardian program and no guardian
+    unit or name in its commands. Anything else counts as a possible guardian (fail-closed)."""
+    return service.name in NON_GUARDIAN_SERVICES and not _guardian_marked(service)
+
+
+def restarts_guardian(plan: Any) -> bool:
+    """Whether the plan visibly restarts the Salad guardian (every listed service is restarted):
+    by name, by ``config_check.program`` or by a guardian unit in its commands."""
+    return any(_guardian_marked(service) for service in plan.services)
+
+
+def unrecognised_services(plan: Any) -> list[str]:
+    """Services not positively recognised as non-guardian; readopt refuses while any exists."""
+    return [s.name for s in plan.services if not recognised_non_guardian(s)]
+
+
+def guardian_only(plan: Any) -> bool:
+    """A plan whose only service is the guardian: no executor or control stop, so no lease
+    stops being renewed. Positively identified by name (and no other program); anything else
+    counts as an executor stop (fail-closed)."""
+    return all(
+        service.name == GUARDIAN_SERVICE
+        and getattr(service.config_check, "program", "salad-guardian") == "salad-guardian"
+        for service in plan.services
+    )
+
+
 def lease_guard(
     plan: Any,
     now: datetime,
@@ -663,17 +871,48 @@ def lease_guard(
             "salad.lease_state (cannot read lease state from the database; a stop cannot be "
             "shown safe)"
         )
-    if snap.executing and not allow_executing_salad:
-        blocking.append(
-            f"salad.executing ({snap.executing} Salad attempt(s) executing: a restart loses the "
-            "run; wait for it to finish or pass --allow-executing-salad)"
-        )
-    elif snap.executing:
+    wants_readopt = bool(getattr(plan, "readopt_executing_salad", False))
+    unrecognised = unrecognised_services(plan)
+    readopt = wants_readopt and not unrecognised
+    if snap.executing and allow_executing_salad:
         warnings.append(
             f"{snap.executing} Salad attempt(s) executing; restart allowed by "
             "--allow-executing-salad"
         )
-    if snap.leases_lapsing and not allow_lease_lapse:
+    elif snap.executing and readopt:
+        # ADR 0297: the guardian is not restarted, so every frame stays watched; the executor's
+        # live-check children outlive the stop and are re-adopted (ADR 0242).
+        warnings.append(
+            f"{snap.executing} Salad attempt(s) executing; the guardian is not restarted and the "
+            "restarted executor re-adopts each live-check child (readopt_executing_salad)"
+        )
+    elif snap.executing and restarts_guardian(plan):
+        blocking.append(
+            f"salad.executing ({snap.executing} Salad attempt(s) executing and the plan restarts "
+            "the guardian, which stops every frame whose input was delivered (ADR 0242): deploy "
+            "the guardian separately when no route executes, deploy control and the executor "
+            "alone with readopt_executing_salad, or pass --allow-executing-salad)"
+        )
+    elif snap.executing and wants_readopt:
+        blocking.append(
+            f"salad.executing ({snap.executing} Salad attempt(s) executing and "
+            f"readopt_executing_salad applies only when every service is one of "
+            f"{', '.join(sorted(NON_GUARDIAN_SERVICES))} and none runs or names the guardian; "
+            f"not recognised as non-guardian: {', '.join(unrecognised)})"
+        )
+    elif snap.executing:
+        blocking.append(
+            f"salad.executing ({snap.executing} Salad attempt(s) executing: a restart loses the "
+            "run; wait for it to finish, set readopt_executing_salad in a plan that does not "
+            "restart the guardian, or pass --allow-executing-salad)"
+        )
+    if snap.leases_lapsing and guardian_only(plan):
+        # No executor or control stop: the executor keeps renewing every lease.
+        warnings.append(
+            f"{snap.leases_lapsing} execution lease(s) expire within the downtime; not a "
+            "blocker: the plan restarts only the guardian, so the executor keeps renewing them"
+        )
+    elif snap.leases_lapsing and not allow_lease_lapse:
         blocking.append(
             f"salad.lease_lapse ({snap.leases_lapsing} active execution lease(s) expire within "
             f"the expected downtime of {downtime}s and the stopped executor cannot renew them; "
@@ -695,6 +934,8 @@ def run_upgrade(
     execute: bool,
     allow_executing_salad: bool = False,
     allow_lease_lapse: bool = False,
+    full_backup: bool = False,
+    auto_backup: bool = False,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     runner: deploy_services.Runner = deploy_services.default_runner,
     probe: Callable[..., tuple[bool, str]] = deploy_services.probe_health,
@@ -753,6 +994,15 @@ def run_upgrade(
     blocking.extend(lease_blocking)
     if lease_warnings:
         run.document.setdefault("warnings", []).extend(lease_warnings)
+    # backup_mode "auto" is opt-in (plan or --auto-backup); --full-backup always wins.
+    backup_mode = "full" if full_backup else "auto" if auto_backup else plan.backup_mode
+    if backup_mode == "auto":
+        freshness = scheduled_backup_freshness(plan, now())
+        run.document["scheduled_backup"] = freshness
+        if not freshness["fresh"]:
+            run.document.setdefault("warnings", []).append(
+                f"backup_mode auto will take the full backup: {freshness['reason']}"
+            )
     if extra_warnings := _extra_dir_warnings(plan):
         run.document.setdefault("warnings", []).extend(extra_warnings)
     unsafe = _unsafe_unstopped(plan)
@@ -858,9 +1108,20 @@ def run_upgrade(
     # -- backup -------------------------------------------------------------------------
     began = clock()
     name = "backup-" + datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    effective_mode, stale = backup_mode, None
+    if backup_mode == "auto":
+        # Re-read at the step: the preflight can be minutes old.
+        freshness = scheduled_backup_freshness(plan, now())
+        run.document["scheduled_backup"] = freshness
+        if not freshness["fresh"]:
+            effective_mode, stale = "full", freshness["reason"]
     try:
         made = backup(
-            Path(plan.state_dir), Path(plan.backup_dir) / name, max_bytes=plan.max_backup_bytes
+            Path(plan.state_dir),
+            Path(plan.backup_dir) / name,
+            max_bytes=plan.max_backup_bytes,
+            mode=effective_mode,
+            quick_check=plan.checkpoint_quick_check,
         )
     except Exception as error:  # a size bound, a bad directory, a damaged database
         run.step("backup", False, _failure("backup_failed", error), began)
@@ -873,8 +1134,20 @@ def run_upgrade(
         "bytes": made.get("bytes"),
         "sha256": made.get("sha256"),
         "max_backup_bytes": plan.max_backup_bytes,
+        "mode": backup_mode,
+        "effective_mode": effective_mode,
     }
-    run.step("backup", True, name, began)
+    if backup_mode == "auto":
+        run.document["backup"]["latest_scheduled_backup"] = run.document["scheduled_backup"]
+    if stale is not None:
+        run.document["backup"]["checkpoint_refused"] = stale
+    for key in ("checkpoint_refused", "sqlite_schema_sha256", "quick_check", "page_count"):
+        if key in made:
+            run.document["backup"][key] = made[key]
+    if made.get("kind") == CHECKPOINT_KIND:
+        run.step("backup", True, f"{name} (schema unchanged: checkpoint, no copy)", began)
+    else:
+        run.step("backup", True, name, began)
     trace["backup_snapshot"] = made.get("schema_version")
     trace["before_migrate"] = _observed_version(plan)
 
@@ -919,7 +1192,10 @@ def run_upgrade(
         try:
             Path(plan.backup_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
             made = backup(
-                extra, Path(plan.backup_dir) / extra_name, max_bytes=plan.max_backup_bytes
+                extra,
+                Path(plan.backup_dir) / extra_name,
+                max_bytes=plan.max_backup_bytes,
+                mode="full",
             )
             _verify_backup(made, Path(plan.backup_dir) / extra_name)
         except Exception as error:

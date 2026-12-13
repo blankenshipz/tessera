@@ -105,6 +105,19 @@ warning when losing the run is accepted. The receipt records the count as `salad
 Reserved, preparing and queued (`route_started`) attempts do not block: after v0.104.0 a restart
 while stages are only in those states is safe.
 
+**Deploying without the guardian, or only the guardian (ADR 0297).** A plan that sets
+`"readopt_executing_salad": true` and whose every service is positively recognised as not the
+guardian runs while Salad attempts execute (a warning, not `salad.executing`): the guardian
+keeps every frame and the restarted executor re-adopts each live-check child. Recognised means
+the service is named `control` or `salad-executor`, its `config_check.program` is not
+`salad-guardian`, and no word of its `stop_argv`/`restart_argv` contains `salad-safety`,
+`salad_safety` or `guardian` (so `tessera-salad-guardian.service` counts as the guardian).
+Any other service, including a minor unit or a guardian under an unexpected name, keeps the
+`salad.executing` refusal, which then names the unrecognised services. The lease-lapse gate below still applies. A plan that
+restarts the guardian still refuses while an attempt executes: restarting the guardian stops
+every frame whose input was delivered (ADR 0242). A plan whose only service is `salad-safety`
+skips the lease-lapse gate (the executor keeps renewing) but still refuses an executing route.
+
 **Leases across the stop (ADR 0214).** A Salad lease lasts 150 s and the executor renews it; a
 lapsed lease cannot be renewed, so a stop longer than a held lease's remaining time requeues the
 stage and spends one of its requeues. Preflight therefore reads every lease-holding Salad attempt
@@ -171,6 +184,26 @@ it with `tessera deploy-rollback --plan PLAN --receipt RECEIPT` (services must b
 verifies the digests, keeps the replaced database as `tessera.sqlite3.pre-rollback`, restores the
 configs the upgrade rewrote, writes a receipt and starts nothing), then start the release that
 wrote the snapshot. `tessera restore` does not take it.
+
+**No migration: a checkpoint, not a copy (ADR 0297).** `backup_mode` defaults to `"full"`.
+`"auto"` is opt-in: set `"backup_mode": "auto"` in the plan, or pass `--auto-backup` for one run
+(it cannot be combined with `--full-backup`). A checkpoint creates no new restore point, so the
+newest scheduled backup (ADR 0285) must stand in for it. Auto therefore reads the scheduled
+backup pass receipts (only the receipt files, never the database) and needs a complete,
+verified scheduled backup no older than `scheduled_backup_max_age_hours` (1 to 336, default
+26). The preflight reports this as `scheduled_backup` (`latest.name`, `latest.finished_at`,
+`latest.age_hours`, `max_age_hours`, `fresh`) and warns when it is missing or too old. The
+backup step reads it again and records it as `backup.latest_scheduled_backup`. When it is
+missing or too old, the step takes the full backup: `backup.effective_mode` is then `full` and
+`backup.checkpoint_refused` names the reason. With auto in effect and a database already at the
+release's schema, the backup step copies nothing: it checks the
+stopped database (empty WAL, SQLite header, file size equals `page_size * page_count`,
+`PRAGMA quick_check` unless `checkpoint_quick_check` is `false`) and writes
+`checkpoint-manifest.json` with the schema version, size and a digest of `sqlite_master`. Any
+doubt takes the full backup instead and the receipt records why (`backup.checkpoint_refused`).
+`"backup_mode": "full"` (the default) or `--full-backup` always copies. A checkpoint has nothing to roll back:
+start the previous release; the scheduled backups are the restore points. Extra state
+directories always get the full backup.
 
 **Memory.** The snapshot's digest, the rollback's copy of it and the config-file copies are streamed
 in fixed-size chunks, so they do not hold a whole file in memory. Migrations are not covered: they

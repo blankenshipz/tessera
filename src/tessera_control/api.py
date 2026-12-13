@@ -188,6 +188,7 @@ def create_app(
     campaign_scheduler: bool = True,
     campaign_stuck_scan_seconds: float = 300.0,
     campaign_unclaimed_autoreconcile_limit: int = 2,
+    campaign_stuck_act_settings: Any = None,
     review_single_owner: bool = False,
     storage_retention: bool = False,
     code_review_git_remotes: Path | str | None = None,
@@ -902,10 +903,21 @@ def create_app(
 
     @asynccontextmanager
     async def scanner_lifespan(application: FastAPI):
-        from . import campaign_stuck
+        from . import campaign_stuck, campaign_stuck_act
 
+        # ADR 0295 addendum: the optional acting step, off unless the operator's config key
+        # turns it on; it calls the sanctioned commands' own store methods.
+        act_settings = campaign_stuck_act_settings or campaign_stuck_act.ActSettings()
+        after_pass = campaign_stuck_act.make_pass(
+            state_dir / "tessera.sqlite3",
+            act_settings,
+            application.state.campaigns,
+            application.state.salad_retryable_reconcile,
+        )
         scanner = campaign_stuck.start_background(
-            state_dir / "tessera.sqlite3", campaign_stuck_scan_seconds
+            state_dir / "tessera.sqlite3",
+            campaign_stuck_scan_seconds,
+            **({} if after_pass is None else {"after_pass": after_pass}),
         )
         try:
             async with scanner_previous(application) as state:

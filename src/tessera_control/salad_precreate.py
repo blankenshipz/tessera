@@ -53,6 +53,15 @@ TRANSIENT_RESERVE_REFUSALS = frozenset(
 # deferred with a closed reason instead of being reported as never sent.
 GUARDIAN_BUSY_WAIT_SECONDS = 60
 GUARDIAN_UNAVAILABLE = "guardian_unavailable"
+# ADR 0298: the guardian's fresh rate read at the reserve gave up on a transient failure (a
+# Salad read outage): the guardian answers ``rate_unreadable``. It is not retried here; a run
+# that gives up on a provider read failure records PROVIDER_UNREADABLE so control requeues it as
+# a time-bounded wait (a new attempt, a new reservation), not a use of the stage. The guardian's
+# ``rate_unknown`` (a deterministic cause such as a credential refusal or a stale or mismatched
+# observation, and every rate refusal from a guardian older than this change) is not a read
+# outage: it is final here and classified at once, fail closed.
+PROVIDER_READ_REFUSALS = frozenset({"rate_unreadable"})
+PROVIDER_UNREADABLE = "provider_unreadable"
 BUSY_GUARDIAN_REFUSALS = frozenset(
     {"guardian_loop_unready", "service_deadline", "admin_deadline_exceeded"}
 )
@@ -180,6 +189,20 @@ def transient_precreate(error: BaseException) -> bool:
     return _is_read_stall(error)
 
 
+def provider_read_failure(error: BaseException) -> bool:
+    """ADR 0298: a pre-effect failure caused by a transient Salad read (a provider read stall or
+    the guardian's ``rate_unreadable`` at the reserve), never ``rate_unknown`` (deterministic, or
+    an older guardian that gives no cause) nor a guardian or scope refusal."""
+    from .salad_live_check import _is_read_stall
+    from .salad_server import GuardianRefused, GuardianUnavailable, ProviderReadUnavailable
+
+    if isinstance(error, GuardianRefused):
+        return error.code in PROVIDER_READ_REFUSALS
+    if isinstance(error, GuardianUnavailable):
+        return False
+    return isinstance(error, ProviderReadUnavailable) and _is_read_stall(error)
+
+
 def busy_guardian_code(error: BaseException) -> str | None:
     """The closed receipt code of a guardian that did not answer in time, else ``None``."""
     from .salad_server import GuardianRefused, GuardianUnavailable
@@ -232,6 +255,9 @@ def dispatch_create(dispatch, read_state, *, clock, sleep, deadline, receipt):
                     # full open-frame fence or a guardian that stayed busy as not started
                     # instead of spending a retry.
                     receipt["create_preflight_refusal"] = code
+                elif provider_read_failure(error):
+                    # ADR 0298: nothing was sent and the last failure was a Salad read.
+                    receipt["create_preflight_refusal"] = PROVIDER_UNREADABLE
                 if busy is not None:
                     receipt["create_preflight_busy_seconds"] = int(now - busy_since)
                 raise

@@ -25,6 +25,7 @@ from pydantic import ValidationError
 from . import campaign_preapproval, operator_config_freshness, provider_trust
 from . import campaign_review_carryover as review_carryover
 from . import campaign_salad_lease_lapse as lease_lapse
+from . import campaign_salad_provider_wait as provider_wait
 from . import execution_frames as frames
 from .artifact_manifests import grant_manifest_is_partial
 from .campaign_autoreconcile import MAX_AUTO_REQUEUES, NOT_STARTED, repeat_count
@@ -119,7 +120,14 @@ FRAME_FENCE_REFUSAL = "single_operation_orphan_exposure"
 # a wait for the guardian, not a failure of the attempt. The closed receipt codes are the
 # guardian's busy refusals plus ``guardian_unavailable`` (``salad_precreate.dispatch_create``).
 GUARDIAN_BUSY_BEFORE_CREATE = "guardian_busy_before_create"
+# ADR 0298: the guardian's Salad reads (or its rate read) kept failing before the create: a
+# wait for the provider, bounded by time (``campaign_salad_provider_wait``), not by count.
+PROVIDER_UNREADABLE_BEFORE_CREATE = provider_wait.PROVIDER_UNREADABLE_BEFORE_CREATE
 CREATE_DEFERRALS = {
+    PROVIDER_UNREADABLE_BEFORE_CREATE: (
+        "Salad's management API did not answer the reads before the create; "
+        "nothing was sent to the provider; released at 0 and deferred"
+    ),
     FRAME_FENCE_BEFORE_CREATE: (
         "the guardian's open-frame limit was full at the reserve; "
         "nothing was sent to the provider; released at 0"
@@ -547,6 +555,8 @@ FINAL_CLASSIFY_WAIT_SECONDS = 300
 FINAL_CLASSIFY_WAIT_EVENT = "campaign.salad_final_classify_wait"
 # ADR 0284: an attempt settled before the charge deadline on the guardian's own closed frame.
 CHARGE_EARLY_SETTLED_EVENT = "campaign.salad_charge_early_settled"
+# ADR 0294 (part b): the early-settled event of a closed final the clean-guardian check refused.
+CLOSED_FINAL_RULE = "guardian_closed_final"
 # Guardian statuses after which its final never changes (the guardian reconciles only a frame
 # that is neither stopped nor reconciled).
 _TERMINAL_FINAL = frozenset({"stopped", "reconciled"})
@@ -2515,6 +2525,10 @@ class SaladStageDriver:
                 return self._abandon(ctx, stage, spec_stage, attempt, FRAME_FENCE_BEFORE_CREATE)
             if refusal in GUARDIAN_BUSY_REFUSALS:
                 return self._abandon(ctx, stage, spec_stage, attempt, GUARDIAN_BUSY_BEFORE_CREATE)
+            if refusal == provider_wait.PROVIDER_UNREADABLE:
+                return self._abandon(
+                    ctx, stage, spec_stage, attempt, PROVIDER_UNREADABLE_BEFORE_CREATE
+                )
             return self._abandon(ctx, stage, spec_stage, attempt, CREATE_NOT_SENT)
         stored = _recorded_final(row)
         if stored is None or stored.get("status") not in _TERMINAL_FINAL:
@@ -3319,14 +3333,21 @@ class SaladStageDriver:
                 # handling below decides.
                 others = [a for a in self.runner._attempts(ctx, key) if a["id"] != attempt["id"]]
                 repeats = repeat_count(others, reason)
-                if repeats < MAX_AUTO_REQUEUES:
+                if reason == PROVIDER_UNREADABLE_BEFORE_CREATE:
+                    # ADR 0298: bounded by time from the stage's first such release, not count.
+                    waiting = provider_wait.within_window(others, self.runner.now())
+                else:
+                    waiting = repeats < MAX_AUTO_REQUEUES
+                if waiting:
                     failure_class = NOT_STARTED
                     detail = f"{reason}: {CREATE_DEFERRALS[reason]} ({reason})"
                 else:
-                    detail = (
-                        f"{CREATE_NOT_SENT}; not requeued as not started: "
-                        f"{reason} repeated {repeats + 1} times"
+                    why = (
+                        f"{reason} past {provider_wait.PROVIDER_WAIT_SECONDS // 60} minutes"
+                        if reason == PROVIDER_UNREADABLE_BEFORE_CREATE
+                        else f"{reason} repeated {repeats + 1} times"
                     )
+                    detail = f"{CREATE_NOT_SENT}; not requeued as not started: {why}"
                     reason = CREATE_NOT_SENT
             if reason == STAGE_FAILED_STOP:
                 # A sibling's failure stopped the campaign before this route was sent anything:
@@ -3590,6 +3611,9 @@ class SaladStageDriver:
         early = self._early_bound(attempt, row)
         if early is not None:
             return early, "guardian_bounded_hold"
+        closed = self._closed_final_bound(attempt)
+        if closed is not None:
+            return closed, "guardian_bounded_hold"
         default = self._charge_deadline(attempt, row, block=True)
         if default is not None:
             return default
@@ -4012,6 +4036,43 @@ class SaladStageDriver:
                 "settlement_basis": "guardian_bounded_hold",
                 "settlement_is_estimate": True,
                 "deadline_seconds": self.charge_deadline_seconds,
+            },
+        )
+        return bound
+
+    def _closed_final_bound(self, attempt: dict[str, Any]) -> int | None:
+        """ADR 0294 (part b): the hold, before the charge deadline, on exactly the evidence the
+        deadline itself settles on (``guardian_bound``: a terminal stored guardian final that
+        passes ``guardian_bound_refusal`` and control's own frame-record read closed), plus
+        control's route record confirming termination and no recorded charge. It covers the
+        closed finals ``_early_bound`` leaves to the deadline (a budget fence, an unknown rate,
+        a bill within the hold). The amount is the hold, never below the final's estimate or
+        bill; anything unproven returns None and the deadline applies unchanged. Reads the row
+        again, since ``_early_bound`` may just have refreshed its final; records one event."""
+        if self.charges(attempt)[0]:
+            return None
+        row = self.row(attempt["id"])
+        stored = _recorded_final(row)
+        if stored is None or stored.get("status") not in _TERMINAL_FINAL:
+            return None
+        if not _termination_confirmed(self.route_state(row["route_id"])):
+            return None
+        hold = int(attempt["hold_cents"])
+        bound = self.guardian_bound(attempt, row)
+        if bound is None or bound != hold:
+            return None
+        self._record_once(
+            self.runner._campaign(attempt["campaign_id"]),
+            CHARGE_EARLY_SETTLED_EVENT,
+            attempt["id"],
+            {
+                "stage_key": attempt["stage_key"],
+                "attempt": attempt["attempt"],
+                "settlement_cents": bound,
+                "settlement_basis": "guardian_bounded_hold",
+                "settlement_is_estimate": True,
+                "deadline_seconds": self.charge_deadline_seconds,
+                "rule": CLOSED_FINAL_RULE,
             },
         )
         return bound

@@ -214,7 +214,9 @@ def limits_view(connection: sqlite3.Connection, campaign: Any, *, now: Any) -> d
     may_salad, salad_only = salad_use(campaign)
     salad: dict[str, Any] | None = None
     if may_salad:
-        salad = _salad_layers(connection, campaign["project_id"], now=now)
+        salad = _salad_layers(
+            connection, campaign["project_id"], now=now, campaign_id=campaign["id"]
+        )
         for layer in salad.pop("layers"):
             # The route layers bound this campaign's stages only when every stage is Salad-only;
             # otherwise they bound its Salad stages and are shown, not combined.
@@ -254,10 +256,12 @@ def limits_view(connection: sqlite3.Connection, campaign: Any, *, now: Any) -> d
     }
 
 
-def _salad_layers(connection: sqlite3.Connection, project_id: str, *, now: Any) -> dict[str, Any]:
+def _salad_layers(
+    connection: sqlite3.Connection, project_id: str, *, now: Any, campaign_id: str | None = None
+) -> dict[str, Any]:
     """The Salad route layers from the one slot ledger (ADR 0241), as counts only."""
     from .campaign_providers import get_provider
-    from .campaign_salad_slots import ledger
+    from .campaign_salad_slots import _REASON_WORDS, describe_holders, ledger
 
     try:
         provider = get_provider(SALAD)
@@ -288,11 +292,36 @@ def _salad_layers(connection: sqlite3.Connection, project_id: str, *, now: Any) 
             "counts": "open billable frames on the guardians (as last sampled)",
         },
     ]
+    # ADR 0294: each held slot of this project in plain words. Holders of this campaign keep
+    # their ids; other campaigns of the project (which the reader may not be scoped to read)
+    # show only reason, age and words (GET /projects/{id}/salad-slots names them to readers);
+    # other projects' holders are counted only (the width is shared provider-wide).
+    mine = {
+        row[0]
+        for row in connection.execute("SELECT id FROM campaigns WHERE project_id=?", (project_id,))
+    }
+    visible = []
+    for holder in describe_holders(
+        connection, [h for h in entry["held"] if h.get("campaign_id") in mine], now=now
+    ):
+        if holder.get("campaign_id") != campaign_id:
+            holder = {
+                "reason": holder["reason"],
+                "campaign_status": holder.get("campaign_status"),
+                "held_since": holder.get("held_since"),
+                "age_seconds": holder.get("age_seconds"),
+                "explanation": "slot held by another campaign of this project: "
+                + _REASON_WORDS.get(holder["reason"], holder["reason"])
+                + "; GET /projects/{project_id}/salad-slots names it",
+            }
+        visible.append(holder)
     return {
         "layers": layers,
         "in_flight": {
             "provider_registered": True,
             "held_slots": held,
+            "held_slot_holders": visible,
+            "held_slots_other_projects": held - len(visible),
             "free_slots": entry["free_slots"],
             "binding_limit": entry["binding_limit"],
             "defer_reason": entry["defer_reason"],

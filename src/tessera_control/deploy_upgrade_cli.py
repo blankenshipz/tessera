@@ -43,6 +43,24 @@ def add_parser(subcommands: argparse._SubParsersAction) -> None:
             "default: refuse)"
         ),
     )
+    backup_mode = command.add_mutually_exclusive_group()
+    backup_mode.add_argument(
+        "--full-backup",
+        action="store_true",
+        help=(
+            "copy the whole database even when the plan's backup_mode is auto (the default "
+            "backup_mode is full)"
+        ),
+    )
+    backup_mode.add_argument(
+        "--auto-backup",
+        action="store_true",
+        help=(
+            "for this run, take a lightweight checkpoint instead of the copy when no migration "
+            "runs and a verified scheduled backup is at most scheduled_backup_max_age_hours "
+            "old (default 26); otherwise the full backup (ADR 0297)"
+        ),
+    )
     command.add_argument(
         "--resume-from",
         metavar="STEP",
@@ -136,6 +154,8 @@ def run(arguments: argparse.Namespace) -> int:
                 execute=arguments.execute,
                 allow_executing_salad=getattr(arguments, "allow_executing_salad", False),
                 allow_lease_lapse=getattr(arguments, "allow_lease_lapse", False),
+                full_backup=getattr(arguments, "full_backup", False),
+                auto_backup=getattr(arguments, "auto_backup", False),
             )
         if arguments.execute:
             deploy_upgrade.write_receipt(plan, document)

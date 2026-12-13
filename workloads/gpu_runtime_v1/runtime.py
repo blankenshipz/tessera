@@ -39,7 +39,9 @@ import http.client
 import inspect
 import json
 import os
+import random
 import re
+import secrets
 import shutil
 import signal
 import ssl
@@ -77,6 +79,18 @@ CUSTODY_RETRY_STATUSES = frozenset({429, 502, 503, 504})
 # Pause before the next attempt of an already-retried chunk or input range whose failure was a
 # transport failure (the callers' own attempt bounds are unchanged).
 CUSTODY_CHUNK_RETRY_PAUSE = 1.0
+# ADR 0293: begin-once and retain survive a slow guardian. Each attempt waits up to
+# CUSTODY_KEYED_TIMEOUT_SECONDS; a transport failure (timeout, reset, refused, 429/502/503/504) is
+# tried again after a bounded exponential pause with jitter, while the whole call stays inside
+# CUSTODY_KEYED_BUDGET_SECONDS and the custody deadline. Begin-once carries a per-process random
+# idempotency key, so a retried begin the guardian already applied is answered granted again and
+# never applied twice. A retried retain helps only when the timed-out attempt never landed: one
+# the guardian already stored is refused by its one-file ticket cap (never stored twice), so the
+# run still ends ``custody``. A definite refusal is never retried.
+CUSTODY_KEYED_TIMEOUT_SECONDS = 30
+CUSTODY_KEYED_BUDGET_SECONDS = 90
+CUSTODY_KEYED_PAUSE_BASE = 1.0
+CUSTODY_KEYED_PAUSE_CAP = 8.0
 OUTPUT_JSON = "output.json"
 _OUTPUT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 MIN_CLAIM_SECONDS = 60  # never spend the single claim with less than this left
@@ -113,6 +127,7 @@ FAILURE_REASONS = (
 )  # fmt: skip
 MONOTONIC = time.monotonic  # hooks, so a test can run the linger on a fake clock
 CUSTODY_SLEEP = time.sleep  # hook, so a test can run custody retries without waiting
+CUSTODY_JITTER = random.random  # hook: jitter in [0, 1) for keyed custody retry pauses
 SLEEP = time.sleep
 _STOP = threading.Event()  # set by SIGTERM: the guardian (or Salad) is ending the container
 KINDS = ("wheel", "file", "entry")
@@ -1485,6 +1500,8 @@ class HTTPSCustody:
         self.deadline = deadline
         self.context = ssl.create_default_context()
         self.token, self.token_expires = self.identity()
+        # ADR 0293: this process's begin-once idempotency key (never reused by a replacement).
+        self.begin_key = secrets.token_hex(16)
 
     def identity(self):
         remaining = self.deadline - time.monotonic()
@@ -1527,7 +1544,10 @@ class HTTPSCustody:
         ``retry``: ``"idempotent"`` tries a transport failure (``_custody_transient``) again,
         ``"unsent"`` only one whose request provably never reached the guardian (connection
         refused), None never. At most CUSTODY_POST_ATTEMPTS in all, after CUSTODY_RETRY_PAUSES,
-        each attempt still bounded by ``timeout`` and the custody deadline."""
+        each attempt still bounded by ``timeout`` and the custody deadline. ``"keyed"``
+        (ADR 0293) tries a transport failure again within CUSTODY_KEYED_BUDGET_SECONDS."""
+        if retry == "keyed":
+            return self._post_keyed(path, body, cap, timeout)
         for attempt in range(CUSTODY_POST_ATTEMPTS):
             try:
                 return self._post_once(path, body, cap, timeout)
@@ -1542,6 +1562,28 @@ class HTTPSCustody:
                     raise
                 CUSTODY_SLEEP(pause)
         raise Failure("custody")  # pragma: no cover
+
+    def _post_keyed(self, path, body, cap, timeout):
+        """ADR 0293: a once-only call the guardian answers a replay of without applying it
+        twice; transport failures are retried with exponential backoff and jitter inside
+        CUSTODY_KEYED_BUDGET_SECONDS (and the custody deadline). Any answer is final."""
+        end = min(self.deadline, time.monotonic() + CUSTODY_KEYED_BUDGET_SECONDS)
+        attempt = 0
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                raise Failure("custody")
+            try:
+                return self._post_once(path, body, cap, min(timeout, left))
+            except Failure as failure:
+                if not failure.transient:
+                    raise
+                base = min(CUSTODY_KEYED_PAUSE_CAP, CUSTODY_KEYED_PAUSE_BASE * (2**attempt))
+                pause = base * (0.5 + 0.5 * CUSTODY_JITTER())
+                attempt += 1
+                if end - time.monotonic() <= pause + 1:
+                    raise
+                CUSTODY_SLEEP(pause)
 
     def _post_once(self, path, body, cap, timeout):
         remaining = self.deadline - time.monotonic()
@@ -1587,9 +1629,14 @@ class HTTPSCustody:
             conn.close()
 
     def begin_once(self):
-        # Once-only at the guardian (a second begin is refused): retried only when the request
-        # provably never reached it.
-        result = self.post("/v1/workload/begin-once", {"binding": self.binding}, retry="unsent")
+        # Once-only at the guardian (a second begin is refused) but keyed (ADR 0293): a replay of
+        # this process's key is answered granted again, so a timed-out begin is retried.
+        result = self.post(
+            "/v1/workload/begin-once",
+            {"binding": self.binding, "key": self.begin_key},
+            timeout=CUSTODY_KEYED_TIMEOUT_SECONDS,
+            retry="keyed",
+        )
         return result == {
             "schema": "tessera.begin-once.v1",
             "granted": True,
@@ -1604,7 +1651,11 @@ class HTTPSCustody:
         result = self.post(
             "/v1/workload/output",
             {"binding": self.binding, "sha256": digest, "output": json.loads(output)},
-            retry="unsent",
+            timeout=CUSTODY_KEYED_TIMEOUT_SECONDS,
+            # ADR 0293: retried only on a transport failure. This helps only when the timed-out
+            # attempt never landed; a replay of one the guardian already stored is refused (its
+            # one-file ticket cap), never stored twice, and the run still ends ``custody``.
+            retry="keyed",
         )
         return result == {
             "schema": "tessera.retained.v1",

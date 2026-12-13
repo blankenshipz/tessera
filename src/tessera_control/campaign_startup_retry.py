@@ -4,7 +4,9 @@ A startup failure is an attempt that ended before the stage's own work could hav
 anything about the stage:
 
 * a reallocation before any custody work began (``provider_reallocated_before_custody``,
-  ADR 0179), already classified by the live check and the Salad provider; or
+  ADR 0179), already classified by the live check and the Salad provider;
+* an exit 1 before any custody work began, on the guardian's own record
+  (``infra_salad_exit_before_custody``, ADR 0300), classified by the Salad provider; or
 * a container that exited with code 1 whose output was empty or byte-identical to an
   earlier exit-1 crash in the same organisation, with the guardian's stop confirmed and the
   attempt's exposure closed. These facts are read by the same recorded-facts reader the agents'
@@ -37,7 +39,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
-from .campaign_infra_retry import REALLOCATED_PRECUSTODY
+from .campaign_infra_retry import STARTUP_POOL_CLASSES
 
 # Recorded once per retried exit-1 attempt (match: attempt_id), when its successor is due.
 STARTUP_RETRY_EVENT = "campaign.startup_retry"
@@ -93,9 +95,10 @@ def backoff_due(ended_at: datetime | None, startup_failures: int, now: datetime)
 
 
 def startup_used(attempts: Sequence[Mapping[str, Any]], exit1_ids: set[str]) -> int:
-    """Startup failures so far: pre-custody reallocations plus exit-1 crashes already retried
-    under this rule (``exit1_ids``, read from their recorded events)."""
-    moved = sum(1 for a in attempts if (a["failure_class"] or "") == REALLOCATED_PRECUSTODY)
+    """Startup failures so far: pre-custody reallocations and exits before custody (ADR 0300),
+    plus exit-1 crashes already retried under this rule (``exit1_ids``, read from their recorded
+    events)."""
+    moved = sum(1 for a in attempts if (a["failure_class"] or "") in STARTUP_POOL_CLASSES)
     return moved + sum(1 for a in attempts if a["id"] in exit1_ids)
 
 

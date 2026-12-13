@@ -296,6 +296,32 @@ def test_retry_outside_the_approved_policy_is_recorded_not_within(
     assert len(_decision_events(run.state)) == 1
 
 
+def test_an_exit_before_custody_is_not_a_scientific_retry(tmp_path: Path) -> None:
+    """ADR 0300: a startup-pool attempt (here ``infra_salad_exit_before_custody``) spends the
+    startup pool, like the runner counts it, so it never reads as a spent scientific retry."""
+    run = CampaignDecisions(
+        tmp_path, retry={"max_attempts": 2, "transient_exit_codes": [3], "infra_retries": 1}
+    )
+    env, attempt = run.world.env, run.attempt
+    # The live attempt becomes attempt 2 after one exit before custody on attempt 1.
+    env.execute("UPDATE campaign_stage_attempts SET attempt=2 WHERE id=?", attempt["id"])
+    env.execute(
+        """INSERT INTO campaign_stage_attempts (id, campaign_id, stage_key, attempt, status,
+        hold_cents, settled_cents, failure_class, revision, created_at, updated_at)
+        SELECT ?, campaign_id, stage_key, 1, 'failed_transient', hold_cents, 0, ?, 1,
+        created_at, updated_at FROM campaign_stage_attempts WHERE id=?""",
+        attempt["id"] + "-early",
+        "infra_salad_exit_before_custody",
+        attempt["id"],
+    )
+    env.execute("UPDATE campaign_stages SET attempts_used=2 WHERE stage_key='s1'")
+    assert run.post().json()["within_envelope"] is True, run.bounds()
+    bounds = run.bounds()
+    assert bounds["attempts_used"] == 2
+    assert bounds["scientific_attempts_used"] == 1  # the startup-pool attempt is not counted
+    assert bounds["infra_retries_used"] == 0  # nor did it spend an infrastructure retry
+
+
 def test_resize_is_never_within_while_the_spec_states_no_memory_cap(tmp_path: Path) -> None:
     run = CampaignDecisions(tmp_path, **RETRY_ALLOWED)
     for seq, reason in ((1, "oom_killed"), (2, "resource_limit")):

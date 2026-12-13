@@ -109,3 +109,9 @@ A cancel could not finish while any attempt was `unknown`.
 **Amended by [ADR 0233](0233-cancelled-unknown-settlement.md).** A reconciled unknown attempt in a
 cancelled (or any other) campaign is now settled by the runner tick and its hold released; the
 hold stays held only while its grant is unreconciled or its settlement cannot be computed.
+
+**Amended by [ADR 0295](0295-tessera-status-plain-view.md).** The owner's
+`reconcile-unclaimed-attempts` request may also be made by control's automatic stuck step (when
+`--campaign-stuck-act on`), under the campaign's owner approver as authority; the request and the
+runner's unwind then say `automatic: true`, `requested_by: campaign_stuck_act`. Item 3's
+`reconcile-retryable` stays a person's: the step only records that a closed frame qualifies.
