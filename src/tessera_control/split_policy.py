@@ -45,10 +45,14 @@ class PurgedWalkForward:
     embargo_sessions: int = 0
     label_horizon: int = 0
     key_kind: str = "day"
+    test_input_tail_days: int = 0
 
     def policy_record(self) -> dict[str, Any]:
-        """How the fold was built (what the ``policy`` partition encodes)."""
-        return {
+        """How the fold was built (what the ``policy`` partition encodes).
+
+        ``test_input_tail_days`` is recorded only when positive, so a plan without a tail
+        keeps the same policy partition and digests."""
+        record: dict[str, Any] = {
             "kind": KIND,
             "key": self.key_kind,
             "test_start": self.test_start,
@@ -56,6 +60,9 @@ class PurgedWalkForward:
             "embargo_sessions": self.embargo_sessions,
             "label_horizon": self.label_horizon,
         }
+        if self.test_input_tail_days:
+            record["test_input_tail_days"] = self.test_input_tail_days
+        return record
 
     def partitions(self) -> dict[str, SplitPartition]:
         """Membership ready for CreateSplitLock: train, test, the excluded sets, the policy."""
@@ -80,6 +87,7 @@ def purged_walk_forward(
     test_end: str,
     embargo_sessions: int,
     label_horizon: int,
+    test_input_tail_days: int = 0,
 ) -> PurgedWalkForward:
     """Build a purged walk-forward fold with an embargo.
 
@@ -96,6 +104,12 @@ def purged_walk_forward(
         raise ValueError("embargo_sessions must be a non-negative integer")
     if not isinstance(label_horizon, int) or label_horizon < 0:
         raise ValueError("label_horizon must be a non-negative integer")
+    if (
+        not isinstance(test_input_tail_days, int)
+        or isinstance(test_input_tail_days, bool)
+        or test_input_tail_days < 0
+    ):
+        raise ValueError("test_input_tail_days must be a non-negative integer")
     kind = _key_kind(test_start, "test_start")
     if _key_kind(test_end, "test_end") != kind:
         raise ValueError("test_start and test_end must be the same key kind")
@@ -144,6 +158,7 @@ def purged_walk_forward(
         embargo_sessions=embargo_sessions,
         label_horizon=label_horizon,
         key_kind=kind,
+        test_input_tail_days=test_input_tail_days,
     )
 
 
@@ -175,6 +190,7 @@ def verify_policy_partitions(
             test_end=record["test_end"],
             embargo_sessions=int(record["embargo_sessions"]),
             label_horizon=int(record["label_horizon"]),
+            test_input_tail_days=int(record.get("test_input_tail_days", "0")),
         )
     except (KeyError, ValueError) as error:
         raise ValueError(f"split policy record cannot be rebuilt: {error}") from None

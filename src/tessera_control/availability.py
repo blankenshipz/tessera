@@ -268,9 +268,18 @@ def check_spec_availability(connection, spec: Any, required_checks: Iterable[str
         if strict:
             raise AvailabilityRefused(AS_OF_REQUIRED, "the pinned module requires as_of")
         return
-    unbound_cap = _check_plan_window(connection, spec, as_of) if strict else None
+    unbound_cap, sealed_start = (
+        _check_plan_window(connection, spec, as_of) if strict else (None, None)
+    )
     _check_inputs(
-        connection, spec, as_of, strict=strict, seen=set(), depth=0, unbound_cap=unbound_cap
+        connection,
+        spec,
+        as_of,
+        strict=strict,
+        seen=set(),
+        depth=0,
+        unbound_cap=unbound_cap,
+        sealed_start=sealed_start,
     )
 
 
@@ -283,6 +292,7 @@ def _check_inputs(
     seen: set,
     depth: int,
     unbound_cap: str | None = None,
+    sealed_start: str | None = None,
 ):
     from .campaign_models import (
         ArtifactSource,
@@ -346,7 +356,15 @@ def _check_inputs(
                         "lock is not a policy fold",
                     )
                 test_end = window[1]
-                if _instant(available_at) > test_end[0]:
+                if _instant(available_at) > test_end[0] and not _tail_admits(
+                    connection,
+                    item,
+                    gate.split_lock_id,
+                    stage.key,
+                    _instant(available_at),
+                    test_end[0],
+                    sealed_start,
+                ):
                     raise AvailabilityRefused(
                         AS_OF_AFTER_FOLD_TEST_END,
                         f"stage {stage.key!r} test input {name!r} is available at "
@@ -380,6 +398,75 @@ def _check_inputs(
                     f"stage {stage.key!r} has no fold lock; input {name!r} is available at "
                     f"{available_at}, after the plan's first test day {unbound_cap}",
                 )
+
+
+def _tail_admits(
+    connection,
+    item: Any,
+    lock_id: str,
+    stage_key: str,
+    available_at: datetime,
+    test_end: datetime,
+    sealed_start: str | None,
+) -> bool:
+    """Whether a test input available after its fold's test end is admitted under the plan's
+    test-input tail (docs/decisions/event-bounded-cuts-and-test-input-tail.md).
+
+    False (today's refusal) when the lock declares no tail or the input is not an
+    event-bounded dated-rows cut. A declared tail, bound or lock that cannot be read refuses
+    with ``as_of_after_fold_test_end``; a bound reaching the sealed window refuses with
+    ``as_of_after_sealed_window_start``."""
+    from .campaign_models import SnapshotSource
+    from .dated_rows import CUT_MANIFEST, DatedRowError, cut_event_coverage
+    from .fold_input_tail import label_limit, policy_tail_days, tail_refusal
+
+    name = getattr(item, "name", "?")
+    partitions = _lock_partitions(connection, lock_id, stage_key)
+    record = dict(entry.partition("=")[::2] for entry in _partition_keys(partitions.get("policy")))
+    try:
+        tail = policy_tail_days(record)
+    except ValueError as error:
+        raise AvailabilityRefused(
+            AS_OF_AFTER_FOLD_TEST_END, f"stage {stage_key!r}: {error}"
+        ) from None
+    if tail is None or not isinstance(item, SnapshotSource):
+        return False
+    row = connection.execute(
+        "SELECT content FROM snapshot_files WHERE snapshot_id=? AND relative_path=?",
+        (item.snapshot_id, CUT_MANIFEST),
+    ).fetchone()
+    if row is None:
+        return False
+    try:
+        claim = cut_event_coverage(_as_bytes(row[0]))
+    except DatedRowError as error:
+        raise AvailabilityRefused(
+            AS_OF_AFTER_FOLD_TEST_END, f"stage {stage_key!r} test input {name!r}: {error}"
+        ) from None
+    if claim is None:
+        return False
+    try:
+        limit = label_limit(
+            _partition_keys(partitions.get("test")),
+            _partition_keys(partitions.get("embargo")),
+            int(record["label_horizon"]),
+        )
+        refusal = tail_refusal(
+            available_at=available_at,
+            test_end=test_end,
+            tail_days=tail,
+            event_bound=claim[0],
+            limit=limit,
+            sealed_start=sealed_start,
+        )
+    except (KeyError, ValueError) as error:
+        raise AvailabilityRefused(
+            AS_OF_AFTER_FOLD_TEST_END, f"stage {stage_key!r} test input {name!r}: {error}"
+        ) from None
+    if refusal is None:
+        return True
+    code = AS_OF_AFTER_SEALED_WINDOW_START if refusal[0] == "sealed" else AS_OF_AFTER_FOLD_TEST_END
+    raise AvailabilityRefused(code, f"stage {stage_key!r} test input {name!r}: {refusal[1]}")
 
 
 def _check_test_input_feeds(stages: tuple) -> None:
@@ -548,31 +635,9 @@ def _lock_window(
     refused (``plan_unresolvable``); a fold with no readable training end or test end is
     refused rather than read as unbounded. With ``with_test_start`` the fold's first test
     instant (the first test key; a day key at its midnight UTC) is appended."""
-    import json
     from datetime import timedelta
 
-    try:
-        row = connection.execute(
-            "SELECT partitions_json FROM gate_split_locks WHERE id=?", (lock_id,)
-        ).fetchone()
-    except sqlite3.OperationalError:  # no gate-evidence tables: the lock cannot exist
-        row = None
-    if row is None:
-        raise AvailabilityRefused(
-            PLAN_UNRESOLVABLE,
-            f"stage {stage_key!r}: split lock {lock_id!r} is not recorded",
-        )
-    partitions = json.loads(row[0])
-    if not isinstance(partitions, Mapping):
-        # The platform stores a summary list in ``partitions_json``; the member keys live in
-        # ``gate_split_lock_members`` (one row per partition and key).
-        grouped: dict[str, list[str]] = {}
-        for partition, member_key in connection.execute(
-            "SELECT partition, member_key FROM gate_split_lock_members WHERE lock_id=?",
-            (lock_id,),
-        ):
-            grouped.setdefault(partition, []).append(member_key)
-        partitions = grouped
+    partitions = _lock_partitions(connection, lock_id, stage_key)
     policy = _partition_keys(partitions.get("policy"))
     record = dict(entry.partition("=")[::2] for entry in policy)
     if record.get("kind") != "purged_walk_forward":
@@ -621,19 +686,48 @@ def _lock_window(
     return (*window, test_start)
 
 
+def _lock_partitions(connection, lock_id: str, stage_key: str) -> Any:
+    """A recorded split lock's partitions (name to keys); an unrecorded lock is refused."""
+    import json
+
+    try:
+        row = connection.execute(
+            "SELECT partitions_json FROM gate_split_locks WHERE id=?", (lock_id,)
+        ).fetchone()
+    except sqlite3.OperationalError:  # no gate-evidence tables: the lock cannot exist
+        row = None
+    if row is None:
+        raise AvailabilityRefused(
+            PLAN_UNRESOLVABLE,
+            f"stage {stage_key!r}: split lock {lock_id!r} is not recorded",
+        )
+    partitions = json.loads(row[0])
+    if not isinstance(partitions, Mapping):
+        # The platform stores a summary list in ``partitions_json``; the member keys live in
+        # ``gate_split_lock_members`` (one row per partition and key).
+        grouped: dict[str, list[str]] = {}
+        for partition, member_key in connection.execute(
+            "SELECT partition, member_key FROM gate_split_lock_members WHERE lock_id=?",
+            (lock_id,),
+        ):
+            grouped.setdefault(partition, []).append(member_key)
+        partitions = grouped
+    return partitions
+
+
 def _partition_keys(value: Any) -> list[str]:
     if isinstance(value, Mapping):
         value = value.get("keys", ())
     return [key for key in value or () if isinstance(key, str)]
 
 
-def _check_plan_window(connection, spec: Any, as_of: str) -> str | None:
+def _check_plan_window(connection, spec: Any, as_of: str) -> tuple[str | None, str | None]:
     """H-2: a locked plan bound through the module's instance config bounds ``as_of``.
 
     With a declared split policy, ``as_of`` may reach the first day of its sealed window, and
     the plan's first test day (``YYYY-MM-DD``) is returned as the cap for stages with no fold
-    bound. Without one, ``as_of`` may not pass the first test day and None is returned (no
-    cap)."""
+    bound, with the sealed window's first day. Without one, ``as_of`` may not pass the first
+    test day and ``(None, None)`` is returned (no cap)."""
     import json
 
     from .research_experiments import check_experiment_binding
@@ -641,12 +735,12 @@ def _check_plan_window(connection, spec: Any, as_of: str) -> str | None:
 
     module_id = getattr(spec, "module_id", None)
     if module_id is None:
-        return None
+        return None, None
     state = get_state(connection, module_id)
     config = (state or {}).get("config") or {}
     ref = config.get("experiment_ref") if isinstance(config, Mapping) else None
     if not isinstance(ref, str) or "@" not in ref:
-        return None
+        return None, None
     experiment_id, digest = ref.split("@", 1)
     try:
         version = check_experiment_binding(connection, experiment_id, digest)
@@ -667,16 +761,16 @@ def _check_plan_window(connection, spec: Any, as_of: str) -> str | None:
                 AS_OF_AFTER_SEALED_WINDOW_START,
                 f"as_of {as_of} is after the sealed window's first day {sealed}",
             )
-        return first_day
+        return first_day, sealed
     if not days:
-        return None
+        return None, None
     first_day = min(days)
     if _instant(as_of) > _instant(f"{first_day}T00:00:00Z"):
         raise AvailabilityRefused(
             AS_OF_AFTER_PLAN_TEST_START,
             f"as_of {as_of} is after the bound plan's first test day {first_day}",
         )
-    return None
+    return None, None
 
 
 def _sealed_window_start(policy: Mapping) -> str:
