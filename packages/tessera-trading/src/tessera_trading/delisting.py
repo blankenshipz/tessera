@@ -47,9 +47,17 @@ def delisting_pin_problem(experiment: Mapping[str, Any]) -> str | None:
     return None
 
 
+DELISTING_PIN_NAME = "delisting_policy"
+
+
 def pinned_inputs(experiment: Mapping[str, Any]) -> dict[str, str]:
-    """The inputs a gate stage must receive under this plan (D-7): the pinned policy file."""
-    return {"delisting_policy": _pinned_digest(experiment)}
+    """The inputs a gate stage must receive under this plan (D-7): the pinned policy file and
+    every entry of the plan's optional ``pinned_inputs`` (name -> sha256)."""
+    pins = {
+        str(name): str(digest) for name, digest in (experiment.get("pinned_inputs") or {}).items()
+    }
+    pins[DELISTING_PIN_NAME] = _pinned_digest(experiment)
+    return pins
 
 
 def require_pinned_policy(experiment: Mapping[str, Any], content: bytes) -> str:

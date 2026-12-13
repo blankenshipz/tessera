@@ -40,7 +40,12 @@ from tessera_control.research_modules import (
     MetricVocabularyEntry,
     ResearchModuleManifest,
 )
-from tessera_trading.delisting import delisting_pin_problem, pinned_inputs
+from tessera_trading.delisting import (
+    DELISTING_PIN_NAME,
+    PLACEHOLDER_DIGEST,
+    delisting_pin_problem,
+    pinned_inputs,
+)
 from tessera_trading.scoring import (  # noqa: F401 - re-export
     periods_bytes,
     write_declaration_output,
@@ -289,6 +294,11 @@ class TradingExperiment(_Card):
     features: Annotated[list[Text], Field(min_length=1, max_length=10_000)]
     kill_rule: Text
     metric_categories: list[Text]
+    # Further inputs every gate stage must receive, by the sha256 of the delivered file
+    # (feature code, parameters, image manifest...). Core refuses a gate score unless each
+    # gate stage's final attempt listed every digest as an input. Left out of the dump when
+    # unset or empty, so a plan without it keeps its digest.
+    pinned_inputs: Annotated[dict[Identifier, Sha256], Field(max_length=32)] | None = None
 
     @model_validator(mode="after")
     def _coherent(self) -> TradingExperiment:
@@ -309,7 +319,21 @@ class TradingExperiment(_Card):
             raise ValueError("sealed_holdout must start after walk_forward.end")
         if sorted(self.required_checks) != sorted(REQUIRED_CHECKS):
             raise ValueError("required_checks must be exactly the module's required checks")
+        for name, digest in (self.pinned_inputs or {}).items():
+            if name == DELISTING_PIN_NAME:
+                raise ValueError(
+                    f"pinned_inputs may not name {DELISTING_PIN_NAME}; delisting_policy_ref pins it"
+                )
+            if digest == PLACEHOLDER_DIGEST:
+                raise ValueError(f"pinned_inputs.{name} is the placeholder digest")
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_pins(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if not data.get("pinned_inputs"):
+            data.pop("pinned_inputs", None)
+        return data
 
 
 def experiment_json_schema() -> dict[str, Any]:
@@ -438,9 +462,10 @@ def gate_pinned_inputs(
 ) -> dict[str, str]:
     """Core gate-score hook (D-7): the input digests the gate stage must have received.
 
-    The locked plan's delisting-policy file, by its digest. Core refuses a gate score whose
-    producing attempt did not list that digest as an input; that proves the pinned file was
-    delivered to the stage, not that the stage's code applied it."""
+    The locked plan's delisting-policy file, by its digest, and every ``pinned_inputs`` entry.
+    Core refuses a gate score unless every gate stage's final attempt listed each digest as an
+    input; that proves the pinned file was delivered to the stage, not that the stage's code
+    applied it."""
     return pinned_inputs(load_experiment(config, resolve=resolve))
 
 

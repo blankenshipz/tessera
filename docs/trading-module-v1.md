@@ -129,6 +129,16 @@ What the gate path refuses:
   `require_pinned_policy(plan, content)`, which refuses bytes that differ from the pin
   (`delisting_policy_digest_mismatch`); core does not run it for the stage.
 
+**Further pinned inputs.** A plan may also set `pinned_inputs`, a map of at most 32 names
+(`^[a-z][a-z0-9_]{0,63}$`) to sha256 digests: the feature code, parameters or image manifest
+the gate stages must receive. The `gate_pinned_inputs` hook returns them beside
+`delisting_policy`, and core applies the same check: every gate stage's final succeeded attempt
+must list each digest as an input, or the score is refused with `score_pinned_input_missing`
+naming the missing pins. A plan may not use the name `delisting_policy` there (the
+`delisting_policy_ref` pins it) or pin the all-zero placeholder. The field is left out of the
+dump when unset or empty, so a plan without it keeps its digest. As with the policy file,
+this proves delivery, not use.
+
 What it does **not** prove: that the stage's code read or applied the policy. It proves only
 that the plan names one owner-chosen policy by digest and that exactly that file was delivered
 to every gate stage. Whether the returns honour it rests on the stage code, which the platform
