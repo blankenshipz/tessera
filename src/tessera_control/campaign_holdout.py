@@ -709,7 +709,11 @@ def open_claim(
     seals cannot be read, when the stage is not the claim the plan of ``spec``'s module
     authorises (``plan_claim_problem``; no ``spec`` authorises nothing), or when its bytes
     were already claimed under another digest (``_claimed_copy``). The stage's own claim is
-    returned only after the same plan checks (not the claimed-copy one) pass again."""
+    returned only after the same plan checks (not the claimed-copy one) pass again.
+
+    After the own-claim and upstream steps the order is ``plan_holdout_refusal``'s: seal
+    state, then authority, then occupancy; when two refusals apply, the earlier one is
+    reported."""
     holdout = stage.holdout
     assert holdout is not None
     own = connection.execute(
@@ -729,6 +733,32 @@ def open_claim(
         ).fetchone()
         if row is None or row["status"] != "succeeded":
             raise RuntimeError(f"holdout stage {stage.key} opened before {key} succeeded")
+    # One check order with ``plan_holdout_refusal``: seal state, then authority, then
+    # occupancy. Same transaction as the insert below (the runner holds BEGIN IMMEDIATE), so
+    # a plan locked after the runner's release re-check still refuses here.
+    seals = _seals_or_none(connection)
+    if seals is None:
+        # Unreadable seals refuse before anything is said about who holds a claim.
+        raise PlanSealRefused(PLAN_SEAL_UNREADABLE, "the plan seals cannot be read")
+    sealed = _plan_sealed_holdout(seals, stage)
+    if sealed:
+        # Not the plan's claim: refused before any claim lookup (no hint that another scope
+        # or project holds it).
+        problem = plan_claim_problem(connection, spec, stage)
+        if problem is not None:
+            raise PlanSealRefused(*problem)
+        # A plan-sealed partition opens once in any scope and any project.
+        found = existing_claim_any_scope(connection, holdout.partition_digest, campaign["id"])
+        if found is not None:
+            return False, found
+    else:
+        # A copy of a plan-sealed snapshot is never a holdout input; an unreadable inventory
+        # raises plan_seal_unreadable (fail closed).
+        item = _holdout_item(stage)
+        if item is not None and _plan_sealed_copy(connection, seals, item):
+            raise PlanSealRefused(PLAN_SEALED_INPUT_REFUSED, _copy_reason(stage, item))
+    # The ordinary same-project, same-scope claim (for a plan-sealed stage it also catches
+    # another stage of this campaign, which the any-scope lookup excludes).
     found = _in_project(
         existing_claim(
             connection, campaign["project_id"], holdout.partition_digest, holdout.claim_scope
@@ -737,30 +767,11 @@ def open_claim(
     )
     if found is not None:
         return False, found
-    seals = _seals_or_none(connection)
-    if seals is None or _plan_sealed_holdout(seals, stage):
-        # A plan-sealed partition opens once in any scope and any project
-        # (unreadable seals count as sealed). Same transaction as the insert below (the
-        # runner holds BEGIN IMMEDIATE), so a plan locked after the runner's release re-check
-        # still refuses a stage that is not the plan's claim, or bytes already claimed under
-        # another digest; unreadable seals refuse (fail closed).
-        found = existing_claim_any_scope(connection, holdout.partition_digest, campaign["id"])
-        if found is not None:
-            return False, found
-        if seals is None:
-            raise PlanSealRefused(PLAN_SEAL_UNREADABLE, "the plan seals cannot be read")
-        problem = plan_claim_problem(connection, spec, stage) or _claimed_copy_refusal(
-            connection, stage, campaign["id"], campaign["project_id"]
-        )
+    if sealed:
+        # Bytes already claimed under another digest.
+        problem = _claimed_copy_refusal(connection, stage, campaign["id"], campaign["project_id"])
         if problem is not None:
             raise PlanSealRefused(*problem)
-    else:
-        # A copy of a plan-sealed snapshot is never a holdout input. Re-checked here, in the
-        # insert's transaction, so a plan locked after the runner's release re-check still
-        # refuses it; an unreadable inventory raises plan_seal_unreadable (fail closed).
-        item = _holdout_item(stage)
-        if item is not None and _plan_sealed_copy(connection, seals, item):
-            raise PlanSealRefused(PLAN_SEALED_INPUT_REFUSED, _copy_reason(stage, item))
     claim_id = "holdout_claim_" + uuid.uuid4().hex
     try:
         _insert_claim(connection, claim_id, campaign, approval, stage, now)

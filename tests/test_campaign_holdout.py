@@ -1497,7 +1497,8 @@ def test_open_claim_refuses_a_second_scope_inside_the_transaction(tmp_path, _mod
 
     world, labels, recorded = _plan_world(tmp_path)
     _insert_claim_row(world, "campaign_first", labels[1], "example/elsewhere", "scored")
-    stage = normalize(parse_spec(_pinned(world.env, labels, recorded))).stage("final")
+    normal = normalize(parse_spec(_pinned(world.env, labels, recorded)))
+    stage = normal.stage("final")
     # No upstream stage to wait for: only the claim lookup is under test.
     stage = dataclasses.replace(
         stage, inputs=tuple(item for item in stage.inputs if item.kind != "stage")
@@ -1511,8 +1512,14 @@ def test_open_claim_refuses_a_second_scope_inside_the_transaction(tmp_path, _mod
     connection = _connect(world.env.state / "tessera.sqlite3")
     try:
         connection.execute("BEGIN IMMEDIATE")
+        # The planned spec: an unauthorised stage is refused before any claim lookup.
         held, found = campaign_holdout.open_claim(
-            connection, campaign, {"id": "approval_x"}, stage, "2026-01-02T00:00:00Z"
+            connection,
+            campaign,
+            {"id": "approval_x"},
+            stage,
+            "2026-01-02T00:00:00Z",
+            spec=normal,
         )
         connection.rollback()
     finally:
@@ -2092,3 +2099,91 @@ def test_claim_holder_reason_fails_closed():
     assert "campaign_first" not in unknown and "another project" not in unknown
     none = claim_holder_reason({**claim, "project_id": "p"}, None)
     assert "campaign_first" not in none and "another project" not in none
+
+
+@pytest.mark.parametrize(
+    ("state", "code"),
+    [
+        ("unplanned", "holdout_claim_not_planned"),
+        ("unreadable", "plan_seal_unreadable"),
+        ("planned", "holdout_already_claimed"),
+    ],
+)
+def test_plan_holdout_refusal_and_open_claim_report_the_same_code(
+    tmp_path, _modules, monkeypatch, state, code
+):
+    """One check order (seal state, then authority, then occupancy): the release re-check
+    (``plan_holdout_refusal``) and the in-transaction claim (``open_claim``) report the same
+    code when a claim is present and an earlier refusal also applies."""
+    from tessera_control import campaign_holdout
+    from tessera_control.campaign_models import normalize, parse_spec
+    from tessera_control.plan_seals import PlanSealRefused
+    from tessera_control.store import _connect
+
+    world, labels, recorded = _plan_world(tmp_path)
+    if state == "unplanned":
+        # The plan declares PLANNED_SCOPE; this stage asks for another scope, which another
+        # campaign already holds.
+        spec = _pinned(world.env, labels, recorded, scope="example/other")
+        _insert_claim_row(world, "campaign_first", labels[1], "example/other", "scored")
+    elif state == "unreadable":
+        spec = _pinned(world.env, labels, recorded)
+        _insert_claim_row(world, "campaign_first", labels[1], PLANNED_SCOPE, "scored")
+
+        def unreadable(connection):
+            raise PlanSealRefused("plan_seal_unreadable", "the plan seals cannot be read")
+
+        monkeypatch.setattr(campaign_holdout, "plan_seals", unreadable)
+    else:
+        spec = _pinned(world.env, labels, recorded)
+        _insert_claim_row(world, "campaign_first", labels[1], "example/elsewhere", "scored")
+
+    normal = normalize(parse_spec(spec))
+    connection = _connect(world.env.state / "tessera.sqlite3")
+    try:
+        try:
+            refusal = campaign_holdout.plan_holdout_refusal(
+                connection,
+                normal,
+                normal.stage("final"),
+                "campaign_second",
+                project_id=world.env.project["id"],
+            )
+            checked = None if refusal is None else refusal[0]
+        except PlanSealRefused as error:
+            checked = error.code
+    finally:
+        connection.close()
+    assert checked == code
+
+    result, claims = _open_direct(world, spec, "campaign_second")
+    if isinstance(result, PlanSealRefused):
+        opened = result.code
+    else:
+        held, found = result
+        assert held is False
+        assert found["campaign_id"] == "campaign_first"
+        opened = "holdout_already_claimed"
+    assert opened == code
+    assert claims == 0
+
+
+def test_claim_read_payload_keys_are_unchanged(tmp_path, _modules):
+    """The public claim reads carry no ``project_id``: only the reason builders see it."""
+    from tessera_control.campaign_holdout import campaign_claims, project_claims, receipt_section
+    from tessera_control.store import _connect
+
+    world, labels, _recorded = _plan_world(tmp_path)
+    _insert_claim_row(world, "campaign_first", labels[1], PLANNED_SCOPE, "scored")
+    connection = _connect(world.env.state / "tessera.sqlite3")
+    try:
+        reads = [
+            *campaign_claims(connection, "campaign_first"),
+            *receipt_section(connection, "campaign_first")["holdout_claims"],
+            *project_claims(connection, "org_local", world.env.project["id"]),
+        ]
+    finally:
+        connection.close()
+    assert len(reads) == 3
+    for claim in reads:
+        assert "project_id" not in claim
