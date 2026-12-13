@@ -1,5 +1,6 @@
 """Read-only MCP tools for gate state an agent cannot otherwise see (plan seals, split
-locks and attempt split bindings).
+locks and attempt split bindings) and for checking a plan before proposing it (dry-run
+validation and the experiment schema).
 
 Every tool here changes nothing. They reuse ``experiments:read`` (no new scope) and are
 registered only when the credential's live scopes include it.
@@ -18,6 +19,8 @@ GATE_READ_TOOL_SCOPES = {
     "tessera_plan_seals": "experiments:read",
     "tessera_split_lock": "experiments:read",
     "tessera_attempt_split_binding": "experiments:read",
+    "tessera_experiment_validate": "experiments:read",
+    "tessera_experiment_schema": "experiments:read",
 }
 
 
@@ -62,3 +65,26 @@ def register_gate_read_tools(
             this project. Changes nothing.
             """
             return await client.attempt_split_binding(attempt_id)
+
+    if GATE_READ_TOOL_SCOPES["tessera_experiment_validate"] in held:
+
+        @server.tool(annotations=read)
+        async def tessera_experiment_validate(content: dict[str, Any]) -> dict[str, Any]:
+            """Dry-run a plan or gate document (the experiment content with its module
+            ``extensions``) against the experiment and module extension models.
+
+            Returns ``valid``, ``errors`` (each with the dotted field ``path`` and a
+            ``message``) and, only when valid, the content ``digest`` the plan would have.
+            Stores nothing: no experiment, version or event. Changes nothing.
+            """
+            return await client.validate_experiment_plan(content)
+
+    if GATE_READ_TOOL_SCOPES["tessera_experiment_schema"] in held:
+
+        @server.tool(annotations=read)
+        async def tessera_experiment_schema(namespace: str | None = None) -> dict[str, Any]:
+            """Read the experiment's JSON Schema and each module's extension schema (from a
+            registered or installed module), optionally for one extension ``namespace``.
+            An unknown namespace is ``not_found``. Changes nothing.
+            """
+            return await client.experiment_schema(namespace)

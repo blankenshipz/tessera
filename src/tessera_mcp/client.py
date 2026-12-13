@@ -892,6 +892,17 @@ class ControlClient:
         project = segment(project_id or self.config.project_id)
         return await self._request("GET", f"/projects/{project}/plan-seals")
 
+    async def validate_experiment_plan(self, content):
+        """Field errors in a plan or gate document, or its digest (read only; stores nothing)."""
+        return await self._request(
+            "POST", "/experiment-definitions/validate", body={"content": content}
+        )
+
+    async def experiment_schema(self, namespace=None):
+        """The experiment JSON Schema and each module's extension schema (read only)."""
+        query = "" if namespace is None else "?" + urlencode({"namespace": namespace})
+        return await self._request("GET", "/experiment-schema" + query)
+
     async def split_lock(self, lock_id):
         """One split lock with its leakage audits (read only)."""
         return await self._request("GET", f"/split-locks/{segment(lock_id)}")

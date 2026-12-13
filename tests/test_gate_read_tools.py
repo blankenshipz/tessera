@@ -134,3 +134,60 @@ def test_the_owner_cli_reads_the_split_lock_and_binding(tmp_path, capsys):
         argv = ["experiments", verb, ident, "--owner-header", header]
         assert run_research_owner(parser().parse_args(argv), transport_factory=Through) == 0
         assert json.loads(capsys.readouterr().out) == expected
+
+
+class _WithBody(_Through):
+    async def _request(self, method, path, *, body=None, **_kwargs):
+        self.methods.append(method)
+        response = self.http.request(method, path, headers=self.headers, json=body)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+
+def test_validate_and_schema_tools_match_the_http_reads_and_write_nothing(tmp_path):
+    from test_experiment_validate_api import _state, plan
+
+    env, http_client, owner = _world(tmp_path)
+    before = _state(env)
+    client = _WithBody(http_client, owner, env.project["id"])
+    for content in (plan(), plan(title="")):
+        http = http_client.post(
+            "/experiment-definitions/validate", json={"content": content}, headers=owner
+        ).json()
+        tool = _call(client, READ, "tessera_experiment_validate", {"content": content})
+        assert tool == http
+    assert tool["valid"] is False and tool["errors"][0]["path"] == "title"
+    http = http_client.get("/experiment-schema?namespace=synthetic", headers=owner).json()
+    tool = _call(client, READ, "tessera_experiment_schema", {"namespace": "synthetic"})
+    assert tool == http and tool["extensions"][0]["module_id"] == "tessera.synthetic"
+    assert client.methods == ["POST", "POST", "GET"]
+    assert _state(env) == before
+
+
+def test_the_owner_cli_validates_a_plan_file_and_reads_the_schema(tmp_path, capsys):
+    from test_experiment_validate_api import _state, plan
+
+    from tessera_control.agent_research_review import LocalTransport
+    from tessera_control.cli import parser
+    from tessera_control.research_owner_cli import run_research_owner
+
+    env, http_client, owner = _world(tmp_path)
+    before = _state(env)
+
+    class Through(LocalTransport):
+        def __call__(self, method, path, body=None, key=None):
+            assert key is None
+            response = http_client.request(method, path, headers=owner, json=body)
+            return response.status_code, response.json()
+
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(plan()))
+    header = str(env.state / "owner.header")
+    argv = ["experiments", "validate", str(plan_file), "--owner-header", header]
+    assert run_research_owner(parser().parse_args(argv), transport_factory=Through) == 0
+    validated = json.loads(capsys.readouterr().out)
+    assert validated["valid"] is True and len(validated["digest"]) == 64
+    argv = ["experiments", "schema", "--namespace", "synthetic", "--owner-header", header]
+    assert run_research_owner(parser().parse_args(argv), transport_factory=Through) == 0
+    assert json.loads(capsys.readouterr().out)["extensions"][0]["namespace"] == "synthetic"
+    assert _state(env) == before

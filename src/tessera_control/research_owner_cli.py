@@ -18,7 +18,7 @@ import json
 import sys
 import uuid
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 _READS = {
     ("modules", "list"),
@@ -31,6 +31,8 @@ _READS = {
     ("experiments", "plan-seals"),
     ("experiments", "split-lock"),
     ("experiments", "split-binding"),
+    ("experiments", "validate"),
+    ("experiments", "schema"),
     ("data", "connectors"),
     ("data", "requests"),
     ("data", "request"),
@@ -111,6 +113,17 @@ def add_research_owner_commands(subcommands: argparse._SubParsersAction) -> None
     )
     binding.add_argument("attempt_id")
     _common(binding)
+    validate = verbs.add_parser(
+        "validate",
+        help="dry-run a plan or gate document from a JSON file or - for stdin (stores nothing)",
+    )
+    validate.add_argument("plan_file", help="JSON experiment content, or - to read stdin")
+    _common(validate)
+    schema = verbs.add_parser(
+        "schema", help="the experiment JSON Schema and module extension schemas (read only)"
+    )
+    schema.add_argument("--namespace")
+    _common(schema)
     for name in ("lock", "reject"):
         decide = verbs.add_parser(name, help=f"{name} a pending version")
         decide.add_argument("version_id")
@@ -253,6 +266,18 @@ def _data_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bo
     return "POST", paths[action], body, True
 
 
+def _plan(arguments: argparse.Namespace) -> dict:
+    """The plan document from the named JSON file, or stdin for ``-``."""
+    if arguments.plan_file == "-":
+        text = sys.stdin.read()
+    else:
+        text = Path(arguments.plan_file).read_text(encoding="utf-8")
+    content = json.loads(text)
+    if not isinstance(content, dict):
+        raise ValueError("the plan document must be a JSON object")
+    return content
+
+
 def _call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bool]:
     """(method, path, body, decision) for the parsed command."""
     group, action = arguments.command, arguments.research_action
@@ -289,6 +314,15 @@ def _call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bool]:
     if action == "split-binding":
         path = f"/experiment-attempts/{quote(arguments.attempt_id, safe='')}/split-binding"
         return "GET", path, None, False
+    if action == "validate":
+        return "POST", "/experiment-definitions/validate", {"content": _plan(arguments)}, False
+    if action == "schema":
+        query = (
+            ""
+            if arguments.namespace is None
+            else "?" + urlencode({"namespace": arguments.namespace})
+        )
+        return "GET", "/experiment-schema" + query, None, False
     body = {"expected_content_digest": arguments.expected_content_digest}
     if arguments.rationale:
         body["rationale"] = arguments.rationale
@@ -309,7 +343,7 @@ def run_research_owner(arguments: argparse.Namespace, transport_factory=None) ->
 
     try:
         method, path, body, decision = _call(arguments)
-    except (AttributeError, ValueError):
+    except (AttributeError, ValueError, OSError):
         print(json.dumps({"error": "Invalid arguments"}), file=sys.stderr)
         return 2
     identity = None

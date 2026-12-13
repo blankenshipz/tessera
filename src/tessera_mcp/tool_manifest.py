@@ -45,6 +45,7 @@ ROUTER_MODULES = (
     "tessera_control.attempt_ledger_api",
     "tessera_control.research_data_api",
     "tessera_control.plan_seals_api",
+    "tessera_control.research_experiment_validate_api",
     "tessera_control.gate_evidence_api",
 )
 MCP_MODULES = {
@@ -153,6 +154,8 @@ OPERATIONS: dict[tuple[str, str], Permission] = {
     ("GET", "/projects/{project_id}/plan-seals"): R,
     ("GET", "/split-locks/{lock_id}"): R,
     ("GET", "/experiment-attempts/{attempt_id}/split-binding"): R,
+    ("POST", "/experiments/validate"): R,
+    ("GET", "/experiment-schema"): R,
 }
 # The MCP tool that reaches each operation. Owner operations have none by design.
 TOOL_ROUTES: dict[str, tuple[str, str]] = {
@@ -229,6 +232,8 @@ TOOL_ROUTES: dict[str, tuple[str, str]] = {
     "tessera_plan_seals": ("GET", "/projects/{project_id}/plan-seals"),
     "tessera_split_lock": ("GET", "/split-locks/{lock_id}"),
     "tessera_attempt_split_binding": ("GET", "/experiment-attempts/{attempt_id}/split-binding"),
+    "tessera_experiment_validate": ("POST", "/experiments/validate"),
+    "tessera_experiment_schema": ("GET", "/experiment-schema"),
 }
 # Side effects a caller cannot see from the operation's own record (see the catalog).
 SIDE_EFFECTS: dict[tuple[str, str], str] = {

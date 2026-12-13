@@ -1,0 +1,162 @@
+"""Dry-run plan validation and the experiment schema read (synthetic module, placeholders).
+
+Both are read-only: the tests compare a hash of every experiment table and the event and
+idempotency rows before and after.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+
+import pytest
+from campaign_fixture import Env
+from fastapi.testclient import TestClient
+from synthetic_module_fixture import install_synthetic, synthetic_plan_content
+
+from tessera_control.api import create_app
+from tessera_control.approval_trust import DESKTOP_OWNER_LABEL
+from tessera_control.evaluation_models import reset_metric_categories
+from tessera_control.research_experiments import validate_experiment_content
+from tessera_control.research_modules import reset_modules
+
+VALIDATE = "/experiment-definitions/validate"
+SCHEMA = "/experiment-schema"
+
+
+@pytest.fixture(autouse=True)
+def _clean_modules(monkeypatch):
+    reset_modules()
+    reset_metric_categories()
+    install_synthetic(monkeypatch)
+    yield
+    reset_modules()
+    reset_metric_categories()
+
+
+def plan(**overrides):
+    value = {
+        "kind": "plan",
+        "title": "Example plan title",
+        "question": "Does example variant B beat example baseline A?",
+        "universe": "Example universe of placeholder items.",
+        "dates": {
+            "start": "2026-01-05",
+            "end": "2026-01-30",
+            "test_dates": ["2026-01-05", "2026-01-06"],
+            "look_dates": ["2026-01-30"],
+        },
+        "comparison": "B against A on the same days only.",
+        "statistic": "Example daily difference, B minus A.",
+        "test": "Example one-sided paired test over days.",
+        "mid_test_event_rules": "An example outage voids the day for both arms.",
+        "void_day_rules": "A void day is dropped from both arms.",
+        "evidence_class": "exploratory",
+        "what_a_pass_would_not_show": "That B helps outside this example.",
+        "extensions": {"synthetic": synthetic_plan_content()},
+    }
+    value.update(overrides)
+    return value
+
+
+def _world(tmp_path):
+    env = Env(tmp_path)
+    client = TestClient(create_app(env.state), raise_server_exceptions=False)
+    name, value = (env.state / "owner.header").read_text().strip().split(": ", 1)
+    owner = {name: value, "X-Tessera-Automation": DESKTOP_OWNER_LABEL}
+    return env, client, owner
+
+
+def _agent(env, scopes, name):
+    env.agent(scopes, name=name)
+    return {
+        "Authorization": f"Bearer synthetic-{name}-token-" + "x" * 30,
+        "X-Agent-Destination": "planner.local",
+    }
+
+
+def _state(env) -> str:
+    """A hash of every experiment table's rows plus the event and idempotency rows."""
+    digest = hashlib.sha256()
+    with sqlite3.connect(env.state / "tessera.sqlite3") as connection:
+        tables = [
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND (name LIKE 'experiment%'"
+                " OR name LIKE '%idempotency%' OR name='events') ORDER BY name"
+            )
+        ]
+        assert "experiment_definitions" in tables and "events" in tables
+        for table in tables:
+            rows = connection.execute(f'SELECT * FROM "{table}" ORDER BY 1').fetchall()  # noqa: S608
+            digest.update(json.dumps([table, rows], default=str).encode())
+    return digest.hexdigest()
+
+
+def test_invalid_plan_returns_field_errors_and_writes_nothing(tmp_path):
+    env, client, owner = _world(tmp_path)
+    before = _state(env)
+    bad_base = plan(title="", dates={"start": "2026-01-05"})
+    response = client.post(VALIDATE, json={"content": bad_base}, headers=owner)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["valid"] is False and body["digest"] is None
+    paths = {error["path"] for error in body["errors"]}
+    assert {"title", "dates.end"} <= paths
+    assert all(error["message"] for error in body["errors"])
+
+    extension = synthetic_plan_content(embargo_sessions="not a number")
+    bad_extension = plan(extensions={"synthetic": extension, "unknown_example": {}})
+    response = client.post(VALIDATE, json={"content": bad_extension}, headers=owner)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["valid"] is False and body["digest"] is None
+    paths = {error["path"] for error in body["errors"]}
+    assert paths == {"extensions.synthetic.embargo_sessions", "extensions.unknown_example"}
+    assert _state(env) == before
+
+
+def test_valid_placeholder_plan_returns_its_digest(tmp_path):
+    env, client, owner = _world(tmp_path)
+    before = _state(env)
+    content = plan()
+    response = client.post(VALIDATE, json={"content": content}, headers=owner)
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "valid": True,
+        "errors": [],
+        "digest": validate_experiment_content(content)[1],
+    }
+    assert _state(env) == before
+
+
+def test_validation_needs_the_read_scope_not_propose(tmp_path):
+    env, client, _owner = _world(tmp_path)
+    reader = _agent(env, ["experiments:read"], "reader")
+    proposer = _agent(env, ["experiments:propose"], "proposer")
+    before = _state(env)
+    assert client.post(VALIDATE, json={"content": plan()}, headers=reader).status_code == 200
+    assert client.post(VALIDATE, json={"content": plan()}, headers=proposer).status_code == 403
+    assert client.get(SCHEMA, headers=proposer).status_code == 403
+    assert _state(env) == before
+
+
+def test_schema_read_lists_the_experiment_and_extension_schemas(tmp_path):
+    env, client, owner = _world(tmp_path)
+    before = _state(env)
+    response = client.get(SCHEMA, headers=owner)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "dates" in body["experiment"]["properties"]
+    synthetic = next(item for item in body["extensions"] if item["namespace"] == "synthetic")
+    assert synthetic["module_id"] == "tessera.synthetic" and synthetic["registered"] is False
+    assert "embargo_sessions" in synthetic["json_schema"]["properties"]
+
+    one = client.get(SCHEMA, params={"namespace": "synthetic"}, headers=owner)
+    assert one.status_code == 200 and [e["namespace"] for e in one.json()["extensions"]] == [
+        "synthetic"
+    ]
+    missing = client.get(SCHEMA, params={"namespace": "unknown_example"}, headers=owner)
+    assert missing.status_code == 404
+    assert _state(env) == before
