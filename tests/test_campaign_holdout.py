@@ -1614,6 +1614,56 @@ def test_open_claim_refuses_a_copy_of_a_sealed_snapshot_inside_the_transaction(
     assert env.query(claims) == []
 
 
+def test_open_claim_refuses_a_copy_before_a_same_project_claim_on_it(
+    tmp_path, _synthetic_module
+):
+    """The documented claim-transaction order: for a holdout stage that is not on a pinned
+    snapshot, the copy check runs before the same-project, same-scope claim lookup. So a copy
+    of a sealed snapshot that another campaign of this project already claimed is refused
+    ``plan_sealed_input_refused``, not handed back as that campaign's claim."""
+    from tessera_control import campaign_holdout
+    from tessera_control.campaign_models import normalize, parse_spec
+    from tessera_control.plan_seals import PlanSealRefused
+    from tessera_control.store import _connect
+
+    world = _world(tmp_path)
+    env = world.env
+    labels = _labels(world)
+    composed = _compose_from(world, labels)
+    stage = normalize(parse_spec(_spec(env, composed, name="copy-claimed"))).stage("final")
+    stage = dataclasses.replace(
+        stage, inputs=tuple(item for item in stage.inputs if item.kind != "stage")
+    )
+    _lock_plan_pinning(world, *labels)
+    project_id = env.project["id"]
+    _insert_claim_row(
+        world, "campaign_first", composed[1], stage.holdout.claim_scope, "scored"
+    )
+    campaign = {
+        "id": "campaign_copy",
+        "org_id": "org_local",
+        "project_id": project_id,
+        "spec_digest": "e" * 64,
+    }
+    connection = _connect(env.state / "tessera.sqlite3")
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        # The same-project claim is there for the lookup to find, had it run first.
+        assert campaign_holdout.existing_claim(
+            connection, project_id, composed[1], stage.holdout.claim_scope
+        )["campaign_id"] == "campaign_first"
+        with pytest.raises(PlanSealRefused) as refused:
+            campaign_holdout.open_claim(
+                connection, campaign, {"id": "approval_x"}, stage, "2026-01-02T00:00:00Z"
+            )
+        connection.rollback()
+    finally:
+        connection.close()
+    assert refused.value.code == "plan_sealed_input_refused"
+    claims = "SELECT 1 FROM campaign_holdout_claims WHERE campaign_id='campaign_copy'"
+    assert env.query(claims) == []
+
+
 def test_a_re_approval_of_the_claiming_campaign_is_not_refused_by_its_own_claim(
     tmp_path, _modules
 ):
