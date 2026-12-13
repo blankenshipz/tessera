@@ -141,6 +141,10 @@ Trading gate v2 adds these rules to a gate score, each failing closed with a 409
 * **Scored stage.** When the locked plan sets `scoring.gate_stage`, the returns must be an
   output of that stage's final succeeded attempt; any other gate stage is
   `score_stage_not_planned`. A plan that names no stage leaves any gate stage scoreable.
+* **Unscored plan.** When the campaign's receipt binds a plan version marking
+  `scoring.unscored`, or its module's current plan marks it, every gate and diagnostic score
+  (compute and record) is `score_plan_unscored`; so is a campaign-less diagnostic in a program
+  whose module's current plan marks it.
 * **Every fold.** When the campaign's module declares a split policy, the scored stage's fold
   locks must test exactly the plan's declared test years, whether or not the plan sets
   `gate_stage`: a single fold's stage in a multi-year plan, a stage with no `gate_evidence`, a

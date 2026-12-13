@@ -254,6 +254,37 @@ def test_link3_a_gate_binding_without_a_gate_stage_is_refused(tmp_path):
         assert refused.value.code == "score_plan_unscored"
 
 
+def test_link3_a_stage_claiming_a_holdout_is_refused(tmp_path):
+    """An unscored plan authorises no sealed-holdout claim: a non-gate stage declaring
+    ``evaluation.holdout`` is refused at admission by both checks, so the claim cannot open."""
+    real = _unscored(tmp_path)
+    spec = _unscored_spec(real)
+    held = "e" * 64  # placeholder partition digest
+    stage = spec["stages"][0]
+    stage["inputs"].append(
+        {
+            "kind": "snapshot",
+            "name": "held",
+            "snapshot_id": "snap_held",
+            "digest": held,
+            "data_class": "private_derived",
+        }
+    )
+    stage["metrics"] = [{"name": "example", "path": "summary.json", "json_pointer": "/example"}]
+    stage["evaluation"] = {
+        "final": True,
+        "holdout": {"input": "held", "partition_digest": held, "claim_scope": "example/final"},
+    }
+    for check in ("purged_walk_forward", "beat_baseline_and_null"):
+        with pytest.raises(RequiredCheckRefused) as refused:
+            _check(real, spec, (check,))
+        assert (refused.value.code, refused.value.check) == ("score_plan_unscored", check)
+        assert "claims a holdout" in str(refused.value)
+    with pytest.raises(RequiredCheckRefused) as refused:
+        real.env.submit(spec=spec)
+    assert refused.value.code == "score_plan_unscored"
+
+
 # Link 4: the run is receipted and counted, with no score.
 
 

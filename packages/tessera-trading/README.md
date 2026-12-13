@@ -31,6 +31,11 @@ A plan may name its one scored stage with `scoring.gate_stage`; a gate score
 from any other stage's output is then refused (`score_stage_not_planned`).
 See `docs/trading-module-v1.md`, "Scored stage".
 
+A plan that sets `scoring.unscored: true` takes no score: its strict campaign has
+no gate stage, its run is counted on the ledger, and every later gate or
+diagnostic score against it is refused (`score_plan_unscored`). See
+`docs/trading-module-v1.md`, "Unscored plan".
+
 ## The instance's experiment
 
 An instance's real experiment is its own and is not part of this package. It

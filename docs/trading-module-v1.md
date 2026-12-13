@@ -531,6 +531,62 @@ stage. A plan without `gate_stage`, or whose
 scoring terms cannot be read, is admitted as before; the gate score still applies both rules
 above. Test: `tests/test_planned_stage_admission.py`.
 
+## Unscored plan
+
+A study that only writes a summary (no returns, no evidence series, no gate stage) is locked
+as a plan that sets `scoring.unscored: true`. Its run is still a counted ledger entry; it can
+never take a score.
+
+**The field.** `scoring.unscored` is present only as JSON `true`; `false`, `null` as a value,
+`1` or `"true"` do not validate, so one plan has one encoding. Absent means an ordinary plan,
+and the key is omitted from the dump when unset, so existing plan digests do not move. It
+excludes every scoring key that describes a score: `gate_stage`, `gate_output`, `series`,
+`criteria`, `declarations` and `diagnostics` (`scoring.unscored excludes scoring.<name>`). It
+also excludes `sealed_holdout.claim_scope` (an unscored plan authorises no sealed-holdout
+claim); `sealed_holdout.snapshot` or `seal_waiver` are still required to lock, as for any plan.
+The six base terms (`bps_per_turn`, `kill_threshold`, `evidence_class`, `periods_per_year`,
+`n_resamples`, `seed`) stay required by the format and are inert: nothing reads them under
+`unscored`. The marker is plan content, so it is part of the plan digest: a digest is unscored
+for ever or never, and removing the marker makes a new version with a new digest.
+
+**Admission.** When the pinned module's current locked plan marks `scoring.unscored`, both
+`purged_walk_forward` and `beat_baseline_and_null` (each on its own, so neither depends on the
+order) refuse a strict campaign with `score_plan_unscored` (HTTP 409) when:
+
+* any stage is a gate stage (`gate_evidence`, or named by a `role: gate` binding), or the spec
+  has any `role: gate` binding;
+* any stage declares `evaluation.holdout` (the one-time sealed-holdout claim);
+* the spec does not bind the module's plan with `role: plan` (same id and digest).
+
+Still checked: the module declares a readable split policy (`split_policy_unavailable`), the
+module pin and config digest, strict availability (every input capped at the plan's first test
+day), locked and current experiment bindings, `kill_rule`, lock-requires-seal, licensed-data and
+placement checks. Skipped, because each quantifies over the fold locks of gate stages and such a
+campaign has none: `split_evidence_missing`, the per-lock and plan reconciliation checks, the
+lock-set rules and the scored-stage admission above. A plan whose scoring terms cannot be read
+is treated as not unscored, so the ordinary rules (which demand a gate stage) apply. Submit and
+approval run the same checks. The admitted run is receipted and counted (`n_trials`) with no
+score.
+
+**No score.** Every score request that names a campaign whose receipt binds an unscored plan
+version (any status, superseded included), or whose module's current plan is unscored, is
+refused with `score_plan_unscored`: gate and diagnostic, labelled or not, the read-only compute
+and the recorded propose alike, so no statistic is returned. A diagnostic that names no campaign
+is refused while the program's module's current plan is unscored.
+
+**Supersession.** A later plan version without the marker is a new pre-registration with a new
+digest. The old run still never scores (its receipt names the unscored digest). A new run under
+the new digest may be scored; `n_trials` already includes the unscored run, and `plan_ordinal`
+counts under the new digest. A scored plan superseded by an unscored one stops all scoring while
+it is current; rows already recorded stay (append-only).
+
+**Limits.** Stage `metrics` and the summary file are receipt content, not ledger scores, and are
+never gate evidence. After the unscored plan is superseded, a diagnostic that names no campaign
+is caller-typed numbers bound to no run (`source_bound: false`). Strict availability still caps
+every input at the plan's first test day; this change does not loosen it. Tests:
+`tests/test_unscored_plan_admission.py`, `tests/test_unscored_plan_contract.py`,
+`tests/test_trading_admission_e2e.py`.
+
 ## Licensed data
 
 Trading data is **licensed** (labels `historicaldata-net-license`, `secmaster-experimental`).
