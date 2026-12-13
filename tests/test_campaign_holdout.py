@@ -1673,6 +1673,77 @@ def test_a_claim_in_another_project_is_not_named_in_the_refusal(tmp_path, _modul
         assert leaked not in message
 
 
+def test_an_exact_digest_claim_in_another_project_is_not_named_in_the_refusal(
+    tmp_path, _modules
+):
+    world, labels, recorded = _plan_world(tmp_path)
+    _insert_claim_row(
+        world,
+        "campaign_first",
+        labels[1],
+        "example/elsewhere",
+        "scored",
+        project_id="project_other",
+        org_id="org_other",
+    )
+    error = _refusal(world, _pinned(world.env, labels, recorded))
+    message = str(error)
+    assert error.code == "holdout_already_claimed"
+    assert message.startswith("holdout_already_claimed:")
+    assert "another project" in message
+    for leaked in ("campaign_first", "example/elsewhere", "scored", labels[1][:12]):
+        assert leaked not in message
+
+
+def test_an_exact_digest_claim_in_the_same_project_is_named(tmp_path, _modules):
+    world, labels, recorded = _plan_world(tmp_path)
+    _insert_claim_row(world, "campaign_first", labels[1], "example/elsewhere", "scored")
+    error = _refusal(world, _pinned(world.env, labels, recorded))
+    assert error.code == "holdout_already_claimed"
+    assert str(error) == (
+        f"holdout_already_claimed: Stage final: plan-sealed partition {labels[1][:12]} was "
+        "already claimed (scope 'example/elsewhere') by campaign campaign_first (scored); a "
+        "plan-sealed holdout opens once in any scope"
+    )
+
+
+def _plan_refusal_without_project(world: World, spec: dict):
+    """``plan_holdout_refusal`` for ``spec``'s final stage with no caller project."""
+    from tessera_control.campaign_holdout import plan_holdout_refusal
+    from tessera_control.campaign_models import normalize, parse_spec
+    from tessera_control.store import _connect
+
+    normal = normalize(parse_spec(spec))
+    connection = _connect(world.env.state / "tessera.sqlite3")
+    try:
+        return plan_holdout_refusal(connection, normal, normal.stage("final"), None)
+    finally:
+        connection.close()
+
+
+def test_no_project_reason_does_not_say_another_project(tmp_path, _modules):
+    """With no caller project, a claim is never known to be in the same project: the reason
+    describes no claim and does not claim it is in another project either."""
+    world, own, other, recorded = _shared_readme_world(tmp_path)
+    code, reason = _plan_refusal_without_project(world, _pinned(world.env, own, recorded))
+    assert code == "holdout_already_claimed"
+    assert "another project" not in reason
+    assert "another campaign" in reason and "not described" in reason
+    for leaked in ("campaign_first", "example/ordinary", "scored", other[1][:12]):
+        assert leaked not in reason
+
+
+def test_no_project_exact_digest_reason_does_not_say_another_project(tmp_path, _modules):
+    world, labels, recorded = _plan_world(tmp_path)
+    _insert_claim_row(world, "campaign_first", labels[1], "example/elsewhere", "scored")
+    code, reason = _plan_refusal_without_project(world, _pinned(world.env, labels, recorded))
+    assert code == "holdout_already_claimed"
+    assert "another project" not in reason
+    assert "another campaign" in reason and "not described" in reason
+    for leaked in ("campaign_first", "example/elsewhere", "scored", labels[1][:12]):
+        assert leaked not in reason
+
+
 def _open_direct(world: World, spec: dict, campaign_id: str, *, pass_spec: bool = True):
     """``open_claim`` called directly in ``BEGIN IMMEDIATE`` for ``spec``'s final stage
     (upstream stage inputs stripped), rolled back. Returns ``(result, claims)``: ``result``

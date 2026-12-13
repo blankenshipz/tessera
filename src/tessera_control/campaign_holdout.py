@@ -130,13 +130,27 @@ def existing_claim_any_scope(
     connection: sqlite3.Connection, partition_digest: str, exclude_campaign_id: str | None
 ) -> dict[str, Any] | None:
     """Any claim on ``partition_digest``, in any scope and any project, by a campaign other than
-    ``exclude_campaign_id`` (a plan-sealed snapshot opens once, ever)."""
+    ``exclude_campaign_id`` (a plan-sealed snapshot opens once, ever). The result also carries
+    the claim's ``project_id``, for the reason builders only (``_undescribed_holder``)."""
     row = connection.execute(
         """SELECT * FROM campaign_holdout_claims WHERE partition_digest=? AND campaign_id IS NOT ?
         ORDER BY opened_at, id LIMIT 1""",
         (partition_digest, exclude_campaign_id),
     ).fetchone()
-    return None if row is None else _claim(row)
+    return None if row is None else {**_claim(row), "project_id": row["project_id"]}
+
+
+def _undescribed_holder(found: Mapping[str, Any], project_id: str | None) -> str | None:
+    """``None`` when the claim ``found`` may be described to a caller in ``project_id``: it is
+    known to be in that project. Otherwise the phrase a reason uses instead of the claim's
+    campaign, scope, status and partition: "in another project" when the caller's project is
+    known and differs, and "by another campaign (not described)" when no project was given
+    (the claim may be anywhere; fail closed)."""
+    if project_id is None:
+        return "by another campaign (not described)"
+    if found.get("project_id") != project_id:
+        return "in another project"
+    return None
 
 
 def _holdout_item(stage: Any) -> Any:
@@ -220,8 +234,9 @@ def plan_holdout_refusal(
     relock pinning a byte copy of a claimed snapshot opens nothing). ``None`` for every other
     stage. Raises ``PlanSealRefused`` when the plan seals cannot be read.
 
-    ``project_id`` is the caller's project: a claimed copy in another project (or any, when
-    ``None``) is reported without its campaign, scope, status or partition."""
+    ``project_id`` is the caller's project: a claim (on the digest or a copy) in another
+    project, or any claim when ``None``, is reported without its campaign, scope, status or
+    partition (``_undescribed_holder``)."""
     if stage.holdout is None:
         return None
     seals = plan_seals(connection)
@@ -237,6 +252,13 @@ def plan_holdout_refusal(
         return problem
     found = existing_claim_any_scope(connection, stage.holdout.partition_digest, campaign_id)
     if found is not None:
+        holder = _undescribed_holder(found, project_id)
+        if holder is not None:
+            return (
+                HOLDOUT_ALREADY_CLAIMED,
+                f"Stage {stage.key}: its plan-sealed partition was already claimed {holder}; "
+                "a plan-sealed holdout opens once in any scope",
+            )
         return (
             HOLDOUT_ALREADY_CLAIMED,
             f"Stage {stage.key}: plan-sealed partition {stage.holdout.partition_digest[:12]} "
@@ -256,17 +278,18 @@ def _claimed_copy_refusal(
     """``holdout_already_claimed`` when another campaign claimed a partition sharing a
     non-empty file with the stage's holdout input under another digest (``_claimed_copy``).
     The reason names the claim only when it is in ``project_id``; a claim in another project
-    (or any claim when ``project_id`` is ``None``) is not described (fail closed)."""
+    (or any claim when ``project_id`` is ``None``) is not described (``_undescribed_holder``)."""
     item = _holdout_item(stage)
     found = _claimed_copy(connection, item, campaign_id) if item is not None else None
     if found is None:
         return None
-    if project_id is None or found["project_id"] != project_id:
+    holder = _undescribed_holder(found, project_id)
+    if holder is not None:
         return (
             HOLDOUT_ALREADY_CLAIMED,
             f"Stage {stage.key}: holdout input {item.name!r} shares non-empty files with a "
-            "partition already claimed in another project under another digest; the bytes "
-            "of a plan-sealed holdout open once, whichever snapshot pins them",
+            f"partition already claimed {holder} under another digest; the bytes of a "
+            "plan-sealed holdout open once, whichever snapshot pins them",
         )
     return (
         HOLDOUT_ALREADY_CLAIMED,
