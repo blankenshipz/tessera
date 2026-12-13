@@ -93,3 +93,56 @@ def test_result_digest_unchanged_for_a_first_score(tmp_path, monkeypatch):
     finally:
         connection.close()
     assert json.loads(row["result_json"])["binding"] == recorded.json()["binding"]
+
+
+def test_a_row_stored_before_the_ordinal_derives_it(tmp_path, monkeypatch):
+    bound = _bound(tmp_path, monkeypatch)
+    stored = [bound.score(body, key=key) for body, key in ((WINNING, "g1"), (LOSING, "g2"))]
+    diagnostic = bound.score(LOSING, key="d1", role="diagnostic", bps_per_turn=0.0)
+    assert [r.status_code for r in (*stored, diagnostic)] == [201, 201, 201]
+    # Rewrite the stored gate rows as a pre-ordinal release wrote them: no plan_ordinal key.
+    # The rows are append-only, so the test lifts the update trigger and restores it after.
+    connection = _connect(bound.env.state / "tessera.sqlite3")
+    try:
+        (trigger,) = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            "AND name='research_attempt_program_scores_no_update'"
+        ).fetchone()
+        connection.execute("DROP TRIGGER research_attempt_program_scores_no_update")
+        for response in stored:
+            row = connection.execute(
+                "SELECT result_json FROM research_attempt_program_scores WHERE id=?",
+                (response.json()["id"],),
+            ).fetchone()
+            result = json.loads(row["result_json"])
+            assert result.pop("plan_ordinal") in (1, 2)
+            connection.execute(
+                "UPDATE research_attempt_program_scores SET result_json=? WHERE id=?",
+                (json.dumps(result), response.json()["id"]),
+            )
+        connection.execute(trigger)
+        connection.commit()
+    finally:
+        connection.close()
+    assert [(s["plan_ordinal"], s["plan_not_first"]) for s in _listed(bound)] == [
+        (1, False),
+        (2, True),
+        (None, False),
+    ]
+    read = bound.client.get(
+        f"/attempt-programs/{bound.program}/scores/{stored[1].json()['id']}",
+        headers=bound.proposer,
+    )
+    assert (read.json()["plan_ordinal"], read.json()["plan_not_first"]) == (2, True)
+    third = bound.score(WINNING, key="g3")
+    assert third.status_code == 201, third.text
+    assert (third.json()["plan_ordinal"], third.json()["plan_not_first"]) == (3, True)
+
+
+def test_row_score_requires_the_connection():
+    import inspect
+
+    from tessera_control.attempt_ledger import _row_score
+
+    # Without it a pre-ordinal gate row would silently read as the first under its plan.
+    assert inspect.signature(_row_score).parameters["connection"].default is inspect.Parameter.empty

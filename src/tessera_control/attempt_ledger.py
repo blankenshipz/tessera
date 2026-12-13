@@ -1606,9 +1606,7 @@ def _gate_scores_under_plan(
     return int(connection.execute(sql, args).fetchone()[0])
 
 
-def _row_score(
-    row: Mapping[str, Any], connection: sqlite3.Connection | None = None
-) -> dict[str, Any]:
+def _row_score(row: Mapping[str, Any], connection: sqlite3.Connection) -> dict[str, Any]:
     result = json.loads(row["result_json"])
     binding = result.pop("binding", None) if isinstance(result, dict) else None
     # The ordinal is stored beside the result, outside the digested fields, so a rerun of
@@ -1616,7 +1614,7 @@ def _row_score(
     # derives it from the append-only rows before it.
     ordinal = result.pop(_PLAN_ORDINAL_KEY, None) if isinstance(result, dict) else None
     plan_digest = binding.get("plan_digest") if isinstance(binding, dict) else None
-    if ordinal is None and plan_digest is not None and connection is not None:
+    if ordinal is None and plan_digest is not None:
         ordinal = (
             _gate_scores_under_plan(connection, plan_digest, before_rowid=int(row["rowid"])) + 1
         )
