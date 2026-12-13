@@ -29,11 +29,12 @@ from pydantic import (
     SerializerFunctionWrapHandler,
     StrictBool,
     StringConstraints,
+    field_validator,
     model_serializer,
     model_validator,
 )
 
-from tessera_control.campaign_models import Key
+from tessera_control.campaign_models import Key, folder_path_problem
 from tessera_control.research_models import StrictResearchRequest
 from tessera_control.research_modules import (
     InstanceConfigRefused,
@@ -242,6 +243,16 @@ class Scoring(_OmitNone):
     )
     # The campaign stage whose output is the gate score's returns; absent means any gate stage.
     gate_stage: Key | None = None
+    # The output path on the scored stage that must hold the returns; absent means any output.
+    gate_output: Annotated[str, StringConstraints(min_length=1, max_length=4000)] | None = None
+
+    @field_validator("gate_output")
+    @classmethod
+    def _relative_output(cls, value: str | None) -> str | None:
+        problem = None if value is None else folder_path_problem(value)
+        if problem is not None:
+            raise ValueError(f"scoring.gate_output {problem}")
+        return value
 
     @model_validator(mode="after")
     def _distinct_names(self) -> Scoring:

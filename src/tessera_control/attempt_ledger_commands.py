@@ -63,6 +63,7 @@ from .score_terms import (
     check_evidence_series,
     check_pinned_inputs_all,
     check_receipt_plan,
+    check_scored_output,
     check_scored_stage,
     check_scored_stage_folds,
     check_series,
@@ -610,6 +611,9 @@ class AttemptLedgerStore(ExternalAgentStore):
                         verified.receipt, periods_digest(body["periods"]), gate_keys
                     )
                     check_scored_stage(scored_stage, plan)
+                    check_scored_output(
+                        scored_stage, producer, periods_digest(body["periods"]), plan
+                    )
                     # The stage must cover every declared fold; a lock-set stage returns its
                     # locks for the binding.
                     split_locks = check_scored_stage_folds(

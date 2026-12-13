@@ -478,6 +478,13 @@ The stored binding gains `stage_key` when the plan names the scored stage, and
 `split_locks: [{lock_id, membership_digest}]` (in listed order) when the scored stage declares a
 lock set (`split_lock_ids`), so the score itself names every lock it rests on.
 
+**Named output.** `scoring.gate_output: "<output path>"` (optional, omitted when absent; a relative
+POSIX path with no empty, `.` or `..` segment). When the locked plan sets it, the returns must be
+the scored attempt's output recorded at that path (the stage's declared output `path`). Another
+output of the same stage, or a scored stage with no output at that path, is
+`score_output_unbound`. The binding does not change. A plan without `gate_output` accepts any
+output of the scored stage, as before.
+
 A module with no split policy and a plan with no `gate_stage` behaves as before: the returns may
 come from any gate stage. A diagnostic score is unaffected (see "Diagnostics"). The evidence
 series is bound to the same attempt as the returns, so it follows the scored stage.

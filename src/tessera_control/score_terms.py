@@ -129,6 +129,8 @@ class PlanScoringTerms:
     diagnostics: tuple[PlanDiagnostic, ...] = ()
     # The stage whose output must be the returns; ``None`` means any gate stage.
     gate_stage: str | None = None
+    # The output path on the scored stage that must hold the returns; ``None`` means any output.
+    gate_output: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -152,6 +154,8 @@ class PlanScoringTerms:
             out["diagnostics"] = [item.as_dict() for item in self.diagnostics]
         if self.gate_stage is not None:
             out["gate_stage"] = self.gate_stage
+        if self.gate_output is not None:
+            out["gate_output"] = self.gate_output
         return out
 
 
@@ -588,6 +592,36 @@ def check_scored_stage(stage_key: Any, plan: PlanScoringTerms) -> None:
         )
 
 
+def check_scored_output(
+    stage_key: Any, attempt: Mapping[str, Any], digest: str, plan: PlanScoringTerms
+) -> None:
+    """When the locked plan names its returns output (``scoring.gate_output``), the returns
+    must be the scored attempt's output recorded at that path; another output of the same
+    stage, or a stage with no output there, is ``score_output_unbound`` (review H6). A plan
+    that names no output leaves any output of the scored stage scoreable, as before."""
+    if plan.gate_output is None:
+        return
+    at_path = [
+        item
+        for item in attempt.get("io") or ()
+        if isinstance(item, Mapping)
+        and item.get("direction") == "output"
+        and item.get("path") == plan.gate_output
+    ]
+    if not at_path:
+        raise ScoreTermsRefused(
+            SCORE_OUTPUT_UNBOUND,
+            f"stage {stage_key!r} has no output at the locked plan's gate_output "
+            f"{plan.gate_output!r}",
+        )
+    if all(item.get("sha256") != digest for item in at_path):
+        raise ScoreTermsRefused(
+            SCORE_OUTPUT_UNBOUND,
+            f"the returns are an output of stage {stage_key!r}, but not its output at the "
+            f"locked plan's gate_output {plan.gate_output!r}",
+        )
+
+
 def check_scored_stage_folds(
     connection, module_id: str | None, spec: Any, stage_key: Any
 ) -> list[dict[str, str]] | None:
@@ -933,6 +967,19 @@ def _plan_gate_stage(terms: Mapping[str, Any]) -> str | None:
     return value
 
 
+def _plan_gate_output(terms: Mapping[str, Any]) -> str | None:
+    """The optional ``scoring.gate_output``: absent means any output of the scored stage;
+    present, it must be a relative POSIX path with no empty, ``.`` or ``..`` segment."""
+    from .campaign_models import folder_path_problem
+
+    if "gate_output" not in terms:
+        return None
+    value = terms["gate_output"]
+    if not isinstance(value, str) or len(value) > 4000 or folder_path_problem(value) is not None:
+        raise _invalid("gate_output")
+    return value
+
+
 def _plan_criteria(terms: Mapping[str, Any]) -> tuple[StatisticCriterion, ...]:
     key = "criteria"
     entries = _entries(
@@ -1082,6 +1129,7 @@ def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
         declarations=_plan_declarations(terms),
         diagnostics=_plan_diagnostics(terms),
         gate_stage=_plan_gate_stage(terms),
+        gate_output=_plan_gate_output(terms),
     )
 
 
