@@ -477,6 +477,13 @@ Structural rules:
 In this table, "section 1" is the plan seal described under "Sealed holdout snapshot", and
 "Q1, section 1.2" is the open question of a row-date `coverage` check.
 
+**Test-input tail.** A plan may declare `test_input_tail` (`days`, `horizon_sessions`) so that an
+event-bounded dated-rows cut may be available after the fold's test end, by at most the declared
+days. [Trading fold inputs](trading-fold-inputs.md) explains the cut and the admission rule; the
+contract is in
+[the event-bounded cuts decision](decisions/event-bounded-cuts-and-test-input-tail.md). A plan
+without `test_input_tail` is admitted exactly as described above.
+
 A stronger arrangement costs nothing new: two stages on the same fold lock, a training stage with
 no `test_inputs` whose output (the fitted model) feeds an evaluating stage that declares them.
 Then "the training stage never received test-window bytes" is enforced. It still does not prove
