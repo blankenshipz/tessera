@@ -702,7 +702,10 @@ def open_claim(
     """Open (or find this stage's own) claim inside the caller's transaction.
 
     Returns ``(True, claim)`` when the stage holds the claim, ``(False, other)`` when another
-    stage or campaign already holds it. Every stage the claiming stage depends on must have
+    stage or campaign already holds it. ``other`` may carry a ``project_id`` key, used only by
+    the reason builders (``claim_holder_reason``): a claim from the same-project lookup is
+    tagged with the campaign's project, one from the any-scope lookup of a plan-sealed
+    partition with the claim's own project. Every stage the claiming stage depends on must have
     succeeded (the runner only gets here then; this re-checks it in the same transaction).
     Raises ``PlanSealRefused`` for a copy of a plan-sealed snapshot (``_plan_sealed_copy``)
     or when its inventories cannot be read; and, for a plan-sealed holdout, when the plan
