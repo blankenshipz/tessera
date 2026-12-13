@@ -177,16 +177,19 @@ def register_data_tools(
             mode: str | None = None,
             fields: list[str] | None = None,
             entities: list[str] | None = None,
+            event_bound: str | None = None,
         ) -> dict[str, Any]:
             """Propose a dated-row cut: ``as_of_cut`` (the view knowable at ``as_of``,
-            ``mode`` latest or vintages) or ``log_export``. Only the instance owner
-            executes it. Persist idempotency_key."""
+            ``mode`` latest or vintages) or ``log_export``. ``event_bound`` (optional UTC
+            day or ``...Z`` instant) also drops rows dated after it. Only the instance
+            owner executes it. Persist idempotency_key."""
             body: dict[str, Any] = {"connector_id": connector_id, "kind": kind}
             for name, value in (
                 ("as_of", as_of),
                 ("mode", mode),
                 ("fields", fields),
                 ("entities", entities),
+                ("event_bound", event_bound),
             ):
                 if value is not None:
                     body[name] = value

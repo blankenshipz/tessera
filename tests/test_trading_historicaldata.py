@@ -879,3 +879,26 @@ def test_a_url_on_another_host_is_refused_before_anything_is_sent():
     with pytest.raises(ConnectorError, match="not the download link's host"):
         connector._get(client, "manifest.json")
     assert seen == []
+
+
+def test_an_event_bounded_cut_of_an_archive_ingest_excludes_rows_after_the_bound(tmp_path):
+    """Fold-cut honesty: a cut whose ``as_of`` covers the settle lags keeps the bounded days'
+    late rows (volume) and drops every row dated after the bound. Synthetic symbol and dates."""
+    from tessera_control.dated_rows import CUT_ROWS, write_cut
+
+    days = ["2026-12-29", "2026-12-30", "2026-12-31", "2027-01-04"]
+    by_symbol = {
+        "SYNA_day.csv": _csv(DAY_COLUMNS, [_day(d, "1", "2", "1", "1.5", "9") for d in days])
+    }
+    report, log, _ = _run(
+        _archive(tmp_path, by_symbol=by_symbol),
+        {"paths": ["day_by_symbol/SYNA_day.csv"]},
+        tmp_path,
+        clock=Clock("2027-03-01T12:00:00Z"),
+    )
+    assert report.status == "appended", report.error
+    write_cut(log, tmp_path / "cut", as_of="2027-02-15T00:00:00Z", event_bound="2026-12-31")
+    rows = [json.loads(line) for line in (tmp_path / "cut" / CUT_ROWS).read_bytes().splitlines()]
+    dated = {(row["field"], row["event_time"][:10]) for row in rows}
+    assert ("close", "2026-12-31") in dated and ("volume", "2026-12-31") in dated
+    assert all(row["event_time"][:10] <= "2026-12-31" for row in rows)

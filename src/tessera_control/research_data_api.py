@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from .dated_rows import DatedRowError, check_event_bound
 from .execution_api import Key
 from .external_agent_api import Actor
 from .licensed_admission import POLICY_CONFLICT_CODES, LicencePolicy
@@ -94,7 +95,9 @@ class ProposeIngest(_In):
 
 class ProposeCut(_In):
     """``as_of_cut``: the view knowable at ``as_of`` (``latest`` or every ``vintages``
-    release). ``log_export``: every release; available only at its latest known time."""
+    release). ``log_export``: every release; available only at its latest known time.
+    ``event_bound`` (a UTC day or ``...Z`` instant, optional, may be after ``as_of``) also
+    drops every row dated after it; the executed cut then reports its ``row_date_coverage``."""
 
     connector_id: ConnectorId
     kind: Literal["as_of_cut", "log_export"] = "as_of_cut"
@@ -103,6 +106,7 @@ class ProposeCut(_In):
     recorded_by: Instant | None = None
     fields: Annotated[list[Name], Field(min_length=1, max_length=1000)] | None = None
     entities: Annotated[list[Name], Field(min_length=1, max_length=10_000)] | None = None
+    event_bound: Day | Instant | None = None
 
     @model_validator(mode="after")
     def _shape(self) -> ProposeCut:
@@ -110,9 +114,21 @@ class ProposeCut(_In):
             raise ValueError("an as_of cut needs as_of")
         if self.kind == "log_export" and any(
             value is not None
-            for value in (self.as_of, self.mode, self.recorded_by, self.fields, self.entities)
+            for value in (
+                self.as_of,
+                self.mode,
+                self.recorded_by,
+                self.fields,
+                self.entities,
+                self.event_bound,
+            )
         ):
             raise ValueError("a log export takes only connector_id")
+        if self.event_bound is not None:
+            try:
+                check_event_bound(self.event_bound)
+            except DatedRowError as error:
+                raise ValueError(str(error)) from None
         return self
 
 

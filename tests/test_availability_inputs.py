@@ -849,3 +849,14 @@ def test_g0_a_test_cut_on_a_stage_with_no_lock_is_refused(env, monkeypatch):
     loose["inputs"].append(_snap(env, "test_a", "snap_test_a"))
     connection, spec = _two_fold_walk_forward(env, monkeypatch, extra_stages=(loose,))
     assert _refused(connection, spec) == INPUT_AFTER_PLAN_TEST_START
+
+
+def test_a_fold_without_a_declared_tail_keeps_the_test_end_refusal(env):
+    """Fold-cut honesty: a lock whose policy declares no test-input tail admits no test input
+    past the test end, however briefly (one second here)."""
+    lock_id, raw = _fold_lock(test_last="2026-02-27")
+    assert not any(key.startswith("test_input_tail") for key in json.loads(raw)["policy"]["keys"])
+    spec = _test_input_spec(env)
+    with pytest.raises(AvailabilityRefused) as caught:
+        check_spec_availability(_test_input_db(env, "2026-02-28T00:00:01Z"), spec)
+    assert caught.value.code == AS_OF_AFTER_FOLD_TEST_END

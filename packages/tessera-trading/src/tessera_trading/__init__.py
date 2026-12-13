@@ -28,6 +28,7 @@ from pydantic import (
     Field,
     SerializerFunctionWrapHandler,
     StrictBool,
+    StrictInt,
     StringConstraints,
     field_validator,
     model_serializer,
@@ -46,6 +47,12 @@ from tessera_trading.delisting import (
     PLACEHOLDER_DIGEST,
     delisting_pin_problem,
     pinned_inputs,
+)
+from tessera_trading.fold_tail import (
+    MAX_TAIL_DAYS,
+    check_tail_matches_plan,
+    parse_test_input_tail,
+    split_policy_entries,
 )
 from tessera_trading.scoring import (  # noqa: F401 - re-export
     periods_bytes,
@@ -288,8 +295,22 @@ class DelistingPolicyRef(_Card):
     accept_assumed: StrictBool = False
 
 
+class TestInputTailDeclaration(_Card):
+    """How long after a fold's test end its event-bounded test inputs may be available
+    (``days``) and the label horizon their event bound may reach (``horizon_sessions``, which
+    must equal ``label_horizon_sessions``). See docs/trading-fold-inputs.md."""
+
+    __test__ = False  # not a pytest class despite its name
+
+    days: Annotated[StrictInt, Field(ge=1, le=MAX_TAIL_DAYS)]
+    horizon_sessions: Annotated[StrictInt, Field(ge=1, le=10_000)]
+
+
 class TradingExperiment(_Card):
-    """The format of a Trading plan experiment. Values belong to the instance."""
+    """The format of a Trading plan experiment. Values belong to the instance.
+
+    ``test_input_tail`` is optional and left out of the dump when unset, so a plan without it
+    keeps its digest and its split policy."""
 
     status: Literal["EXAMPLE", "DRAFT", "LOCKED"]
     status_note: Text
@@ -324,6 +345,7 @@ class TradingExperiment(_Card):
     # feeding stage that output a pin owes only the others). Left out of the dump when unset
     # or empty, so a plan without it keeps its digest.
     pinned_inputs: Annotated[dict[Identifier, Sha256], Field(max_length=32)] | None = None
+    test_input_tail: TestInputTailDeclaration | None = None
 
     @model_validator(mode="after")
     def _coherent(self) -> TradingExperiment:
@@ -351,13 +373,20 @@ class TradingExperiment(_Card):
                 )
             if digest == PLACEHOLDER_DIGEST:
                 raise ValueError(f"pinned_inputs.{name} is the placeholder digest")
+        if self.test_input_tail is not None:
+            tail = parse_test_input_tail(self.test_input_tail.model_dump())
+            check_tail_matches_plan(tail, label_horizon_sessions=self.label_horizon_sessions)
         return self
 
     @model_serializer(mode="wrap")
-    def _omit_absent_pins(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+    def _omit_absent_optionals(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # One serializer for every omit-when-unset plan field: pydantic keeps only one
+        # model_serializer per class, so a second one would silently replace this one.
         data = handler(self)
         if not data.get("pinned_inputs"):
             data.pop("pinned_inputs", None)
+        if data.get("test_input_tail") is None:
+            data.pop("test_input_tail", None)
         return data
 
 
@@ -513,10 +542,12 @@ def split_policy(
     """SplitPolicy interface: the experiment's purged walk-forward parameters.
 
     The Research base builds day-keyed folds with
-    ``tessera_control.split_policy.purged_walk_forward`` from these values.
+    ``tessera_control.split_policy.purged_walk_forward`` from these values. A declared
+    ``test_input_tail`` adds core's ``test_input_tail_days`` entry; unset, nothing is added.
     """
     experiment = load_experiment(config, resolve=resolve)
     walk = experiment["walk_forward"]
+    tail = split_policy_entries(parse_test_input_tail(experiment.get("test_input_tail")))
     return {
         "kind": "purged_walk_forward",
         "key": "trading_day",
@@ -531,6 +562,7 @@ def split_policy(
             "snapshot": experiment["sealed_holdout"].get("snapshot"),
             "claim_scope": experiment["sealed_holdout"].get("claim_scope"),
         },
+        **tail,
     }
 
 

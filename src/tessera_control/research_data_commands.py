@@ -52,6 +52,7 @@ from .dated_rows import (
     CUT_ROWS,
     DatedRowError,
     LogTampered,
+    check_event_bound,
     cut_available_at,
     write_cut,
     write_log_export,
@@ -574,6 +575,11 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                 raise StoreError("an as_of cut needs as_of")
             if stored["kind"] == "log_export" and set(stored) - {"connector_id", "kind"}:
                 raise StoreError("a log export takes only connector_id")
+            if "event_bound" in stored:
+                try:
+                    check_event_bound(stored["event_bound"])
+                except DatedRowError as error:
+                    raise StoreError(str(error)) from None
             return 201, self._insert(connection, live, "cut", stored)
 
         return self._mutate(principal, key, "POST", "/data/cuts", _digest(body), command)
@@ -847,6 +853,7 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                     sources=sources,
                     fields=request.get("fields"),
                     entities=request.get("entities"),
+                    event_bound=request.get("event_bound"),
                 )
             files = [
                 {"relative_path": name, "content": (directory / name).read_bytes()}
@@ -856,6 +863,9 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                 "manifest": manifest,
                 "available_at": cut_available_at(files[0]["content"], files[1]["content"]),
             }
+            if "event_bound" in manifest:
+                result["event_bound"] = manifest["event_bound"]
+                result["row_date_coverage"] = manifest["row_date_coverage"]
             published = self._replicate(storage, "cut", request_id)
             if published is not None:
                 result["storage_publish"] = {"ok": True, **published}
