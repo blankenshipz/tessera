@@ -892,6 +892,16 @@ class ControlClient:
         project = segment(project_id or self.config.project_id)
         return await self._request("GET", f"/projects/{project}/plan-seals")
 
+    async def split_lock(self, lock_id):
+        """One split lock with its leakage audits (read only)."""
+        return await self._request("GET", f"/split-locks/{segment(lock_id)}")
+
+    async def attempt_split_binding(self, attempt_id):
+        """The split lock an admitted attempt is bound to (read only)."""
+        return await self._request(
+            "GET", f"/experiment-attempts/{segment(attempt_id)}/split-binding"
+        )
+
     async def _pinned_get(self, path, as_of_cursor):
         return await self._request(
             "GET", path + _as_of(as_of_cursor), refusal_codes=CURSOR_REFUSALS

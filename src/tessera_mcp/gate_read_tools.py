@@ -1,4 +1,5 @@
-"""Read-only MCP tools for gate state an agent cannot otherwise see (plan seals).
+"""Read-only MCP tools for gate state an agent cannot otherwise see (plan seals, split
+locks and attempt split bindings).
 
 Every tool here changes nothing. They reuse ``experiments:read`` (no new scope) and are
 registered only when the credential's live scopes include it.
@@ -15,6 +16,8 @@ from tessera_mcp.client import ControlClient
 
 GATE_READ_TOOL_SCOPES = {
     "tessera_plan_seals": "experiments:read",
+    "tessera_split_lock": "experiments:read",
+    "tessera_attempt_split_binding": "experiments:read",
 }
 
 
@@ -37,3 +40,25 @@ def register_gate_read_tools(
             read, which is when submit, approval and input release refuse. Changes nothing.
             """
             return await client.plan_seals()
+
+    if GATE_READ_TOOL_SCOPES["tessera_split_lock"] in held:
+
+        @server.tool(annotations=read)
+        async def tessera_split_lock(lock_id: str) -> dict[str, Any]:
+            """Read one split lock in this project: its partitions, membership digest,
+            member count, dataset snapshot and every leakage audit naming it.
+
+            ``scientific_validity`` is always ``not_assessed``. A lock in another project
+            is ``not_found``. Changes nothing.
+            """
+            return await client.split_lock(lock_id)
+
+    if GATE_READ_TOOL_SCOPES["tessera_attempt_split_binding"] in held:
+
+        @server.tool(annotations=read)
+        async def tessera_attempt_split_binding(attempt_id: str) -> dict[str, Any]:
+            """Read the split lock (or lock set), seed and declared metrics an admitted
+            attempt is bound to. ``not_found`` when the attempt has no binding or is not in
+            this project. Changes nothing.
+            """
+            return await client.attempt_split_binding(attempt_id)

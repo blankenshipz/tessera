@@ -268,6 +268,8 @@ UNPINNED_READS = {
     ("POST", "/attempt-programs/{program_id}/scores/compute"),
     ("POST", "/data/availability-check"),
     ("GET", "/projects/{project_id}/plan-seals"),
+    ("GET", "/split-locks/{lock_id}"),
+    ("GET", "/experiment-attempts/{attempt_id}/split-binding"),
 }
 
 

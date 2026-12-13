@@ -199,8 +199,8 @@ def test_the_mcp_tool_is_read_only_and_registered_only_with_its_scope():
     assert asyncio.run(names(frozenset())) == {}
     assert asyncio.run(names(frozenset({"experiments:propose"}))) == {}
     tools = asyncio.run(names(frozenset({"experiments:read"})))
-    assert set(tools) == {"tessera_plan_seals"} == set(GATE_READ_TOOL_SCOPES)
-    assert tools["tessera_plan_seals"].annotations.readOnlyHint is True
+    assert "tessera_plan_seals" in set(tools) == set(GATE_READ_TOOL_SCOPES)
+    assert all(tool.annotations.readOnlyHint is True for tool in tools.values())
 
 
 def test_the_server_registers_the_tool_only_with_experiments_read():

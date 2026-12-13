@@ -29,6 +29,8 @@ _READS = {
     ("experiments", "show"),
     ("experiments", "version"),
     ("experiments", "plan-seals"),
+    ("experiments", "split-lock"),
+    ("experiments", "split-binding"),
     ("data", "connectors"),
     ("data", "requests"),
     ("data", "request"),
@@ -99,6 +101,16 @@ def add_research_owner_commands(subcommands: argparse._SubParsersAction) -> None
     )
     seals.add_argument("--project-id", required=True)
     _common(seals)
+    split_lock = verbs.add_parser(
+        "split-lock", help="one split lock with its leakage audits (read only)"
+    )
+    split_lock.add_argument("lock_id")
+    _common(split_lock)
+    binding = verbs.add_parser(
+        "split-binding", help="the split lock an admitted attempt is bound to (read only)"
+    )
+    binding.add_argument("attempt_id")
+    _common(binding)
     for name in ("lock", "reject"):
         decide = verbs.add_parser(name, help=f"{name} a pending version")
         decide.add_argument("version_id")
@@ -271,6 +283,11 @@ def _call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bool]:
         return "GET", "/experiments/versions/" + quote(arguments.version_id, safe=""), None, False
     if action == "plan-seals":
         path = f"/projects/{quote(arguments.project_id, safe='')}/plan-seals"
+        return "GET", path, None, False
+    if action == "split-lock":
+        return "GET", "/split-locks/" + quote(arguments.lock_id, safe=""), None, False
+    if action == "split-binding":
+        path = f"/experiment-attempts/{quote(arguments.attempt_id, safe='')}/split-binding"
         return "GET", path, None, False
     body = {"expected_content_digest": arguments.expected_content_digest}
     if arguments.rationale:
