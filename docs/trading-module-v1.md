@@ -205,8 +205,20 @@ the plan has none. The rules are in core and name no module:
    be on a sealed snapshot: an ordinary holdout claim, in any project, on a partition that
    shares only a common file (a README, say) with the pinned snapshot blocks the pinned holdout
    the same way. When that claim is in another project, the shared-file reason names no
-   campaign. The release re-check and the claim transaction check in one order: seal state, then
-   authority, then occupancy; when two refusals apply, the earlier one is reported.
+   campaign. When two refusals apply, the earlier check's is reported. The release re-check
+   first reads the plan seals (unreadable: `plan_seal_unreadable`) and refuses any input of the
+   stage as in rule 2 (`plan_sealed_input_refused`, or `sealed_partition` for an ordinary
+   sealed partition or a holdout stage's output); only when no input is refused does it consult
+   the plan check. That check, for a holdout stage on a pinned snapshot, is authority (rule 3,
+   `holdout_claim_not_planned`), then a claim on the digest in any scope, then a claim on a
+   shared-file copy (both `holdout_already_claimed`); for a holdout stage naming a copy of a
+   pinned snapshot it is `plan_sealed_input_refused`. The claim transaction, after handing a
+   stage its own still-authorised claim back and checking that its upstream stages succeeded,
+   reads the plan seals (`plan_seal_unreadable`); then, for a holdout stage on a pinned
+   snapshot, authority, then a claim on the digest in any scope; for any other holdout stage,
+   a copy of a pinned snapshot (`plan_sealed_input_refused`); then, for every holdout stage, a
+   claim on the same partition and scope in its own project; and last, for a holdout stage on a
+   pinned snapshot, a claim on a shared-file copy.
 6. **Fail closed.** A hook that raises or returns anything but a list of
    `{name, snapshot_id, digest}` entries refuses submit, approval and input release, and the
    data route is treated as sealed.
