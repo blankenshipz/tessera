@@ -45,5 +45,8 @@ Every new plan field is omitted from the dump when unset, so existing plan diges
 
 * The sealed cut must exist before the first lock, which needs vendor data first; a waiver is
   explicit and visible in the plan digest.
+* Upgrade: an instance already enabled on a LOCKED plan with a null snapshot fails its next
+  activation check (`config_refused:plan_holdout_not_sealed`). It must be repointed at a relock
+  that names the snapshot or states a waiver, which is a new plan digest.
 * The ordinal makes reruns visible; it does not prevent them.
 * None of these checks inspects what stage code does with its inputs.

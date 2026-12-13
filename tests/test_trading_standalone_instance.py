@@ -310,6 +310,15 @@ def test_inner_trading_only_instance(tmp_path, monkeypatch):
                 )
         finally:
             connection.close()
+    # A LOCKED plan whose sealed holdout names no snapshot (and states no waiver) is refused
+    # through the propose/approve route with the module's coded reason.
+    unsealed_holdout = {**extension()["sealed_holdout"], "snapshot": None}
+    unsealed = lock_plan("unsealed", extension(sealed_holdout=unsealed_holdout))
+    assert isinstance(unsealed, tuple), unsealed.text
+    refused = configure("enable", "en-unsealed", unsealed)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["code"] == "module_config_refused", refused.text
+    assert "config_refused:plan_holdout_not_sealed" in refused.json()["detail"], refused.text
     connection = _connect(database)
     try:
         assert get_state(connection, MODULE) is None
