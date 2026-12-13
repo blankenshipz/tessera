@@ -816,6 +816,12 @@ def _event_bound_test(event_bound: Any):
     )
 
 
+def check_event_bound(event_bound: Any) -> str:
+    """Return ``event_bound`` if it is a real UTC day or ``...Z`` instant; else raise."""
+    _event_bound_test(event_bound)
+    return event_bound
+
+
 def _coverage(views: list[DatedRowView]) -> dict[str, Any]:
     times = sorted((view.row.event_time for view in views), key=parse_utc)
     return {

@@ -196,3 +196,137 @@ def test_a_cut_without_a_bound_keeps_its_manifest_and_rows(tmp_path):
     }
     canonical = json.dumps(plain, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     assert raw == (canonical + "\n").encode()
+
+
+# -- the bound through the data command layer, the API and the MCP tool -------------------
+
+
+@pytest.fixture
+def data_world(tmp_path, monkeypatch):
+    import test_research_data_api as api_tests
+
+    from tessera_control import research_data_commands
+
+    monkeypatch.setitem(
+        research_data_commands.BUILTIN_CONNECTORS, "test.keyed", api_tests.KeyedConnector
+    )
+    monkeypatch.setattr(research_data_commands, "discover_connectors", lambda: ())
+    env, client, owner = api_tests._world(tmp_path)
+    (tmp_path / "files" / "day.csv").write_text(
+        "entity,field,event_time,value\n"
+        "s1,close,2026-01-02T21:00:00Z,10.5\n"
+        "s1,close,2026-01-05T21:00:00Z,11.5\n"
+    )
+    row = api_tests._ingest(
+        client, owner, "p1", window={"start": "2026-01-02", "end": "2026-01-05"}
+    ).json()
+    ran = api_tests._decide(client, f"/data/ingests/{row['id']}/run", row, owner, "r1").json()
+    assert ran["status"] == "succeeded", ran
+    return env, client, owner, api_tests
+
+
+def _execute(client, owner, api_tests, body, key):
+    proposed = api_tests._post(client, "/data/cuts", body, owner, "c" + key)
+    assert proposed.status_code == 201, proposed.text
+    cut = proposed.json()
+    path = f"/data/cuts/{cut['id']}/execute"
+    return cut, api_tests._decide(client, path, cut, owner, "x" + key).json()
+
+
+def test_execute_cut_with_an_event_bound_reports_bound_and_coverage(data_world):
+    _env, client, owner, api_tests = data_world
+    body = {"connector_id": "local.files", "as_of": "2099-01-01T00:00:00Z"}
+    cut, executed = _execute(client, owner, api_tests, body | {"event_bound": "2026-01-03"}, "1")
+    assert cut["request"]["event_bound"] == "2026-01-03"
+    assert executed["status"] == "succeeded", executed
+    result = executed["result"]
+    assert result["event_bound"] == "2026-01-03"
+    assert result["row_date_coverage"] == {
+        "first": "2026-01-02T21:00:00Z",
+        "last": "2026-01-02T21:00:00Z",
+        "rows": 1,
+        "by_source": {
+            "local.files": {
+                "first": "2026-01-02T21:00:00Z",
+                "last": "2026-01-02T21:00:00Z",
+                "rows": 1,
+            }
+        },
+    }
+    assert result["manifest"]["row_count"] == 1
+    assert result["available_at"] == "2099-01-01T00:00:00Z"
+    # Without the bound the request and result keep their old shape.
+    plain_cut, plain = _execute(client, owner, api_tests, body, "2")
+    assert "event_bound" not in plain_cut["request"]
+    assert plain["status"] == "succeeded", plain
+    assert set(plain["result"]) == {"manifest", "available_at"}
+    assert "event_bound" not in plain["result"]["manifest"]
+    assert plain["result"]["manifest"]["row_count"] == 2
+
+
+@pytest.mark.parametrize(
+    "bound", ["2026-02-30", "2026-01-03T21:00:00", "2026-01-03 21:00:00Z", "", "yesterday"]
+)
+def test_a_malformed_event_bound_is_refused_at_proposal(data_world, bound):
+    _env, client, owner, api_tests = data_world
+    body = {"connector_id": "local.files", "as_of": "2099-01-01T00:00:00Z", "event_bound": bound}
+    response = api_tests._post(client, "/data/cuts", body, owner, "bad")
+    assert response.status_code == 422, response.text
+
+
+def test_a_log_export_takes_no_event_bound(data_world):
+    _env, client, owner, api_tests = data_world
+    body = {"connector_id": "local.files", "kind": "log_export", "event_bound": "2026-01-03"}
+    assert api_tests._post(client, "/data/cuts", body, owner, "le").status_code == 422
+
+
+def test_an_event_bound_after_as_of_is_allowed(data_world):
+    _env, client, owner, api_tests = data_world
+    body = {
+        "connector_id": "local.files",
+        "as_of": "2099-01-01T00:00:00Z",
+        "event_bound": "2099-06-30T00:00:00Z",
+    }
+    _cut, executed = _execute(client, owner, api_tests, body, "3")
+    assert executed["status"] == "succeeded", executed
+    assert executed["result"]["row_date_coverage"]["rows"] == 2
+
+
+def test_the_mcp_propose_cut_tool_lists_and_forwards_an_optional_event_bound(tmp_path, data_world):
+    import asyncio
+
+    import httpx
+
+    from tessera_control.api import create_app
+    from tessera_mcp.client import ControlClient
+    from tessera_mcp.config import Config
+    from tessera_mcp.data_tools import DATA_TOOL_SCOPES
+    from tessera_mcp.server import create_server
+
+    env, _client, _owner, api_tests = data_world
+    api_tests._agent(env, ["data:read", "data:propose"], "mcp")
+    reference = tmp_path / "agent.token"
+    reference.write_text("synthetic-mcp-token-" + "x" * 30)
+    reference.chmod(0o600)
+    control = ControlClient(
+        Config("http://127.0.0.1:8765", reference, env.project["id"], "planner.local"),
+        httpx.ASGITransport(app=create_app(env.state)),
+    )
+    server = create_server(control, data_actions=frozenset(DATA_TOOL_SCOPES.values()))
+    tool = {t.name: t for t in asyncio.run(server.list_tools())}["tessera_data_propose_cut"]
+    schema = tool.inputSchema
+    assert "event_bound" in schema["properties"]
+    assert "event_bound" not in schema.get("required", [])
+    result = asyncio.run(
+        server.call_tool(
+            "tessera_data_propose_cut",
+            {
+                "connector_id": "local.files",
+                "as_of": "2099-01-01T00:00:00Z",
+                "event_bound": "2026-01-03",
+                "idempotency_key": "m1",
+            },
+        )
+    )
+    proposed = result[1] if isinstance(result, tuple) else result
+    assert proposed["request"]["event_bound"] == "2026-01-03"
