@@ -711,11 +711,17 @@ def write_cut(
     sources: Iterable[CutSource] = (),
     fields: Iterable[str] | None = None,
     entities: Iterable[str] | None = None,
+    event_bound: str | None = None,
 ) -> dict[str, Any]:
     """Write ``dated-rows.jsonl`` and ``dated-rows.json`` for the view at ``as_of``.
 
     The directory can then be adopted as an ordinary snapshot; its availability is
-    ``as_of`` (the cut asserts nothing arrived between its rows and ``as_of``)."""
+    ``as_of`` (the cut asserts nothing arrived between its rows and ``as_of``).
+
+    ``event_bound`` (a UTC day ``YYYY-MM-DD`` or a ``...Z`` instant) further excludes every
+    row whose ``event_time`` is after it, whatever ``as_of`` is; the manifest then records the
+    bound and the cut's ``row_date_coverage``. Without it the manifest is unchanged."""
+    within = None if event_bound is None else _event_bound_test(event_bound)
     if not isinstance(as_of, str) or not _AS_OF_RE.match(as_of):
         raise DatedRowError("as_of must be a UTC time like 2026-12-01T09:00:00Z")
     parse_available_at(as_of)
@@ -725,8 +731,17 @@ def write_cut(
         views = log.vintages(as_of, recorded_by=recorded_by, fields=fields, entities=entities)
     else:
         raise DatedRowError("mode must be latest or vintages")
+    if within is not None:
+        views = [view for view in views if within(view.row.event_time)]
     manifest = _manifest(
-        "as_of_cut", views, log, mode=mode, as_of=as_of, recorded_by=recorded_by, sources=sources
+        "as_of_cut",
+        views,
+        log,
+        mode=mode,
+        as_of=as_of,
+        recorded_by=recorded_by,
+        sources=sources,
+        event_bound=event_bound,
     )
     return _write(directory, views, manifest)
 
@@ -752,6 +767,7 @@ def _manifest(
     as_of: str | None = None,
     recorded_by: str | None = None,
     sources: Iterable[CutSource],
+    event_bound: str | None = None,
 ) -> dict[str, Any]:
     rows = cut_rows_bytes(views)
     through = _known_through(views)
@@ -773,7 +789,98 @@ def _manifest(
     if recorded_by is not None:
         parse_utc(recorded_by, name="recorded_by")
         manifest["recorded_by"] = recorded_by
+    if event_bound is not None:
+        manifest["event_bound"] = event_bound
+        manifest["row_date_coverage"] = _row_date_coverage(
+            views, by_source=bool(manifest["sources"])
+        )
     return manifest
+
+
+_DAY_BOUND_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+
+
+def _event_bound_test(event_bound: Any):
+    """A predicate on ``event_time`` text: is the row's event date within the bound?"""
+    if isinstance(event_bound, str) and _DAY_BOUND_RE.match(event_bound):
+        try:
+            day = datetime.strptime(event_bound, "%Y-%m-%d").date()
+        except ValueError:
+            raise DatedRowError("event_bound must be a real UTC day") from None
+        return lambda text: parse_utc(text).date() <= day
+    if isinstance(event_bound, str) and _AS_OF_RE.match(event_bound):
+        instant = parse_utc(event_bound, name="event_bound")
+        return lambda text: parse_utc(text) <= instant
+    raise DatedRowError(
+        "event_bound must be a UTC day like 2026-12-31 or a time like 2026-12-31T21:00:00Z"
+    )
+
+
+def _coverage(views: list[DatedRowView]) -> dict[str, Any]:
+    times = sorted((view.row.event_time for view in views), key=parse_utc)
+    return {
+        "first": times[0] if times else None,
+        "last": times[-1] if times else None,
+        "rows": len(times),
+    }
+
+
+def _row_date_coverage(views: list[DatedRowView], *, by_source: bool) -> dict[str, Any]:
+    coverage = _coverage(views)
+    if by_source:
+        groups: dict[str, list[DatedRowView]] = {}
+        for view in views:
+            groups.setdefault(view.row.source, []).append(view)
+        coverage["by_source"] = {name: _coverage(group) for name, group in sorted(groups.items())}
+    return coverage
+
+
+def cut_event_coverage(manifest_bytes: bytes) -> tuple[str, dict[str, Any]] | None:
+    """``(event_bound, row_date_coverage)`` from a cut manifest, or None for an unbounded cut.
+
+    Fail-closed: a manifest that carries either key must carry both, well formed, on an
+    ``as_of_cut``; anything else raises ``DatedRowError``. This reads the claim only;
+    ``cut_available_at`` checks it against the rows."""
+    try:
+        manifest = json.loads(manifest_bytes)
+    except (TypeError, ValueError):
+        raise DatedRowError("dated-rows manifest is not JSON") from None
+    if not isinstance(manifest, dict):
+        raise DatedRowError("dated-rows manifest is not an object")
+    if "event_bound" not in manifest and "row_date_coverage" not in manifest:
+        return None
+    if manifest.get("kind") != "as_of_cut":
+        raise DatedRowError("only an as_of_cut can carry an event_bound")
+    bound = manifest.get("event_bound")
+    _event_bound_test(bound)
+    coverage = manifest.get("row_date_coverage")
+    _check_coverage(coverage, allow_by_source=True)
+    return bound, coverage
+
+
+def _check_coverage(coverage: Any, *, allow_by_source: bool) -> None:
+    keys = {"first", "last", "rows"}
+    if not isinstance(coverage, dict) or not (
+        set(coverage) == keys or (allow_by_source and set(coverage) == keys | {"by_source"})
+    ):
+        raise DatedRowError("row_date_coverage must hold first, last and rows")
+    rows = coverage["rows"]
+    if not isinstance(rows, int) or isinstance(rows, bool) or rows < 0:
+        raise DatedRowError("row_date_coverage rows must be a non-negative integer")
+    first, last = coverage["first"], coverage["last"]
+    if rows == 0:
+        if first is not None or last is not None:
+            raise DatedRowError("an empty row_date_coverage has no first or last")
+    elif parse_utc(first, name="first") > parse_utc(last, name="last"):
+        raise DatedRowError("row_date_coverage first is after its last")
+    if "by_source" in coverage:
+        groups = coverage["by_source"]
+        if not isinstance(groups, dict):
+            raise DatedRowError("row_date_coverage by_source must be an object")
+        for name, group in groups.items():
+            if not isinstance(name, str) or not _SOURCE_RE.match(name):
+                raise DatedRowError("row_date_coverage by_source needs connector ids")
+            _check_coverage(group, allow_by_source=False)
 
 
 def _known_through(views: Iterable[DatedRowView]) -> str | None:
@@ -848,6 +955,15 @@ def cut_available_at(manifest_bytes: bytes, rows_bytes: bytes | None) -> str | N
         raise DatedRowError("a dated-rows cut needs an as_of like 2026-12-01T09:00:00Z")
     if through is not None and parse_utc(through) > parse_utc(as_of):
         raise DatedRowError("dated-rows cut contains rows known after its as_of")
+    claim = cut_event_coverage(manifest_bytes)
+    if claim is not None:
+        bound, coverage = claim
+        within = _event_bound_test(bound)
+        if not all(within(view.row.event_time) for view in views):
+            raise DatedRowError("dated-rows cut contains rows dated after its event_bound")
+        expected = _row_date_coverage(views, by_source=bool(manifest.get("sources")))
+        if coverage != expected:
+            raise DatedRowError("dated-rows row_date_coverage does not match its rows")
     return as_of
 
 
