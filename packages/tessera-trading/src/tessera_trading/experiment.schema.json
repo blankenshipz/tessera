@@ -558,6 +558,30 @@
       "title": "SealedHoldout",
       "type": "object"
     },
+    "TestInputTailDeclaration": {
+      "additionalProperties": false,
+      "description": "How long after a fold's test end its event-bounded test inputs may be available\n(``days``) and the label horizon their event bound may reach (``horizon_sessions``, which\nmust equal ``label_horizon_sessions``). See docs/trading-fold-inputs.md.",
+      "properties": {
+        "days": {
+          "maximum": 120,
+          "minimum": 1,
+          "title": "Days",
+          "type": "integer"
+        },
+        "horizon_sessions": {
+          "maximum": 10000,
+          "minimum": 1,
+          "title": "Horizon Sessions",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "days",
+        "horizon_sessions"
+      ],
+      "title": "TestInputTailDeclaration",
+      "type": "object"
+    },
     "WalkForward": {
       "additionalProperties": false,
       "properties": {
@@ -610,7 +634,7 @@
     }
   },
   "additionalProperties": false,
-  "description": "The format of a Trading plan experiment. Values belong to the instance.",
+  "description": "The format of a Trading plan experiment. Values belong to the instance.\n\n``test_input_tail`` is optional and left out of the dump when unset, so a plan without it\nkeeps its digest and its split policy.",
   "properties": {
     "status": {
       "enum": [
@@ -766,6 +790,17 @@
       },
       "title": "Metric Categories",
       "type": "array"
+    },
+    "test_input_tail": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TestInputTailDeclaration"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     }
   },
   "required": [

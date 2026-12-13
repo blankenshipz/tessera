@@ -73,8 +73,10 @@ The trading plan value is an object:
 policy partition, lock digest and plan digest. Adding a tail later changes the lock; that is the
 intended cost.
 
-Wiring `test_input_tail` into the trading experiment format and its `split_policy` hook is a
-separate step; until then the helper validates the value but plans do not yet carry it.
+The trading experiment format carries `test_input_tail` as an optional field, validated with
+these rules; it is left out of the plan's dump when unset. The module's `split_policy` hook
+reports `test_input_tail_days` only when the plan declares a tail, and a fold lock built for such
+a plan records that value in its policy record, which is where core reads it.
 
 ## The admission rule
 

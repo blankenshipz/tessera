@@ -28,6 +28,7 @@ from pydantic import (
     Field,
     SerializerFunctionWrapHandler,
     StrictBool,
+    StrictInt,
     StringConstraints,
     model_serializer,
     model_validator,
@@ -41,6 +42,12 @@ from tessera_control.research_modules import (
     ResearchModuleManifest,
 )
 from tessera_trading.delisting import delisting_pin_problem, pinned_inputs
+from tessera_trading.fold_tail import (
+    MAX_TAIL_DAYS,
+    check_tail_matches_plan,
+    parse_test_input_tail,
+    split_policy_entries,
+)
 from tessera_trading.scoring import (  # noqa: F401 - re-export
     periods_bytes,
     write_declaration_output,
@@ -259,8 +266,22 @@ class DelistingPolicyRef(_Card):
     accept_assumed: StrictBool = False
 
 
+class TestInputTailDeclaration(_Card):
+    """How long after a fold's test end its event-bounded test inputs may be available
+    (``days``) and the label horizon their event bound may reach (``horizon_sessions``, which
+    must equal ``label_horizon_sessions``). See docs/trading-fold-inputs.md."""
+
+    __test__ = False  # not a pytest class despite its name
+
+    days: Annotated[StrictInt, Field(ge=1, le=MAX_TAIL_DAYS)]
+    horizon_sessions: Annotated[StrictInt, Field(ge=1, le=10_000)]
+
+
 class TradingExperiment(_Card):
-    """The format of a Trading plan experiment. Values belong to the instance."""
+    """The format of a Trading plan experiment. Values belong to the instance.
+
+    ``test_input_tail`` is optional and left out of the dump when unset, so a plan without it
+    keeps its digest and its split policy."""
 
     status: Literal["EXAMPLE", "DRAFT", "LOCKED"]
     status_note: Text
@@ -289,6 +310,14 @@ class TradingExperiment(_Card):
     features: Annotated[list[Text], Field(min_length=1, max_length=10_000)]
     kill_rule: Text
     metric_categories: list[Text]
+    test_input_tail: TestInputTailDeclaration | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_tail(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = handler(self)
+        if data.get("test_input_tail") is None:
+            data.pop("test_input_tail", None)
+        return data
 
     @model_validator(mode="after")
     def _coherent(self) -> TradingExperiment:
@@ -309,6 +338,9 @@ class TradingExperiment(_Card):
             raise ValueError("sealed_holdout must start after walk_forward.end")
         if sorted(self.required_checks) != sorted(REQUIRED_CHECKS):
             raise ValueError("required_checks must be exactly the module's required checks")
+        if self.test_input_tail is not None:
+            tail = parse_test_input_tail(self.test_input_tail.model_dump())
+            check_tail_matches_plan(tail, label_horizon_sessions=self.label_horizon_sessions)
         return self
 
 
@@ -455,10 +487,12 @@ def split_policy(
     """SplitPolicy interface: the experiment's purged walk-forward parameters.
 
     The Research base builds day-keyed folds with
-    ``tessera_control.split_policy.purged_walk_forward`` from these values.
+    ``tessera_control.split_policy.purged_walk_forward`` from these values. A declared
+    ``test_input_tail`` adds core's ``test_input_tail_days`` entry; unset, nothing is added.
     """
     experiment = load_experiment(config, resolve=resolve)
     walk = experiment["walk_forward"]
+    tail = split_policy_entries(parse_test_input_tail(experiment.get("test_input_tail")))
     return {
         "kind": "purged_walk_forward",
         "key": "trading_day",
@@ -473,6 +507,7 @@ def split_policy(
             "snapshot": experiment["sealed_holdout"].get("snapshot"),
             "claim_scope": experiment["sealed_holdout"].get("claim_scope"),
         },
+        **tail,
     }
 
 
