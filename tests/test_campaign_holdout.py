@@ -1214,6 +1214,38 @@ def test_a_plan_sealed_input_is_refused_again_at_release(tmp_path, _synthetic_mo
     assert "plan_sealed_input_refused" in attempt["failure_detail"]
 
 
+def test_the_release_recheck_skips_the_plan_check_when_an_input_is_refused(
+    tmp_path, _synthetic_module, monkeypatch
+):
+    """Rule 5's order: an input refused at the release re-check is reported, and the plan check
+    is not consulted, so a plan check that would raise cannot replace the input refusal."""
+    from tessera_control import campaign_holdout
+    from tessera_control.plan_seals import PlanSealRefused
+
+    world = _world(tmp_path)
+    env = world.env
+    labels = _labels(world)
+    reader = world.campaign(_reader(env, labels))  # approved while no plan seals it
+    _pause(world, reader["id"], 1)
+    _lock_plan_pinning(world, *labels)
+    calls: list[str] = []
+
+    def spy(connection, spec, stage, *args, **kwargs):
+        calls.append(stage.key)
+        raise PlanSealRefused("plan_seal_unreadable", "probe")
+
+    monkeypatch.setattr(campaign_holdout, "plan_holdout_refusal", spy)
+    _pause(world, reader["id"], 0)
+    world.tick_all(reader["id"])
+
+    assert world.status(reader["id"]) == "failed", dump(world, reader["id"])
+    (attempt,) = world.attempts(reader["id"])
+    assert attempt["failure_class"] == "sealed_partition"
+    assert attempt["failure_detail"].startswith("plan_sealed_input_refused:")
+    assert attempt["release_id"] is None and attempt["grant_id"] is None
+    assert calls == []
+
+
 def test_an_unreadable_seal_refuses_submit_and_release(tmp_path, _synthetic_module, monkeypatch):
     from tessera_control.campaign_holdout import route_data_class_sealed
 
@@ -2217,6 +2249,28 @@ def test_the_runner_message_names_a_same_project_claim(
     (final,) = _final_attempts(world, campaign["id"])
     assert final["failure_class"] == "holdout_already_claimed"
     assert final["failure_detail"] == "claimed by campaign campaign_first stage final (scored)"
+
+
+@pytest.mark.parametrize("path", ["any_scope", "same_project"])
+def test_every_occupied_return_of_open_claim_carries_project_id(tmp_path, _modules, path):
+    """Both lookups behind ``open_claim``'s ``(False, other)`` tag ``other`` with a
+    ``project_id``: the any-scope lookup of a plan-sealed partition with the claim's own
+    project, the same-project lookup with the campaign's project."""
+    if path == "any_scope":
+        world, labels, recorded = _plan_world(tmp_path)
+        _foreign_claim(world, labels[1])
+        spec = _pinned(world.env, labels, recorded)
+        expected = "project_other"
+    else:
+        world = _world(tmp_path)
+        labels = _labels(world)
+        _insert_claim_row(world, "campaign_first", labels[1], SCOPE, "scored")
+        spec = _spec(world.env, labels)
+        expected = world.env.project["id"]
+    (held, found), claims = _open_direct(world, spec, "campaign_second")
+    assert held is False and claims == 0
+    assert found["campaign_id"] == "campaign_first"
+    assert found["project_id"] == expected
 
 
 def test_claim_holder_reason_fails_closed():

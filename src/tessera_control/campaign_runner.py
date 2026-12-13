@@ -4705,15 +4705,18 @@ class CampaignRunner:
                 reason = holdout.sealed_input_refusal(
                     connection, ctx.campaign["project_id"], spec_stage
                 )
-                planned = holdout.plan_holdout_refusal(
-                    connection,
-                    ctx.spec,
-                    spec_stage,
-                    ctx.campaign["id"],
-                    project_id=ctx.campaign["project_id"],
-                )
-                if reason is None and planned is not None:
-                    reason = f"{planned[0]}: {planned[1]}"
+                # The plan check runs only when no input is refused, so an input refusal is
+                # reported even if the plan check would raise (rule 5's order).
+                if reason is None:
+                    planned = holdout.plan_holdout_refusal(
+                        connection,
+                        ctx.spec,
+                        spec_stage,
+                        ctx.campaign["id"],
+                        project_id=ctx.campaign["project_id"],
+                    )
+                    if planned is not None:
+                        reason = f"{planned[0]}: {planned[1]}"
             except PlanSealRefused as error:
                 reason = str(error)
         if reason is None:

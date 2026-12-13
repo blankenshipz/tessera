@@ -221,7 +221,11 @@ the plan has none. The rules are in core and name no module:
    snapshot, authority, then a claim on the digest in any scope; for any other holdout stage,
    a copy of a pinned snapshot (`plan_sealed_input_refused`); then, for every holdout stage, a
    claim on the same partition and scope in its own project; and last, for a holdout stage on a
-   pinned snapshot, a claim on a shared-file copy.
+   pinned snapshot, a claim on a shared-file copy. When the claim transaction finds a claim on
+   the digest in any scope, or on the same partition and scope in its own project, the attempt
+   fails with failure class `holdout_already_claimed` and an unprefixed "claimed ..." detail;
+   the shared-file copy refusal in the same transaction fails it with `sealed_partition` and a
+   reason starting `holdout_already_claimed:`.
 6. **Fail closed.** A hook that raises or returns anything but a list of
    `{name, snapshot_id, digest}` entries refuses submit, approval and input release, and the
    data route is treated as sealed.
@@ -232,7 +236,10 @@ lock holds no input available after the first test day, so a holdout input hones
 after the sealed window is refused. Admitting it is deferred, not designed.
 
 Refusal codes. At submit and approval they are a 409 carrying the code; before an input
-release the attempt fails with `sealed_partition` and the reason starts with the code:
+release the attempt fails with `sealed_partition` and the reason starts with the code. One
+exception: when the claim transaction finds the digest already claimed (in any scope) or the
+same partition and scope claimed in the project, the attempt fails with failure class
+`holdout_already_claimed` itself and an unprefixed "claimed ..." detail:
 
 | Code | When |
 |---|---|
