@@ -1,9 +1,9 @@
 """Probe: what an unscored (plan-0-style) study needs from the platform.
 
-An unscored plan is a locked plan with valid scoring terms (the format requires them) and no
-``scoring.gate_stage``, whose campaign has no gate stage and submits nothing for scoring: it
-writes one summary file, no periods file and no evidence series. It must lock as a counted
-ledger entry, and nothing may gate-score it later. One test per link of the chain:
+An unscored plan is a locked plan with valid scoring terms (the format requires them) that
+marks ``scoring.unscored: true``, whose campaign has no gate stage and submits nothing for
+scoring: it writes one summary file, no periods file and no evidence series. It must lock as a
+counted ledger entry, and nothing may gate-score it later. One test per link of the chain:
 
 1. the plan validates and its digest is stable;
 2. it locks (lock-requires-seal: a documented ``seal_waiver`` or a sealed snapshot);
@@ -42,11 +42,12 @@ from tessera_control.store import _connect, canonical_digest
 SUMMARY = {"name": "summary", "path": "summary.json", "kind": "other", "max_bytes": 16384}
 SUMMARY_BYTES = json.dumps({"example_statistic": 0.0})
 
-PENDING_ADMISSION = pytest.mark.xfail(
-    strict=True,
-    reason="plan0-admission: purged_walk_forward refuses a strict campaign with no "
-    "gate_evidence stage (split_evidence_missing)",
-)
+UNSCORED = {"unscored": True}
+
+
+def _unscored(tmp_path) -> Real:
+    """A store whose module runs a locked plan marking ``scoring.unscored``."""
+    return Real(tmp_path, scoring=UNSCORED)
 
 
 def _unscored_spec(real: Real, keys=("summary",), outputs=(SUMMARY,)) -> dict:
@@ -89,19 +90,36 @@ def _ledger(real: Real) -> tuple[int, list[dict], list[dict]]:
 # Link 1: the plan validates and its digest is stable.
 
 
+def _unscored_trading_plan() -> dict:
+    plan = trading_plan_content()
+    return plan | {"scoring": plan["scoring"] | UNSCORED}
+
+
 def test_link1_unscored_trading_plan_validates_with_a_stable_digest(monkeypatch):
-    extension = trading().validate_experiment(trading_plan_content())
+    extension = trading().validate_experiment(_unscored_trading_plan())
+    assert extension["scoring"]["unscored"] is True
     assert "gate_stage" not in extension["scoring"]
     assert "gate_output" not in extension["scoring"]
-    again = trading().validate_experiment(trading_plan_content())
+    again = trading().validate_experiment(_unscored_trading_plan())
+    content = {"title": "Synthetic plan", "extensions": {"trading": extension}}
+    digest = canonical_digest(content)
+    assert digest != PLACEHOLDER_PLAN_DIGEST  # the marker is content, so it is the digest
+    assert canonical_digest({**content, "extensions": {"trading": again}}) == digest
+    # The core reads valid scoring terms marking the plan unscored, naming no scored stage.
+    terms = _terms_of(monkeypatch, extension["scoring"])
+    assert terms.unscored is True and terms.as_dict()["unscored"] is True
+    assert terms.gate_stage is None and terms.gate_output is None
+
+
+def test_link1_a_plan_without_the_marker_keeps_its_digest(monkeypatch):
+    """The new key is omitted when unset: the placeholder plan's dump and digest are the ones
+    pinned before the field existed, and the core reads it as scored."""
+    extension = trading().validate_experiment(trading_plan_content())
+    assert "unscored" not in extension["scoring"]
     content = {"title": "Synthetic plan", "extensions": {"trading": extension}}
     assert canonical_digest(content) == PLACEHOLDER_PLAN_DIGEST
-    assert canonical_digest({**content, "extensions": {"trading": again}}) == (
-        PLACEHOLDER_PLAN_DIGEST
-    )
-    # The core reads valid scoring terms that name no scored stage.
     terms = _terms_of(monkeypatch, extension["scoring"])
-    assert terms.gate_stage is None and terms.gate_output is None
+    assert terms.unscored is False and "unscored" not in terms.as_dict()
 
 
 # Link 2: it locks.
@@ -109,15 +127,15 @@ def test_link1_unscored_trading_plan_validates_with_a_stable_digest(monkeypatch)
 
 def test_link2_unscored_trading_plan_passes_lock_requires_seal():
     for holdout in (_holdout(seal_waiver=WAIVER), _holdout(snapshot=SNAPSHOT)):
-        plan = trading_plan_content(sealed_holdout=holdout)
+        plan = _unscored_trading_plan() | {"sealed_holdout": holdout}
         trading().validate_instance_config(CONFIG, resolve=lambda *_args, p=plan: dict(p))
     with pytest.raises(InstanceConfigRefused):
-        plan = trading_plan_content(sealed_holdout=_holdout())
+        plan = _unscored_trading_plan() | {"sealed_holdout": _holdout()}
         trading().validate_instance_config(CONFIG, resolve=lambda *_args: dict(plan))
 
 
 def test_link2_unscored_plan_locks_and_enables_through_the_routes(tmp_path):
-    real = Real(tmp_path)  # locks the plan and enables the module through their routes
+    real = _unscored(tmp_path)  # locks the plan and enables the module through their routes
     connection = _connect(real.env.state / "tessera.sqlite3")
     try:
         terms = plan_scoring_terms(connection, MODULE)
@@ -128,7 +146,8 @@ def test_link2_unscored_plan_locks_and_enables_through_the_routes(tmp_path):
     finally:
         connection.close()
     assert row["status"] == "locked"
-    assert terms.gate_stage is None and terms.plan_digest == real.plan[1]
+    assert terms.unscored is True and terms.plan_digest == real.plan[1]
+    assert terms.gate_stage is None
     assert "purged_walk_forward" in get_module(MODULE).manifest.required_checks
 
 
@@ -138,7 +157,7 @@ def test_link2_unscored_plan_locks_and_enables_through_the_routes(tmp_path):
 def test_link3_lane3_planned_stage_check_does_not_refuse_an_unscored_plan(tmp_path):
     """Lane 3's own check, alone: a plan that names no stage admits a spec with no gate
     stage. (The refusal in the end-to-end tests below comes from an earlier rule.)"""
-    real = Real(tmp_path)
+    real = _unscored(tmp_path)
     spec = campaign_store.parse_spec_json(json.dumps(_unscored_spec(real)))
     connection = _connect(real.env.state / "tessera.sqlite3")
     try:
@@ -147,39 +166,90 @@ def test_link3_lane3_planned_stage_check_does_not_refuse_an_unscored_plan(tmp_pa
         connection.close()
 
 
-@PENDING_ADMISSION
 @pytest.mark.parametrize("keys", [("summary",), ("prepare", "summary")])
 def test_link3_strict_campaign_without_gate_stage_is_admitted_at_submit(tmp_path, keys):
-    real = Real(tmp_path)
+    real = _unscored(tmp_path)
     submitted = real.env.submit(spec=_unscored_spec(real, keys))
     assert submitted["status"] == "submitted"
 
 
-@PENDING_ADMISSION
 @pytest.mark.parametrize("keys", [("summary",), ("prepare", "summary")])
 def test_link3_strict_campaign_without_gate_stage_is_admitted_at_approval(
     tmp_path, monkeypatch, keys
 ):
-    real = Real(tmp_path)
+    real = _unscored(tmp_path)
     with monkeypatch.context() as patch:
         _bypass_admission(patch)  # isolate approval from the submit-time refusal
         submitted = real.env.submit(spec=_unscored_spec(real, keys))
     assert real.env.approve(submitted)["status"] != "submitted"
 
 
-def test_link3_observed_refusal_is_split_evidence_missing(tmp_path):
-    """Pins today's refusal (the probe's evidence), at the level both submit and approval
-    call; remove when the PENDING_ADMISSION tests pass."""
-    real = Real(tmp_path)
-    spec = campaign_store.parse_spec_json(json.dumps(_unscored_spec(real)))
+def _check(real: Real, spec: dict, checks) -> None:
+    parsed = campaign_store.parse_spec_json(json.dumps(spec))
     connection = _connect(real.env.state / "tessera.sqlite3")
     try:
-        with pytest.raises(RequiredCheckRefused) as refused:
-            check_required_checks(connection, spec, ("purged_walk_forward",))
+        check_required_checks(connection, parsed, tuple(checks))
     finally:
         connection.close()
+
+
+def test_link3_a_plan_without_the_marker_still_demands_a_gate_stage(tmp_path):
+    """The ordinary rule did not loosen: without ``scoring.unscored`` a strict campaign with no
+    gate stage is still ``split_evidence_missing``."""
+    real = Real(tmp_path)
+    with pytest.raises(RequiredCheckRefused) as refused:
+        _check(real, _unscored_spec(real), ("purged_walk_forward",))
     assert refused.value.code == "required_check_failed"
     assert "split_evidence_missing" in str(refused.value)
+
+
+def test_link3_a_gate_stage_under_an_unscored_plan_is_refused_at_submit_and_approval(
+    tmp_path, monkeypatch
+):
+    real = _unscored(tmp_path)
+    with pytest.raises(RequiredCheckRefused) as refused:
+        real.env.submit(spec=real.spec())
+    assert refused.value.code == "score_plan_unscored"
+    with monkeypatch.context() as patch:
+        _bypass_admission(patch)  # reach approval with a spec submit would refuse
+        submitted = real.env.submit(spec=real.spec())
+    with pytest.raises(RequiredCheckRefused) as refused:
+        real.env.approve(submitted)
+    assert refused.value.code == "score_plan_unscored"
+
+
+def test_link3_an_unscored_campaign_must_bind_the_plan(tmp_path):
+    real = _unscored(tmp_path)
+    with pytest.raises(RequiredCheckRefused) as refused:
+        spec = {k: v for k, v in _unscored_spec(real).items() if k != "experiments"}
+        _check(real, spec, ("purged_walk_forward",))
+    assert refused.value.code == "score_plan_unscored"
+    assert "bind the unscored plan" in str(refused.value)
+
+
+@pytest.mark.parametrize("check", ["purged_walk_forward", "beat_baseline_and_null"])
+def test_link3_each_admission_check_alone_applies_the_unscored_rules(tmp_path, check):
+    """Each verifier repeats the rules, so neither depends on the other running first."""
+    real = _unscored(tmp_path)
+    _check(real, _unscored_spec(real), (check,))
+    with pytest.raises(RequiredCheckRefused) as refused:
+        _check(real, real.spec(), (check,))
+    assert (refused.value.code, refused.value.check) == ("score_plan_unscored", check)
+    assert "gate stage" in str(refused.value)
+
+
+def test_link3_a_gate_binding_without_a_gate_stage_is_refused(tmp_path):
+    real = _unscored(tmp_path)
+    gate = next(b for b in real.spec()["experiments"] if b["role"] == "gate")
+    spec = _unscored_spec(real)
+    spec["experiments"] = [
+        *spec["experiments"],
+        {k: v for k, v in gate.items() if k != "stage_keys"},
+    ]
+    for check in ("purged_walk_forward", "beat_baseline_and_null"):
+        with pytest.raises(RequiredCheckRefused) as refused:
+            _check(real, spec, (check,))
+        assert refused.value.code == "score_plan_unscored"
 
 
 # Link 4: the run is receipted and counted, with no score.
@@ -196,9 +266,8 @@ def _assert_counted_without_score(real: Real, campaign_id: str, n_before: int) -
     assert scores == []
 
 
-@PENDING_ADMISSION
 def test_link4_unscored_run_is_receipted_and_counted_without_a_score(tmp_path):
-    real = Real(tmp_path)
+    real = _unscored(tmp_path)
     n_before, _, _ = _ledger(real)
     _assert_counted_without_score(real, _run_unscored(real, _unscored_spec(real)), n_before)
 
@@ -206,7 +275,7 @@ def test_link4_unscored_run_is_receipted_and_counted_without_a_score(tmp_path):
 def test_link4_ledger_half_counts_an_unscored_run(tmp_path, monkeypatch):
     """The ledger half alone, with admission bypassed: the runner's completion counts a
     receipted run that submitted nothing for scoring."""
-    real = Real(tmp_path)
+    real = _unscored(tmp_path)
     _bypass_admission(monkeypatch)
     n_before, _, _ = _ledger(real)
     _assert_counted_without_score(real, _run_unscored(real, _unscored_spec(real)), n_before)

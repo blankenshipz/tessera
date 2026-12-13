@@ -352,6 +352,18 @@
           ],
           "default": null,
           "title": "Gate Output"
+        },
+        "unscored": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Unscored"
         }
       },
       "required": [

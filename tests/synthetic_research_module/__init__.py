@@ -18,6 +18,7 @@ from pydantic import (
     ConfigDict,
     Field,
     SerializerFunctionWrapHandler,
+    StrictBool,
     StringConstraints,
     model_serializer,
     model_validator,
@@ -145,6 +146,8 @@ class Scoring(_OmitNone):
     )
     # The campaign stage whose output is the gate score's returns; absent means any gate stage.
     gate_stage: Key | None = None
+    # Mirrors Trading's: present only as true, the plan takes no score.
+    unscored: StrictBool | None = None
 
     @model_validator(mode="after")
     def _distinct_names(self) -> Scoring:
@@ -154,6 +157,14 @@ class Scoring(_OmitNone):
         _unique(labels, "diagnostics")
         if "gate" in labels:
             raise ValueError("a scoring diagnostic may not be labelled gate")
+        if self.unscored is False:
+            raise ValueError("scoring.unscored may only be true; omit it for a scored plan")
+        if self.unscored:
+            for name in ("gate_stage", "series", "criteria", "declarations", "diagnostics"):
+                if getattr(self, name) is not None:
+                    raise ValueError(
+                        f"scoring.unscored excludes scoring.{name}: an unscored plan takes no score"
+                    )
         return self
 
 
@@ -184,6 +195,8 @@ class SyntheticExperiment(_Card):
             raise ValueError("sealed_holdout must start after walk_forward.end")
         if sorted(self.required_checks) != sorted(REQUIRED_CHECKS):
             raise ValueError("required_checks must be exactly the module's required checks")
+        if self.scoring.unscored and self.sealed_holdout.claim_scope is not None:
+            raise ValueError("an unscored plan authorises no sealed-holdout claim")
         return self
 
 

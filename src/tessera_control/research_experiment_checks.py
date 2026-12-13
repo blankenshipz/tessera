@@ -12,7 +12,9 @@ experiments that make those checks machine-checkable (adversarial review 2: H-5,
   machine-readable ``criteria`` are each measured by a bound gate stage: the criterion's
   ``stage_key`` (or any of the binding's ``stage_keys``) has ``gate_evidence`` declaring the
   metric. That the criteria compare against the baseline and the null is what the owner locked;
-  the platform checks that the bar is declared and measured, not its meaning.
+  the platform checks that the bar is declared and measured, not its meaning. Under a module
+  plan that marks ``scoring.unscored`` the campaign makes no gate claim: it passes when it has
+  no gate binding and no gate stage, and is refused with ``score_plan_unscored`` otherwise.
 
 ``purged_walk_forward`` stays unverifiable here: it needs split-lock partition checks in the
 campaign holdout and gate-evidence lanes.
@@ -122,6 +124,10 @@ def unmeasured_criteria(binding: Any, content: dict[str, Any], spec: Any) -> lis
 
 
 def verify_beat_baseline_and_null(connection: sqlite3.Connection, spec: Any) -> None:
+    from .research_split_checks import unscored_plan_admitted
+
+    if unscored_plan_admitted(connection, spec, BEAT_BASELINE_AND_NULL):
+        return
     gates = _bound(connection, spec, "gate")
     if not gates:
         raise _fail(

@@ -237,6 +237,17 @@ def _unique(values: list[str], what: str) -> None:
         raise ValueError(f"scoring.{what} repeats a name")
 
 
+# The scoring keys that describe a score, so an unscored plan may set none of them.
+UNSCORED_EXCLUDES = (
+    "gate_stage",
+    "gate_output",
+    "series",
+    "criteria",
+    "declarations",
+    "diagnostics",
+)
+
+
 class Scoring(_OmitNone):
     """The pre-registered scoring terms. A gate score reads these from the locked plan and
     refuses a different value (core ``score_terms``); a caller never chooses them."""
@@ -262,6 +273,10 @@ class Scoring(_OmitNone):
     gate_stage: Key | None = None
     # The output path on the scored stage that must hold the returns; absent means any output.
     gate_output: Annotated[str, StringConstraints(min_length=1, max_length=4000)] | None = None
+    # Present only as ``true``: the plan takes no score, ever (no gate stage, no gate or
+    # diagnostic score, no holdout claim). Omitted from the dump when unset, so a plan without
+    # it keeps its digest; the base terms above stay required and are inert under it.
+    unscored: StrictBool | None = None
 
     @field_validator("gate_output")
     @classmethod
@@ -282,6 +297,14 @@ class Scoring(_OmitNone):
         _unique(labels, "diagnostics")
         if "gate" in labels:
             raise ValueError("a scoring diagnostic may not be labelled gate")
+        if self.unscored is False:
+            raise ValueError("scoring.unscored may only be true; omit it for a scored plan")
+        if self.unscored:
+            for name in UNSCORED_EXCLUDES:
+                if getattr(self, name) is not None:
+                    raise ValueError(
+                        f"scoring.unscored excludes scoring.{name}: an unscored plan takes no score"
+                    )
         return self
 
 
@@ -376,6 +399,8 @@ class TradingExperiment(_Card):
         if self.test_input_tail is not None:
             tail = parse_test_input_tail(self.test_input_tail.model_dump())
             check_tail_matches_plan(tail, label_horizon_sessions=self.label_horizon_sessions)
+        if self.scoring.unscored and self.sealed_holdout.claim_scope is not None:
+            raise ValueError("an unscored plan authorises no sealed-holdout claim")
         return self
 
     @model_serializer(mode="wrap")

@@ -10,7 +10,9 @@ stored digest) must list an output whose sha256 is the digest of the canonical J
 returns (``periods_digest``).
 
 Domain-neutral: the module decides what the terms are (its extension model validates them);
-core only reads four typed fields.
+core reads the six base terms and the optional ones it knows. ``scoring.unscored: true`` marks
+a plan that takes no score at all (no gate stage, no gate or diagnostic score, no holdout
+claim); the marker is plan content, so a digest is unscored for ever or never.
 """
 
 from __future__ import annotations
@@ -50,6 +52,16 @@ SCORE_DECLARATION_BASIS_MISMATCH = "score_declaration_basis_mismatch"
 SCORE_INPUT_INVALID = "score_input_invalid"
 SCORE_STAGE_NOT_PLANNED = "score_stage_not_planned"
 SCORE_STAGE_PARTIAL = "score_stage_partial"
+SCORE_PLAN_UNSCORED = "score_plan_unscored"
+# The scoring keys that describe a score, so an unscored plan may set none of them.
+UNSCORED_EXCLUDES = (
+    "gate_stage",
+    "gate_output",
+    "series",
+    "criteria",
+    "declarations",
+    "diagnostics",
+)
 
 
 class ScoreTermsRefused(ValueError):  # noqa: N818 - condition name
@@ -131,6 +143,8 @@ class PlanScoringTerms:
     gate_stage: str | None = None
     # The output path on the scored stage that must hold the returns; ``None`` means any output.
     gate_output: str | None = None
+    # ``scoring.unscored: true``: the plan takes no score, ever.
+    unscored: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -156,6 +170,8 @@ class PlanScoringTerms:
             out["gate_stage"] = self.gate_stage
         if self.gate_output is not None:
             out["gate_output"] = self.gate_output
+        if self.unscored:
+            out["unscored"] = True
         return out
 
 
@@ -477,8 +493,7 @@ def check_declarations(
                 raise ScoreTermsRefused(
                     SCORE_DECLARATION_UNBOUND,
                     f"declaration {declared.name!r} is not an output of gate stage "
-                    f"{stage_key!r}'s final succeeded attempt"
-                    + (f" ({reason})" if reason else ""),
+                    f"{stage_key!r}'s final succeeded attempt" + (f" ({reason})" if reason else ""),
                 )
             if item["kind"] != declared.kind or item["rule_id"] != declared.rule_id:
                 raise ScoreTermsRefused(
@@ -800,9 +815,7 @@ def check_pinned_inputs_all(
     for key in sorted(gate_stage_keys):
         stage = stages.get(key)
         attempts = [
-            item
-            for item in ((stage or {}).get("attempts") or ())
-            if isinstance(item, Mapping)
+            item for item in ((stage or {}).get("attempts") or ()) if isinstance(item, Mapping)
         ]
         if not attempts:
             raise ScoreTermsRefused(
@@ -967,6 +980,23 @@ def _plan_gate_stage(terms: Mapping[str, Any]) -> str | None:
     return value
 
 
+def scoring_marks_unscored(terms: Any) -> bool:
+    """Whether a raw ``scoring`` object marks its plan unscored (exactly JSON ``true``). Reads
+    nothing else, so a refusal keyed on it does not depend on the other terms parsing."""
+    return isinstance(terms, Mapping) and terms.get("unscored") is True
+
+
+def _plan_unscored(terms: Mapping[str, Any]) -> bool:
+    """The optional ``scoring.unscored``: absent means a scored plan; present, it must be
+    ``true`` and stand beside none of the keys that describe a score, else the plan's terms
+    are invalid (one plan, one encoding, one digest)."""
+    if "unscored" not in terms:
+        return False
+    if terms["unscored"] is not True or any(key in terms for key in UNSCORED_EXCLUDES):
+        raise _invalid("unscored")
+    return True
+
+
 def _plan_gate_output(terms: Mapping[str, Any]) -> str | None:
     """The optional ``scoring.gate_output``: absent means any output of the scored stage;
     present, it must be a relative POSIX path with no empty, ``.`` or ``..`` segment and no
@@ -1075,10 +1105,9 @@ def _plan_diagnostics(terms: Mapping[str, Any]) -> tuple[PlanDiagnostic, ...]:
     return tuple(diagnostics)
 
 
-def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
-    """The locked plan's scoring terms for a campaign pinned to ``module_id``; refuses when the
-    campaign names no module, the module's config binds no locked plan, the plan was superseded
-    since, or its extension carries no ``scoring`` terms."""
+def plan_scoring_object(connection, module_id: str | None) -> tuple[str, str, Mapping[str, Any]]:
+    """The experiment id, digest and raw ``scoring`` object of ``module_id``'s current locked
+    plan; refused as ``plan_scoring_terms`` documents."""
     from .research_experiments import check_experiment_binding
     from .research_module_state import get_state
     from .research_modules import module_namespace
@@ -1110,6 +1139,24 @@ def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
         raise ScoreTermsRefused(
             SCORING_TERMS_MISSING, f"the locked plan of {module_id} declares no scoring terms"
         )
+    return experiment_id, digest, terms
+
+
+def plan_unscored(connection, module_id: str | None) -> bool:
+    """Whether ``module_id``'s current locked plan marks ``scoring.unscored``. Any failure to
+    read the plan means "not unscored", so the ordinary rules (which demand a gate stage) apply."""
+    try:
+        _, _, terms = plan_scoring_object(connection, module_id)
+    except ScoreTermsRefused:
+        return False
+    return scoring_marks_unscored(terms)
+
+
+def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
+    """The locked plan's scoring terms for a campaign pinned to ``module_id``; refuses when the
+    campaign names no module, the module's config binds no locked plan, the plan was superseded
+    since, or its extension carries no ``scoring`` terms."""
+    experiment_id, digest, terms = plan_scoring_object(connection, module_id)
     evidence = terms.get("evidence_class")
     if evidence not in PLAN_EVIDENCE_CLASSES:
         raise ScoreTermsRefused(
@@ -1136,6 +1183,7 @@ def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
         diagnostics=_plan_diagnostics(terms),
         gate_stage=_plan_gate_stage(terms),
         gate_output=_plan_gate_output(terms),
+        unscored=_plan_unscored(terms),
     )
 
 

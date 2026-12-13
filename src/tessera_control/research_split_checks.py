@@ -27,6 +27,12 @@ that requires ``purged_walk_forward`` is admitted only when:
   refused with ``score_stage_not_planned`` (409), the code a gate score would get later
   (review M3). A plan that names no stage, or declares no readable scoring terms, is admitted
   as before (a gate score still refuses unreadable terms).
+* when the module's current locked plan marks ``scoring.unscored`` (it takes no score), the
+  campaign must bind that plan (``role: plan``) and may have no gate stage, no ``role: gate``
+  binding and no stage claiming an evaluation holdout; otherwise it is refused with
+  ``score_plan_unscored`` (409). Such a campaign still needs a readable split policy; the
+  per-lock, reconciliation, lock-set and planned-stage rules quantify over gate-stage fold
+  locks, of which it has none, so they are skipped (``unscored_plan_admitted``).
 
 Everything else fails closed with ``required_check_failed: purged_walk_forward: <reason>``.
 """
@@ -200,7 +206,59 @@ def plan_reconciliation_problem(
     return None
 
 
+def unscored_plan_admitted(connection: sqlite3.Connection, spec: Any, check: str) -> bool:
+    """``True`` when the pinned module's current locked plan marks ``scoring.unscored`` and the
+    campaign fits it: it binds that plan (``role: plan``), and has no gate stage, no
+    ``role: gate`` binding and no stage claiming an evaluation holdout. A campaign under such a
+    plan that does not fit is refused with ``score_plan_unscored`` for ``check``. ``False``
+    when the plan is not unscored or cannot be read, so the ordinary rules apply."""
+    from .experimental_inputs import is_gate_stage
+    from .score_terms import (
+        SCORE_PLAN_UNSCORED,
+        ScoreTermsRefused,
+        plan_scoring_object,
+        scoring_marks_unscored,
+    )
+
+    try:
+        experiment_id, digest, terms = plan_scoring_object(
+            connection, getattr(spec, "module_id", None)
+        )
+    except ScoreTermsRefused:
+        return False
+    if not scoring_marks_unscored(terms):
+        return False
+
+    def refuse(detail: str) -> RequiredCheckRefused:
+        return RequiredCheckRefused(
+            SCORE_PLAN_UNSCORED, check, f"the locked plan is unscored, but {detail}"
+        )
+
+    stages = list(getattr(spec, "stages", ()) or ())
+    gates = [stage.key for stage in stages if is_gate_stage(spec, stage)]
+    if gates:
+        raise refuse(f"stage(s) {gates} are gate stages")
+    bindings = list(getattr(spec, "experiments", None) or ())
+    if any(getattr(binding, "role", None) == "gate" for binding in bindings):
+        raise refuse("the campaign binds a gate experiment")
+    for stage in stages:
+        if getattr(getattr(stage, "evaluation", None), "holdout", None) is not None:
+            raise refuse(f"stage {stage.key} claims a holdout")
+    if not any(
+        getattr(binding, "role", None) == "plan"
+        and getattr(binding, "experiment_id", None) == experiment_id
+        and getattr(binding, "content_digest", None) == digest
+        for binding in bindings
+    ):
+        raise refuse("the campaign does not bind it: bind the unscored plan (role plan)")
+    return True
+
+
 def verify_purged_walk_forward(connection: sqlite3.Connection, spec: Any) -> None:
+    if unscored_plan_admitted(connection, spec, PURGED_WALK_FORWARD):
+        # No gate stage means no fold locks: only the split policy itself is checked.
+        declared_split_policy(connection, getattr(spec, "module_id", None))
+        return
     locks = [
         lock_id
         for stage in getattr(spec, "stages", ()) or ()

@@ -40,22 +40,23 @@ def _clean(monkeypatch):
     reset_metric_categories()
 
 
-def _plan_extension():
+def _plan_extension(**scoring):
     example = trading().example_experiment()
     return trading_plan_content(
         walk_forward={**example["walk_forward"], **PLAN["walk_forward"]},
         sealed_holdout={**example["sealed_holdout"], **PLAN["sealed_holdout"]},
+        scoring={**example["scoring"], **scoring},
     )
 
 
-def _enable_trading(env):
+def _enable_trading(env, **scoring):
     module = trading()
     recorded = register_module(module)
     kill = [{"metric": "trading.net_sharpe", "comparison": "le", "threshold": 0}]
     content, _ = validate_experiment_content(
         plan_content(
             dates={"start": "2004-01-01", "end": "2006-12-31", "test_dates": ["2005-01-03"]},
-            extensions={"trading": _plan_extension()},
+            extensions={"trading": _plan_extension(**scoring)},
             kill_conditions=kill,
             metric_categories=["calibration", "trading.net_sharpe"],
         )
@@ -137,3 +138,27 @@ def test_each_required_check_still_refuses_what_it_should_for_trading(tmp_path, 
             REQUIRED_CHECK_FAILED,
             "purged_walk_forward",
         )
+
+
+def test_an_unscored_trading_campaign_without_a_gate_stage_is_admitted(tmp_path, monkeypatch):
+    """Under a locked plan marking ``scoring.unscored``, a strict campaign with one non-gate
+    stage that binds only the plan passes all four Trading checks; the gate campaign that an
+    ordinary plan admits is refused."""
+    env = _world(tmp_path).env
+    recorded, config_digest, plan = _enable_trading(env, unscored=True)
+    monkeypatch.setattr(
+        availability, "snapshot_available_at", lambda connection, sid: "2004-06-01T00:00:00Z"
+    )
+    summary = {"name": "summary", "path": "summary.json", "kind": "other", "max_bytes": 1024}
+    spec = _spec(env, _stage(env, key="summary", outputs=[summary])) | {
+        "module_id": "tessera.trading",
+        "module_digest": recorded.digest,
+        "config_digest": config_digest,
+        "as_of": "2004-12-31T00:00:00Z",
+        "experiments": [{"experiment_id": plan[0], "content_digest": plan[1], "role": "plan"}],
+    }
+    assert env.submit(spec=spec)["status"] == "submitted"
+    gated = _campaign(env, recorded, config_digest, plan, [_lock(env, _fold())])
+    with pytest.raises(RequiredCheckRefused) as refused:
+        env.submit(spec=gated)
+    assert refused.value.code == "score_plan_unscored"
