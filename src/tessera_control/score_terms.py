@@ -986,6 +986,36 @@ def scoring_marks_unscored(terms: Any) -> bool:
     return isinstance(terms, Mapping) and terms.get("unscored") is True
 
 
+def receipt_binds_unscored_plan(connection, receipt: Mapping[str, Any]) -> bool:
+    """Whether any ``role: plan`` binding on ``receipt`` names a stored plan version (any
+    status, superseded included) whose extension's ``scoring`` marks it unscored. The marker is
+    digested content, so a run under that digest never scores, whatever the module's plan is
+    now. Unreadable stored content is skipped; the current-plan rule still stands."""
+    bindings = receipt.get("experiments")
+    if not isinstance(bindings, list):
+        return False
+    for item in bindings:
+        if not isinstance(item, Mapping) or item.get("role") != "plan":
+            continue
+        rows = connection.execute(
+            "SELECT content_json FROM experiment_definition_versions "
+            "WHERE experiment_id=? AND content_digest=?",
+            (item.get("experiment_id"), item.get("content_digest")),
+        ).fetchall()
+        for row in rows:
+            try:
+                extensions = json.loads(row["content_json"]).get("extensions") or {}
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if isinstance(extensions, Mapping) and any(
+                isinstance(extension, Mapping)
+                and scoring_marks_unscored(extension.get(SCORING_KEY))
+                for extension in extensions.values()
+            ):
+                return True
+    return False
+
+
 def _plan_unscored(terms: Mapping[str, Any]) -> bool:
     """The optional ``scoring.unscored``: absent means a scored plan; present, it must be
     ``true`` and stand beside none of the keys that describe a score, else the plan's terms

@@ -174,7 +174,11 @@ class ComputeScore(BaseModel):
     ``diagnostic: {label, planned, source_bound}`` when it has a label or a campaign. A label the
     campaign's locked plan declares under ``scoring.diagnostics`` is a planned diagnostic: its
     cost and series are the plan diagnostic's and its other terms the plan's (omit them, or repeat
-    them exactly), and ``bps_per_turn`` may then be omitted. Any other label is ad hoc."""
+    them exactly), and ``bps_per_turn`` may then be omitted. Any other label is ad hoc.
+
+    Nothing scores under an unscored plan (``scoring.unscored``): a gate or diagnostic score of a
+    run whose receipt binds one, of any run while the module's current plan is one, or a
+    campaign-less diagnostic in such a module's program, is ``score_plan_unscored`` (409)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -197,9 +201,9 @@ class ComputeScore(BaseModel):
         ]
         | None
     ) = None
-    declarations: (
-        Annotated[list[DeclarationBody], Field(min_length=1, max_length=256)] | None
-    ) = None
+    declarations: Annotated[list[DeclarationBody], Field(min_length=1, max_length=256)] | None = (
+        None
+    )
     label: SeriesName | None = None
     series: Literal["absolute", "reference_adjusted", "reference_unit_scale"] | None = None
 

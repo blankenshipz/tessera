@@ -97,21 +97,26 @@ class Real:
         self.split_lock = _lock(self.env, _fold())
 
     def lock_plan(self, key, **scoring) -> tuple[str, str]:
-        extension = synthetic_plan_content(
-            walk_forward={**PLAN["walk_forward"]},
-            sealed_holdout={**PLAN["sealed_holdout"]},
+        created = _post(
+            self.client, "/experiments", {"content": self._plan(key, scoring)}, self.human, key
         )
-        extension["scoring"] |= scoring
-        kill = [{"metric": "synthetic.net_result", "comparison": "le", "threshold": 0}]
-        body = plan_content(
-            dates={"start": "2004-01-01", "end": "2006-12-31", "test_dates": ["2005-01-03"]},
-            extensions={"synthetic": extension},
-            kill_conditions=kill,
-            title=f"Synthetic plan {key}",
-        )
-        created = _post(self.client, "/experiments", {"content": body}, self.human, key)
         assert created.status_code == 201, created.text
-        version = created.json()["version"]
+        return created.json()["id"], self._lock(created.json()["version"], key)
+
+    def amend_plan(self, key, **scoring) -> tuple[str, str]:
+        """Lock a new version of the current plan with ``scoring`` and make it the module's
+        plan; the old version is superseded."""
+        experiment_id = self.plan[0]
+        body = {"content": self._plan(key, scoring), "reason": "amend the synthetic plan"}
+        created = _post(
+            self.client, f"/experiments/{experiment_id}/versions", body, self.human, key
+        )
+        assert created.status_code == 201, created.text
+        self.plan = experiment_id, self._lock(created.json(), key)
+        self.configure("configure", key + "-cfg")
+        return self.plan
+
+    def _lock(self, version, key) -> str:
         locked = _post(
             self.client,
             f"/experiments/versions/{version['id']}/lock",
@@ -120,7 +125,21 @@ class Real:
             key + "-lock",
         )
         assert locked.status_code == 200, locked.text
-        return created.json()["id"], version["content_digest"]
+        return version["content_digest"]
+
+    def _plan(self, key, scoring) -> dict:
+        extension = synthetic_plan_content(
+            walk_forward={**PLAN["walk_forward"]},
+            sealed_holdout={**PLAN["sealed_holdout"]},
+        )
+        extension["scoring"] |= scoring
+        kill = [{"metric": "synthetic.net_result", "comparison": "le", "threshold": 0}]
+        return plan_content(
+            dates={"start": "2004-01-01", "end": "2006-12-31", "test_dates": ["2005-01-03"]},
+            extensions={"synthetic": extension},
+            kill_conditions=kill,
+            title=f"Synthetic plan {key}",
+        )
 
     def configure(self, action, key):
         config = {"experiment_ref": f"{self.plan[0]}@{self.plan[1]}"}

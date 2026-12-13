@@ -89,6 +89,7 @@ SCORE_REFUSALS = frozenset(
         "score_declaration_basis_mismatch",
         "score_stage_not_planned",
         "score_stage_partial",
+        "score_plan_unscored",
         "honesty_battery_failed",
     }
 )

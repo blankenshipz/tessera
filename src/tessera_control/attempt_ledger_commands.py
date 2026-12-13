@@ -56,6 +56,7 @@ from .score_terms import (
     CAMPAIGN_REQUIRED,
     SCORE_EVIDENCE_UNPLANNED,
     SCORE_INPUT_INVALID,
+    SCORE_PLAN_UNSCORED,
     ScoreTermsRefused,
     _criterion_dict,
     bound_anywhere,
@@ -72,8 +73,10 @@ from .score_terms import (
     periods_digest,
     plan_pinned_inputs,
     plan_scoring_terms,
+    plan_unscored,
     planned_diagnostic_terms,
     producing_attempt,
+    receipt_binds_unscored_plan,
     resolve_terms,
 )
 from .scoring_harness import SERIES_KINDS, CostModel, ScoringRefused, score_period_returns
@@ -510,7 +513,10 @@ class AttemptLedgerStore(ExternalAgentStore):
         its returns must be an output of that campaign. The bootstrap's ``n_resamples`` and ``seed``
         are plan terms too, so a caller cannot search seeds. A ``diagnostic`` score may choose its
         own terms and is never gate evidence, except that a label the campaign's locked plan
-        declares takes the planned diagnostic's terms (a different requested value is refused)."""
+        declares takes the planned diagnostic's terms (a different requested value is refused).
+        Nothing scores under an unscored plan (``scoring.unscored``): a run whose receipt binds
+        one, any run of a module whose current plan is one, and a campaign-less diagnostic in
+        such a module's program are all ``score_plan_unscored``, for compute and record alike."""
         program = self._program(connection, program_id)
         role = body.get("role") or "gate"
         campaign_id = body.get("campaign_id")
@@ -590,6 +596,19 @@ class AttemptLedgerStore(ExternalAgentStore):
                     f"campaign {campaign_id} has no verified receipt",
                 )
             receipt_digest = verified.digest
+            # Before the gate/diagnostic split: an unscored plan takes no score of any role.
+            if receipt_binds_unscored_plan(connection, verified.receipt):
+                raise AttemptLedgerRefused(
+                    SCORE_PLAN_UNSCORED,
+                    f"campaign {campaign_id} ran under an unscored plan (scoring.unscored); it "
+                    "takes no gate or diagnostic score",
+                )
+            if module_id and plan_unscored(connection, module_id):
+                raise AttemptLedgerRefused(
+                    SCORE_PLAN_UNSCORED,
+                    f"module {module_id}'s locked plan is unscored (scoring.unscored); campaign "
+                    f"{campaign_id} takes no gate or diagnostic score",
+                )
             if role == "gate" and not _family_counted_campaign(
                 connection, program_id, campaign_id, receipt_digest
             ):
@@ -602,6 +621,11 @@ class AttemptLedgerStore(ExternalAgentStore):
             if role == "gate":
                 try:
                     plan = plan_scoring_terms(connection, module_id)
+                    if plan.unscored:
+                        raise ScoreTermsRefused(
+                            SCORE_PLAN_UNSCORED,
+                            f"module {module_id}'s locked plan is unscored (scoring.unscored)",
+                        )
                     terms = resolve_terms(terms, plan)
                     check_series(body["periods"], plan)
                     check_receipt_plan(connection, module_id, verified.receipt, plan)
@@ -677,6 +701,13 @@ class AttemptLedgerStore(ExternalAgentStore):
                         verified.receipt, periods_digest(body["periods"])
                     ),
                 }
+        elif program.module_id and plan_unscored(connection, program.module_id):
+            # A campaign-less diagnostic in an unscored module's program.
+            raise AttemptLedgerRefused(
+                SCORE_PLAN_UNSCORED,
+                f"program {program_id}'s module runs an unscored plan (scoring.unscored); it "
+                "takes no diagnostic score",
+            )
         if role != "gate":
             if diagnostic is None and label is not None:
                 diagnostic = {"label": label, "planned": False, "source_bound": False}

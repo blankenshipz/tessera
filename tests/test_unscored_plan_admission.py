@@ -9,9 +9,9 @@ counted ledger entry, and nothing may gate-score it later. One test per link of 
 2. it locks (lock-requires-seal: a documented ``seal_waiver`` or a sealed snapshot);
 3. a strict campaign without a gate stage is admitted at submit and at approval;
 4. its run is receipted and counted on the ledger without any score;
-5. a later gate score against it is refused.
+5. no later score against it (gate, diagnostic or compute) is accepted, even after the plan
+   is superseded.
 
-Links that do not hold yet are ``xfail(strict=True)`` and are un-marked when the fix lands.
 Synthetic module, synthetic plans and placeholder values only."""
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import pytest
 from campaign_runner_harness import dump
 from test_campaign_code_receipts import _receipt, _spec, _stage
 from test_plan_pinned_inputs import PLACEHOLDER_PLAN_DIGEST
+from test_research_module_governance import _post
 from test_score_binding import _terms_of
 from test_score_binding_real_receipt import (  # noqa: F401 - fixture
     MODULE,
@@ -38,6 +39,7 @@ from tessera_control.research_checks import RequiredCheckRefused, check_required
 from tessera_control.research_modules import InstanceConfigRefused, get_module
 from tessera_control.score_terms import periods_bytes, plan_scoring_terms
 from tessera_control.store import _connect, canonical_digest
+from tessera_mcp.client import SCORE_REFUSALS
 
 SUMMARY = {"name": "summary", "path": "summary.json", "kind": "other", "max_bytes": 16384}
 SUMMARY_BYTES = json.dumps({"example_statistic": 0.0})
@@ -281,39 +283,108 @@ def test_link4_ledger_half_counts_an_unscored_run(tmp_path, monkeypatch):
     _assert_counted_without_score(real, _run_unscored(real, _unscored_spec(real)), n_before)
 
 
-# Link 5: nothing can gate-score it later.
+# Link 5: nothing can score it later.
+
+
+def _refused(response) -> None:
+    assert (response.status_code, response.json()["code"]) == (409, "score_plan_unscored"), (
+        response.text
+    )
+
+
+def _gate_run_under_unscored_plan(real: Real, monkeypatch) -> str:
+    """A gate-stage run under the unscored plan, admission bypassed so the run exists."""
+    with monkeypatch.context() as patch:
+        _bypass_admission(patch)
+        campaign_id = real.run(real.spec(), [(0, _outputs())])
+    assert real.world.status(campaign_id) == "succeeded", dump(real.world, campaign_id)
+    return campaign_id
 
 
 def test_link5_returns_from_the_unscored_campaign_cannot_be_gate_scored(tmp_path, monkeypatch):
     """Even if a non-gate stage wrote returns bytes, they are not gate evidence (admission
     bypassed so the run exists)."""
-    real = Real(tmp_path)
+    real = _unscored(tmp_path)
     _bypass_admission(monkeypatch)
     returns = {"name": "returns", "path": "periods.json", "kind": "other", "max_bytes": 16384}
     spec = _unscored_spec(real, outputs=(SUMMARY, returns))
     files = {"summary.json": SUMMARY_BYTES, "periods.json": periods_bytes(WINNING).decode()}
     campaign_id = _run_unscored(real, spec, files)
     assert real.world.status(campaign_id) == "succeeded", dump(real.world, campaign_id)
-    refused = real.score(campaign_id)
-    assert (refused.status_code, refused.json()["code"]) == (409, "score_output_unbound")
-    assert "not a gate stage" in refused.json()["detail"]
+    _refused(real.score(campaign_id))
     assert _ledger(real)[2] == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="plan0-admission: a plan cannot mark itself unscored; an absent gate_stage lets "
-    "a later gate-stage campaign under the same locked plan be gate-scored",
-)
 def test_link5_a_later_gate_campaign_under_the_unscored_plan_is_refused(tmp_path, monkeypatch):
-    """When the fix lands, the plan here must carry the new unscored marker: today this plan
-    is indistinguishable from an ordinary plan without ``gate_stage``."""
-    real = Real(tmp_path)
+    real = _unscored(tmp_path)
     with monkeypatch.context() as patch:
         _bypass_admission(patch)
         _run_unscored(real, _unscored_spec(real))
-    later = real.run(real.spec(), [(0, _outputs())])
-    assert real.world.status(later) == "succeeded", dump(real.world, later)
-    refused = real.score(later)
-    assert refused.status_code == 409, refused.text
+    later = _gate_run_under_unscored_plan(real, monkeypatch)
+    _refused(real.score(later))
     assert _ledger(real)[2] == []
+
+
+@pytest.mark.parametrize("label", [None, "example_label"])
+def test_link5_a_diagnostic_on_the_unscored_run_is_refused(tmp_path, monkeypatch, label):
+    real = _unscored(tmp_path)
+    campaign_id = _gate_run_under_unscored_plan(real, monkeypatch)
+    extra = {"label": label} if label else {}
+    _refused(real.score(campaign_id, role="diagnostic", bps_per_turn=0.0, **extra))
+    assert _ledger(real)[2] == []
+
+
+@pytest.mark.parametrize("role", ["gate", "diagnostic"])
+def test_link5_the_read_only_compute_is_refused(tmp_path, monkeypatch, role):
+    real = _unscored(tmp_path)
+    campaign_id = _gate_run_under_unscored_plan(real, monkeypatch)
+    body = {"periods": WINNING, "campaign_id": campaign_id}
+    if role == "diagnostic":
+        body |= {"role": "diagnostic", "bps_per_turn": 0.0}
+    path = f"/attempt-programs/{real.program}/scores/compute"
+    _refused(_post(real.client, path, body, real.proposer, "c"))
+
+
+def test_link5_a_campaign_less_diagnostic_in_the_module_program_is_refused(tmp_path):
+    real = _unscored(tmp_path)
+    body = {"periods": WINNING, "role": "diagnostic", "bps_per_turn": 0.0}
+    path = f"/attempt-programs/{real.program}/scores"
+    _refused(_post(real.client, path, body, real.proposer, "d"))
+    assert _ledger(real)[2] == []
+
+
+def test_link5_superseding_the_unscored_plan_never_scores_the_old_run(tmp_path, monkeypatch):
+    real = _unscored(tmp_path)
+    old = _gate_run_under_unscored_plan(real, monkeypatch)
+    unscored_digest = real.plan[1]
+    real.amend_plan("p2")
+    assert real.plan[1] != unscored_digest
+    _refused(real.score(old, key="g-old"))
+    _refused(real.score(old, key="d-old", role="diagnostic", bps_per_turn=0.0))
+    n_before, _, _ = _ledger(real)
+    # A new pre-registration: a fresh run under the scored version scores, and its N already
+    # counts the unscored run.
+    fresh = real.run(real.spec(), [(0, _outputs())])
+    assert real.world.status(fresh) == "succeeded", dump(real.world, fresh)
+    scored = real.score(fresh, key="g-new")
+    assert scored.status_code == 201, scored.text
+    assert scored.json()["binding"]["plan_digest"] == real.plan[1]
+    n_after, attempts, scores = _ledger(real)
+    assert n_after == n_before + 1
+    counted = {a["campaign_id"] for a in attempts if a["counts_toward_n"]}
+    assert {old, fresh} <= counted
+    assert [s["campaign_id"] for s in scores] == [fresh]
+
+
+def test_link5_a_scored_plan_superseded_by_an_unscored_one_stops_scoring(tmp_path):
+    real = Real(tmp_path)
+    campaign_id = real.run(real.spec(), [(0, _outputs())])
+    assert real.world.status(campaign_id) == "succeeded", dump(real.world, campaign_id)
+    real.amend_plan("p2", **UNSCORED)
+    _refused(real.score(campaign_id, key="g"))
+    _refused(real.score(campaign_id, key="d", role="diagnostic", bps_per_turn=0.0))
+    assert _ledger(real)[2] == []
+
+
+def test_link5_the_mcp_client_relays_the_refusal_code():
+    assert "score_plan_unscored" in SCORE_REFUSALS
