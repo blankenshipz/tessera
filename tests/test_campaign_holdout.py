@@ -1521,14 +1521,16 @@ def test_open_claim_refuses_a_second_scope_inside_the_transaction(tmp_path, _mod
             "2026-01-02T00:00:00Z",
             spec=normal,
         )
+        # Counted inside the transaction: after the rollback an inserted row would be gone.
+        inserted = connection.execute(
+            "SELECT COUNT(*) FROM campaign_holdout_claims WHERE campaign_id='campaign_second'"
+        ).fetchone()[0]
         connection.rollback()
     finally:
         connection.close()
     assert held is False
     assert (found["campaign_id"], found["claim_scope"]) == ("campaign_first", "example/elsewhere")
-    assert world.env.query(
-        "SELECT 1 FROM campaign_holdout_claims WHERE campaign_id='campaign_second'"
-    ) == []
+    assert inserted == 0
 
 
 def test_open_claim_tags_a_same_project_claim_on_an_unsealed_holdout(tmp_path):
