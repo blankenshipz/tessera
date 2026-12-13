@@ -3,7 +3,8 @@
 A plan may declare how long after a fold's test end its event-bounded test inputs may become
 available (``days``, calendar days: settlement lags are declared by vendors in calendar days) and
 the label horizon in sessions those inputs' event bound may reach past the last test key
-(``horizon_sessions``). Core enforces the rule from the split lock
+(``horizon_sessions``). Core reads the plan's declared tail from this module's ``split_policy``
+hook and requires the split lock's recorded tail to equal it
 (``tessera_control.fold_input_tail``); this module only validates the plan's value and writes it
 in the exact form core parses. Unset, it writes nothing, so existing policy records and digests
 do not move. See docs/trading-fold-inputs.md and
@@ -75,7 +76,8 @@ def split_policy_entries(tail: TestInputTail | None) -> dict[str, str]:
 
 def check_tail_matches_plan(tail: TestInputTail | None, *, label_horizon_sessions: int) -> None:
     """Plan validation: a declared tail's horizon must be the plan's label horizon, which is
-    the horizon core reads from the split lock when it bounds an event-bounded test input."""
+    the horizon core reads from the plan (through the ``split_policy`` hook) when it bounds an
+    event-bounded test input; a lock may only purge more."""
     if tail is None:
         return
     if tail.horizon_sessions != label_horizon_sessions:

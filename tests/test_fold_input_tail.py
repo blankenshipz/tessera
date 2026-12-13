@@ -495,3 +495,60 @@ def test_tail_refuses_a_log_export_carrying_an_event_bound(env, monkeypatch, tmp
             _tail_db(env, {CUT_MANIFEST: json.dumps(claimed).encode(), CUT_ROWS: rows}), spec
         )
     assert "event" in str(caught.value)
+
+
+# A tail admits only a bare cut: any other file in the snapshot has no event bound.
+LATER_MANIFEST = json.dumps({"available_at": "2027-01-30T00:00:00Z"}).encode()
+
+
+def _with_extra(files, **extra):
+    return {**files, "dataset-manifest.json": LATER_MANIFEST, **extra}
+
+
+def test_a_cut_snapshot_carrying_another_file_is_not_admitted(env, monkeypatch, tmp_path):
+    _declare(monkeypatch)
+    files = _with_extra(_bounded(tmp_path), **{"next_year_prices.csv": b"date,close\n"})
+    _refused(env, files)
+
+
+def test_a_strict_cut_snapshot_carrying_another_file_is_not_admitted(env, monkeypatch, tmp_path):
+    bare = _bounded(tmp_path)
+    files = _with_extra(bare, **{"sealed_window_rows.csv": b"date,close\n"})
+    with pytest.raises(AvailabilityRefused) as caught:
+        _strict_tail_check(env, monkeypatch, files, as_of="2027-01-31T00:00:00Z")
+    assert caught.value.code in (AS_OF_AFTER_FOLD_TEST_END, AS_OF_AFTER_SEALED_WINDOW_START)
+    # The bare cut alone is admitted at the same as_of.
+    _strict_tail_check(env, monkeypatch, bare, as_of="2027-01-31T00:00:00Z")
+
+
+def test_an_empty_bounded_cut_carrying_a_payload_is_not_admitted(env, monkeypatch, tmp_path):
+    _declare(monkeypatch)
+    log = _ingested(tmp_path, DEC_DAYS)
+    files = _cut(tmp_path, log, "2027-01-30T00:00:00Z", "empty", event_bound="2000-01-01")
+    assert files[CUT_ROWS] == b""
+    _refused(env, {**files, "payload.parquet": b"x"})
+
+
+def _with_snapshot_manifest(connection, paths):
+    entries = [{"relative_path": path} for path in paths]
+    connection.execute("CREATE TABLE source_snapshots (id, manifest_json)")
+    connection.execute(
+        "INSERT INTO source_snapshots VALUES ('snap_test_cut', ?)",
+        (json.dumps({"entries": entries}),),
+    )
+    return connection
+
+
+def test_a_chunked_file_listed_only_in_the_snapshot_manifest_is_not_admitted(
+    env, monkeypatch, tmp_path
+):
+    _declare(monkeypatch)
+    files = _bounded(tmp_path)
+    bare = _with_snapshot_manifest(_tail_db(env, files), [CUT_MANIFEST, CUT_ROWS])
+    check_spec_availability(bare, _spec_for(env))
+    extra = _with_snapshot_manifest(
+        _tail_db(env, files), [CUT_MANIFEST, CUT_ROWS, "chunked/payload.bin"]
+    )
+    with pytest.raises(AvailabilityRefused) as caught:
+        check_spec_availability(extra, _spec_for(env))
+    assert caught.value.code == AS_OF_AFTER_FOLD_TEST_END

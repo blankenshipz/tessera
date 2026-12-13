@@ -4,13 +4,15 @@ The module's ``__init__`` at the commit before the tail was added (``BASE``) is 
 loaded under another module name, and compared byte for byte with the current module: the
 canonical JSON of ``validate_experiment`` and of ``split_policy`` must be identical for the
 test fixture plan and for the shipped example. No digest value is stored in the repository.
-Skipped when git or the base commit is not available.
+Skipped when git or the base commit is not available, except under CI (the ``CI`` environment
+variable set), where it fails instead so a shallow clone cannot hide the check.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -26,9 +28,15 @@ EXAMPLE = "packages/tessera-trading/src/tessera_trading/example_experiment.json"
 CONFIG = {"experiment_ref": "rexp_" + "a" * 32 + "@" + "b" * 64}
 
 
+def _unavailable(reason: str) -> None:
+    if os.environ.get("CI"):
+        pytest.fail(f"{reason}; under CI the base comparison must run (fetch the base commit)")
+    pytest.skip(reason)
+
+
 def _git_show(path: str) -> str:
     if shutil.which("git") is None:
-        pytest.skip("git is not available")
+        _unavailable("git is not available")
     shown = subprocess.run(
         ["git", "-C", str(REPO), "show", f"{BASE}:{path}"],
         capture_output=True,
@@ -36,7 +44,7 @@ def _git_show(path: str) -> str:
         check=False,
     )
     if shown.returncode != 0:
-        pytest.skip(f"base commit {BASE} is not available: {shown.stderr.strip()}")
+        _unavailable(f"base commit {BASE} is not available: {shown.stderr.strip()}")
     return shown.stdout
 
 

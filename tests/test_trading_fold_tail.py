@@ -175,3 +175,45 @@ def test_the_reported_tail_builds_a_lock_core_reads_back():
     record = dict(key.partition("=")[::2] for key in fold.partitions()["policy"].keys)
     assert record[TAIL_KEY] == policy[TAIL_KEY]
     assert policy_tail_days(record) == 40
+
+
+@pytest.fixture
+def real_trading(monkeypatch):
+    from trading_package import install_trading
+
+    from tessera_control.evaluation_models import reset_metric_categories
+    from tessera_control.research_modules import reset_modules
+
+    reset_modules()
+    reset_metric_categories()
+    install_trading(monkeypatch)
+    yield
+    reset_modules()
+    reset_metric_categories()
+
+
+@pytest.mark.parametrize("days", [None, 40])
+def test_core_reads_the_tail_from_the_real_hook_and_a_locked_plan(
+    real_trading, tmp_path, monkeypatch, days
+):
+    """Unmocked: the registered Trading module, an enabled row and a locked plan. Pins the
+    string form the hook emits, which core's reader requires."""
+    import sqlite3
+    from types import SimpleNamespace
+
+    import test_trading_admission_e2e as e2e
+    from campaign_fixture import _connect
+
+    from tessera_control.availability import _plan_declared_tail
+
+    base = e2e._plan_extension
+    horizon = base()["label_horizon_sessions"]
+    if days is not None:
+        tail = {"days": days, "horizon_sessions": horizon}
+        monkeypatch.setattr(e2e, "_plan_extension", lambda: base() | {"test_input_tail": tail})
+    env = e2e._world(tmp_path).env
+    e2e._enable_trading(env)
+    connection = _connect(env.state / "tessera.sqlite3")
+    connection.row_factory = sqlite3.Row
+    got = _plan_declared_tail(connection, SimpleNamespace(module_id="tessera.trading"))
+    assert got == (None if days is None else (days, horizon))

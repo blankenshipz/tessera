@@ -66,7 +66,8 @@ The trading plan value is an object:
 - `days`: calendar days after the fold's test end an event-bounded test input may be available;
   a whole number from 1 to 120.
 - `horizon_sessions`: must equal the plan's `label_horizon_sessions`; core reads the horizon from
-  the split lock, so a different value is refused at plan validation.
+  the plan through the module's `split_policy` hook, so a different value is refused at plan
+  validation.
 
 `tessera_trading.fold_tail.split_policy_entries` turns it into the split-policy record entry
 `test_input_tail_days` (here `"35"`). Unset, it writes nothing, so a plan without a tail keeps its
@@ -76,7 +77,9 @@ intended cost.
 The trading experiment format carries `test_input_tail` as an optional field, validated with
 these rules; it is left out of the plan's dump when unset. The module's `split_policy` hook
 reports `test_input_tail_days` only when the plan declares a tail, and a fold lock built for such
-a plan records that value in its policy record, which is where core reads it.
+a plan records that value in its policy record. Core reads the plan's declared tail from the
+`split_policy` hook and admits nothing unless the lock's recorded tail equals it; a lock alone
+cannot grant a tail.
 
 ## The admission rule
 

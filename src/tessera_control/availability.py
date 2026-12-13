@@ -196,6 +196,39 @@ def _listed_dated_rows_files(connection, snapshot_id: str) -> set[str]:
     return paths & {CUT_MANIFEST, CUT_ROWS}
 
 
+def _snapshot_paths(connection, snapshot_id: str) -> set[str] | None:
+    """Every path the snapshot holds: its ``snapshot_files`` rows and its manifest's entries
+    (chunked files live only in the manifest). None when the manifest cannot be read, so a
+    caller comparing against an exact set refuses."""
+    import json
+
+    paths = {
+        row[0]
+        for row in connection.execute(
+            "SELECT relative_path FROM snapshot_files WHERE snapshot_id=?", (snapshot_id,)
+        )
+    }
+    try:
+        row = connection.execute(
+            "SELECT manifest_json FROM source_snapshots WHERE id=?", (snapshot_id,)
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return paths  # no snapshot table (isolated fixtures): the file rows are the snapshot
+    if row is None:
+        return paths
+    try:
+        entries = json.loads(row[0]).get("entries", [])
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if not isinstance(entries, list):
+        return None
+    for entry in entries:
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("relative_path"), str):
+            return None
+        paths.add(entry["relative_path"])
+    return paths
+
+
 def _valid(value: Any, snapshot_id: str) -> str:
     if isinstance(value, str):
         try:
@@ -475,12 +508,11 @@ def _tail_admits(
 
     False (today's refusal) when the lock declares no tail, the module's plan does not declare
     the same tail (a lock alone cannot grant one), or the input is not an event-bounded
-    dated-rows cut. A tail above ``MAX_TAIL_DAYS``, or a lock tail, bound or lock that cannot
-    be read refuses
-    with ``as_of_after_fold_test_end``; a bound reaching the sealed window refuses with
-    ``as_of_after_sealed_window_start``."""
+    dated-rows cut whose snapshot holds nothing else. A tail above ``MAX_TAIL_DAYS``, or a
+    lock tail, bound or lock that cannot be read refuses with ``as_of_after_fold_test_end``;
+    a bound reaching the sealed window refuses with ``as_of_after_sealed_window_start``."""
     from .campaign_models import SnapshotSource
-    from .dated_rows import CUT_MANIFEST, DatedRowError, cut_event_coverage
+    from .dated_rows import CUT_MANIFEST, CUT_ROWS, DatedRowError, cut_event_coverage
     from .fold_input_tail import MAX_TAIL_DAYS, label_limit, policy_tail_days, tail_refusal
 
     name = getattr(item, "name", "?")
@@ -504,6 +536,8 @@ def _tail_admits(
             AS_OF_AFTER_FOLD_TEST_END,
             f"stage {stage_key!r}: the declared tail {tail} exceeds {MAX_TAIL_DAYS} days",
         )
+    if _snapshot_paths(connection, item.snapshot_id) != {CUT_MANIFEST, CUT_ROWS}:
+        return False  # any other file has no event bound: only a bare cut is admitted
     row = connection.execute(
         "SELECT content FROM snapshot_files WHERE snapshot_id=? AND relative_path=?",
         (item.snapshot_id, CUT_MANIFEST),
@@ -688,8 +722,7 @@ def _stage_bound(
         if window is None:
             raise AvailabilityRefused(
                 AS_OF_AFTER_FOLD_TEST_END,
-                f"stage {stage.key!r}: split lock {lock_id!r} in its lock set is not a "
-                "policy fold",
+                f"stage {stage.key!r}: split lock {lock_id!r} in its lock set is not a policy fold",
             )
         starts.append(window[2])
     first = min(starts)
@@ -699,9 +732,7 @@ def _stage_bound(
 _Window = tuple[tuple[datetime, str], tuple[datetime, str]]
 
 
-def _lock_window(
-    connection, lock_id: str, stage_key: str, *, with_test_start: bool = False
-) -> Any:
+def _lock_window(connection, lock_id: str, stage_key: str, *, with_test_start: bool = False) -> Any:
     """One split lock's fold window as ``((train_end, text), (test_end, text))``.
 
     None when the lock is not a policy fold. Day keys end at the next midnight UTC after the
