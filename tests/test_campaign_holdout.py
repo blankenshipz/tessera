@@ -1531,6 +1531,45 @@ def test_open_claim_refuses_a_second_scope_inside_the_transaction(tmp_path, _mod
     ) == []
 
 
+def test_open_claim_tags_a_same_project_claim_on_an_unsealed_holdout(tmp_path):
+    """No plan seals the holdout, so only the same-project, same-scope lookup runs: the claim
+    it returns is tagged with the campaign's project, and the reason names its holder."""
+    from tessera_control import campaign_holdout
+    from tessera_control.campaign_models import normalize
+    from tessera_control.store import _connect
+
+    world = _world(tmp_path)
+    labels = _labels(world)
+    _insert_claim_row(world, "campaign_first", labels[1], SCOPE, "scored")
+    stage = normalize(parse_spec(_spec(world.env, labels))).stage("final")
+    # No upstream stage to wait for: only the claim lookup is under test.
+    stage = dataclasses.replace(
+        stage, inputs=tuple(item for item in stage.inputs if item.kind != "stage")
+    )
+    project_id = world.env.project["id"]
+    campaign = {
+        "id": "campaign_second",
+        "org_id": "org_local",
+        "project_id": project_id,
+        "spec_digest": "e" * 64,
+    }
+    connection = _connect(world.env.state / "tessera.sqlite3")
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        held, found = campaign_holdout.open_claim(
+            connection, campaign, {"id": "approval_x"}, stage, "2026-01-02T00:00:00Z"
+        )
+        connection.rollback()
+    finally:
+        connection.close()
+    assert held is False
+    assert found["campaign_id"] == "campaign_first"
+    assert found["project_id"] == project_id
+    assert campaign_holdout.claim_holder_reason(found, project_id) == (
+        "claimed by campaign campaign_first stage final (scored)"
+    )
+
+
 def test_open_claim_refuses_a_copy_of_a_sealed_snapshot_inside_the_transaction(
     tmp_path, _synthetic_module
 ):
@@ -2070,8 +2109,11 @@ def test_the_runner_message_redacts_a_cross_project_claim_found_inside_the_trans
 def test_the_runner_message_names_a_same_project_claim(
     tmp_path, _synthetic_module, monkeypatch, scope
 ):
-    """F4: a same-project claim found inside the transaction (by the same-scope lookup, or by
-    the any-scope lookup of a plan-sealed partition) keeps the existing detail."""
+    """F4: a same-project claim on the plan-sealed partition, written after the release
+    re-check, is found inside the transaction by the any-scope lookup (which runs before the
+    same-scope one) whether it holds the stage's scope or another; the detail names it. The
+    same-scope lookup on an unsealed holdout is pinned by
+    ``test_open_claim_tags_a_same_project_claim_on_an_unsealed_holdout``."""
     world, labels, campaign = _runnable(tmp_path, monkeypatch)
     rechecks = _claim_after_the_recheck(
         world,
