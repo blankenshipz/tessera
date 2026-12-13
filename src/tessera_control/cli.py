@@ -1623,7 +1623,7 @@ def main(argv: list[str] | None = None) -> int:
         from .trading_plugins import run_trading_cli
 
         return run_trading_cli(arguments)
-    if arguments.command in {"modules", "experiments", "data"}:
+    if arguments.command in {"modules", "experiments", "data", "ledger"}:
         from .research_owner_cli import run_research_owner
 
         return run_research_owner(arguments)

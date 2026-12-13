@@ -42,6 +42,14 @@ _READS = {
     ("data", "availability"),
     ("data", "licence-policies"),
     ("data", "licence-policy"),
+    ("ledger", "programs"),
+    ("ledger", "program"),
+    ("ledger", "budget"),
+    ("ledger", "attempts"),
+    ("ledger", "scores"),
+    ("ledger", "score"),
+    ("ledger", "holdout-claims"),
+    ("ledger", "campaign-holdout"),
 }
 
 
@@ -61,6 +69,7 @@ def _common(sub: argparse.ArgumentParser, *, decision: bool = False) -> None:
 
 
 def add_research_owner_commands(subcommands: argparse._SubParsersAction) -> None:
+    _add_ledger_reads(subcommands)
     modules = subcommands.add_parser("modules", help="owner: research modules and proposals")
     verbs = modules.add_subparsers(dest="research_action", required=True)
     _common(verbs.add_parser("list", help="installed/enabled modules and pending proposals"))
@@ -266,6 +275,62 @@ def _data_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bo
     return "POST", paths[action], body, True
 
 
+def _add_ledger_reads(subcommands: argparse._SubParsersAction) -> None:
+    """Read-only verbs over the existing attempt-ledger and holdout-claim GET routes."""
+    ledger = subcommands.add_parser(
+        "ledger", help="owner: attempt ledger, budget and N, scores, holdout claims (read only)"
+    )
+    verbs = ledger.add_subparsers(dest="research_action", required=True)
+
+    def pinned(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("--as-of-cursor", help="read as of an earlier ledger cursor")
+        _common(sub)
+
+    pinned(verbs.add_parser("programs", help="attempt programs and their budget status"))
+    for name, text in (
+        ("program", "one attempt program"),
+        ("budget", "spent and remaining ErrorBudget slices and the attempt count N"),
+        ("attempts", "the program's attempt ledger entries"),
+        ("scores", "the program's recorded scores"),
+    ):
+        sub = verbs.add_parser(name, help=text)
+        sub.add_argument("program_id")
+        pinned(sub)
+    score = verbs.add_parser("score", help="one recorded score")
+    score.add_argument("program_id")
+    score.add_argument("score_id")
+    pinned(score)
+    claims = verbs.add_parser("holdout-claims", help="holdout claims in a project")
+    claims.add_argument("--project-id", required=True)
+    claims.add_argument("--partition-digest")
+    _common(claims)
+    holdout = verbs.add_parser("campaign-holdout", help="one campaign's holdout claim state")
+    holdout.add_argument("campaign_id")
+    _common(holdout)
+
+
+def _ledger_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bool]:
+    """GET-only paths for the ``ledger`` group; nothing is written."""
+    action = arguments.research_action
+    if action == "holdout-claims":
+        path = f"/projects/{quote(arguments.project_id, safe='')}/holdout-claims"
+        if arguments.partition_digest is not None:
+            path += "?" + urlencode({"partition_digest": arguments.partition_digest})
+        return "GET", path, None, False
+    if action == "campaign-holdout":
+        return "GET", f"/campaigns/{quote(arguments.campaign_id, safe='')}/holdout", None, False
+    path = "/attempt-programs"
+    if action != "programs":
+        path += "/" + quote(arguments.program_id, safe="")
+    if action in {"budget", "attempts", "scores"}:
+        path += "/" + action
+    if action == "score":
+        path += "/scores/" + quote(arguments.score_id, safe="")
+    if arguments.as_of_cursor is not None:
+        path += "?" + urlencode({"as_of_cursor": arguments.as_of_cursor})
+    return "GET", path, None, False
+
+
 def _plan(arguments: argparse.Namespace) -> dict:
     """The plan document from the named JSON file, or stdin for ``-``."""
     if arguments.plan_file == "-":
@@ -283,6 +348,8 @@ def _call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bool]:
     group, action = arguments.command, arguments.research_action
     if group == "data":
         return _data_call(arguments)
+    if group == "ledger":
+        return _ledger_call(arguments)
     if group == "modules":
         if action == "list":
             return "GET", "/modules", None, False
