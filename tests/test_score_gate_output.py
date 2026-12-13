@@ -120,7 +120,21 @@ def test_the_plans_gate_output_is_read(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "path", ["", "/abs/returns.json", "a/../b.json", "a//b.json", "./a.json", "a\\b", 7, None]
+    "path",
+    [
+        "",
+        "/abs/returns.json",
+        "a/../b.json",
+        "a//b.json",
+        "./a.json",
+        "a\\b",
+        7,
+        None,
+        "a/b.json ",
+        " a/b.json",
+        "a/b\n",
+        "a/b.json\t",
+    ],
 )
 def test_a_malformed_gate_output_fails_closed(monkeypatch, path):
     with pytest.raises(ScoreTermsRefused) as refused:
@@ -139,7 +153,9 @@ def test_gate_output_is_omitted_from_the_trading_plan_when_unset():
     assert trading().validate_experiment(plan)["scoring"]["gate_output"] == RETURNS_PATH
 
 
-@pytest.mark.parametrize("path", ["", "/abs.json", "a/../b.json", "a\\b"])
+@pytest.mark.parametrize(
+    "path", ["", "/abs.json", "a/../b.json", "a\\b", "a/b.json ", " a/b.json", "a/b\n"]
+)
 def test_the_trading_plan_refuses_a_malformed_gate_output(path):
     plan = trading_plan_content()
     plan["scoring"] = dict(plan["scoring"], gate_output=path)

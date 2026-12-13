@@ -260,6 +260,9 @@ class Scoring(_OmitNone):
     @classmethod
     def _relative_output(cls, value: str | None) -> str | None:
         problem = None if value is None else folder_path_problem(value)
+        if problem is None and value is not None and value != value.strip():
+            # A recorded output path never carries it, so the plan would refuse every score.
+            problem = "must not start or end with whitespace"
         if problem is not None:
             raise ValueError(f"scoring.gate_output {problem}")
         return value

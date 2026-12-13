@@ -969,13 +969,19 @@ def _plan_gate_stage(terms: Mapping[str, Any]) -> str | None:
 
 def _plan_gate_output(terms: Mapping[str, Any]) -> str | None:
     """The optional ``scoring.gate_output``: absent means any output of the scored stage;
-    present, it must be a relative POSIX path with no empty, ``.`` or ``..`` segment."""
+    present, it must be a relative POSIX path with no empty, ``.`` or ``..`` segment and no
+    leading or trailing whitespace (a recorded output path never matches one)."""
     from .campaign_models import folder_path_problem
 
     if "gate_output" not in terms:
         return None
     value = terms["gate_output"]
-    if not isinstance(value, str) or len(value) > 4000 or folder_path_problem(value) is not None:
+    if (
+        not isinstance(value, str)
+        or len(value) > 4000
+        or value != value.strip()
+        or folder_path_problem(value) is not None
+    ):
         raise _invalid("gate_output")
     return value
 
