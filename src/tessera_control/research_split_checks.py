@@ -21,7 +21,12 @@ that requires ``purged_walk_forward`` is admitted only when:
 * a stage whose ``gate_evidence`` names a lock set (``split_lock_ids``, the stage that measures
   every fold) names exactly the full set of fold locks above (``fold_set_incomplete``), at most
   one stage does (``fold_set_duplicated``), and each of its declared metrics is on the ``test``
-  partition (``fold_set_partition``). Two single-lock stages may still share a fold lock.
+  partition (``fold_set_partition``). Two single-lock stages may still share a fold lock;
+* when the locked plan names its scored stage (``scoring.gate_stage``), the campaign has that
+  gate stage and it measures exactly the full set of fold locks; otherwise the campaign is
+  refused with ``score_stage_not_planned`` (409), the code a gate score would get later
+  (review M3). A plan that names no stage, or declares no readable scoring terms, is admitted
+  as before (a gate score still refuses unreadable terms).
 
 Everything else fails closed with ``required_check_failed: purged_walk_forward: <reason>``.
 """
@@ -223,6 +228,51 @@ def verify_purged_walk_forward(connection: sqlite3.Connection, spec: Any) -> Non
     if problem is not None:
         raise _fail(problem[0], problem[1])
     _check_lock_set_stages(spec, set(verified))
+    _check_planned_stage(connection, spec, set(verified))
+
+
+def planned_gate_stage(connection: sqlite3.Connection, module_id: str | None) -> str | None:
+    """The locked plan's ``scoring.gate_stage``, or ``None`` when the plan names no stage or
+    declares no readable scoring terms."""
+    from .score_terms import ScoreTermsRefused, plan_scoring_terms
+
+    try:
+        return plan_scoring_terms(connection, module_id).gate_stage
+    except ScoreTermsRefused:
+        return None
+
+
+def _check_planned_stage(connection: sqlite3.Connection, spec: Any, fold_locks: set[str]) -> None:
+    """The plan's scored stage is a gate stage of the campaign and measures every fold lock."""
+    from .experimental_inputs import is_gate_stage
+    from .score_terms import SCORE_STAGE_NOT_PLANNED
+
+    planned = planned_gate_stage(connection, getattr(spec, "module_id", None))
+    if planned is None:
+        return
+    stage = next(
+        (
+            item
+            for item in getattr(spec, "stages", ()) or ()
+            if getattr(item, "key", None) == planned
+        ),
+        None,
+    )
+    if stage is None or not is_gate_stage(spec, stage):
+        raise RequiredCheckRefused(
+            SCORE_STAGE_NOT_PLANNED,
+            PURGED_WALK_FORWARD,
+            f"the locked plan scores stage {planned!r}, which is not a gate stage of the campaign",
+        )
+    gate = getattr(stage, "gate_evidence", None)
+    named = set(getattr(gate, "lock_ids", None) or ()) if gate is not None else set()
+    if named != fold_locks:
+        raise RequiredCheckRefused(
+            SCORE_STAGE_NOT_PLANNED,
+            PURGED_WALK_FORWARD,
+            f"the locked plan scores stage {planned!r}, which measures split locks "
+            f"{sorted(named)}, not every fold lock {sorted(fold_locks)}",
+        )
 
 
 def _check_lock_set_stages(spec: Any, fold_locks: set[str]) -> None:
