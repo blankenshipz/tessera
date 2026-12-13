@@ -37,19 +37,21 @@ Permission = Literal["read", "propose", "decide_delegated", "owner"]
 MANIFEST_VERSION = 2
 MODULE = "tessera.research"
 # Semver (registry interface §8): minor for added tools/fields, major for removals.
-MODULE_VERSION = "0.2.0"
+MODULE_VERSION = "0.3.0"
 
 ROUTER_MODULES = (
     "tessera_control.research_module_api",
     "tessera_control.research_experiment_api",
     "tessera_control.attempt_ledger_api",
     "tessera_control.research_data_api",
+    "tessera_control.plan_seals_api",
 )
 MCP_MODULES = {
     "tessera_mcp.module_tools": ("MODULE_TOOL_SCOPES", "register_module_tools"),
     "tessera_mcp.experiment_tools": ("EXPERIMENT_TOOL_SCOPES", "register_experiment_tools"),
     "tessera_mcp.attempt_tools": ("ATTEMPT_TOOL_SCOPES", "register_attempt_tools"),
     "tessera_mcp.data_tools": ("DATA_TOOL_SCOPES", "register_data_tools"),
+    "tessera_mcp.gate_read_tools": ("GATE_READ_TOOL_SCOPES", "register_gate_read_tools"),
 }
 # ``/experiment-definitions`` is the plan-and-gate alias of ``/experiments``.
 ALIAS_PREFIXES = (("/experiment-definitions", "/experiments"),)
@@ -126,6 +128,7 @@ OPERATIONS: dict[tuple[str, str], Permission] = {
     ("POST", "/data/licence-policies/{policy_id}/approve"): OWN,
     ("POST", "/data/licence-policies/{policy_id}/reject"): OWN,
     ("POST", "/data/licence-policies/{policy_id}/revoke"): OWN,
+    ("GET", "/projects/{project_id}/plan-seals"): R,
 }
 # The MCP tool that reaches each operation. Owner operations have none by design.
 TOOL_ROUTES: dict[str, tuple[str, str]] = {
@@ -199,6 +202,7 @@ TOOL_ROUTES: dict[str, tuple[str, str]] = {
     "tessera_data_propose_ingest": ("POST", "/data/ingests"),
     "tessera_data_propose_cut": ("POST", "/data/cuts"),
     "tessera_data_withdraw": ("POST", "/data/requests/{request_id}/withdraw"),
+    "tessera_plan_seals": ("GET", "/projects/{project_id}/plan-seals"),
 }
 # Side effects a caller cannot see from the operation's own record (see the catalog).
 SIDE_EFFECTS: dict[tuple[str, str], str] = {

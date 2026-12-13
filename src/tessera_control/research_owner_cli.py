@@ -28,6 +28,7 @@ _READS = {
     ("experiments", "list"),
     ("experiments", "show"),
     ("experiments", "version"),
+    ("experiments", "plan-seals"),
     ("data", "connectors"),
     ("data", "requests"),
     ("data", "request"),
@@ -93,6 +94,11 @@ def add_research_owner_commands(subcommands: argparse._SubParsersAction) -> None
     version = verbs.add_parser("version", help="one version")
     version.add_argument("version_id")
     _common(version)
+    seals = verbs.add_parser(
+        "plan-seals", help="snapshots locked plans pin as sealed inputs in a project (read only)"
+    )
+    seals.add_argument("--project-id", required=True)
+    _common(seals)
     for name in ("lock", "reject"):
         decide = verbs.add_parser(name, help=f"{name} a pending version")
         decide.add_argument("version_id")
@@ -263,6 +269,9 @@ def _call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bool]:
         return "GET", "/experiments/" + quote(arguments.experiment_id, safe=""), None, False
     if action == "version":
         return "GET", "/experiments/versions/" + quote(arguments.version_id, safe=""), None, False
+    if action == "plan-seals":
+        path = f"/projects/{quote(arguments.project_id, safe='')}/plan-seals"
+        return "GET", path, None, False
     body = {"expected_content_digest": arguments.expected_content_digest}
     if arguments.rationale:
         body["rationale"] = arguments.rationale

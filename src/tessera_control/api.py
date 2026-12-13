@@ -274,6 +274,12 @@ def create_app(
 
     app.state.experiment_definitions = ResearchExperimentStore(state_dir)
     app.include_router(experiment_router)
+    from .plan_seals_api import PlanSealReadStore
+    from .plan_seals_api import router as plan_seals_router
+
+    # Read-only: the caller's project's plan seals; other projects' only as a count.
+    app.state.plan_seal_reads = PlanSealReadStore(state_dir)
+    app.include_router(plan_seals_router)
     from .attempt_ledger_api import router as attempt_ledger_router
     from .attempt_ledger_commands import AttemptLedgerStore
 

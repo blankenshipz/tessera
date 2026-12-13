@@ -887,6 +887,11 @@ class ControlClient:
             key=idempotency_key,
         )
 
+    async def plan_seals(self, project_id=None):
+        """The project's plan seals; other projects' only as a count (read only)."""
+        project = segment(project_id or self.config.project_id)
+        return await self._request("GET", f"/projects/{project}/plan-seals")
+
     async def _pinned_get(self, path, as_of_cursor):
         return await self._request(
             "GET", path + _as_of(as_of_cursor), refusal_codes=CURSOR_REFUSALS
