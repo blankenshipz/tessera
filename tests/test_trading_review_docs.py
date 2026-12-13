@@ -25,3 +25,13 @@ def test_module_doc_names_the_occupied_claim_failure_class():
         "the attempt fails with failure class `holdout_already_claimed` itself and an "
         'unprefixed "claimed ..." detail' in text
     )
+
+
+def test_fold_inputs_doc_states_the_two_file_rule():
+    text = _doc("trading-fold-inputs.md")
+    assert "its snapshot holds only `dated-rows.json` and `dated-rows.jsonl`" in text
+    assert "`test_input_snapshot_not_bare_cut`" in text
+    decision = _doc("decisions/event-bounded-cuts-and-test-input-tail.md")
+    assert "An event-bounded snapshot holds only `dated-rows.json` and `dated-rows.jsonl`" in (
+        decision
+    )

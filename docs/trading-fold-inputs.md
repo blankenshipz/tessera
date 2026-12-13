@@ -92,7 +92,11 @@ these hold:
    last test day, read from the lock's embargo keys, with the plan's label horizon when the
    lock's is larger (calendar days when the lock lists too few day sessions, which is never
    later; the last test key itself for timestamp keys);
-4. its `event_bound` is before the sealed window start.
+4. its `event_bound` is before the sealed window start;
+5. its snapshot holds only `dated-rows.json` and `dated-rows.jsonl` (both its file rows and its
+   manifest's entries, which list chunked files). Any other file has no event bound, so a cut
+   carrying one is refused `test_input_snapshot_not_bare_cut`, with a detail naming the file. A
+   snapshot whose file list cannot be read is refused `as_of_after_fold_test_end`.
 
 ## What stays refused
 
@@ -101,6 +105,8 @@ these hold:
 - An event-bounded input available after test end + tail, or whose bound passes the label limit:
   `as_of_after_fold_test_end`.
 - A bound that reaches the sealed window: `as_of_after_sealed_window_start`.
+- A cut snapshot holding any file besides `dated-rows.json` and `dated-rows.jsonl`:
+  `test_input_snapshot_not_bare_cut` (the extra file has no event bound).
 - A malformed tail or bound: refused closed with `as_of_after_fold_test_end`.
 - A lock whose tail the plan does not declare (or declares differently): no tail. A tail above
   120 days: refused.

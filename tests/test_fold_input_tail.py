@@ -32,6 +32,7 @@ from tessera_control.availability import (
     AS_OF_AFTER_FOLD_TRAIN_END,
     AS_OF_AFTER_SEALED_WINDOW_START,
     TEST_INPUT_FEEDS_FOLD,
+    TEST_INPUT_SNAPSHOT_NOT_BARE_CUT,
     AvailabilityRefused,
     check_spec_availability,
 )
@@ -152,10 +153,16 @@ def _lock_json(fold):
 
 def _tail_db(env, files, *, tail=30):
     connection = _db(env, locks=[("lock_fold1", _lock_json(_fold(tail)))])
+    return _store_cut(connection, files)
+
+
+def _store_cut(connection, files):
+    """Store ``files`` as snapshot ``snap_test_cut``: its file rows and a ``source_snapshots``
+    manifest listing them, as a real store records both."""
     connection.executemany(
         "INSERT INTO snapshot_files VALUES ('snap_test_cut', ?, ?)", list(files.items())
     )
-    return connection
+    return _with_snapshot_manifest(connection, list(files))
 
 
 def _declare(monkeypatch, tail=30, horizon=1, *, hook=None):
@@ -333,10 +340,7 @@ def test_malformed_tail_on_a_lock_refuses_closed(env, monkeypatch, tmp_path):
         "test_input_tail_days=soon" if key.startswith("test_input_tail_days=") else key
         for key in lock["policy"]["keys"]
     ]
-    connection = _db(env, locks=[("lock_fold1", json.dumps(lock))])
-    connection.executemany(
-        "INSERT INTO snapshot_files VALUES ('snap_test_cut', ?, ?)", list(files.items())
-    )
+    connection = _store_cut(_db(env, locks=[("lock_fold1", json.dumps(lock))]), files)
     with pytest.raises(AvailabilityRefused) as caught:
         check_spec_availability(connection, _spec_for(env))
     assert caught.value.code == AS_OF_AFTER_FOLD_TEST_END
@@ -412,10 +416,7 @@ def test_the_label_limit_uses_the_plan_horizon_when_the_lock_is_larger(env, monk
         test_input_tail_days=30,
     )
     files = _bounded(tmp_path, "2027-01-05")  # the lock's second session, the plan's is 01-04
-    connection = _db(env, locks=[("lock_fold1", _lock_json(wide))])
-    connection.executemany(
-        "INSERT INTO snapshot_files VALUES ('snap_test_cut', ?, ?)", list(files.items())
-    )
+    connection = _store_cut(_db(env, locks=[("lock_fold1", _lock_json(wide))]), files)
     _declare(monkeypatch, 30, horizon=1)
     with pytest.raises(AvailabilityRefused) as caught:
         check_spec_availability(connection, _spec_for(env))
@@ -452,10 +453,7 @@ def test_tail_does_not_admit_an_artifact_test_input(env, monkeypatch, tmp_path):
     connection = _db(
         env, campaigns=[("camp_src", source)], locks=[("lock_fold1", _lock_json(_fold(30)))]
     )
-    connection.executemany(
-        "INSERT INTO snapshot_files VALUES ('snap_test_cut', ?, ?)",
-        list(_bounded(tmp_path).items()),
-    )
+    _store_cut(connection, _bounded(tmp_path))
     artifact = _artifact("camp_src") | {"name": "test_cut"}
     gate = _gate(env)
     gate["gate_evidence"]["test_inputs"] = ["test_cut"]
@@ -505,10 +503,23 @@ def _with_extra(files, **extra):
     return {**files, "dataset-manifest.json": LATER_MANIFEST, **extra}
 
 
+def _not_bare(detail, extra):
+    assert repr(extra) in detail
+    assert f"holds only {CUT_MANIFEST} and {CUT_ROWS}" in detail
+
+
 def test_a_cut_snapshot_carrying_another_file_is_not_admitted(env, monkeypatch, tmp_path):
     _declare(monkeypatch)
     files = _with_extra(_bounded(tmp_path), **{"next_year_prices.csv": b"date,close\n"})
-    _refused(env, files)
+    _not_bare(_refused(env, files, TEST_INPUT_SNAPSHOT_NOT_BARE_CUT), "dataset-manifest.json")
+
+
+def test_a_plain_snapshot_without_cut_files_keeps_the_fold_test_end_code(
+    env, monkeypatch, tmp_path
+):
+    _declare(monkeypatch)
+    plain = {"dataset-manifest.json": LATER_MANIFEST, "prices.csv": b"date,close\n"}
+    assert "after the fold's test end" in _refused(env, plain)
 
 
 def test_a_strict_cut_snapshot_carrying_another_file_is_not_admitted(env, monkeypatch, tmp_path):
@@ -516,7 +527,8 @@ def test_a_strict_cut_snapshot_carrying_another_file_is_not_admitted(env, monkey
     files = _with_extra(bare, **{"sealed_window_rows.csv": b"date,close\n"})
     with pytest.raises(AvailabilityRefused) as caught:
         _strict_tail_check(env, monkeypatch, files, as_of="2027-01-31T00:00:00Z")
-    assert caught.value.code in (AS_OF_AFTER_FOLD_TEST_END, AS_OF_AFTER_SEALED_WINDOW_START)
+    assert caught.value.code == TEST_INPUT_SNAPSHOT_NOT_BARE_CUT
+    _not_bare(str(caught.value), "dataset-manifest.json")
     # The bare cut alone is admitted at the same as_of.
     _strict_tail_check(env, monkeypatch, bare, as_of="2027-01-31T00:00:00Z")
 
@@ -526,12 +538,14 @@ def test_an_empty_bounded_cut_carrying_a_payload_is_not_admitted(env, monkeypatc
     log = _ingested(tmp_path, DEC_DAYS)
     files = _cut(tmp_path, log, "2027-01-30T00:00:00Z", "empty", event_bound="2000-01-01")
     assert files[CUT_ROWS] == b""
-    _refused(env, {**files, "payload.parquet": b"x"})
+    detail = _refused(env, {**files, "payload.parquet": b"x"}, TEST_INPUT_SNAPSHOT_NOT_BARE_CUT)
+    _not_bare(detail, "payload.parquet")
 
 
 def _with_snapshot_manifest(connection, paths):
     entries = [{"relative_path": path} for path in paths]
-    connection.execute("CREATE TABLE source_snapshots (id, manifest_json)")
+    connection.execute("CREATE TABLE IF NOT EXISTS source_snapshots (id, manifest_json)")
+    connection.execute("DELETE FROM source_snapshots WHERE id='snap_test_cut'")
     connection.execute(
         "INSERT INTO source_snapshots VALUES ('snap_test_cut', ?)",
         (json.dumps({"entries": entries}),),
@@ -551,4 +565,49 @@ def test_a_chunked_file_listed_only_in_the_snapshot_manifest_is_not_admitted(
     )
     with pytest.raises(AvailabilityRefused) as caught:
         check_spec_availability(extra, _spec_for(env))
+    assert caught.value.code == TEST_INPUT_SNAPSHOT_NOT_BARE_CUT
+    _not_bare(str(caught.value), "chunked/payload.bin")
+
+
+def _no_table(connection):
+    connection.execute("DROP TABLE source_snapshots")
+
+
+def _no_row(connection):
+    connection.execute("DELETE FROM source_snapshots")
+
+
+def _manifest(value):
+    def edit(connection):
+        connection.execute("UPDATE source_snapshots SET manifest_json=?", (json.dumps(value),))
+
+    return edit
+
+
+@pytest.mark.parametrize(
+    "unreadable",
+    [
+        _no_table,
+        _no_row,
+        _manifest({"root": "x"}),
+        _manifest({"entries": "dated-rows.json"}),
+        _manifest({"entries": [{"relative_path": 7}]}),
+    ],
+    ids=["no-table", "no-row", "no-entries", "entries-not-a-list", "path-not-a-string"],
+)
+def test_snapshot_paths_fails_closed_without_a_readable_manifest(
+    env, monkeypatch, tmp_path, unreadable
+):
+    """A snapshot whose manifest cannot be read is never treated as bare: the file rows alone
+    could miss a chunked file that lives only in the manifest."""
+    from tessera_control.availability import _snapshot_paths
+
+    _declare(monkeypatch)
+    connection = _tail_db(env, _bounded(tmp_path))
+    assert _snapshot_paths(connection, "snap_test_cut") == {CUT_MANIFEST, CUT_ROWS}
+    check_spec_availability(connection, _spec_for(env))
+    unreadable(connection)
+    assert _snapshot_paths(connection, "snap_test_cut") is None
+    with pytest.raises(AvailabilityRefused) as caught:
+        check_spec_availability(connection, _spec_for(env))
     assert caught.value.code == AS_OF_AFTER_FOLD_TEST_END

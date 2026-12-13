@@ -112,6 +112,9 @@ TEST_INPUT_FEEDS_FOLD = "test_input_feeds_fold"
 AS_OF_AFTER_SEALED_WINDOW_START = "as_of_after_sealed_window_start"
 # In such a campaign, a stage with no fold bound holds an input available after the first test day.
 INPUT_AFTER_PLAN_TEST_START = "input_after_plan_test_start"
+# A test input offered under a plan's test-input tail is a dated-rows cut whose snapshot holds
+# another file besides dated-rows.json and dated-rows.jsonl; that file has no event bound.
+TEST_INPUT_SNAPSHOT_NOT_BARE_CUT = "test_input_snapshot_not_bare_cut"
 
 MAX_LINEAGE_DEPTH = 16
 
@@ -198,8 +201,11 @@ def _listed_dated_rows_files(connection, snapshot_id: str) -> set[str]:
 
 def _snapshot_paths(connection, snapshot_id: str) -> set[str] | None:
     """Every path the snapshot holds: its ``snapshot_files`` rows and its manifest's entries
-    (chunked files live only in the manifest). None when the manifest cannot be read, so a
-    caller comparing against an exact set refuses."""
+    (chunked files live only in the manifest). None when the manifest cannot be read (no
+    ``source_snapshots`` table or row, no ``entries`` list, or an entry without a string
+    path), so a caller comparing against an exact set refuses. A real store never takes that
+    path: both tables are created together, ``snapshot_files`` references the snapshot row,
+    and every stored manifest carries ``entries``."""
     import json
 
     paths = {
@@ -213,12 +219,12 @@ def _snapshot_paths(connection, snapshot_id: str) -> set[str] | None:
             "SELECT manifest_json FROM source_snapshots WHERE id=?", (snapshot_id,)
         ).fetchone()
     except sqlite3.OperationalError:
-        return paths  # no snapshot table (isolated fixtures): the file rows are the snapshot
+        return None
     if row is None:
-        return paths
+        return None
     try:
-        entries = json.loads(row[0]).get("entries", [])
-    except (TypeError, ValueError, AttributeError):
+        entries = json.loads(row[0])["entries"]
+    except (TypeError, ValueError, KeyError):
         return None
     if not isinstance(entries, list):
         return None
@@ -508,9 +514,11 @@ def _tail_admits(
 
     False (today's refusal) when the lock declares no tail, the module's plan does not declare
     the same tail (a lock alone cannot grant one), or the input is not an event-bounded
-    dated-rows cut whose snapshot holds nothing else. A tail above ``MAX_TAIL_DAYS``, or a
-    lock tail, bound or lock that cannot be read refuses with ``as_of_after_fold_test_end``;
-    a bound reaching the sealed window refuses with ``as_of_after_sealed_window_start``."""
+    dated-rows cut. A cut whose snapshot holds any other file refuses with
+    ``test_input_snapshot_not_bare_cut``. A tail above ``MAX_TAIL_DAYS``, or a lock tail,
+    bound, lock or snapshot file list that cannot be read refuses with
+    ``as_of_after_fold_test_end``; a bound reaching the sealed window refuses with
+    ``as_of_after_sealed_window_start``."""
     from .campaign_models import SnapshotSource
     from .dated_rows import CUT_MANIFEST, CUT_ROWS, DatedRowError, cut_event_coverage
     from .fold_input_tail import MAX_TAIL_DAYS, label_limit, policy_tail_days, tail_refusal
@@ -536,8 +544,23 @@ def _tail_admits(
             AS_OF_AFTER_FOLD_TEST_END,
             f"stage {stage_key!r}: the declared tail {tail} exceeds {MAX_TAIL_DAYS} days",
         )
-    if _snapshot_paths(connection, item.snapshot_id) != {CUT_MANIFEST, CUT_ROWS}:
-        return False  # any other file has no event bound: only a bare cut is admitted
+    cut = {CUT_MANIFEST, CUT_ROWS}
+    paths = _snapshot_paths(connection, item.snapshot_id)
+    if paths is None:
+        raise AvailabilityRefused(
+            AS_OF_AFTER_FOLD_TEST_END,
+            f"stage {stage_key!r} test input {name!r}: the snapshot's file list cannot be read",
+        )
+    if paths > cut:
+        extra = sorted(paths - cut)
+        raise AvailabilityRefused(
+            TEST_INPUT_SNAPSHOT_NOT_BARE_CUT,
+            f"stage {stage_key!r} test input {name!r} holds {extra[0]!r}: an event-bounded test "
+            f"input's snapshot holds only {CUT_MANIFEST} and {CUT_ROWS}; any other file has no "
+            "event bound",
+        )
+    if paths != cut:
+        return False  # not a dated-rows cut: today's refusal
     row = connection.execute(
         "SELECT content FROM snapshot_files WHERE snapshot_id=? AND relative_path=?",
         (item.snapshot_id, CUT_MANIFEST),
