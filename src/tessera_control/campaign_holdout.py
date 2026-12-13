@@ -714,9 +714,13 @@ def open_claim(
     were already claimed under another digest (``_claimed_copy``). The stage's own claim is
     returned only after the same plan checks (not the claimed-copy one) pass again.
 
-    After the own-claim and upstream steps the order is ``plan_holdout_refusal``'s: seal
-    state, then authority, then occupancy; when two refusals apply, the earlier one is
-    reported."""
+    After the own-claim and upstream steps the order is: read the plan seals
+    (``plan_seal_unreadable``); then, for a plan-sealed stage, authority, then a claim on the
+    digest in any scope; for any other stage, a copy of a plan-sealed snapshot
+    (``plan_sealed_input_refused``); then, for every stage, a claim on the same partition and
+    scope in its own project; and last, for a plan-sealed stage, a claim on a shared-file copy.
+    This differs from ``plan_holdout_refusal``'s order by the same-project lookup before the
+    claimed-copy check. When two refusals apply, the earlier one is reported."""
     holdout = stage.holdout
     assert holdout is not None
     own = connection.execute(
@@ -736,9 +740,10 @@ def open_claim(
         ).fetchone()
         if row is None or row["status"] != "succeeded":
             raise RuntimeError(f"holdout stage {stage.key} opened before {key} succeeded")
-    # One check order with ``plan_holdout_refusal``: seal state, then authority, then
-    # occupancy. Same transaction as the insert below (the runner holds BEGIN IMMEDIATE), so
-    # a plan locked after the runner's release re-check still refuses here.
+    # Seal state, then authority, then occupancy (any scope, then same project, then a
+    # claimed copy), as the docstring states. Same transaction as the insert below (the
+    # runner holds BEGIN IMMEDIATE), so a plan locked after the runner's release re-check
+    # still refuses here.
     seals = _seals_or_none(connection)
     if seals is None:
         # Unreadable seals refuse before anything is said about who holds a claim.
