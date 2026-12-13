@@ -4755,11 +4755,14 @@ class CampaignRunner:
             if reused:
                 # Defense in depth: an earlier attempt already released the partition.
                 held = False
-                claim = next(
-                    c
-                    for c in holdout.campaign_claims(connection, ctx.campaign["id"])
-                    if c["stage_key"] == spec_stage.key
-                )
+                claim = {
+                    **next(
+                        c
+                        for c in holdout.campaign_claims(connection, ctx.campaign["id"])
+                        if c["stage_key"] == spec_stage.key
+                    ),
+                    "project_id": ctx.campaign["project_id"],  # its own claim, for the reason
+                }
             else:
                 try:
                     held, claim = holdout.open_claim(
@@ -4791,8 +4794,7 @@ class CampaignRunner:
             spec_stage.key,
             attempt,
             holdout.HOLDOUT_ALREADY_CLAIMED,
-            f"claimed by campaign {claim['campaign_id']} stage {claim['stage_key']} "
-            f"({claim['status']})",
+            holdout.claim_holder_reason(claim, ctx.campaign["project_id"]),
         )
         return False
 

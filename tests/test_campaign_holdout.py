@@ -1938,3 +1938,157 @@ def test_a_plan_lock_between_the_recheck_and_the_claim_fails_the_attempt_sealed(
     assert final["release_id"] is None and final["grant_id"] is None
     assert _claims(world) == []
     assert world.events_of("campaign.holdout_claimed") == []
+
+
+def _runnable(tmp_path, monkeypatch):
+    """A campaign whose holdout stage reads ``labels``, approved before any plan exists; then
+    a plan pinning ``labels`` is locked. The stage is treated as the plan's claim
+    (``plan_claim_problem`` is stubbed: submitting a fully admitted plan-pinned campaign needs
+    the whole admission chain, and only the occupancy checks are under test here)."""
+    from tessera_control import campaign_holdout
+
+    world = _world(tmp_path)
+    labels = _labels(world)
+    campaign = world.campaign(_spec(world.env, labels, name="runner"))
+    _lock_plan_pinning(world, *labels)
+    monkeypatch.setattr(campaign_holdout, "plan_claim_problem", lambda *args: None)
+    return world, labels, campaign
+
+
+def _foreign_claim(world: World, digest: str, scope: str = "example/elsewhere") -> None:
+    """An earlier claim on ``digest`` by a campaign in another project."""
+    _insert_claim_row(
+        world,
+        "campaign_first",
+        digest,
+        scope,
+        "scored",
+        project_id="project_other",
+        org_id="org_other",
+    )
+
+
+def _campaign_record(world: World, campaign_id: str) -> str:
+    """Everything the runner wrote about ``campaign_id`` that a caller can read: its attempts'
+    failure details, its receipt and its events."""
+    details = [a["failure_detail"] or "" for a in world.attempts(campaign_id)]
+    receipts = [
+        r["receipt_json"]
+        for r in world.env.query(
+            "SELECT receipt_json FROM campaign_receipts WHERE campaign_id=?", campaign_id
+        )
+    ]
+    events = [
+        json.dumps(e, sort_keys=True, default=str)
+        for e in world.env.query("SELECT * FROM events")
+    ]
+    return "\n".join(details + receipts + events)
+
+
+def _assert_not_leaked(record: str, detail: str) -> None:
+    """The foreign claim's campaign and scope appear nowhere the campaign's caller can read;
+    its status and partition prefix are not in the failure detail either (the partition is
+    the campaign's own digest, so its own records legitimately carry it)."""
+    for leaked in ("campaign_first", "example/elsewhere"):
+        assert leaked not in record, leaked
+    assert "scored" not in detail
+
+
+def test_the_runner_recheck_redacts_a_claim_in_another_project(
+    tmp_path, _synthetic_module, monkeypatch
+):
+    """F6: a campaign approved before another project's claim on the plan-sealed digest is
+    refused by the release re-check; nothing it records names the foreign claim."""
+    world, labels, campaign = _runnable(tmp_path, monkeypatch)  # nothing claimed yet
+    _foreign_claim(world, labels[1])
+    world.tick_all(campaign["id"])
+
+    assert world.status(campaign["id"]) == "failed", dump(world, campaign["id"])
+    (final,) = _final_attempts(world, campaign["id"])
+    assert final["failure_class"] == "sealed_partition"
+    assert final["failure_detail"].startswith("holdout_already_claimed:")
+    assert "another project" in final["failure_detail"]
+    assert final["release_id"] is None and final["grant_id"] is None
+    assert world.env.query(
+        "SELECT 1 FROM campaign_holdout_claims WHERE campaign_id=?", campaign["id"]
+    ) == []
+    _assert_not_leaked(_campaign_record(world, campaign["id"]), final["failure_detail"])
+    assert labels[1][:12] not in final["failure_detail"]
+
+
+def _claim_after_the_recheck(world: World, monkeypatch, insert) -> list[bool]:
+    """Run ``insert`` right after the holdout stage's release re-check passes, so the claim
+    it writes is found by ``open_claim`` inside the claim's transaction."""
+    from tessera_control.campaign_runner import CampaignRunner
+
+    real = CampaignRunner._sealed_input_refused
+    rechecks: list[bool] = []
+
+    def then_claim(self, ctx, spec_stage, attempt):
+        refused = real(self, ctx, spec_stage, attempt)
+        if spec_stage.holdout is not None:
+            if not refused and not rechecks:
+                insert()
+            rechecks.append(refused)
+        return refused
+
+    monkeypatch.setattr(CampaignRunner, "_sealed_input_refused", then_claim)
+    return rechecks
+
+
+def test_the_runner_message_redacts_a_cross_project_claim_found_inside_the_transaction(
+    tmp_path, _synthetic_module, monkeypatch
+):
+    """F4: open_claim returns another project's claim on the plan-sealed digest; the runner's
+    holdout_already_claimed detail does not name it."""
+    world, labels, campaign = _runnable(tmp_path, monkeypatch)
+    rechecks = _claim_after_the_recheck(
+        world, monkeypatch, lambda: _foreign_claim(world, labels[1])
+    )
+    world.tick_all(campaign["id"])
+
+    assert rechecks == [False], dump(world, campaign["id"])
+    assert world.status(campaign["id"]) == "failed", dump(world, campaign["id"])
+    (final,) = _final_attempts(world, campaign["id"])
+    assert final["status"] == "failed_permanent"
+    assert final["failure_class"] == "holdout_already_claimed"
+    assert final["failure_detail"] == "claimed in another project"
+    assert final["release_id"] is None and final["grant_id"] is None
+    assert world.events_of("campaign.holdout_claimed") == []
+    _assert_not_leaked(_campaign_record(world, campaign["id"]), final["failure_detail"])
+    assert labels[1][:12] not in final["failure_detail"]
+
+
+@pytest.mark.parametrize("scope", [SCOPE, "example/elsewhere"])
+def test_the_runner_message_names_a_same_project_claim(
+    tmp_path, _synthetic_module, monkeypatch, scope
+):
+    """F4: a same-project claim found inside the transaction (by the same-scope lookup, or by
+    the any-scope lookup of a plan-sealed partition) keeps the existing detail."""
+    world, labels, campaign = _runnable(tmp_path, monkeypatch)
+    rechecks = _claim_after_the_recheck(
+        world,
+        monkeypatch,
+        lambda: _insert_claim_row(world, "campaign_first", labels[1], scope, "scored"),
+    )
+    world.tick_all(campaign["id"])
+
+    assert rechecks == [False], dump(world, campaign["id"])
+    (final,) = _final_attempts(world, campaign["id"])
+    assert final["failure_class"] == "holdout_already_claimed"
+    assert final["failure_detail"] == "claimed by campaign campaign_first stage final (scored)"
+
+
+def test_claim_holder_reason_fails_closed():
+    from tessera_control.campaign_holdout import claim_holder_reason
+
+    claim = {"campaign_id": "campaign_first", "stage_key": "final", "status": "scored"}
+    named = "claimed by campaign campaign_first stage final (scored)"
+    assert claim_holder_reason({**claim, "project_id": "p"}, "p") == named
+    assert claim_holder_reason({**claim, "project_id": "q"}, "p") == "claimed in another project"
+    # A claim of unknown project, or a caller of unknown project: not described, and not
+    # said to be in another project either.
+    unknown = claim_holder_reason(claim, "p")
+    assert "campaign_first" not in unknown and "another project" not in unknown
+    none = claim_holder_reason({**claim, "project_id": "p"}, None)
+    assert "campaign_first" not in none and "another project" not in none

@@ -145,12 +145,33 @@ def _undescribed_holder(found: Mapping[str, Any], project_id: str | None) -> str
     known to be in that project. Otherwise the phrase a reason uses instead of the claim's
     campaign, scope, status and partition: "in another project" when the caller's project is
     known and differs, and "by another campaign (not described)" when no project was given
-    (the claim may be anywhere; fail closed)."""
-    if project_id is None:
+    (the claim may be anywhere; fail closed), or when the claim does not carry its project."""
+    if project_id is None or "project_id" not in found:
         return "by another campaign (not described)"
-    if found.get("project_id") != project_id:
+    if found["project_id"] != project_id:
         return "in another project"
     return None
+
+
+def claim_holder_reason(claim: Mapping[str, Any], project_id: str | None) -> str:
+    """The runner's ``holdout_already_claimed`` detail for ``claim`` (from ``open_claim``),
+    told to a caller in ``project_id``. It names the claim's campaign, stage and status only
+    when the claim carries a ``project_id`` equal to ``project_id``: ``open_claim`` tags its
+    same-project lookups with the campaign's project and the any-scope lookup with the
+    claim's own, so a claim of unknown project is never described (fail closed)."""
+    holder = _undescribed_holder(claim, project_id)
+    if holder is not None:
+        return f"claimed {holder}"
+    return (
+        f"claimed by campaign {claim['campaign_id']} stage {claim['stage_key']} "
+        f"({claim['status']})"
+    )
+
+
+def _in_project(claim: dict[str, Any] | None, project_id: str) -> dict[str, Any] | None:
+    """``claim`` (from a lookup scoped to ``project_id``) tagged with that project, for
+    ``claim_holder_reason`` only."""
+    return None if claim is None else {**claim, "project_id": project_id}
 
 
 def _holdout_item(stage: Any) -> Any:
@@ -708,8 +729,11 @@ def open_claim(
         ).fetchone()
         if row is None or row["status"] != "succeeded":
             raise RuntimeError(f"holdout stage {stage.key} opened before {key} succeeded")
-    found = existing_claim(
-        connection, campaign["project_id"], holdout.partition_digest, holdout.claim_scope
+    found = _in_project(
+        existing_claim(
+            connection, campaign["project_id"], holdout.partition_digest, holdout.claim_scope
+        ),
+        campaign["project_id"],
     )
     if found is not None:
         return False, found
@@ -750,8 +774,11 @@ def open_claim(
         ).fetchone()
         if own is not None:
             return True, _claim(own)
-        found = existing_claim(
-            connection, campaign["project_id"], holdout.partition_digest, holdout.claim_scope
+        found = _in_project(
+            existing_claim(
+                connection, campaign["project_id"], holdout.partition_digest, holdout.claim_scope
+            ),
+            campaign["project_id"],
         )
         if found is None:
             raise
