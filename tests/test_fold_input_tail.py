@@ -27,7 +27,6 @@ from test_trading_historicaldata import (
     _run,
 )
 
-import tessera_control.availability as availability
 from tessera_control.availability import (
     AS_OF_AFTER_FOLD_TEST_END,
     AS_OF_AFTER_FOLD_TRAIN_END,
@@ -212,22 +211,62 @@ def test_training_inputs_keep_their_training_end_cap(env, tmp_path):
     assert caught.value.code == AS_OF_AFTER_FOLD_TRAIN_END
 
 
-def test_last_fold_bound_inside_the_sealed_window_is_refused(env, tmp_path):
-    """The sealed-window ceiling applies to the event bound. Exercised through the internal
-    input check with the sealed start a strict campaign's declared policy supplies."""
-    files = _cut(tmp_path, _ingested(tmp_path, DEC_DAYS), HOLDS_BAR, "b", event_bound="2026-12-31")
-    spec = _spec_for(env)
+# The sealed-window ceiling in a strict campaign. The module's declared split policy is the
+# usual one (no tail); the fold lock carries the tail. The sealed window starts the day after
+# the last test day, so the cut that holds the last bar is available after its start.
 
-    def check(sealed_start):
-        availability._check_inputs(
-            _tail_db(env, files), spec, SPEC_AS_OF, strict=False, seen=set(), depth=0,
-            sealed_start=sealed_start,
-        )  # fmt: skip
+STRICT_AS_OF = "2027-01-02T00:00:00Z"
 
-    check("2027-01-01")
+
+def _strict_tail_check(env, monkeypatch, files, *, tail=30, declared=True, as_of=STRICT_AS_OF):
+    from test_availability_inputs import PINNED, STRICT, _bind_plan
+
+    policy = {"test_years": [2026], "holdout_window": ("2027-01-01", "2027-12-31")}
+    _bind_plan(monkeypatch, lambda connection, module_id: policy)
+    spec = _test_input_spec(env, declared=declared).model_copy(update={**PINNED, "as_of": as_of})
+    check_spec_availability(_tail_db(env, files, tail=tail), spec, STRICT)
+
+
+def _sealed_refusal(env, monkeypatch, files, **kwargs):
     with pytest.raises(AvailabilityRefused) as caught:
-        check("2026-12-31")
+        _strict_tail_check(env, monkeypatch, files, **kwargs)
     assert caught.value.code == AS_OF_AFTER_SEALED_WINDOW_START
+    return str(caught.value)
+
+
+def test_last_fold_cut_bounded_before_the_sealed_window_is_admitted_past_its_start(
+    env, monkeypatch, tmp_path
+):
+    files = _cut(tmp_path, _ingested(tmp_path, DEC_DAYS), HOLDS_BAR, "b", event_bound="2026-12-31")
+    _strict_tail_check(env, monkeypatch, files)
+    # as_of may reach sealed start + tail, not past it.
+    _strict_tail_check(env, monkeypatch, files, as_of="2027-01-31T00:00:00Z")
+    assert "sealed window" in _sealed_refusal(env, monkeypatch, files, as_of="2027-01-31T00:00:01Z")
+
+
+def test_last_fold_bound_inside_the_sealed_window_is_refused(env, monkeypatch, tmp_path):
+    """The sealed-window ceiling applies to the event bound (within the label limit)."""
+    files = _cut(tmp_path, _ingested(tmp_path, DEC_DAYS), HOLDS_BAR, "b", event_bound="2027-01-04")
+    assert "reaches the sealed window" in _sealed_refusal(env, monkeypatch, files)
+
+
+def test_plain_cut_past_the_sealed_start_is_refused_even_with_a_tail(env, monkeypatch, tmp_path):
+    files = _cut(tmp_path, _ingested(tmp_path, DEC_DAYS), HOLDS_BAR, "plain")
+    assert "only an admitted event-bounded test input" in _sealed_refusal(env, monkeypatch, files)
+
+
+def test_training_input_past_the_sealed_start_is_refused(env, monkeypatch, tmp_path):
+    files = _cut(tmp_path, _ingested(tmp_path, DEC_DAYS), HOLDS_BAR, "b", event_bound="2026-12-31")
+    _sealed_refusal(env, monkeypatch, files, declared=False)
+
+
+def test_plan_without_a_tail_keeps_the_sealed_start_ceiling(env, monkeypatch, tmp_path):
+    files = _cut(tmp_path, _ingested(tmp_path, DEC_DAYS), HOLDS_BAR, "b", event_bound="2026-12-31")
+    detail = _sealed_refusal(env, monkeypatch, files, tail=0)
+    assert detail == (
+        f"as_of_after_sealed_window_start: as_of {STRICT_AS_OF} is after the sealed "
+        "window's first day 2027-01-01"
+    )
 
 
 def test_plan_without_a_tail_keeps_its_digest_and_behaviour():

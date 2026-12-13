@@ -345,6 +345,14 @@ def _check_inputs(
                     INPUT_NOT_YET_AVAILABLE,
                     f"input {name!r} is available at {available_at}, after as_of {as_of}",
                 )
+            # Only a plan declaring a test-input tail lets as_of pass the sealed window start
+            # (_check_plan_window); an input available after it must then be an admitted
+            # event-bounded test input, everything else is refused as before.
+            past_sealed = sealed_start is not None and _instant(available_at) > _instant(
+                f"{sealed_start}T00:00:00Z"
+            )
+            if past_sealed and name not in test_inputs:
+                raise _after_sealed_start(stage.key, name, available_at, sealed_start)
             if name in test_inputs:
                 # A declared test input is capped by its own fold's test end, read from the
                 # stored lock, not by the training end (12.1, row 2).
@@ -356,7 +364,7 @@ def _check_inputs(
                         "lock is not a policy fold",
                     )
                 test_end = window[1]
-                if _instant(available_at) > test_end[0] and not _tail_admits(
+                admitted = _instant(available_at) > test_end[0] and _tail_admits(
                     connection,
                     item,
                     gate.split_lock_id,
@@ -364,7 +372,10 @@ def _check_inputs(
                     _instant(available_at),
                     test_end[0],
                     sealed_start,
-                ):
+                )
+                if past_sealed and not admitted:
+                    raise _after_sealed_start(stage.key, name, available_at, sealed_start)
+                if _instant(available_at) > test_end[0] and not admitted:
                     raise AvailabilityRefused(
                         AS_OF_AFTER_FOLD_TEST_END,
                         f"stage {stage.key!r} test input {name!r} is available at "
@@ -398,6 +409,46 @@ def _check_inputs(
                     f"stage {stage.key!r} has no fold lock; input {name!r} is available at "
                     f"{available_at}, after the plan's first test day {unbound_cap}",
                 )
+
+
+def _after_sealed_start(
+    stage_key: str, name: str, available_at: str, sealed_start: str
+) -> AvailabilityRefused:
+    return AvailabilityRefused(
+        AS_OF_AFTER_SEALED_WINDOW_START,
+        f"stage {stage_key!r} input {name!r} is available at {available_at}, after the sealed "
+        f"window's first day {sealed_start}; only an admitted event-bounded test input may be",
+    )
+
+
+def _plan_tail_days(connection, spec: Any) -> int | None:
+    """The largest test-input tail the spec's split locks declare (their policy record), or
+    None when none declares one. An unreadable tail refuses with
+    ``as_of_after_sealed_window_start``; an unrecorded lock with ``plan_unresolvable``."""
+    from .fold_input_tail import policy_tail_days
+
+    tails = []
+    for stage in getattr(spec, "stages", ()) or ():
+        gate = getattr(stage, "gate_evidence", None)
+        if gate is None:
+            continue
+        single = getattr(gate, "split_lock_id", None)
+        lock_ids = [single] if single is not None else []
+        lock_ids += list(getattr(gate, "split_lock_ids", None) or ())
+        for lock_id in lock_ids:
+            partitions = _lock_partitions(connection, lock_id, stage.key)
+            record = dict(
+                entry.partition("=")[::2] for entry in _partition_keys(partitions.get("policy"))
+            )
+            try:
+                tail = policy_tail_days(record)
+            except ValueError as error:
+                raise AvailabilityRefused(
+                    AS_OF_AFTER_SEALED_WINDOW_START, f"stage {stage.key!r}: {error}"
+                ) from None
+            if tail is not None:
+                tails.append(tail)
+    return max(tails) if tails else None
 
 
 def _tail_admits(
@@ -724,8 +775,9 @@ def _partition_keys(value: Any) -> list[str]:
 def _check_plan_window(connection, spec: Any, as_of: str) -> tuple[str | None, str | None]:
     """H-2: a locked plan bound through the module's instance config bounds ``as_of``.
 
-    With a declared split policy, ``as_of`` may reach the first day of its sealed window, and
-    the plan's first test day (``YYYY-MM-DD``) is returned as the cap for stages with no fold
+    With a declared split policy, ``as_of`` may reach the first day of its sealed window (plus
+    the largest test-input tail the spec's split locks declare, if any), and the plan's first
+    test day (``YYYY-MM-DD``) is returned as the cap for stages with no fold
     bound, with the sealed window's first day. Without one, ``as_of`` may not pass the first
     test day and ``(None, None)`` is returned (no cap)."""
     import json
@@ -756,7 +808,9 @@ def _check_plan_window(connection, spec: Any, as_of: str) -> tuple[str | None, s
         days.append(f"{min(policy['test_years']):04d}-01-01")
         first_day = min(days)
         sealed = _sealed_window_start(policy)
-        if _instant(as_of) > _instant(f"{sealed}T00:00:00Z"):
+        if _instant(as_of) > _instant(f"{sealed}T00:00:00Z") and not _within_tail(
+            connection, spec, as_of, sealed
+        ):
             raise AvailabilityRefused(
                 AS_OF_AFTER_SEALED_WINDOW_START,
                 f"as_of {as_of} is after the sealed window's first day {sealed}",
@@ -771,6 +825,17 @@ def _check_plan_window(connection, spec: Any, as_of: str) -> tuple[str | None, s
             f"as_of {as_of} is after the bound plan's first test day {first_day}",
         )
     return None, None
+
+
+def _within_tail(connection, spec: Any, as_of: str, sealed: str) -> bool:
+    """Whether ``as_of`` is within sealed start + the plan's largest declared test-input tail
+    (docs/decisions/event-bounded-cuts-and-test-input-tail.md); False with no tail."""
+    from datetime import timedelta
+
+    tail = _plan_tail_days(connection, spec)
+    if tail is None:
+        return False
+    return _instant(as_of) <= _instant(f"{sealed}T00:00:00Z") + timedelta(days=tail)
 
 
 def _sealed_window_start(policy: Mapping) -> str:
