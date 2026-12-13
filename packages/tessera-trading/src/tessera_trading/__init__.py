@@ -318,10 +318,11 @@ class TradingExperiment(_Card):
     features: Annotated[list[Text], Field(min_length=1, max_length=10_000)]
     kill_rule: Text
     metric_categories: list[Text]
-    # Further inputs every gate stage must receive, by the sha256 of the delivered file
-    # (feature code, parameters, image manifest...). Core refuses a gate score unless each
-    # gate stage's final attempt listed every digest as an input. Left out of the dump when
-    # unset or empty, so a plan without it keeps its digest.
+    # Further inputs every gate stage, and every stage feeding one, must receive, by the
+    # sha256 of the delivered file (feature code, parameters, image manifest...). Core refuses
+    # a gate score unless each such stage's final attempt listed every digest as an input (a
+    # feeding stage that output a pin owes only the others). Left out of the dump when unset
+    # or empty, so a plan without it keeps its digest.
     pinned_inputs: Annotated[dict[Identifier, Sha256], Field(max_length=32)] | None = None
 
     @model_validator(mode="after")
@@ -491,12 +492,13 @@ def validate_instance_config(config: dict[str, Any], *, resolve: ExperimentResol
 def gate_pinned_inputs(
     config: TradingModuleConfig | dict | None = None, *, resolve: ExperimentResolver | None = None
 ) -> dict[str, str]:
-    """Core gate-score hook (D-7): the input digests the gate stage must have received.
+    """Core gate-score hook (D-7): the input digests the gate stages must have received.
 
     The locked plan's delisting-policy file, by its digest, and every ``pinned_inputs`` entry.
-    Core refuses a gate score unless every gate stage's final attempt listed each digest as an
-    input; that proves the pinned file was delivered to the stage, not that the stage's code
-    applied it."""
+    Core refuses a gate score unless the final attempt of every gate stage, and of every stage
+    feeding one through stage inputs, listed each digest as an input (a feeding stage that
+    output a pinned digest owes only the others); that proves the pinned file was delivered
+    to the stage, not that the stage's code applied it."""
     return pinned_inputs(load_experiment(config, resolve=resolve))
 
 

@@ -19,8 +19,10 @@ at scoring.
 
 1. **Pinned inputs.** A plan may set `pinned_inputs` (name to sha256). The module's
    `gate_pinned_inputs` hook returns them beside the delisting policy, and a gate score is
-   refused (`score_pinned_input_missing`) unless every gate stage's final succeeded attempt
-   received each digest. This proves delivery, not use.
+   refused (`score_pinned_input_missing`) unless the final succeeded attempt of every gate
+   stage, and of every stage feeding one through stage inputs, received each digest (a feeding
+   stage that output a pinned digest owes only the other pins). Pins cannot be scoped to the
+   scored stage alone. This proves delivery, not use.
 2. **Named output.** `scoring.gate_output` names the output path whose bytes are the returns.
    Another output of the scored stage is `score_output_unbound`.
 3. **Score ordinal.** Each stored gate score carries `plan_ordinal` (its position among gate

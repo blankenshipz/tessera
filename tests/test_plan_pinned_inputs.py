@@ -1,13 +1,19 @@
-"""Plan ``pinned_inputs`` (name -> sha256): every gate stage must receive each pinned input,
-alongside the delisting-policy pin, through the module's ``gate_pinned_inputs`` hook (D-7).
-Synthetic plans and placeholder digests only."""
+"""Plan ``pinned_inputs`` (name -> sha256): every gate stage, and every stage feeding one,
+must receive each pinned input, alongside the delisting-policy pin, through the module's
+``gate_pinned_inputs`` hook (D-7). Synthetic plans and placeholder digests only."""
 
 from __future__ import annotations
 
 import hashlib
 
 import pytest
-from test_score_binding import WINNING, Bound, _clean_modules, _pin  # noqa: F401 - fixture
+from test_score_binding import (  # noqa: F401 - fixture
+    WINNING,
+    Bound,
+    _clean_modules,
+    _pin,
+    _with_upstream_fit,
+)
 from trading_package import SYNTHETIC_POLICY_DIGEST, trading, trading_plan_content
 
 from tessera_control.score_terms import periods_digest
@@ -79,6 +85,26 @@ def test_every_gate_stage_must_receive_each_plan_pin(tmp_path, monkeypatch):
     detail = refused.json()["detail"]
     assert "'fold1'" in detail and "parameters" in detail
     bound.other_stages = [{"stage_key": "fold1", "outputs": [], "inputs": every}]
+    recorded = bound.score(WINNING, key="ok")
+    assert recorded.status_code == 201, recorded.text
+
+
+def test_an_upstream_non_gate_stage_must_receive_each_plan_pin(tmp_path, monkeypatch):
+    # A plan pin binds every stage feeding a gate stage, not only the gate stages: ``fit``
+    # carries no gate evidence but feeds ``gate`` through a stage input.
+    plan = _plan(pinned_inputs={"parameters": PARAMS_DIGEST})
+    bound = Bound(tmp_path, monkeypatch)
+    _with_upstream_fit(bound, monkeypatch)
+    _pin(monkeypatch, _hook_over(plan))
+    every = [SYNTHETIC_POLICY_DIGEST, PARAMS_DIGEST]
+    bound.receipt_outputs = [periods_digest(WINNING)]
+    bound.receipt_inputs = every
+    bound.other_stages = [{"stage_key": "fit", "outputs": [], "inputs": [SYNTHETIC_POLICY_DIGEST]}]
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "score_pinned_input_missing")
+    detail = refused.json()["detail"]
+    assert "'fit'" in detail and "parameters" in detail
+    bound.other_stages = [{"stage_key": "fit", "outputs": [], "inputs": every}]
     recorded = bound.score(WINNING, key="ok")
     assert recorded.status_code == 201, recorded.text
 
