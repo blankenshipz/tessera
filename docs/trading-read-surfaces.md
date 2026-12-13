@@ -73,9 +73,15 @@ the pinned snapshot.
   ],
   "other_projects_sealed_count": 0,
   "withheld_sealed_count": 0,
-  "refusal": null
+  "refusal": null,
+  "note": "a plan locked with a seal waiver seals nothing and is not listed"
 }
 ```
+
+- **Waived holdouts are not listed.** A plan locked with
+  `sealed_holdout.seal_waiver` pins no sealed snapshot, so it has no entry in
+  plan seals and adds to no count. Every response carries a fixed `note`
+  saying so.
 
 - **Count only for other projects.** A seal whose snapshot belongs to another
   project, or to no stored snapshot, is added to `other_projects_sealed_count`.
@@ -102,11 +108,20 @@ the pinned snapshot.
 The validation request is `{"content": {<experiment plan or gate document>}}`.
 The route checks the document against the experiment model and against each
 extension's module model. The response is `{"valid": bool, "errors": [{"path",
-"message"}], "digest"}`:
+"message"}], "digest", "note"}`:
 
 - `path` is a dotted field path, for example `extensions.<namespace>.<field>`,
   or `""` when the error is about the whole document.
 - `digest` is present only when the document is valid.
+- `valid: true` does not mean the plan will lock or activate. It means the
+  document's fields validate. Locking and module activation run further checks
+  this dry run does not: a pinned sealed snapshot or a `seal_waiver`, pinned
+  inputs, and the module's instance-config and activation hooks. Every
+  response carries a fixed `note` saying so.
+- If a module fails while checking its extension (its hook or model raises
+  something other than a field error), the answer is still HTTP 200 with
+  `valid: false` and an error entry at `extensions.<namespace>` (or `""` for the
+  final whole-document check) naming only the exception class.
 
 Nothing is proposed or stored.
 

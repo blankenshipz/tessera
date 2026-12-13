@@ -98,8 +98,28 @@ def test_lists_the_projects_seals_with_plan_version(tmp_path):
         "other_projects_sealed_count": 0,
         "withheld_sealed_count": 0,
         "refusal": None,
+        "note": "a plan locked with a seal waiver seals nothing and is not listed",
     }
     assert _events(env) == before
+
+
+def test_a_waived_holdout_is_not_listed_and_the_response_says_so(tmp_path):
+    # The synthetic module has no ``seal_waiver`` field; a locked plan with no pinned snapshot
+    # is its stand-in for a waived holdout (Trading's hook returns [] for a waiver, pinned in
+    # tests/test_trading_lock_requires_seal.py). Such a plan seals nothing.
+    env, client, owner = _world(tmp_path)
+    holdout = dict(synthetic().example_experiment()["sealed_holdout"])
+    holdout.pop("snapshot", None)
+    waived = insert_locked_synthetic_plan(env.state / "tessera.sqlite3", sealed_holdout=holdout)
+    waived_id = waived.split("@", 1)[0]
+    for headers in (owner, _agent(env, ["experiments:read"], "reader")):
+        response = client.get(_path(env), headers=headers)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["state"] == "ok" and body["seals"] == []
+        assert body["other_projects_sealed_count"] == 0 and body["withheld_sealed_count"] == 0
+        assert body["note"] == "a plan locked with a seal waiver seals nothing and is not listed"
+        assert waived_id not in response.text
 
 
 def test_another_projects_seal_is_counted_not_described(tmp_path):
@@ -156,6 +176,7 @@ def test_a_non_owner_gets_a_fixed_unreadable_detail(tmp_path, monkeypatch):
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["state"] == "unreadable" and body["seals"] == []
+    assert body["note"] == "a plan locked with a seal waiver seals nothing and is not listed"
     assert body["refusal"] == {
         "code": "plan_seal_unreadable",
         "detail": "the plan seals could not be read",

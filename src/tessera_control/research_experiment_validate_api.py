@@ -9,6 +9,11 @@ document travels in the body; like the binding check and the judge it needs
 ``{"valid", "errors": [{"path", "message"}], "digest"}``: ``path`` is the dotted field path
 (``extensions.<namespace>.<field>`` for a module field, ``""`` for the whole document) and
 ``digest`` is the content digest the plan would be stored under, given only when it is valid.
+Every answer also carries the fixed ``note``: ``valid`` means the document's fields validate,
+not that the plan will lock or activate. Locking and module activation run further checks this
+dry run does not (the module's instance-config and activation hooks, such as a trading plan's
+pinned sealed snapshot or ``seal_waiver`` and its pinned inputs). A module failure while
+checking an extension is an error entry naming only the exception class, never a 500.
 
 ``GET /experiment-schema`` returns the JSON Schema of the domain-neutral experiment and of each
 module extension model, from a registered module or else an installed, loadable one (the same
@@ -54,10 +59,17 @@ class FieldErrorOut(BaseModel):
     message: str
 
 
+VALIDATION_NOTE = (
+    "valid means the document's fields validate; locking and module activation run further "
+    "checks this dry run does not"
+)
+
+
 class PlanValidationOut(BaseModel):
     valid: bool
     errors: list[FieldErrorOut]
     digest: str | None = None
+    note: str = VALIDATION_NOTE
 
 
 class ExtensionSchemaOut(BaseModel):
@@ -76,6 +88,10 @@ def _path(*parts: Any) -> str:
     return ".".join(str(part) for part in parts)
 
 
+def _module_failure(error: Exception) -> str:
+    return f"the module's validation failed ({type(error).__name__})"
+
+
 def _errors(error: ValidationError, *prefix: Any) -> list[dict[str, str]]:
     return [
         {"path": _path(*prefix, *item["loc"]), "message": item["msg"]} for item in error.errors()
@@ -92,22 +108,11 @@ def plan_validation(content: dict[str, Any]) -> dict[str, Any]:
         return _invalid(_errors(error))
     errors: list[dict[str, str]] = []
     for namespace, data in sorted(content.get("extensions", {}).items()):
-        owner = _extension_model_for_namespace(namespace)
         where = _path("extensions", namespace)
-        if owner is None:
-            message = "no registered or installed module owns this extension namespace"
-            errors.append({"path": where, "message": message})
-            continue
-        module_id, target = owner
-        hook = getattr(target, "experiment_extension_model", None)
-        if not callable(hook):
-            message = f"module {module_id} declares no experiment extension"
-            errors.append({"path": where, "message": message})
-            continue
         try:
-            hook().model_validate(data)
-        except ValidationError as error:
-            errors.extend(_errors(error, "extensions", namespace))
+            errors.extend(_extension_errors(namespace, data))
+        except Exception as error:
+            errors.append({"path": where, "message": _module_failure(error)})
     if errors:
         return _invalid(errors)
     try:
@@ -116,11 +121,31 @@ def plan_validation(content: dict[str, Any]) -> dict[str, Any]:
         return _invalid(_errors(error))
     except ValueError as error:
         return _invalid([{"path": "", "message": str(error)}])
-    return {"valid": True, "errors": [], "digest": digest}
+    except Exception as error:
+        return _invalid([{"path": "", "message": _module_failure(error)}])
+    return {"valid": True, "errors": [], "digest": digest, "note": VALIDATION_NOTE}
+
+
+def _extension_errors(namespace: str, data: Any) -> list[dict[str, str]]:
+    """Field errors in one extension; any other failure of the owning module raises."""
+    where = _path("extensions", namespace)
+    owner = _extension_model_for_namespace(namespace)
+    if owner is None:
+        message = "no registered or installed module owns this extension namespace"
+        return [{"path": where, "message": message}]
+    module_id, target = owner
+    hook = getattr(target, "experiment_extension_model", None)
+    if not callable(hook):
+        return [{"path": where, "message": f"module {module_id} declares no experiment extension"}]
+    try:
+        hook().model_validate(data)
+    except ValidationError as error:
+        return _errors(error, "extensions", namespace)
+    return []
 
 
 def _invalid(errors: list[dict[str, str]]) -> dict[str, Any]:
-    return {"valid": False, "errors": errors, "digest": None}
+    return {"valid": False, "errors": errors, "digest": None, "note": VALIDATION_NOTE}
 
 
 def _extension_schemas() -> list[dict[str, Any]]:
@@ -183,7 +208,8 @@ Validation = Annotated[ExperimentValidateStore, Depends(experiment_validation)]
 @router.post("/experiment-definitions/validate", response_model=PlanValidationOut)
 def validate_plan(body: ValidatePlan, actor: Actor, store: Validation) -> dict[str, Any]:
     """Read-only: field errors in a plan or gate document, or the digest it would have.
-    Stores nothing; needs no idempotency key."""
+    ``valid`` means the fields validate, not that the plan will lock or activate: locking and
+    module activation run further checks. Stores nothing; needs no idempotency key."""
     return store.validate_plan(actor, body.content)
 
 

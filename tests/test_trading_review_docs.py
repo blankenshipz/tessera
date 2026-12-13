@@ -43,3 +43,11 @@ def test_module_doc_links_fold_inputs_and_names_test_input_tail():
     assert "[Trading fold inputs](trading-fold-inputs.md)" in text
     assert "(decisions/event-bounded-cuts-and-test-input-tail.md)" in text
     assert "[Trading fold inputs](trading-fold-inputs.md)" in _doc("README.md")
+
+
+def test_read_surfaces_doc_states_the_dry_run_and_waiver_limits():
+    text = " ".join(_doc("trading-read-surfaces.md").split())
+    assert "`valid: true` does not mean the plan will lock or activate" in text
+    assert "`sealed_holdout.seal_waiver` pins no sealed snapshot, so it has no entry in plan" in (
+        text
+    )

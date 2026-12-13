@@ -40,7 +40,8 @@ def register_gate_read_tools(
             Each seal gives the sealed input's name, snapshot id, digest, the pinning
             experiment and locked version, and the module. Seals in other projects are only
             counted. ``state`` is ``unreadable`` (with the refusal) when the seals cannot be
-            read, which is when submit, approval and input release refuse. Changes nothing.
+            read, which is when submit, approval and input release refuse. A plan locked
+            with a seal waiver seals nothing and is not listed. Changes nothing.
             """
             return await client.plan_seals()
 
@@ -75,7 +76,10 @@ def register_gate_read_tools(
 
             Returns ``valid``, ``errors`` (each with the dotted field ``path`` and a
             ``message``) and, only when valid, the content ``digest`` the plan would have.
-            Stores nothing: no experiment, version or event. Changes nothing.
+            ``valid`` means the fields validate, not that the plan will lock or activate:
+            locking and module activation run further checks this dry run does not. A
+            module failure is an error entry, not a server error. Stores nothing: no
+            experiment, version or event. Changes nothing.
             """
             return await client.validate_experiment_plan(content)
 

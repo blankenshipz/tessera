@@ -13,11 +13,12 @@ import sqlite3
 import pytest
 from campaign_fixture import Env
 from fastapi.testclient import TestClient
-from synthetic_module_fixture import install_synthetic, synthetic_plan_content
+from synthetic_module_fixture import install_synthetic, synthetic, synthetic_plan_content
 
 from tessera_control.api import create_app
 from tessera_control.approval_trust import DESKTOP_OWNER_LABEL
 from tessera_control.evaluation_models import reset_metric_categories
+from tessera_control.research_experiment_validate_api import VALIDATION_NOTE as NOTE
 from tessera_control.research_experiments import validate_experiment_content
 from tessera_control.research_modules import reset_modules
 
@@ -127,8 +128,66 @@ def test_valid_placeholder_plan_returns_its_digest(tmp_path):
         "valid": True,
         "errors": [],
         "digest": validate_experiment_content(content)[1],
+        "note": NOTE,
     }
     assert _state(env) == before
+
+
+def test_a_valid_dry_run_says_it_does_not_promise_a_lock(tmp_path):
+    env, client, owner = _world(tmp_path)
+    for content in (plan(), plan(title="")):
+        response = client.post(VALIDATE, json={"content": content}, headers=owner)
+        assert response.status_code == 200, response.text
+        assert response.json()["note"] == NOTE
+    assert "will lock" not in NOTE and "further checks" in NOTE
+
+
+class _Raises:
+    @classmethod
+    def model_validate(cls, data):
+        raise RuntimeError("secret")
+
+
+def _raising_hook():
+    raise RuntimeError("secret")
+
+
+@pytest.mark.parametrize(
+    ("hook", "name"),
+    [(_raising_hook, "the hook raises"), (lambda: _Raises, "validation raises")],
+)
+def test_a_failing_module_hook_is_an_error_entry_not_a_500(tmp_path, monkeypatch, hook, name):
+    env, client, owner = _world(tmp_path)
+    monkeypatch.setattr(synthetic(), "experiment_extension_model", hook)
+    before = _state(env)
+    response = client.post(VALIDATE, json={"content": plan()}, headers=owner)
+    assert response.status_code == 200, (name, response.text)
+    body = response.json()
+    assert body["valid"] is False and body["digest"] is None
+    assert body["errors"] == [
+        {
+            "path": "extensions.synthetic",
+            "message": "the module's validation failed (RuntimeError)",
+        }
+    ]
+    assert "secret" not in response.text
+    assert _state(env) == before
+
+
+def test_a_failing_final_content_check_is_an_error_entry_not_a_500(tmp_path, monkeypatch):
+    from tessera_control import research_experiment_validate_api as api
+
+    def failing(content):
+        raise RuntimeError("secret")
+
+    env, client, owner = _world(tmp_path)
+    monkeypatch.setattr(api, "validate_experiment_content", failing)
+    response = client.post(VALIDATE, json={"content": plan()}, headers=owner)
+    assert response.status_code == 200, response.text
+    assert response.json()["errors"] == [
+        {"path": "", "message": "the module's validation failed (RuntimeError)"}
+    ]
+    assert "secret" not in response.text
 
 
 def test_validation_needs_the_read_scope_not_propose(tmp_path):

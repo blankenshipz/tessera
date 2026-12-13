@@ -14,6 +14,9 @@ submit, approval and input release refuse. The instance owner gets the refusal's
 experiment ids redacted; any other reader gets the fixed detail "the plan seals could not be
 read", so a module id or hook error is never shown to them.
 
+A plan locked with ``sealed_holdout.seal_waiver`` seals nothing, so it has no entry here;
+every answer carries a fixed ``note`` saying so.
+
 Nothing here writes: no idempotency key, no event, no persisted state.
 """
 
@@ -53,6 +56,9 @@ class PlanSealRefusalOut(BaseModel):
     detail: str
 
 
+SEALS_NOTE = "a plan locked with a seal waiver seals nothing and is not listed"
+
+
 class PlanSealsOut(BaseModel):
     project_id: str
     state: Literal["ok", "unreadable"]
@@ -60,6 +66,7 @@ class PlanSealsOut(BaseModel):
     other_projects_sealed_count: int
     withheld_sealed_count: int
     refusal: PlanSealRefusalOut | None = None
+    note: str = SEALS_NOTE
 
 
 class _Mismatch(Exception):
@@ -122,6 +129,7 @@ def _unreadable(project_id: str, detail: str, *, owner: bool) -> dict[str, Any]:
             "code": PLAN_SEAL_UNREADABLE,
             "detail": _EXPERIMENT_ID.sub("an experiment", detail) if owner else _UNREADABLE_DETAIL,
         },
+        "note": SEALS_NOTE,
     }
 
 
@@ -171,6 +179,7 @@ class PlanSealReadStore(ResearchExperimentStore):
             "other_projects_sealed_count": others,
             "withheld_sealed_count": withheld,
             "refusal": None,
+            "note": SEALS_NOTE,
         }
 
 
@@ -183,5 +192,6 @@ Seals = Annotated[PlanSealReadStore, Depends(plan_seal_store)]
 
 @router.get("/projects/{project_id}/plan-seals", response_model=PlanSealsOut)
 def list_plan_seals(project_id: str, actor: Actor, store: Seals) -> dict[str, Any]:
-    """The project's plan seals; other projects' seals only as a count. Writes nothing."""
+    """The project's plan seals; other projects' seals only as a count. A plan locked with a
+    seal waiver seals nothing and is not listed. Writes nothing."""
     return store.project_plan_seals(actor, project_id)
