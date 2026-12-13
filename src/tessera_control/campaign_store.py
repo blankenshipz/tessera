@@ -1266,7 +1266,7 @@ class CampaignStore(
             )
             # Checked before any pre-approval row is written (it refuses combining the two).
             review_delegation = self._bind_review_delegation(
-                connection, live, campaign, approval, body, forward
+                connection, live, campaign, approval, body, forward, spec
             )
             declared = self._insert_preapprovals(
                 connection, campaign, spec, approval, body.preapprovals, forward
@@ -1334,7 +1334,7 @@ class CampaignStore(
         )
 
     @staticmethod
-    def _bind_review_delegation(connection, live, campaign, approval, body, forward):
+    def _bind_review_delegation(connection, live, campaign, approval, body, forward, spec):
         """ADR 0150 amendment (2026-11-25): validate the approving owner's named review
         delegation, or None when the body names none. Fail closed with a stable reason: a
         forward approval only, never with explicit pre-approvals, a delegation of this org and
@@ -1342,7 +1342,16 @@ class CampaignStore(
         terms parse and carry a review rule. Nothing about the delegation's other powers (gate
         decisions, approvals, budgets) is used here."""
         delegation_id = body.review_delegation_id
+        if delegation_id is not None and body.no_review_delegation:
+            raise Conflict(
+                "review_delegation_refused: name either review_delegation_id or "
+                "no_review_delegation."
+            )
         if delegation_id is None:
+            if forward and not body.preapprovals and not body.no_review_delegation:
+                CampaignStore._refuse_unnamed_review_delegation(
+                    connection, live, campaign, spec, approval["approved_at"]
+                )
             return None
         if not forward:
             raise Conflict("review_delegation_refused: a cleanup re-approval cannot bind one.")
@@ -1381,6 +1390,48 @@ class CampaignStore(
             "terms_digest": delegation["terms_digest"],
             "kinds": sorted(terms.review_rule.kinds),  # type: ignore[union-attr]
         }
+
+    @staticmethod
+    def _refuse_unnamed_review_delegation(connection, live, campaign, spec, approved_at) -> None:
+        """ADR 0302: a bare forward approval (no review delegation, no pre-approvals, no
+        ``no_review_delegation``) is refused while the approver holds a review delegation that
+        would bind here: their own, of this org and project, active and unexpired, with a live
+        signer, terms that parse and a review rule every Salad candidate of the spec sits
+        inside. A spec with no Salad stage needs no review and is never refused."""
+        from .delegation_rules import (
+            _creator_reasons,
+            _delegation_reasons,
+            _needs_human,
+            _review_reasons,
+            _scope_reasons,
+            parse_terms,
+        )
+
+        if not _needs_human(spec):
+            return
+        now_dt = _parse_utc(approved_at)
+        rows = connection.execute(
+            """SELECT * FROM approval_delegations WHERE org_id=? AND project_id=?
+            AND created_by_principal_id=? AND status='active' ORDER BY id""",
+            (campaign["org_id"], campaign["project_id"], live["id"]),
+        ).fetchall()
+        covering = []
+        for delegation in rows:
+            if _delegation_reasons(delegation, now_dt) or _scope_reasons(delegation, campaign):
+                continue
+            terms = parse_terms(delegation)
+            if terms is None or terms.review_rule is None or _review_reasons(terms, spec):
+                continue
+            if _creator_reasons(connection, delegation, None):
+                continue
+            covering.append(delegation["id"])
+        if covering:
+            raise Conflict(
+                "review_delegation_not_named: you hold review delegation(s) "
+                f"{', '.join(covering)} covering this campaign; name one with "
+                "review_delegation_id (CLI --review-delegation-id) to bind it, or set "
+                "no_review_delegation (CLI --no-review-delegation) for a deliberate manual review."
+            )
 
     @staticmethod
     def _insert_preapprovals(connection, campaign, spec, approval, entries, forward) -> list[dict]:

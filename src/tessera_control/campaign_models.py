@@ -2513,6 +2513,10 @@ class ApproveCampaign(_Strict):
     # of this approval are resolved by the platform under it instead of waiting for a person.
     # Absent keeps every earlier approve digest; never combined with ``preapprovals``.
     review_delegation_id: Identifier | None = None
+    # ADR 0302: a forward approval naming neither a review delegation nor pre-approvals is
+    # refused while the approver holds a covering one, unless this states a deliberate manual
+    # review. False is omitted from the recorded payload, so earlier digests are unchanged.
+    no_review_delegation: StrictBool = False
 
 
 def approve_payload(body: ApproveCampaign) -> dict[str, Any]:
@@ -2521,6 +2525,8 @@ def approve_payload(body: ApproveCampaign) -> dict[str, Any]:
     payload = body.model_dump(mode="json", exclude_none=True)
     if not payload.get("preapprovals"):
         payload.pop("preapprovals", None)
+    if not payload.get("no_review_delegation"):
+        payload.pop("no_review_delegation", None)
     return payload
 
 

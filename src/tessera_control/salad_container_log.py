@@ -101,11 +101,16 @@ def sanitize_line(line: str) -> str:
 RUNTIME_STATUS_SCHEMA = "tessera.gpu-runtime-status.v1"
 RUNTIME_STATUS_TOKEN = re.compile(r"[a-z][a-z0-9_]{0,39}")
 RUNTIME_STEPS = frozenset({"claim", "manifest", "chunk", "output_plan", "upload"})
+# ADR 0306: why the runtime's identity-token fetch failed (beside ``reason`` ``custody``).
+RUNTIME_DETAILS = frozenset(
+    {"identity_refused", "identity_timeout", "identity_status", "identity_shape", "identity_clock"}
+)
 
 
 def _runtime_status_line(body: dict) -> str | None:
     """A ``json_log`` object that is the runtime's status line, as one closed compact JSON line
-    (``schema``, ``status``, ``reason``, ``step`` and an integer ``exit_code``), else None.
+    (``schema``, ``status``, ``reason``, ``step``, ``detail`` and an integer ``exit_code``), else
+    None.
 
     Salad may hand a JSON stdout line back parsed; without this its keys and its integer
     ``exit_code`` were dropped and the line could not be read again."""
@@ -117,6 +122,8 @@ def _runtime_status_line(body: dict) -> str | None:
             kept[key] = body[key]
     if body.get("step") in RUNTIME_STEPS:
         kept["step"] = body["step"]
+    if type(body.get("detail")) is str and body["detail"] in RUNTIME_DETAILS:
+        kept["detail"] = body["detail"]
     code = body.get("exit_code")
     if type(code) is int and -255 <= code <= 255:
         kept["exit_code"] = code
@@ -146,6 +153,8 @@ def runtime_status_lines(container_log: Any) -> list[dict[str, Any]]:
         }
         if body.get("step") in RUNTIME_STEPS:
             status["step"] = body["step"]
+        if type(body.get("detail")) is str and body["detail"] in RUNTIME_DETAILS:
+            status["detail"] = body["detail"]
         if type(body.get("exit_code")) is int:
             status["exit_code"] = body["exit_code"]
         found.append(status)

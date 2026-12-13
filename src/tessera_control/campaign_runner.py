@@ -31,6 +31,7 @@ from pydantic import ValidationError
 
 from . import campaign_bookkeeping_hold as bookkeeping
 from . import campaign_class_fallback as class_fallback
+from . import campaign_first_step_requeue as first_step
 from . import campaign_heavy_guard as heavy_guard
 from . import campaign_held_reason as held_reasons
 from . import campaign_hold, campaign_reconciled_unknown, provider_trust
@@ -1648,11 +1649,12 @@ class CampaignRunner:
     ) -> None:
         self._settle(connection, attempt_id, cents, basis)
 
-    def emit_once(self, ctx: _Ctx, event_type: str, match: dict[str, Any], payload: dict) -> None:
-        """One event per (type, match); the runner re-derives state every tick."""
+    def emit_once(self, ctx: _Ctx, event_type: str, match: dict[str, Any], payload: dict) -> bool:
+        """One event per (type, match); the runner re-derives state every tick. True when this
+        call recorded it."""
         self.warm_emit_index(ctx, event_type)
         with self.store.runner_connection() as connection:
-            self._emit_once_in(connection, ctx, event_type, match, payload)
+            return self._emit_once_in(connection, ctx, event_type, match, payload)
 
     def _emit_once_in(
         self,
@@ -1661,12 +1663,12 @@ class CampaignRunner:
         event_type: str,
         match: dict[str, Any],
         payload: dict,
-    ) -> None:
+    ) -> bool:
         """``emit_once`` inside a transaction the caller already holds."""
-        if not self.emit_seen(connection, ctx, event_type, match):
-            self.store.record_runner_event(
-                connection, ctx.campaign, event_type, {**match, **payload}
-            )
+        if self.emit_seen(connection, ctx, event_type, match):
+            return False
+        self.store.record_runner_event(connection, ctx.campaign, event_type, {**match, **payload})
+        return True
 
     def _index(self) -> EmitIndex:
         index = self.__dict__.get("_emit_index")
@@ -2691,6 +2693,9 @@ class CampaignRunner:
             # failure, retried from the stage's startup pool; it is considered only after the
             # alternate-profile hold below, which it never bypasses.
             candidate = spec_stage.holdout is None and startup_retry.exit1_candidate(latest)
+            # ADR 0308: an infrastructure loss past ``infra_retries`` may be a lost first step,
+            # requeued only when the operator turned the rule on (off: decided as before).
+            requeue = not candidate and self._first_step_requeue_on(spec_stage, latest)
             # The stop event (if any) and the stage's state change commit in one transaction.
             with self.store.runner_connection() as connection:
                 fallback = self._salad_profile_fallback(
@@ -2701,11 +2706,22 @@ class CampaignRunner:
                     # The strict rule (ADR 0169): no profile move after a possible start; the
                     # stage is held for an explicit retry decision with one stop event.
                     self._mark_stage_unknown(connection, ctx, key, fallback.outcome)
-                elif not candidate:
+                elif not candidate and not requeue:
                     self._mark_stage_failed(connection, ctx, key, failed_as)
             if held:
                 self._actions.append(f"blocked:{key}")
                 return False
+            if requeue:
+                verdict = self._first_step_requeue(ctx, key, stage, latest, stopping)
+                if verdict == first_step.WAIT:
+                    return False
+                if verdict == first_step.RETRY:
+                    if self._lease_cap_waiting(ctx, key, spec_stage, latest):
+                        return False
+                    return self._place_and_reserve(ctx, key)
+                with self.store.runner_connection() as connection:
+                    self._mark_stage_failed(connection, ctx, key, failed_as)
+                return True
             if candidate:
                 verdict = self._startup_exit1(
                     ctx, key, spec_stage, stage, attempts, latest, stopping
@@ -2760,6 +2776,15 @@ class CampaignRunner:
                 # ADR 0179: the bound on fresh attempts after a pre-custody reallocation; since
                 # ADR 0270 one pool with the startup exit-1 retries and ``startup_retries``, and
                 # since ADR 0300 with exits before custody too.
+                if self._first_step_requeue_on(spec_stage, latest):
+                    # ADR 0308: a lost first step may be requeued (opt-in, time-bounded).
+                    verdict = self._first_step_requeue(ctx, key, stage, latest, stopping)
+                    if verdict == first_step.WAIT:
+                        return False
+                    if verdict == first_step.RETRY:
+                        if self._lease_cap_waiting(ctx, key, spec_stage, latest):
+                            return False
+                        return self._place_and_reserve(ctx, key)
                 return self._stage_failed(ctx, key, f"{latest['failure_class']}_exhausted")
             # A sibling's failure ends scientific retries, not this stage's own 0 cent
             # infrastructure retries: those keep their approved bound (infra_retries was
@@ -2880,6 +2905,133 @@ class CampaignRunner:
         except (TypeError, ValueError):
             return None
         return startup_retry.parse_time(payload.get("ended_at")) if type(payload) is dict else None
+
+    def _first_step_requeue_on(self, spec_stage: NormalStage, latest: Mapping[str, Any]) -> bool:
+        """ADR 0308: the operator turned the rule on for this stage's provider, the stage holds
+        no sealed holdout and the latest attempt's class is an infrastructure or startup one."""
+        if spec_stage.holdout is not None or not first_step.eligible_class(latest["failure_class"]):
+            return False
+        try:
+            provider = self._provider(spec_stage)
+        except KeyError:
+            return False
+        minutes = getattr(provider, "first_step_requeue_minutes", None)
+        return type(minutes) is int and minutes > 0
+
+    def _first_step_requeue_records(self, ctx: _Ctx, key: str) -> list[dict[str, Any]]:
+        """The stage's recorded requeue decisions, oldest first (unreadable payloads skipped)."""
+        rows = self._rows(
+            """SELECT payload_json FROM events WHERE event_type=? AND org_id=? AND project_id=?
+            AND json_extract(payload_json,'$.campaign_id')=?
+            AND json_extract(payload_json,'$.stage_key')=? ORDER BY cursor""",
+            (
+                first_step.FIRST_STEP_REQUEUE_EVENT,
+                ctx.campaign["org_id"],
+                ctx.campaign["project_id"],
+                ctx.campaign["id"],
+                key,
+            ),
+        )
+        records = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"])
+            except (TypeError, ValueError):
+                continue
+            if type(payload) is dict:
+                records.append(payload)
+        return records
+
+    def _stage_inputs(self, ctx: _Ctx, key: str) -> set[str]:
+        """Every stage ``key`` reads from, directly or through another stage."""
+        seen: set[str] = set()
+        todo = [key]
+        while todo:
+            for source in ctx.spec.stage(todo.pop()).inputs:
+                if source.kind == "stage" and source.stage not in seen:
+                    seen.add(source.stage)
+                    todo.append(source.stage)
+        return seen
+
+    def _first_step_requeue(
+        self,
+        ctx: _Ctx,
+        key: str,
+        stage: Mapping[str, Any],
+        latest: Mapping[str, Any],
+        stopping: bool,
+    ) -> str:
+        """ADR 0308: RETRY, WAIT or NO for an eligible loss of a stage whose own pool is spent.
+
+        A decision is recorded once (match: attempt_id) with its due time; a restart reads it
+        back and never re-decides it. NO when the campaign is stopping, the attempt-number cap
+        is reached, a later stage has an attempt or the window has closed."""
+        records = self._first_step_requeue_records(ctx, key)
+        match = {"attempt_id": latest["id"]}
+        mine = next((r for r in records if r.get("attempt_id") == latest["id"]), None)
+        if mine is not None:
+            if stopping:
+                with self.store.runner_connection() as connection:
+                    self._hold_lease(connection)
+                    self._emit_once_in(
+                        connection,
+                        ctx,
+                        first_step.FIRST_STEP_REQUEUE_CANCELLED_EVENT,
+                        match,
+                        {
+                            "stage_key": key,
+                            "attempt": latest["attempt"],
+                            "reason": "campaign_stopping",
+                        },
+                    )
+                return first_step.NO
+            due = startup_retry.parse_time(mine.get("due_at"))
+            if due is None:
+                return first_step.NO
+            if self.now() < due:
+                self._actions.append(f"first_step_requeue:{key}:{latest['attempt']}")
+                return first_step.WAIT
+            return first_step.RETRY
+        if stopping or stage["attempts_used"] >= MAX_ATTEMPT_NUMBERS:
+            return first_step.NO
+        attempted = [
+            row["stage_key"]
+            for row in self._rows(
+                "SELECT DISTINCT stage_key FROM campaign_stage_attempts WHERE campaign_id=?",
+                (ctx.campaign["id"],),
+            )
+        ]
+        if first_step.later_stage_ran(attempted, key, self._stage_inputs(ctx, key)):
+            return first_step.NO
+        provider = self._provider(self._spec_stage(ctx, key))
+        minutes = int(provider.first_step_requeue_minutes)  # type: ignore[attr-defined]
+        now = self.now()
+        seen = startup_retry.parse_time(latest.get("updated_at"))
+        ended = now if seen is None or seen > now else seen
+        decision = first_step.decide(records, ended, now, minutes)
+        base = {
+            "stage_key": key,
+            "attempt": latest["attempt"],
+            "failure_class": latest["failure_class"],
+        }
+        with self.store.runner_connection() as connection:
+            self._hold_lease(connection)
+            if decision is None:
+                self._emit_once_in(
+                    connection,
+                    ctx,
+                    first_step.FIRST_STEP_REQUEUE_ENDED_EVENT,
+                    match,
+                    {**base, "window_minutes": minutes, "requeues": len(records)},
+                )
+                return first_step.NO
+            self._emit_once_in(
+                connection, ctx, first_step.FIRST_STEP_REQUEUE_EVENT, match, {**base, **decision}
+            )
+        if now < (startup_retry.parse_time(decision["due_at"]) or now):
+            self._actions.append(f"first_step_requeue:{key}:{latest['attempt']}")
+            return first_step.WAIT
+        return first_step.RETRY
 
     def _startup_exit1(
         self,

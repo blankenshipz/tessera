@@ -21,6 +21,10 @@ worker path or a secret.
   status and never looks at pre-approvals. For a campaign approved under an owner-signed
   delegation (ADR 0150), an item also carries ``delegation_declined``: the stable reason codes
   of the latest recorded decline (why the delegation did not clear it); absent otherwise.
+- ``source_assessment`` (ADR 0302): in a non-terminal campaign, a Salad stage still ``pending``
+  or ``preparing`` whose study source is ``unverified``. The stage waits before any attempt
+  exists, until a person assesses the source (or a bound delegation's review rule does); the
+  item names the stage and the source id.
 """
 
 from __future__ import annotations
@@ -77,6 +81,24 @@ def pending_human_approval(
     ).fetchone()
     # Approved under a delegation, or a direct approval whose owner bound one to its reviews.
     delegated = active is not None and _delegation_of(active, connection) is not None
+    sources = connection.execute(
+        """SELECT ss.stage_key, ss.source_id FROM campaign_salad_stages ss
+        JOIN research_sources r ON r.id = ss.source_id
+        JOIN campaign_stages cs ON cs.campaign_id = ss.campaign_id AND cs.stage_key = ss.stage_key
+        WHERE ss.campaign_id=? AND r.verdict='unverified'
+        AND cs.status IN ('pending','preparing')
+        ORDER BY ss.stage_key""",
+        (campaign["id"],),
+    ).fetchall()
+    for source in sources:
+        items.append(
+            {
+                "kind": "source_assessment",
+                "stage_key": source["stage_key"],
+                "awaiting": "a person's assessment of the stage's study source",
+                "source_id": source["source_id"],
+            }
+        )
     rows = connection.execute(
         """SELECT a.stage_key, a.attempt, s.plan_decision_id, s.source_decision_id
         FROM campaign_salad_attempts s JOIN campaign_stage_attempts a ON a.id = s.attempt_id

@@ -212,6 +212,12 @@ def _add_campaign_commands(subcommands: argparse._SubParsersAction) -> None:
         help="one of your own owner-signed delegations with a review rule: the platform then "
         "resolves this approval's per-run Salad reviews under it (ADR 0150)",
     )
+    approve.add_argument(
+        "--no-review-delegation",
+        action="store_true",
+        help="approve for a deliberate manual review even though you hold a review "
+        "delegation that covers this campaign (ADR 0302)",
+    )
     common(approve, mutating=True, label=True, optional_key=True)
     launch = actions.add_parser(
         "launch",
@@ -418,6 +424,14 @@ def _add_campaign_commands(subcommands: argparse._SubParsersAction) -> None:
     from .campaign_failure_table import add_failure_table_parser
 
     add_failure_table_parser(actions, common)
+    fetch_outputs = actions.add_parser(
+        "fetch-outputs",
+        help="read-only: copy released stage outputs to a directory, three-way hash checked",
+    )
+    fetch_outputs.add_argument("--campaign-id", required=True)
+    fetch_outputs.add_argument("--out", type=Path, required=True, help="target directory")
+    fetch_outputs.add_argument("--stage", help="only this stage key")
+    common(fetch_outputs, mutating=False)
     preflight = actions.add_parser(
         "preflight-spec",
         help="read-only: the preflight campaign spec derived from a campaign's stored spec, and "
@@ -473,7 +487,16 @@ def _add_standing_commands(actions, common) -> None:
 
 
 _READ_ONLY_CAMPAIGN_ACTIONS = frozenset(
-    {"get", "list", "report", "receipt", "limits", "failure-table", "preflight-spec"}
+    {
+        "get",
+        "list",
+        "report",
+        "receipt",
+        "limits",
+        "failure-table",
+        "preflight-spec",
+        "fetch-outputs",
+    }
 )
 _READ_ONLY_STANDING_ACTIONS = frozenset({"list", "show"})
 
@@ -654,6 +677,29 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
             except Exception:
                 raise ReviewError("Control service unreachable or refused") from None
 
+        def fetch_bytes(self, path, limit=1 << 30):
+            """GET raw bytes: (status, X-Tessera-Artifact-Sha256 or None, bytes or None)."""
+            import urllib.error
+            import urllib.request
+
+            request = urllib.request.Request(
+                self.origin + path, headers=self.request_headers(None), method="GET"
+            )
+            try:
+                with self.opener.open(request, timeout=300) as response:
+                    content = response.read(limit + 1)
+                    if len(content) > limit:
+                        return response.status, None, None
+                    return (
+                        response.status,
+                        response.headers.get("X-Tessera-Artifact-Sha256"),
+                        (content),
+                    )
+            except urllib.error.HTTPError as error:
+                return error.code, None, None
+            except Exception:
+                raise ReviewError("Control service unreachable or refused") from None
+
     try:
         origin = control_origin(arguments.control_url)
         transport = (transport_factory or CampaignTransport)(
@@ -667,6 +713,10 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
             from .campaign_failure_table import run_failure_table
 
             return run_failure_table(arguments, transport)
+        if action == "fetch-outputs":
+            from .campaign_fetch_outputs import run_fetch_outputs
+
+            return run_fetch_outputs(arguments, transport)
         if action == "reconcile-completion-cancels":
             # Its --campaign-id is a repeatable list; it quotes each id itself.
             return _reconcile_completion_cancels(arguments, transport, key)
@@ -714,6 +764,7 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
                 expected_revision=revision,
                 expected_spec_digest=arguments.expected_spec_digest,
                 review_delegation_id=arguments.review_delegation_id,
+                no_review_delegation=getattr(arguments, "no_review_delegation", False),
             )
             body = approve_payload(body)
             call = ("POST", f"/campaigns/{campaign}/approve", body, key)
@@ -1660,8 +1711,8 @@ def _serve_startup(arguments: argparse.Namespace, *, check_only: bool) -> _Serve
         ):
             raise ValueError("--salad-executor-config must be an absolute path")
         # Fingerprint before loading: a file edited after this point is loaded as the
-        # new bytes but compared with the old digest, so a later launch refuses.
-        # A launch refuses when any of these files changes before the next start.
+        # new bytes but compared with the old digest, so a later launch holds or refuses.
+        # A launch holds or refuses when any of these files changes before the next start.
         # (In memory only: digests of the files, nothing is written.)
         operator_config_freshness.record(
             [
@@ -1670,6 +1721,7 @@ def _serve_startup(arguments: argparse.Namespace, *, check_only: bool) -> _Serve
                 arguments.provider_trust,
             ],
             executor_config=arguments.salad_executor_config,
+            validators=_operator_config_validators(arguments),
         )
         from .provider_trust import builtin_policy, load_policy_file
 
@@ -1863,6 +1915,41 @@ def _serve_check_config(arguments: argparse.Namespace) -> int:
         )
     )
     return exit_codes.OK
+
+
+def _operator_config_validators(arguments: argparse.Namespace) -> dict:
+    """Each served operator file's own loader, run on a file edited after start. Either way the
+    stage is held, never failed, and nothing is sent until restart (ADR 0304); a present file
+    its loader refuses is also named in the hold's ``invalid`` list."""
+
+    def providers(path: Path) -> object:
+        from .campaign_providers import load_providers_file
+
+        return load_providers_file(path)
+
+    def profiles(path: Path) -> object:
+        from .salad_campaign_profiles import load_profiles
+
+        return load_profiles(path)
+
+    def trust(path: Path) -> object:
+        from .provider_trust import load_policy_file
+
+        return load_policy_file(path)
+
+    def executor(path: Path) -> object:
+        from .deploy_state import _config_names
+        from .salad_campaign_profiles import load_profiles
+
+        profiles_file, _names = _config_names(path)
+        return load_profiles(profiles_file)
+
+    return {
+        arguments.campaign_providers: providers,
+        arguments.salad_campaign_profiles: profiles,
+        arguments.provider_trust: trust,
+        arguments.salad_executor_config: executor,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:

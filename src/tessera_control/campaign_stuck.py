@@ -30,7 +30,10 @@ Reason codes and suggested actions:
   ``unchanged_seconds`` and not already explained by a code above. A verified run's bookkeeping
   step held past its automatic replays (ADR 0237) is reported at once under the same code (the
   findings code check is fixed), one finding per held step, with ``bookkeeping_held`` and the
-  ``needs operator`` sentence in evidence and its own suggested action.
+  ``needs operator`` sentence in evidence and its own suggested action. A Salad stage held for a
+  stale operator config or a credential version mismatch (ADR 0304) longer than 30 minutes is
+  reported under the same code with ``operator_hold`` (the hold kind) and ``held_seconds`` in
+  evidence and its own suggested action; record-only.
 
 Evidence is ids, statuses and ages in seconds only; no spec, input, output or log content.
 """
@@ -67,6 +70,12 @@ CODES = {
     # ADR 0107: the heavy-stage placement guard.
     "heavy_stage_on_local": "check_salad_credential_or_profile",
     "heavy_stage_refused_local": "restore_remote_capacity_or_allow_local",
+}
+# ADR 0304 addendum: the suggested action for a stage held for its operator config or its
+# credential version (reported under ``no_progress``; the step never acts on it).
+HOLD_ACTIONS = {
+    "operator_config_stale": "restore_or_apply_the_operator_config_then_restart_control",
+    "credential_version_mismatch": "update_the_profile_credential_version_then_restart_control",
 }
 ACTIVE = ("submitted", "running", "stopping", "cancel_requested")
 TERMINAL_CAMPAIGN = ("succeeded", "stopped", "failed", "cancelled")
@@ -503,6 +512,33 @@ def detect(
                 },
             )
         )
+    # ADR 0304 addendum: a Salad stage held for a stale operator config or a credential version
+    # mismatch past STUCK_AFTER_SECONDS. Same code (the findings code check is fixed), marked
+    # in evidence, record-only (never acted on); evidence is the kind, stage and age only.
+    from .campaign_operator_holds import STUCK_AFTER_SECONDS, open_holds
+
+    for c in campaigns:
+        if c["id"] not in open_ids:
+            continue
+        holds = open_holds(connection, {"id": c["id"], "project_id": project_id}, now)
+        for hold in holds:
+            age = hold["age_seconds"]
+            if age is None or age <= STUCK_AFTER_SECONDS:
+                continue
+            explained.add(c["id"])
+            finding = _finding(
+                c["id"],
+                "no_progress",
+                f"operator_hold:{hold['stage_key']}:{hold['kind']}",
+                hold["stage_key"],
+                {
+                    "operator_hold": hold["kind"],
+                    "held_seconds": age,
+                    "threshold_seconds": STUCK_AFTER_SECONDS,
+                },
+            )
+            finding["suggested_action"] = HOLD_ACTIONS[hold["kind"]]
+            found.append(finding)
     grace = settings["lease_grace_seconds"]
     # A live grant whose newest lease expired well past its time.
     for cid in open_ids:
@@ -887,6 +923,10 @@ DETECTION_EVENT_TYPES = (
     heavy_readout.WAITING_EVENT,
     heavy_readout.PLACED_EVENT,
     heavy_readout.UNEXPLAINED_EVENT,
+    "campaign.stage_waiting_operator_config_stale",  # open_holds (ADR 0304 addendum)
+    "campaign.stage_operator_config_hold_cleared",
+    "campaign.stage_waiting_credential_version_mismatch",
+    "campaign.stage_credential_hold_cleared",
 )
 
 

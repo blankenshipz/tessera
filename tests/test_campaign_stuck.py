@@ -378,3 +378,52 @@ def test_a_failing_project_is_recorded_once_then_every_tenth_pass(world, monkeyp
     assert stuck.scan_all(world.db_path, clock=lambda: NOW, failures=failures) == 1
     assert failures == {}  # a success resets the count
     assert len(world.findings()) == 1  # and the healthy pass scanned normally
+
+
+def _hold_event(world, kind, age, payload=None):
+    actor = world.sql("SELECT id FROM principals LIMIT 1")[0]["id"]
+    body = {"campaign_id": world.campaign, "stage_key": world.stage, **(payload or {})}
+    world.raw(
+        "INSERT INTO events (org_id, project_id, event_type, resource_revision, "
+        "actor_principal_id, created_at, payload_json) VALUES (?,?,?,?,?,?,?)",
+        world.org, world.project, kind, 1, actor, ts(age), json.dumps(body),
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("held", "cleared", "kind", "action"),
+    [
+        (
+            "campaign.stage_waiting_operator_config_stale",
+            "campaign.stage_operator_config_hold_cleared",
+            "operator_config_stale",
+            "restore_or_apply_the_operator_config_then_restart_control",
+        ),
+        (
+            "campaign.stage_waiting_credential_version_mismatch",
+            "campaign.stage_credential_hold_cleared",
+            "credential_version_mismatch",
+            "update_the_profile_credential_version_then_restart_control",
+        ),
+    ],
+)
+def test_an_operator_hold_past_30_minutes_is_a_record_only_finding(
+    world, held, cleared, kind, action
+):
+    """ADR 0304 addendum: reported under no_progress with the hold kind; never acted on."""
+    from tessera_control.campaign_stuck_act import ACTING_CODES
+
+    world.set_status("running", age=10)
+    _hold_event(world, held, 29 * 60, {"files": ["/etc/x"], "pinned_version": 1, "version": 2})
+    assert world.scan()["opened"] == []  # under the bound: nothing yet
+    world.sql("DELETE FROM events WHERE event_type=?", held)
+    _hold_event(world, held, 31 * 60, {"files": ["/etc/x"], "pinned_version": 1, "version": 2})
+    (found,) = world.scan()["opened"]
+    assert found["code"] == "no_progress" and found["stage_key"] == world.stage
+    assert found["suggested_action"] == action
+    assert found["evidence"] == {"operator_hold": kind, "held_seconds": 31 * 60,
+                                 "threshold_seconds": 1800}  # fmt: skip
+    assert "/etc/x" not in json.dumps(world.events(stuck.DETECTED))
+    assert "no_progress" not in ACTING_CODES  # report only
+    _hold_event(world, cleared, 60)
+    assert world.scan()["resolved"] == [found["id"]]

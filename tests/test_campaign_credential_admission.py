@@ -183,13 +183,8 @@ def test_a_single_provider_stage_fails_before_any_hold_with_the_reason(tmp_path)
     assert len(world.events("campaign.stage_credential_blocked")) == 1  # once
 
 
-@pytest.mark.parametrize(
-    ("state", "code"),
-    [("expired", "credential_expired"), ("version_mismatch", "credential_version_mismatch")],
-)
-def test_expired_and_mismatched_states_fail_the_stage_with_their_own_code(
-    tmp_path, monkeypatch, state, code
-):
+@pytest.mark.parametrize(("state", "code"), [("expired", "credential_expired")])
+def test_an_expired_state_fails_the_stage_with_its_own_code(tmp_path, monkeypatch, state, code):
     world = SaladWorld(tmp_path)
     world.start()
     answer = {
@@ -206,6 +201,39 @@ def test_expired_and_mismatched_states_fail_the_stage_with_their_own_code(
     stop = world.row("SELECT stop_reason FROM campaigns WHERE id=?", world.campaign_id)
     assert f"stage_failed:g1:{code}" in stop["stop_reason"]
     assert attempts(world) == 0
+
+
+def test_a_version_mismatch_holds_the_stage_and_it_resumes_once_the_versions_match(
+    tmp_path, monkeypatch
+):
+    """ADR 0304: mid rotation the profile pins another version; the stage waits, never fails."""
+    world = SaladWorld(tmp_path)
+    world.start()
+    answer = {
+        "provider_id": "salad",
+        "profile": "gpu-main",
+        "reference": REFERENCE,
+        "version": 2,
+        "pinned_version": 1,
+        "expires_at": None,
+        "state": "version_mismatch",
+    }
+    monkeypatch.setattr(SaladRouteProvider, "credential_state", lambda s, p, now=None: answer)
+    world.tick(5)
+    (held,) = world.events("campaign.stage_waiting_credential_version_mismatch")
+    assert held["stage_key"] == "g1" and held["pinned_version"] == 1 and held["version"] == 2
+    assert held["reason"].startswith("credential_version_mismatch:")
+    campaign = world.row("SELECT * FROM campaigns WHERE id=?", world.campaign_id)
+    assert campaign["stop_reason"] is None and campaign["held_cents"] == 0
+    assert attempts(world) == 0 and world.status() != "failed"
+    assert world.events("campaign.stage_credential_blocked") == []
+    # The operator updates the profile's credential_version (and restarts): the stage goes on.
+    answer.update(state="ok", pinned_version=2)
+    world.tick_until(
+        lambda: world.row("SELECT 1 FROM campaign_salad_stages WHERE source_id IS NOT NULL")
+    )
+    assert len(world.events("campaign.stage_waiting_credential_version_mismatch")) == 1
+    assert world.status() != "failed"
 
 
 def test_a_warning_is_recorded_once_and_the_stage_proceeds(tmp_path):
@@ -230,3 +258,50 @@ def test_without_a_credential_directory_nothing_changes(tmp_path):
     assert world.events("campaign.stage_credential_blocked") == []
     assert world.events("campaign.stage_credential_warning") == []
     assert world.status() in {"running", "submitted"}
+
+
+def test_a_version_mismatch_hold_logs_once_shows_as_open_and_clears(tmp_path, monkeypatch, caplog):
+    """ADR 0304 addendum: one control warning per (stage, version pair) with version labels only;
+    the hold reads as open (with since when) until the next pass clears it."""
+    from datetime import UTC, datetime, timedelta
+
+    from tessera_control.campaign_operator_holds import open_holds
+    from tessera_control.store import _connect
+
+    world = SaladWorld(tmp_path)
+    world.start()
+    answer = {
+        "provider_id": "salad",
+        "profile": "gpu-main",
+        "reference": REFERENCE,
+        "version": 2,
+        "pinned_version": 1,
+        "expires_at": None,
+        "state": "version_mismatch",
+    }
+    monkeypatch.setattr(SaladRouteProvider, "credential_state", lambda s, p, now=None: answer)
+    with caplog.at_level("WARNING", logger="tessera_control.campaign_salad"):
+        world.tick(5)
+    warned = [r for r in caplog.records if "credential_version_mismatch" in r.getMessage()]
+    assert len(warned) == 1  # once, though every pass re-checks
+    message = warned[0].getMessage()
+    assert "stage g1" in message and "pins version 1" in message
+    assert "enrolled version 2" in message and REFERENCE not in message
+
+    def holds(now):
+        connection = _connect(world.env.state / "tessera.sqlite3")
+        try:
+            return open_holds(connection, world.campaign, now)
+        finally:
+            connection.close()
+
+    later = datetime.now(UTC) + timedelta(minutes=31)
+    (hold,) = holds(later)
+    assert hold["stage_key"] == "g1" and hold["kind"] == "credential_version_mismatch"
+    assert hold["pinned_version"] == 1 and hold["version"] == 2
+    assert hold["age_seconds"] >= 31 * 60
+    answer.update(state="ok", pinned_version=2)
+    world.tick(1)
+    (cleared,) = world.events("campaign.stage_credential_hold_cleared")
+    assert cleared["stage_key"] == "g1" and cleared["spell"] == 0
+    assert holds(later) == []

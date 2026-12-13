@@ -67,6 +67,10 @@ def test_event_types_constant_names_the_readers_event_types():
         readout.WAITING_EVENT,
         readout.PLACED_EVENT,
         readout.UNEXPLAINED_EVENT,
+        "campaign.stage_waiting_operator_config_stale",
+        "campaign.stage_operator_config_hold_cleared",
+        "campaign.stage_waiting_credential_version_mismatch",
+        "campaign.stage_credential_hold_cleared",
     }
     assert "worker.heartbeat" not in stuck.DETECTION_EVENT_TYPES
     assert "execution.lease_renewed" not in stuck.DETECTION_EVENT_TYPES

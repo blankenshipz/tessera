@@ -806,6 +806,20 @@ when unnamed and refused (`validation_equals_test`) if named as validation data.
 for the best value). Selection is read-only and records nothing; it is not a decision or a gate.
 See [ADR 0133](decisions/0133-campaign-comparison-selection-split-guard.md).
 
+## Fetching released outputs (ADR 0301)
+
+`tessera campaign fetch-outputs --campaign-id ID --out DIR [--stage KEY] --owner-header FILE`
+copies a campaign's custody-released stage outputs to `DIR/<stage_key>/<name>` and writes
+`DIR/fetch-manifest.json` (path, size and sha256 of each file). It only reads: `GET
+/campaigns/{id}/outputs`, `GET /artifact-manifests/{m}/released` and `GET
+/artifact-manifests/{m}/artifacts/{a}/content`; it never calls `/preview`. Every file must match
+the output row's sha256, the released manifest entry and the `X-Tessera-Artifact-Sha256` header.
+A mismatch, an output that is not released, a listing at the 1000-row cap, an unsafe name or an
+existing different file exits 1 with no file written. Files are written to temporary names and
+moved into place only after all of them verified. A re-run into the same directory keeps
+identical files; use a fresh `--out` for another `--stage`. See
+[ADR 0301](decisions/0301-campaign-fetch-outputs.md).
+
 ## Code as an input
 
 A stage's own code is a content-addressed input, not part of an image

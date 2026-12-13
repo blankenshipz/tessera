@@ -238,8 +238,13 @@ database), and deployment-wide entries (local-docker, self-hosted, plugins) need
 owner. A change applies at the next start, and a launch never runs on the old values: the
 files `tessera serve` read are fingerprinted at start, and a Salad stage whose operator provider,
 profile or trust file changed since (or whose profile differs from the executor's own copy named by
-`--salad-executor-config`) is refused as stale, fail closed, until the service restarts; a run already
-started is untouched. Provider trust remains operator-edited.
+`--salad-executor-config`) does not launch; a run already started is untouched. A changed, removed,
+unreadable or invalid control file holds the stage (ADR 0304: `campaign.stage_waiting_operator_config_stale`,
+listed under the stage's `waiting` in status, reason `operator_config_stale`): no attempt number is used,
+nothing is reserved or sent, and the hold clears by itself once the files match the config read again
+or the service restarts on the fresh files. The first time each stale state is seen, control logs one
+warning naming the changed paths. Only an executor profile copy that differs while control's files are
+fresh is still refused (`operator_profile_mismatch`). Provider trust remains operator-edited.
 Descriptors are validated at registration. `--provider-trust` sets which data classes each
 provider's worker may receive (public only by default); a provider entry may also list
 `allowed_license_labels`, and a stage whose inputs (or the data they derive from) carry any other

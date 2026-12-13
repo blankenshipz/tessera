@@ -615,6 +615,21 @@ def why_part(stage: dict[str, Any]) -> str:
     return stage["outcome"].removeprefix("failed because ")
 
 
+def _first_step_requeues(connection: sqlite3.Connection, campaign: sqlite3.Row) -> dict[str, int]:
+    """ADR 0308: requeue decisions per stage key (``campaign.first_step_requeued``)."""
+    from .campaign_first_step_requeue import FIRST_STEP_REQUEUE_EVENT
+
+    counts: dict[str, int] = {}
+    for row in connection.execute(
+        """SELECT json_extract(payload_json,'$.stage_key') FROM events WHERE event_type=?
+        AND org_id=? AND project_id=? AND json_extract(payload_json,'$.campaign_id')=?""",
+        (FIRST_STEP_REQUEUE_EVENT, campaign["org_id"], campaign["project_id"], campaign["id"]),
+    ):
+        if isinstance(row[0], str):
+            counts[row[0]] = counts.get(row[0], 0) + 1
+    return counts
+
+
 def _campaign_report(
     connection: sqlite3.Connection, campaign: sqlite3.Row, detail: bool
 ) -> dict[str, Any]:
@@ -633,6 +648,15 @@ def _campaign_report(
         )
         for s in receipt["stages"]
     ]
+    requeues = _first_step_requeues(connection, campaign)
+    for stage_report in stages:
+        count = requeues.get(stage_report["name"], 0)
+        if count:
+            # ADR 0308: only present when the opt-in rule requeued the stage.
+            stage_report["first_step_requeues"] = count
+            stage_report["notes"].append(
+                f"requeued {count} time(s) after an infrastructure loss before any later stage ran"
+            )
     starts = [r["created_at"] for rows in attempt_rows.values() for r in rows.values()]
     started_at = min(starts) if starts else None
     finished_at = campaign["updated_at"] if finished else None

@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .campaign_bookkeeping_hold import held_intents
+from .campaign_operator_holds import open_holds
 from .campaign_placement import placements
 from .campaign_salad_fallback import OUTCOMES, STOP_EVENT, SWITCH_EVENT
 from .salad_alternate_profiles import SOURCE_OPERATOR, SOURCE_SPEC, SOURCES
@@ -339,6 +340,12 @@ def stage_status(connection: sqlite3.Connection, campaign: Mapping[str, Any]) ->
         (cid,),
     ).fetchall()
     listed_profiles = _spec_profiles(campaign)
+    # ADR 0304 addendum: open operator config / credential version holds, with since when.
+    holds_by_stage: dict[str, list[dict[str, Any]]] = {}
+    for hold in open_holds(connection, campaign, now):
+        holds_by_stage.setdefault(hold["stage_key"], []).append(
+            {k: v for k, v in hold.items() if k != "stage_key"}
+        )
     held_by_attempt: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for entry in held_intents(connection, cid):
         held_by_attempt.setdefault((entry["stage_key"], entry["attempt"]), []).append(entry)
@@ -422,6 +429,7 @@ def stage_status(connection: sqlite3.Connection, campaign: Mapping[str, Any]) ->
                     }
                     for w in waits
                 ],
+                "operator_holds": holds_by_stage.get(key, []),
                 "latest_attempt": None
                 if latest is None
                 else _attempt_view(

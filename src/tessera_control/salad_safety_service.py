@@ -1183,6 +1183,9 @@ class SaladSafetyService(ContainerExitWatch):
             first_call_deadline_seconds=first_call_deadline_seconds,
         )
         self.first_call_deadline_seconds = first_call_deadline_seconds
+        # ADR 0305: set only when the config names a ``tunables_file``; then the capacity answer
+        # shows the value in force and its source. None: today's answer, unchanged.
+        self.tunables_report = None
         self.group_label = group_label
         # ADR 0238: liveness clocks sized to the admitted pass gap for the frame count.
         self.heartbeat_silence_seconds, self.missed_poll_seconds = liveness_bounds(
@@ -1921,6 +1924,15 @@ class SaladSafetyService(ContainerExitWatch):
         self.provider_read_failure_times = [
             at for at in self.provider_read_failure_times if at > window
         ] + [now]
+
+    def set_first_call_deadline(self, seconds):
+        """ADR 0305: apply a reloaded first-call deadline (validated by the shared validator).
+        Frames already assigned count from now (``SaladGuardian.set_first_call_seconds``).
+        Returns whether the value changed."""
+        validate_service_parameters(first_call_deadline_seconds=seconds)
+        changed = self.guardian.set_first_call_seconds(seconds, self.clock())
+        self.first_call_deadline_seconds = seconds
+        return changed
 
     def provider_reads(self):
         """ADR 0298: the additive ``provider_reads`` block of the read-only capacity answer.
@@ -4239,6 +4251,10 @@ class SaladSafetyService(ContainerExitWatch):
                 max_open_billable_frames=self.max_open_billable_frames,
                 observed_at=self.loop_at,
                 provider_reads=self.provider_reads(),
+                # ADR 0305: only with a tunables file, so a config without one answers as before.
+                **(
+                    {} if self.tunables_report is None else {"tunables": dict(self.tunables_report)}
+                ),
             )
         if action == "holds":
             # Read-only ownership answer for control's reader of several guardians: whether
@@ -6346,6 +6362,9 @@ class GuardianHealth:
         self._last_write = None
         # ADR 0238: the service's pass-time metrics (``SaladSafetyService.pass_metrics``).
         self.passes = None
+        # ADR 0305: the tunables report (value in force, source, finding); written only when
+        # a tunables file is configured, so the document otherwise keeps its shape.
+        self.tunables = None
 
     def write(self, state):
         self._last_write = self.monotonic()
@@ -6364,6 +6383,8 @@ class GuardianHealth:
         }
         if self.alert is not None:
             document["alert"] = self.alert
+        if self.tunables is not None:
+            document["tunables"] = dict(self.tunables)
         try:
             write_health(self.path, document)
         except Exception:  # noqa: BLE001 - a health file never stops the guardian
@@ -6492,7 +6513,14 @@ def drain_https(service, server, prepare=None, wait=0.0):
 
 
 def serve(
-    service, server, *, shutdown=lambda: False, unix_listener=None, proxy_uid=None, health=None
+    service,
+    server,
+    *,
+    shutdown=lambda: False,
+    unix_listener=None,
+    proxy_uid=None,
+    health=None,
+    tunables=None,
 ):
     hooks = hasattr(service, "ipc_may_start")
     # HTTPS is drained like unix IPC only for a server that can poll without blocking and a
@@ -6526,6 +6554,11 @@ def serve(
     try:
         while not shutdown():
             service.loop()
+            if tunables is not None:
+                # ADR 0305: size and time each pass; a re-read only on change.
+                if tunables.poll(service) and health is not None:
+                    health.tunables = tunables.report()
+                    health.write("running")  # a change or a finding is written at once
             if health is not None:
                 health.tick(None if metrics is None else metrics())
             if unix_listener is not None:
@@ -6575,6 +6608,9 @@ GUARDIAN_CONFIG_OPTIONAL = {
     # Several guardians on one Salad organization: this guardian's unique label (see
     # validate_service_parameters). Absent or null: today's single unlabelled guardian.
     "group_label": "text",
+    # ADR 0305: optional private JSON file of hot settings (GUARDIAN_TUNABLES); absent or null:
+    # no file is read and nothing is hot.
+    "tunables_file": "path",
 }
 # Optional keys whose JSON null means "not set" (the service accepted null for these).
 GUARDIAN_CONFIG_NULLABLE = frozenset(
@@ -6585,6 +6621,7 @@ GUARDIAN_CONFIG_NULLABLE = frozenset(
         "control_origin",
         "unix_socket",
         "group_label",
+        "tunables_file",
     }
 )
 
@@ -6673,6 +6710,126 @@ def validate_guardian_config(cfg):
         # The setting's own closed message ("invalid_total_cap", ...), never its value.
         raise ValueError(str(error)) from None
     return params
+
+
+# ADR 0305: the closed set of settings a running guardian re-reads from its tunables file. Only
+# a setting that adds an earlier stop may be here; never a cap, a frame count, a width or a
+# credential (those need a restart).
+GUARDIAN_TUNABLES = frozenset({"first_call_deadline_seconds"})
+TUNABLES_FILE_CAP = 4096
+
+
+def validate_guardian_tunables(doc):
+    """Validate a parsed tunables document; return the settings it names (a subset of
+    GUARDIAN_TUNABLES). Raises ValueError with a closed message naming a key, never a value.
+    The startup check (``--check-config``) and the reload use this one validator."""
+    if type(doc) is not dict:
+        raise ValueError("tunables_not_an_object")
+    for key in sorted(doc, key=str):
+        if key not in GUARDIAN_TUNABLES:
+            raise ValueError("unknown_tunables_key: " + str(key)[:64])
+    settings = dict(doc)
+    if "first_call_deadline_seconds" in settings:
+        validate_service_parameters(
+            first_call_deadline_seconds=settings["first_call_deadline_seconds"]
+        )
+    return settings
+
+
+def read_guardian_tunables(path):
+    """Read (private mode and owner, as the config) and validate a tunables file."""
+    try:
+        doc = strict_json(private_read(path, TUNABLES_FILE_CAP))
+    except (ValueError, OSError):
+        raise ValueError("tunables_file_unreadable_or_not_strict_json") from None
+    return validate_guardian_tunables(doc)
+
+
+def _tunables_signature(path):
+    info = os.stat(path)
+    return (info.st_size, info.st_mtime_ns, info.st_ino)
+
+
+class GuardianTunables:
+    """ADR 0305: the running guardian's view of its tunables file.
+
+    ``poll`` stats the file once per serve pass and re-reads it only when its size, time or
+    inode changed, through ``read_guardian_tunables``. A valid file is applied (a setting the
+    file leaves out falls back to the config's value); an invalid or missing file keeps the
+    last good value and records a closed finding. It never raises."""
+
+    def __init__(self, path, config_first_call, *, wall=time.time):
+        self.path, self.wall = Path(path), wall
+        self.config_first_call = config_first_call
+        self.signature = None
+        self.first_call = config_first_call
+        self.source = "config"
+        self.finding = None
+        self.loaded_at = None
+
+    def report(self):
+        return {
+            "first_call_deadline_seconds": self.first_call,
+            "first_call_deadline_source": self.source,
+            "file_finding": self.finding,
+            "loaded_at": self.loaded_at,
+        }
+
+    def poll(self, service):
+        """Returns True when the value in force, its source or the finding changed."""
+        before = (self.first_call, self.source, self.finding)
+        try:
+            signature = _tunables_signature(self.path)
+        except OSError:
+            signature = None
+        if signature is not None and signature == self.signature:
+            return False
+        self.signature = signature
+        try:
+            if signature is None:
+                raise ValueError("tunables_file_unreadable_or_not_strict_json")
+            settings = read_guardian_tunables(self.path)
+            if "first_call_deadline_seconds" in settings:
+                value, source = settings["first_call_deadline_seconds"], "tunables_file"
+            else:
+                value, source = self.config_first_call, "config"
+            changed = service.set_first_call_deadline(value)
+        except ValueError as error:
+            self.finding = str(error).split(":")[0][:64] or "tunables_refused"
+        except Exception as error:  # noqa: BLE001 - a reload never stops the guardian
+            self.finding = "tunables_check_failed: " + type(error).__name__
+        else:
+            self.first_call, self.source, self.finding = value, source, None
+            self.loaded_at = self.wall()
+            if changed:
+                print(
+                    json.dumps(
+                        {
+                            "service": "salad-guardian",
+                            "action": "tunables_applied",
+                            "first_call_deadline_seconds": value,
+                            "source": source,
+                        },
+                        sort_keys=True,
+                    ),
+                    file=sys.stderr,
+                    flush=True,
+                )
+        if self.finding is not None and self.finding != before[2]:
+            print(
+                json.dumps(
+                    {
+                        "service": "salad-guardian",
+                        "action": "tunables_refused",
+                        "finding": self.finding,
+                    },
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+        service.tunables_report = self.report()
+        return (self.first_call, self.source, self.finding) != before
 
 
 def _check_state_directory(path):
@@ -6793,6 +6950,15 @@ def prepare_guardian_startup(config_path):
         params = validate_guardian_config(cfg)
     except ValueError as error:
         raise GuardianConfigRefused(str(error)) from None
+    if cfg.get("tunables_file"):
+        # ADR 0305: the operator named a tunables file; startup refuses one it cannot use. A
+        # setting the file names replaces the config's value from the first pass.
+        try:
+            tunables = read_guardian_tunables(cfg["tunables_file"])
+        except ValueError as error:
+            raise GuardianConfigRefused("tunables_file_refused: " + str(error)) from None
+        if "first_call_deadline_seconds" in tunables:
+            params["first_call_deadline_seconds"] = tunables["first_call_deadline_seconds"]
     try:
         configured_preference()  # ADR 0229: a typo in the address-family knob refuses startup
     except OSError as error:
@@ -6843,7 +7009,7 @@ def main(argv=None):
             print("config_required", file=sys.stderr)
             return CONFIG_REFUSED
         try:
-            _, params, resolver = prepare_guardian_startup(args.config)
+            cfg, params, resolver = prepare_guardian_startup(args.config)
         except GuardianConfigRefused as error:
             print(str(error), file=sys.stderr)
             return CONFIG_REFUSED
@@ -6863,6 +7029,13 @@ def main(argv=None):
                     "guardian": {
                         "group_label": params.get("group_label"),
                         "total_cap_cents": params["total_cap_cents"],
+                        # ADR 0305: only with a tunables file; the value the guardian would start
+                        # with, after the file.
+                        **(
+                            {"first_call_deadline_seconds": params["first_call_deadline_seconds"]}
+                            if cfg.get("tunables_file")
+                            else {}
+                        ),
                     },
                     "notes": [
                         "jwks_not_fetched",
@@ -6932,8 +7105,18 @@ def main(argv=None):
             os.chmod(socket_path, 0o600)
             listener.listen(8)
             listener.settimeout(0.01)
+        tunables = None
+        if cfg.get("tunables_file"):
+            # ADR 0305: the config's own value is what a file without the key falls back to.
+            tunables = GuardianTunables(
+                cfg["tunables_file"],
+                validate_guardian_config(cfg)["first_call_deadline_seconds"],
+            )
+            tunables.poll(service)
         if args.health_file:
             health = GuardianHealth(args.health_file)
+            if tunables is not None:
+                health.tunables = tunables.report()
             health.write("running")
         serve(
             service,
@@ -6941,6 +7124,7 @@ def main(argv=None):
             unix_listener=listener,
             proxy_uid=cfg.get("proxy_uid"),
             health=health,
+            tunables=tunables,
         )
         return OK
     except KeyboardInterrupt:

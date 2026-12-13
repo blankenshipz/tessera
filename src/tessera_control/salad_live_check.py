@@ -148,6 +148,22 @@ ROUTE_ENDED_REALLOCATED = "reallocated_stopped"
 ROUTE_ENDED_STOPPED = "stop_requested_provider_stopped"
 # ADR 0266: the guardian stopped the group because its container exited non-zero.
 ROUTE_ENDED_EXITED_NONZERO = "container_exited_nonzero"
+# ADR 0307: the route's lease is fenced and control's observe read the exact group stopped with
+# all four instance counts zero on FENCED_STOP_CONFIRMATIONS consecutive passes.
+ROUTE_ENDED_FENCED_STOPPED = "lease_fenced_provider_stopped"
+FENCED_STOP_CONFIRMATIONS = 2
+
+
+def _counts_zero_stop(state, evidence):
+    """True when one successful observe and evidence read show the exact group stopped with all
+    four instance counts zero (control's ``termination_confirmed``: complete counts, no instance,
+    no pending change, never on a reallocated route) and no output retained (ADR 0307)."""
+    return (
+        evidence.get("output_retained") is not True
+        and state.get("reallocated") is not True
+        and state.get("provider_status") == "stopped"
+        and state.get("termination_confirmed") is True
+    )
 
 
 def _route_ended(state, evidence):
@@ -661,6 +677,17 @@ class SaladLiveSession:
             raise ControlStall(beat_delivered=False) from stalled
         if stalled is not None:
             raise ControlStall(beat_delivered=True) from stalled
+
+    def lease_fenced(self, route):
+        """True only when this session's own renewal of the route's current lease was refused
+        as final (``LeaseFenced``, recorded by ``keepalive``); never from a guess (ADR 0307)."""
+        if route != self.config["route_id"]:
+            raise ValueError("exact route required")
+        fenced = self.__dict__.get("_fenced_leases") or {}
+        if not fenced:
+            return False
+        proposal = self.state(route)["proposal"]
+        return (proposal["lease_id"], proposal["epoch"]) in fenced
 
     def execution_authority(self, route):
         """Control's own record of whether it still wants this route run (a read, no write).
@@ -2327,6 +2354,18 @@ def _drive(
         receipt.setdefault("control_refusals_skipped", 0)
         return evidence
 
+    def lease_fenced():
+        """True only when the session affirmatively reports the route's lease fenced (ADR 0307).
+        A session without the probe, or a probe that fails or answers anything but True, is
+        never a fence."""
+        probe = getattr(session, "lease_fenced", None)
+        if not callable(probe):
+            return False
+        try:
+            return probe(route_id) is True
+        except Exception:
+            return False
+
     def control_check():
         """Raise ControlCancelRequested when control's own authoritative record (a fresh read of
         the route's grant, operation and lease; ``SaladLiveSession.execution_authority``) says
@@ -2932,6 +2971,9 @@ def _drive(
             note_latch()
             stamp("start")
             step["name"] = None
+        # ADR 0307: consecutive successful passes that read the exact group stopped with all
+        # four counts zero; any other pass (a skipped, failed or held one included) resets it.
+        stopped_reads = 0
         for _ in range(max_polls):
             if clock() >= deadline:
                 break
@@ -2944,6 +2986,7 @@ def _drive(
                 where["step"] = "observe"
                 observed = observe()
                 if observed is None:
+                    stopped_reads = 0
                     sleep(min(interval, max(0, deadline - clock())))
                     continue
                 state = observed
@@ -2960,6 +3003,7 @@ def _drive(
                 except Exception as error:
                     # The guardian status read is a read too: a stall skips this pass like a
                     # failed observe (a dead guardian still ends the run at the next heartbeat).
+                    stopped_reads = 0
                     if not skip_read(error, "evidence"):
                         raise
                     sleep(min(interval, max(0, deadline - clock())))
@@ -3017,6 +3061,15 @@ def _drive(
                 if evidence["output_retained"]:
                     break
                 ended_early = _route_ended(state, evidence)
+                stopped_reads = stopped_reads + 1 if _counts_zero_stop(state, evidence) else 0
+                if (
+                    ended_early is None
+                    and stopped_reads >= FENCED_STOP_CONFIRMATIONS
+                    and lease_fenced()
+                ):
+                    # ADR 0307: control fenced the lease and the provider confirmed the exact
+                    # group stopped twice in a row: nothing can produce output any more.
+                    ended_early = ROUTE_ENDED_FENCED_STOPPED
                 if ended_early is not None:
                     # ADR 0257: the provider moved or stopped the route and nothing can produce
                     # output any more: go to the exact stop tail now (it confirms the stop and
@@ -3044,6 +3097,7 @@ def _drive(
                         sleep(min(slice_seconds, max(0, deadline - clock())))
                         waited += slice_seconds
             except Exception as error:
+                stopped_reads = 0
                 if not hold(error, where["step"]):
                     raise
                 sleep(min(interval, max(0, deadline - clock())))

@@ -41,8 +41,12 @@ At submit or approval a stage on a provider with a blocking state is refused (40
 version, expiry and the rotation hint. The refusal is only the 409 answer: no durable record is written for it. Only waits, skips (on the
 placement receipt) and stuck findings are recorded. During placement the candidate is skipped as
 `credential_unavailable`, with that reason on the placement receipt. A running single-provider stage
-fails before any hold; the campaign stop reason is `credential_expired`, `credential_revoked` or
-`credential_version_mismatch`, and the event `campaign.stage_credential_blocked` records it.
+fails before any hold; the campaign stop reason is `credential_expired` or `credential_revoked`,
+and the event `campaign.stage_credential_blocked` records it. A `credential_version_mismatch` (the
+profile pins another version than the enrolled one, as mid rotation) holds the stage instead (ADR
+0304): `campaign.stage_waiting_credential_version_mismatch` records it once per pinned/enrolled pair,
+nothing is reserved, and the stage goes on once the profile's `credential_version` matches and
+`tessera serve` restarts.
 
 ## Rotating, step by step
 

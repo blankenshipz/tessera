@@ -77,6 +77,8 @@ def register_approval_tool(server: FastMCP, client: ControlClient) -> None:
         expected_spec_digest: str,
         idempotency_key: str | None = None,
         expected_revision: int | None = None,
+        review_delegation_id: str | None = None,
+        no_review_delegation: bool = False,
     ) -> dict[str, Any]:
         """Approve ONE exact spec digest of a submitted campaign (a person's credential).
 
@@ -87,6 +89,12 @@ def register_approval_tool(server: FastMCP, client: ControlClient) -> None:
         call unless you supply one. To replay a call whose answer you lost, send the SAME key and
         the revision you read before (expected_revision): the identical request returns the same
         approval once; a key is never valid for another campaign. Returns the approval record.
+
+        review_delegation_id names one of your own review delegations, so the platform resolves
+        the per-run Salad reviews under it (ADR 0150). no_review_delegation=true states a
+        deliberate manual review. While you hold a review delegation covering the campaign, a
+        call naming neither is refused (review_delegation_not_named, ADR 0302); naming both is
+        refused too.
         """
         campaign = await client.campaign(campaign_id)
         if campaign.get("spec_digest") != expected_spec_digest:
@@ -95,7 +103,14 @@ def register_approval_tool(server: FastMCP, client: ControlClient) -> None:
             )
         key = idempotency_key or "approve-" + uuid.uuid4().hex
         revision = campaign["revision"] if expected_revision is None else expected_revision
-        return await client.approve_campaign(campaign_id, revision, expected_spec_digest, key)
+        return await client.approve_campaign(
+            campaign_id,
+            revision,
+            expected_spec_digest,
+            key,
+            review_delegation_id=review_delegation_id,
+            no_review_delegation=no_review_delegation,
+        )
 
     async def tessera_record_gate_decision(
         campaign_id: str,

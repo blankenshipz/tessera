@@ -374,6 +374,10 @@ class SaladGuardian:
             raise ValueError("invalid_first_call_seconds")
         # ADR 0299: None turns the first-call deadline off (today's behaviour).
         self.first_call_seconds = first_call_seconds
+        # ADR 0305: the instant a hot reload last changed the first-call deadline (None: never
+        # changed in this process). A frame assigned before it counts from it: later, never
+        # earlier, so a reload never cuts a frame at once.
+        self.first_call_changed_at: float | None = None
         # ``service_stop_cause(operation)``: the closed cause the composing safety service
         # recorded when it put the frame into stop-only recovery (or None). Asked only when a
         # stop-only arm or a cancel is the first stop decision of an operation.
@@ -1127,6 +1131,21 @@ class SaladGuardian:
                 (now, operation),
             )
 
+    def set_first_call_seconds(self, seconds: int | None, now: float) -> bool:
+        """ADR 0305: change the first-call deadline in place (a hot reload). Same range as the
+        constructor (ValueError otherwise). A changed value restarts the clock of every frame
+        assigned before ``now`` at ``now``. Returns whether the value changed."""
+        if seconds is not None and (
+            type(seconds) is not int
+            or not MIN_FIRST_CALL_SECONDS <= seconds <= MAX_FIRST_CALL_SECONDS
+        ):
+            raise ValueError("invalid_first_call_seconds")
+        if seconds == self.first_call_seconds:
+            return False
+        self.first_call_seconds = seconds
+        self.first_call_changed_at = now
+        return True
+
     def _start_silent_expired(self, operation: str, now: float) -> dict | None:
         """The ``start_silent`` record when the first-call deadline has passed (ADR 0299): a
         machine was seen assigned at least ``first_call_seconds`` ago and the adapter positively
@@ -1147,6 +1166,8 @@ class SaladGuardian:
             if found[0] or found[1] or found[2] is not None:
                 self._latch_assigned_at(operation, now)
             return None
+        if self.first_call_changed_at is not None:
+            assigned_at = max(assigned_at, self.first_call_changed_at)
         elapsed = now - assigned_at
         if elapsed < self.first_call_seconds:
             return None

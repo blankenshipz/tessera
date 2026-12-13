@@ -584,6 +584,12 @@ class ProvidersFile(_Strict):
     salad_charge_deadline_seconds: Annotated[int, Field(strict=True, ge=300, le=86400)] | None = (
         None
     )
+    # ADR 0308: opt-in requeue of a campaign's lost first steps, in minutes from the first
+    # requeue. Unset (the default) is off; a non-bool integer from 10 to 120 (same rule as the
+    # Salad provider module).
+    salad_first_step_requeue_minutes: Annotated[int, Field(strict=True, ge=10, le=120)] | None = (
+        None
+    )
     # Third-party vendor plugins: ``{entry point or module name: that plugin's config}``.
     # Read by ``campaign_providers.load_plugin``; opaque here.
     plugins: dict[str, Any] = {}  # noqa: RUF012

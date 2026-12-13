@@ -97,6 +97,29 @@ _ACTION_WORDS = {
     "record_only": "left for a person ({reason})",
 }
 
+# ADR 0304 addendum: a stage held for its operator config or credential version (read from the
+# stage-status route), and a stuck finding raised for such a hold past 30 minutes.
+_HOLD_WORDS = {
+    "operator_config_stale": (
+        "waiting on operator config",
+        "a person restores the file or restarts control (tessera serve) to apply it",
+    ),
+    "credential_version_mismatch": (
+        "waiting on credential version",
+        "a person updates the profile's credential_version and restarts control",
+    ),
+}
+_HOLD_STUCK_WORDS = {
+    "operator_config_stale": (
+        "has a stage held on a changed operator config",
+        "restart control to apply the changed file, or undo the change",
+    ),
+    "credential_version_mismatch": (
+        "has a stage held on a credential version mismatch",
+        "update the profile's credential_version to the enrolled version, then restart control",
+    ),
+}
+
 _WAIT_WORDS = {
     "submitted": ("waiting for approval", "a person approves its plan"),
     "blocked": ("blocked", "reconcile the run it is waiting on, or cancel it"),
@@ -155,6 +178,8 @@ def gather(transport: Callable[..., tuple[int, Any]], project_id: str) -> dict[s
         "campaigns": None,
         "reports": {},
         "limits": {},
+        "pending": {},
+        "holds": {},
         "slots": None,
         "stuck": None,
         "health": None,
@@ -193,9 +218,49 @@ def gather(transport: Callable[..., tuple[int, Any]], project_id: str) -> dict[s
         path = f"/campaigns/{quote(cid, safe='')}"
         data["reports"][cid] = read("campaign report", path + "/report?detail=false")
         data["limits"][cid] = read("campaign limits", path + "/concurrency-limits")
+        # ADR 0302: a running campaign with no stage in progress may be waiting for a person
+        # (a source assessment before any attempt exists); only the campaign view lists that.
+        if campaign.get("status") == "running" and not (
+            _stage_counts(data["reports"][cid]) or {}
+        ).get("in_progress"):
+            pending = campaign.get("pending_human_approval")
+            if pending is None:
+                pending = (read("campaign", path) or {}).get("pending_human_approval")
+            data["pending"][cid] = pending if isinstance(pending, list) else None
+            # ADR 0304 addendum: a stage held for its operator config or credential version.
+            stages = (read("campaign stages", path + "/stage-status") or {}).get("stages")
+            data["holds"][cid] = _open_holds(stages)
     data["stuck"] = read("stuck findings", f"/projects/{project}/campaign-stuck?status=open")
     data["health"] = read("platform health", "/operator/health")
     return data
+
+
+def _open_holds(stages: Any) -> list[dict[str, Any]] | None:
+    """Each stage's open operator holds from the stage-status view, oldest first."""
+    if not isinstance(stages, list):
+        return None
+    out = []
+    for stage in stages:
+        if not isinstance(stage, dict):
+            continue
+        for hold in stage.get("operator_holds") or []:
+            if isinstance(hold, dict) and hold.get("kind") in _HOLD_WORDS:
+                out.append({**hold, "stage_key": stage.get("stage_key")})
+    return sorted(out, key=lambda h: str(h.get("since") or ""))
+
+
+def _hold_detail(hold: dict[str, Any]) -> str:
+    """The parenthesis after a hold's state: the changed file(s), or the version labels."""
+    if hold.get("kind") == "operator_config_stale":
+        files = [str(f) for f in hold.get("files") or []]
+        if not files:
+            return "restart control to apply the changed operator config"
+        noun = "file" if len(files) == 1 else "files"
+        return f"restart control to apply the changed {noun}: {', '.join(files)}"
+    return (
+        f"the profile pins version {hold.get('pinned_version')}, the enrolled version is "
+        f"{hold.get('version')}"
+    )
 
 
 def _holders(slots: Any) -> list[dict[str, Any]]:
@@ -239,7 +304,12 @@ def _losses(report: dict[str, Any] | None) -> dict[str, int] | None:
         for s in stages
         if isinstance(s, dict) and s.get("retried_because")
     )
-    return {"failed_stages": failed, "retried_attempts": retried}
+    losses = {"failed_stages": failed, "retried_attempts": retried}
+    requeued = sum(int(s.get("first_step_requeues") or 0) for s in stages if isinstance(s, dict))
+    if requeued:
+        # ADR 0308: present only when the opt-in first-step requeue acted.
+        losses["first_step_requeues"] = requeued
+    return losses
 
 
 def _salad_in_flight(limits: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -252,8 +322,17 @@ def _campaign_entry(
     report: dict[str, Any] | None,
     limits: dict[str, Any] | None,
     now: datetime,
+    pending: list[Any] | None = None,
+    holds: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     status = str(campaign.get("status") or "unknown")
+    hold = (holds or [None])[0]
+    held_for = None
+    sources = [
+        item
+        for item in pending or []
+        if isinstance(item, dict) and item.get("kind") == "source_assessment"
+    ]
     counts = _stage_counts(report)
     running = (counts or {}).get("in_progress", 0)
     state, why, unblock = "waiting", None, None
@@ -266,6 +345,18 @@ def _campaign_entry(
         unblock = "nothing; it starts on its own"
     elif status == "running" and running:
         state = "running"
+    elif status == "running" and sources:
+        state = "waiting for source review"
+        stages = ", ".join(sorted({str(item.get("stage_key")) for item in sources}))
+        why = f"stage {stages} needs a person to assess its study source"
+        unblock = "a person assesses the source (supported lets the stage start)"
+    elif status == "running" and hold is not None:
+        state, unblock = _HOLD_WORDS[hold["kind"]]
+        state = f"{state} ({_hold_detail(hold)})"
+        held_for = hold.get("age_seconds")
+        why = f"stage {hold.get('stage_key')} has waited {human_duration(held_for) or 'a while'}"
+        if len(holds or []) > 1:
+            why += f" (and {len(holds or []) - 1} more held)"
     elif status == "running":
         salad = _salad_in_flight(limits)
         if salad and salad.get("defer_reason"):
@@ -308,6 +399,14 @@ def _campaign_entry(
             "cap_cents": cost.get("cap_cents"),
         },
         "last_change_seconds": age,
+        "hold": None
+        if hold is None
+        else {
+            "kind": hold.get("kind"),
+            "stage_key": hold.get("stage_key"),
+            "waited_seconds": held_for,
+            "since": hold.get("since"),
+        },
         "line": line,
     }
 
@@ -429,6 +528,9 @@ def _stuck_entries(stuck: Any, names: dict[str, str], now: datetime) -> list[dic
             continue
         code = str(f.get("code") or "")
         what, step = _STUCK_WORDS.get(code, (code.replace("_", " "), "inspect it"))
+        evidence = f.get("evidence") if isinstance(f.get("evidence"), dict) else {}
+        if code == "no_progress" and evidence.get("operator_hold") in _HOLD_STUCK_WORDS:
+            what, step = _HOLD_STUCK_WORDS[evidence["operator_hold"]]
         name = names.get(f.get("campaign_id")) or f.get("campaign_id") or "the platform"
         since = human_duration(_age(now, f.get("first_seen_at")))
         line = f"{name}" + (f", stage {f['stage_key']}" if f.get("stage_key") else "")
@@ -481,7 +583,14 @@ def build_view(data: dict[str, Any], now: datetime | None = None) -> dict[str, A
     limits = data.get("limits") or {}
     names = {cid: _campaign_name(c, reports.get(cid)) for cid, c in campaigns.items()}
     active = [
-        _campaign_entry(c, reports.get(c.get("id")), limits.get(c.get("id")), now)
+        _campaign_entry(
+            c,
+            reports.get(c.get("id")),
+            limits.get(c.get("id")),
+            now,
+            (data.get("pending") or {}).get(c.get("id")),
+            (data.get("holds") or {}).get(c.get("id")),
+        )
         for c in listed
         if c.get("status") not in TERMINAL
     ]
@@ -541,6 +650,11 @@ def render_text(view: dict[str, Any]) -> str:
             lines.append(
                 f"    losses: {losses['failed_stages']} stage(s) failed;"
                 f" {losses['retried_attempts']} earlier attempt(s) failed and were retried"
+            )
+        if losses and losses.get("first_step_requeues"):
+            lines.append(
+                f"    requeued first steps: {losses['first_step_requeues']} time(s) after an"
+                " infrastructure loss"
             )
     spend = view.get("spend") or {}
     if campaigns:

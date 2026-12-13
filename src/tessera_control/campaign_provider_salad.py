@@ -17,6 +17,7 @@ import sqlite3
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from . import campaign_first_step_requeue as first_step_requeue
 from . import provider_trust
 from .campaign_delegation import STEP_TABLE
 from .campaign_image_pull import DEFAULT_INTERRUPTIBLE_MAX_IMAGE_PULL_BYTES
@@ -774,7 +775,11 @@ class SaladRouteProvider:
         settled_group_cleanup: bool = True,
         guardian_frames: int = 1,
         charge_deadline_seconds: int = CHARGE_DEADLINE_SECONDS,
+        first_step_requeue_minutes: int | None = None,
     ) -> None:
+        # ADR 0308: the operator's ``salad_first_step_requeue_minutes`` (None: off, the
+        # default). Read by the campaign runner only; it never raises a cap.
+        self.first_step_requeue_minutes = first_step_requeue_minutes
         # ADR 0284: the charge deadline handed to the stage driver (the operator's
         # ``salad_charge_deadline_seconds``; the default is the ADR 0216 constant).
         self.charge_deadline_seconds = charge_deadline_seconds
@@ -2423,6 +2428,7 @@ def register_provider_instance(
     settled_group_cleanup: bool = True,
     guardian_frames: int = 1,
     charge_deadline_seconds: int = CHARGE_DEADLINE_SECONDS,
+    first_step_requeue_minutes: int | None = None,
 ) -> ComputeProvider:
     """Register (or replace, when this module registered it before) the ``salad`` provider."""
     candidate = SaladRouteProvider(
@@ -2433,6 +2439,7 @@ def register_provider_instance(
         settled_group_cleanup=settled_group_cleanup,
         guardian_frames=guardian_frames,
         charge_deadline_seconds=charge_deadline_seconds,
+        first_step_requeue_minutes=first_step_requeue_minutes,
     )
     instance = replace_provider(candidate) if _REGISTERED else register_provider(candidate)
     if not _REGISTERED:
@@ -2491,6 +2498,7 @@ def register_from_config(config: dict | None) -> None:
         settled_group_cleanup=cleanup,
         guardian_frames=frames,
         charge_deadline_seconds=_charge_deadline_seconds(config),
+        first_step_requeue_minutes=first_step_requeue.requeue_minutes(config),
     )
 
 
@@ -2550,6 +2558,7 @@ def config_sections() -> tuple[ConfigSection, ...]:
         _settled_group_cleanup(document)
         _guardian_frames(document)
         _charge_deadline_seconds(document)
+        first_step_requeue.requeue_minutes(document)
 
     def describe(entry: dict) -> dict:
         profile = SaladCampaignProfile.model_validate(entry)

@@ -446,6 +446,11 @@
      "title": "Expected Spec Digest",
      "type": "string"
     },
+    "no_review_delegation": {
+     "default": false,
+     "title": "No Review Delegation",
+     "type": "boolean"
+    },
     "preapprovals": {
      "items": {
       "$ref": "#/$defs/StagePreapproval"
@@ -7116,6 +7121,23 @@
       ],
       "default": null,
       "title": "Idempotency Key"
+     },
+     "no_review_delegation": {
+      "default": false,
+      "title": "No Review Delegation",
+      "type": "boolean"
+     },
+     "review_delegation_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Review Delegation Id"
      }
     },
     "required": [

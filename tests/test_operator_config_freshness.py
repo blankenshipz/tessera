@@ -46,21 +46,23 @@ def test_nothing_recorded_never_refuses():
     fresh.refuse_if_stale()
 
 
-def test_launch_is_refused_after_a_mid_process_profile_change(tmp_path):
-    """The US-after-GB-edit case: the process still holds the old selection."""
+def test_launch_is_held_after_a_mid_process_profile_change(tmp_path):
+    """The US-after-GB-edit case: the process still holds the old selection, so the stage is
+    held (never placed on it, never failed) until the config matches again."""
     path = _profiles_file(tmp_path, "US")
     world = SaladWorld(tmp_path)
     fresh.record([path])
     _profiles_file(tmp_path, "GB")  # the operator edits the country; no restart
     world.start()
     world.tick(5)
-    assert world.events("campaign.stage_operator_config_stale") != []
+    (held,) = world.events("campaign.stage_waiting_operator_config_stale")
+    assert held["reason"] == "operator_config_stale"
     stage = world.row(
         "SELECT status FROM campaign_stages WHERE campaign_id=?", world.campaign_id
     )
-    assert stage["status"] == "failed"
+    assert stage["status"] != "failed"
     campaign = world.row("SELECT stop_reason FROM campaigns WHERE id=?", world.campaign_id)
-    assert campaign["stop_reason"].endswith(":operator_config_stale")
+    assert campaign["stop_reason"] is None
     assert world.attempt() is None  # no attempt, hold or reservation was made
     assert (
         world.row("SELECT held_cents FROM campaigns WHERE id=?", world.campaign_id)["held_cents"]

@@ -63,8 +63,8 @@ The configuration is a closed set. Required: `state_directory`, `credential_dire
 `allocation_deadline_seconds`, `provisioning_deadline_seconds`, `first_call_deadline_seconds`,
 `control_origin`,
 `max_open_billable_frames`, `max_prestart_rebinds`, `prestart_read_deadline_seconds`,
-`unix_socket` and `proxy_uid` (given together), and `group_label` (see **Several guardians on
-one organization**). Any other key (a misspelt `total_cap_cent`, say),
+`unix_socket` and `proxy_uid` (given together), `group_label` (see **Several guardians on
+one organization**) and `tunables_file` (see the first-call deadline below). Any other key (a misspelt `total_cap_cent`, say),
 a missing required key or a value of the wrong type (a JSON boolean is not an integer) refuses the
 whole file before anything is fetched or opened; the message names the key, never its value
 (an unknown key's name is cut to 64 characters). A real start and `--check-config` call the same
@@ -635,6 +635,17 @@ settles like any failed attempt (the bounded hold or a recorded charge). A `dead
 than the first-call deadline) is classified `infra_salad_provisioning_overrun` under the same
 receipt conditions, whatever its `limit` and `running_seconds`; only the narrow record (route
 limit, at most 60 s running) settles at the guardian's estimate.
+
+The first-call deadline can be changed without a restart (ADR 0305). The optional
+`tunables_file` key names a private JSON file (mode 0600, as the config) holding a closed set of
+hot settings, today only `first_call_deadline_seconds`; a key the file leaves out falls back to
+the config. Startup and `--check-config` refuse an unusable file. Each serve pass the guardian
+stats the file and re-reads it when its size or time changed, through the same validator. An
+invalid or missing file keeps the last good value and is written to the health file as
+`tunables.file_finding`. A frame assigned before a change counts from the change, so a frame is
+never stopped at once. The health file and the capacity answer show `tunables` (the value in
+force, its source, the finding). Caps, frame counts, widths and credentials are never hot.
+Without the key nothing changes.
 
 The same never-placed state also gives a `deadline` stop its `allocation_timeout` evidence
 (elapsed seconds since the group was seen started, else since arming) when no fresh zero-count

@@ -12,6 +12,7 @@ operator-run executor (``campaign_salad_executor``) owns every provider-facing e
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import sqlite3
@@ -145,6 +146,8 @@ GUARDIAN_BUSY_REFUSALS = frozenset(
         "guardian_unavailable",
     }
 )
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .campaign_runner import CampaignRunner, _Ctx
@@ -323,6 +326,18 @@ LATE_BIND_CODES = frozenset(
 )
 
 
+# A stage held because the operator config is stale or unreadable (reason
+# ``operator_config_stale``), once per (stage, config read, spell); and its clearing (ADR
+# 0304). The ``stage_waiting_`` prefix lists it under the stage's ``waiting`` in status.
+OPERATOR_CONFIG_HELD_EVENT = "campaign.stage_waiting_operator_config_stale"
+OPERATOR_CONFIG_HOLD_CLEARED_EVENT = "campaign.stage_operator_config_hold_cleared"
+# A stage held because its profile pins a credential version other than the enrolled one,
+# once per (stage, pinned, enrolled, spell), and its clearing (ADR 0304 addendum).
+CREDENTIAL_HELD_EVENT = "campaign.stage_waiting_credential_version_mismatch"
+CREDENTIAL_HOLD_CLEARED_EVENT = "campaign.stage_credential_hold_cleared"
+# Credential states that hold a stage instead of failing it: an operator profile update plus a
+# restart resolves them, so the stage waits for that rather than being lost.
+CREDENTIAL_HOLDING_STATES = frozenset({"version_mismatch"})
 # A reviewed workload contract (or the operator profile) cannot form a valid route selection.
 SELECTION_INVALID = "salad_workload_contract_invalid"
 # A checkpoint retry whose raised input cap does not fit the operator profile (ADR 0211).
@@ -420,6 +435,13 @@ def _carryover_build(
         )
 
     return build
+
+
+def _version_label(value: Any) -> str:
+    """A credential version as a short label for a log line (never a credential value)."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return re.sub(r"[^A-Za-z0-9_.:-]", "?", str(value))[:32] if value is not None else "unknown"
 
 
 def _credential_event(state: dict[str, Any]) -> dict[str, Any]:
@@ -965,14 +987,155 @@ class SaladStageDriver:
             basis = absent_reconcile_basis(connection, campaign["project_id"], grant_id, attempt_id)
             return basis is not None and acknowledged_create(connection, attempt_id) is None
 
-    def _operator_config_problem(self, spec_stage: StageSpec) -> str | None:
-        """Refusal code when the operator's files no longer match this process, else None."""
+    def _operator_config_problem(
+        self, spec_stage: StageSpec
+    ) -> operator_config_freshness.LaunchProblem | None:
+        """Why the operator's files hold or refuse a launch now (``LaunchProblem.hold``), else
+        None when they still match the config this process read."""
         name = salad_config(spec_stage).profile
         try:
             profile = self.profile(spec_stage)
         except StepFailed:
             profile = None  # refused later with its own reason
-        return operator_config_freshness.launch_problem(name, profile)
+        return operator_config_freshness.launch_check(name, profile)
+
+    def _operator_config_spell(self, ctx: _Ctx, key: str, config: str) -> int:
+        """The stage's held spells already cleared under this config: the next spell's number."""
+        row = self.runner._one(
+            """SELECT COUNT(*) AS n FROM events WHERE project_id=? AND event_type=?
+            AND json_extract(payload_json,'$.campaign_id')=?
+            AND json_extract(payload_json,'$.stage_key')=?
+            AND json_extract(payload_json,'$.config')=?""",
+            (
+                ctx.campaign["project_id"],
+                OPERATOR_CONFIG_HOLD_CLEARED_EVENT,
+                ctx.campaign["id"],
+                key,
+                config,
+            ),
+        )
+        return 0 if row is None else int(row["n"])
+
+    def _hold_for_operator_config(
+        self,
+        ctx: _Ctx,
+        key: str,
+        problem: operator_config_freshness.LaunchProblem,
+        attempt: int | None,
+    ) -> None:
+        """Record the hold once per spell (the receipt names ``operator_config_stale``). Nothing
+        is failed, no attempt number is used and nothing is reserved or sent while it stands;
+        it is checked again every pass and clears once the files match a config read."""
+        config = operator_config_freshness.generation()
+        self.runner.emit_once(
+            ctx,
+            OPERATOR_CONFIG_HELD_EVENT,
+            {
+                "stage_key": key,
+                "reason": problem.code,
+                "config": config,
+                "spell": self._operator_config_spell(ctx, key, config),
+            },
+            {
+                "attempt": attempt,
+                "files": list(problem.files)[:8],
+                "invalid": list(problem.invalid)[:8],
+                "detail": "the operator provider files changed, were removed or cannot be "
+                "read since this process started; the stage is held until they match the "
+                "config read again (undo the change, or restart tessera serve)",
+            },
+        )
+        self.runner._actions.append(f"held:{key}:{problem.code}")
+
+    def _clear_operator_config_hold(self, ctx: _Ctx, key: str) -> None:
+        """Record that a stage held for its operator config may go on (once per spell)."""
+        row = self.runner._one(
+            """SELECT json_extract(payload_json,'$.config') AS config,
+            json_extract(payload_json,'$.spell') AS spell FROM events
+            WHERE project_id=? AND event_type=? AND json_extract(payload_json,'$.campaign_id')=?
+            AND json_extract(payload_json,'$.stage_key')=? ORDER BY cursor DESC LIMIT 1""",
+            (ctx.campaign["project_id"], OPERATOR_CONFIG_HELD_EVENT, ctx.campaign["id"], key),
+        )
+        if row is None:
+            return
+        held = {"stage_key": key, "config": row["config"], "spell": row["spell"]}
+        self.runner.emit_once(
+            ctx,
+            OPERATOR_CONFIG_HOLD_CLEARED_EVENT,
+            held,
+            {"reason": operator_config_freshness.STALE_CODE},
+        )
+
+    def _credential_spell(self, ctx: _Ctx, key: str, pinned: Any, version: Any) -> int:
+        """The stage's credential holds already cleared for this version pair."""
+        row = self.runner._one(
+            """SELECT COUNT(*) AS n FROM events WHERE project_id=? AND event_type=?
+            AND json_extract(payload_json,'$.campaign_id')=?
+            AND json_extract(payload_json,'$.stage_key')=?
+            AND json_extract(payload_json,'$.pinned_version') IS ?
+            AND json_extract(payload_json,'$.version') IS ?""",
+            (
+                ctx.campaign["project_id"],
+                CREDENTIAL_HOLD_CLEARED_EVENT,
+                ctx.campaign["id"],
+                key,
+                pinned,
+                version,
+            ),
+        )
+        return 0 if row is None else int(row["n"])
+
+    def _hold_for_credential(self, ctx: _Ctx, key: str, state: dict[str, Any]) -> None:
+        """Record the credential version hold once per (stage, pinned, enrolled, spell), with one
+        control warning when it is recorded: version labels only, never a secret."""
+        pinned, version = state.get("pinned_version"), state.get("version")
+        event = _credential_event(state)
+        recorded = self.runner.emit_once(
+            ctx,
+            CREDENTIAL_HELD_EVENT,
+            {
+                "stage_key": key,
+                "pinned_version": pinned,
+                "version": version,
+                "spell": self._credential_spell(ctx, key, pinned, version),
+            },
+            {k: v for k, v in event.items() if k != "version"},
+        )
+        if recorded:
+            logger.warning(
+                "campaign %s stage %s held: credential_version_mismatch (profile pins "
+                "version %s, enrolled version %s); update the profile's credential_version "
+                "and restart tessera serve",
+                ctx.campaign["id"],
+                key,
+                _version_label(pinned),
+                _version_label(version),
+            )
+        self.runner._actions.append(f"held:{key}:{credential_code(state)}")
+
+    def _clear_credential_hold(self, ctx: _Ctx, key: str) -> None:
+        """Record that a stage held for its credential version may go on (once per spell)."""
+        row = self.runner._one(
+            """SELECT json_extract(payload_json,'$.pinned_version') AS pinned,
+            json_extract(payload_json,'$.version') AS version,
+            json_extract(payload_json,'$.spell') AS spell FROM events
+            WHERE project_id=? AND event_type=? AND json_extract(payload_json,'$.campaign_id')=?
+            AND json_extract(payload_json,'$.stage_key')=? ORDER BY cursor DESC LIMIT 1""",
+            (ctx.campaign["project_id"], CREDENTIAL_HELD_EVENT, ctx.campaign["id"], key),
+        )
+        if row is None:
+            return
+        self.runner.emit_once(
+            ctx,
+            CREDENTIAL_HOLD_CLEARED_EVENT,
+            {
+                "stage_key": key,
+                "pinned_version": row["pinned"],
+                "version": row["version"],
+                "spell": row["spell"],
+            },
+            {"reason": "credential_version_mismatch"},
+        )
 
     def _checkpoint_bytes(self, ctx: _Ctx, stage: dict[str, Any]) -> int | None:
         """Bytes of the checkpoint the stage's current input snapshot was composed with, from the
@@ -1106,26 +1269,36 @@ class SaladStageDriver:
         row = self._stage_row(ctx, key)
         project = ctx.campaign["project_id"]
         problem = self._operator_config_problem(spec_stage)
+        if problem is not None and problem.hold:
+            # A removed, unreadable or validly edited operator file: held before any step,
+            # hold or reservation, never failed; checked again every pass.
+            self._hold_for_operator_config(ctx, key, problem, None)
+            return "waiting"
         if problem is not None:
-            # The operator's provider files changed after this process read them, or the
-            # executor's copy of the profile differs: refuse before any step, hold or
-            # reservation rather than place on a selection the operator no longer names.
+            # Control's files are fresh but the executor's copy of the profile differs:
+            # refuse before any step, hold or reservation rather than place on a selection
+            # the operator no longer names.
             self.runner.emit_once(
                 ctx,
-                "campaign.stage_operator_profile_mismatch"
-                if problem == operator_config_freshness.MISMATCH_CODE
-                else "campaign.stage_operator_config_stale",
+                "campaign.stage_operator_profile_mismatch",
                 {"stage_key": key},
                 {
-                    "reason": problem,
-                    "detail": "the operator provider files changed since this process "
-                    "started, or differ from the executor's profiles; fix them and "
-                    "restart tessera serve",
+                    "reason": problem.code,
+                    "detail": "the operator provider files differ from the executor's "
+                    "profiles; fix them and restart tessera serve",
                 },
             )
-            self.runner._stage_failed(ctx, key, problem)
+            self.runner._stage_failed(ctx, key, problem.code)
             return "waiting"
+        self._clear_operator_config_hold(ctx, key)
         state = self._credential_state(spec_stage)
+        if credential_blocked(state) and state.get("state") in CREDENTIAL_HOLDING_STATES:
+            # The profile pins another credential version than the enrolled one (mid
+            # rotation): hold before any step, hold or reservation; the operator updates the
+            # profile and restarts, and the next pass goes on. Never failed for this.
+            self._hold_for_credential(ctx, key, state)
+            return "waiting"
+        self._clear_credential_hold(ctx, key)
         if credential_blocked(state):
             # Refused up front, before any step, hold or reservation, with the reason on the
             # campaign (stop_reason) and an event, instead of failing deep in the run.
@@ -2192,8 +2365,14 @@ class SaladStageDriver:
         # finish its bookkeeping, never fail an attempt that is already running.
         if started is None:
             problem = self._operator_config_problem(spec_stage)
+            if problem is not None and problem.hold:
+                # Held before the route is approved or started: nothing is sent, no attempt
+                # is failed, and the next pass checks again.
+                self._hold_for_operator_config(ctx, stage["stage_key"], problem, attempt["attempt"])
+                raise _waiting()()
             if problem is not None:
-                raise StepFailed("salad", "step_refused", problem)
+                raise StepFailed("salad", "step_refused", problem.code)
+            self._clear_operator_config_hold(ctx, stage["stage_key"])
             selection: ExecutionSelection | None = self._selection(ctx, stage, spec_stage, row)
         else:
             selection = self._started_selection(ctx, stage, spec_stage, row)

@@ -303,6 +303,10 @@ for begin-once, `manifest` and `chunk` for the input reads, `output_plan`, `uplo
 for the output chunks and final post; omitted for any other phase, e.g. argv, fetch,
 install, entry or staging), when the entry itself failed, its `exit_code` and, for a partial upload,
 `"partial":true` and the uploaded `outputs`; no exception text or provider detail.
+When the identity-token fetch failed (ADR 0306: retried on any failure, 10 s per try, pauses
+1, 2, 4, 8 s, at most 90 s), `reason` stays `custody` and a closed `detail` names the last
+try's failure: `identity_refused`, `identity_timeout`, `identity_status`, `identity_shape`
+or `identity_clock`.
 
 ## Failure custody (ADR 0198)
 

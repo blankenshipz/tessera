@@ -9,8 +9,9 @@ own header file; an agent credential is refused ``owner_route_denied`` by the co
 * ``questions``: the open questions.
 * ``log AGENT [--run ID] [--follow]``: the agent's reported run log, one line per step.
 * ``proposals [--agent A] [--state S] [--export md|jsonl]`` / ``proposal show ID``.
-* ``approve PROPOSAL_ID --expected-spec-digest D``: the ordinary owner approval of the
-  proposal's campaign (``POST /campaigns/{id}/approve``), nothing else.
+* ``approve PROPOSAL_ID --expected-spec-digest D [--review-delegation-id ID |
+  --no-review-delegation]``: the ordinary owner approval of the proposal's campaign
+  (``POST /campaigns/{id}/approve``), nothing else.
 * ``pause|resume|stop AGENT [--reason R]``: the per-agent pause flag; stop ends its open runs.
 * ``host AGENT (--principal-id ID | --release) [--reason R]``: bind the agent's name to one
   agent-host principal (reassigning it), or release it.
@@ -79,6 +80,17 @@ def add_parser(subcommands) -> None:
         "--expected-spec-digest",
         required=True,
         help="the campaign's spec digest you reviewed (tessera campaign get)",
+    )
+    approve.add_argument(
+        "--review-delegation-id",
+        help="one of your own owner-signed delegations with a review rule: the platform then "
+        "resolves this approval's per-run Salad reviews under it (ADR 0150)",
+    )
+    approve.add_argument(
+        "--no-review-delegation",
+        action="store_true",
+        help="approve for a deliberate manual review even though you hold a review "
+        "delegation that covers this campaign (ADR 0302)",
     )
     for verb, help_text in (
         ("pause", "no new run and no resume until resumed"),
@@ -276,6 +288,8 @@ def _approve(arguments, transport, base, key, out) -> int:
         ApproveCampaign(
             expected_revision=campaign["revision"],
             expected_spec_digest=arguments.expected_spec_digest,
+            review_delegation_id=getattr(arguments, "review_delegation_id", None),
+            no_review_delegation=getattr(arguments, "no_review_delegation", False),
         )
     )
     status, answer = transport("POST", f"{path}/approve", body, key)

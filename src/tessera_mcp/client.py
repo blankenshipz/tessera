@@ -619,15 +619,29 @@ class ControlClient:
         )
 
     async def approve_campaign(
-        self, campaign_id, expected_revision, expected_spec_digest, idempotency_key
+        self,
+        campaign_id,
+        expected_revision,
+        expected_spec_digest,
+        idempotency_key,
+        review_delegation_id=None,
+        no_review_delegation=False,
     ):
+        """The ordinary approve body (``ApproveCampaign``). ``review_delegation_id`` binds one of
+        the approver's own review delegations (ADR 0150); ``no_review_delegation`` states a
+        deliberate manual review (ADR 0302). Unset options are omitted, as in the CLI."""
+        body = {
+            "expected_revision": expected_revision,
+            "expected_spec_digest": expected_spec_digest,
+        }
+        if review_delegation_id is not None:
+            body["review_delegation_id"] = review_delegation_id
+        if no_review_delegation:
+            body["no_review_delegation"] = True
         return await self._request(
             "POST",
             f"/campaigns/{segment(campaign_id)}/approve",
-            body={
-                "expected_revision": expected_revision,
-                "expected_spec_digest": expected_spec_digest,
-            },
+            body=body,
             key=idempotency_key,
         )
 

@@ -91,6 +91,17 @@ CUSTODY_KEYED_TIMEOUT_SECONDS = 30
 CUSTODY_KEYED_BUDGET_SECONDS = 90
 CUSTODY_KEYED_PAUSE_BASE = 1.0
 CUSTODY_KEYED_PAUSE_CAP = 8.0
+# ADR 0306: the identity token from the instance metadata service. The fetch has no side effect,
+# so any failure is tried again: each try waits up to IDENTITY_TRY_SECONDS, the pauses double
+# from 1 s to a cap of 8 s, and the whole fetch stays inside IDENTITY_BUDGET_SECONDS and the
+# custody deadline. The final failure is still ``custody``; the status line adds one closed
+# ``detail`` token naming the last try's failure.
+IDENTITY_BUDGET_SECONDS = 90
+IDENTITY_TRY_SECONDS = 10
+IDENTITY_PAUSES = (1.0, 2.0, 4.0, 8.0)  # the last one repeats
+IDENTITY_DETAILS = frozenset(
+    {"identity_refused", "identity_timeout", "identity_status", "identity_shape", "identity_clock"}
+)
 OUTPUT_JSON = "output.json"
 _OUTPUT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 MIN_CLAIM_SECONDS = 60  # never spend the single claim with less than this left
@@ -128,6 +139,8 @@ FAILURE_REASONS = (
 MONOTONIC = time.monotonic  # hooks, so a test can run the linger on a fake clock
 CUSTODY_SLEEP = time.sleep  # hook, so a test can run custody retries without waiting
 CUSTODY_JITTER = random.random  # hook: jitter in [0, 1) for keyed custody retry pauses
+IDENTITY_CLOCK = time.monotonic  # hooks, so a test can run the identity retry on a fake clock
+IDENTITY_SLEEP = time.sleep
 SLEEP = time.sleep
 _STOP = threading.Event()  # set by SIGTERM: the guardian (or Salad) is ending the container
 KINDS = ("wheel", "file", "entry")
@@ -211,6 +224,7 @@ class Failure(Exception):
         self.partial = False  # declared outputs that existed were uploaded, marked partial
         self.outputs = None  # what that partial upload retained
         self.step = None  # the custody phase it failed in (one of STEPS), when it is one
+        self.detail = None  # ADR 0306: why the identity fetch failed (one of IDENTITY_DETAILS)
         self.transient = False  # a custody transport failure (timeout, reset, 429/502/503/504)
         self.unsent = False  # the custody request provably never reached the guardian
         self.reported = False  # the guardian recorded the failure and will stop the container
@@ -1488,6 +1502,12 @@ def _custody_transient(error):
     )
 
 
+def _identity_failure(detail):
+    failure = Failure("custody")
+    failure.detail = detail
+    return failure
+
+
 class HTTPSCustody:
     """Guardian protocol of the reviewed smoke recipe (IMDS JWT, begin-once, output).
 
@@ -1504,37 +1524,75 @@ class HTTPSCustody:
         self.begin_key = secrets.token_hex(16)
 
     def identity(self):
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            raise Failure("custody")
-        conn = http.client.HTTPConnection("169.254.169.254", 80, timeout=min(5, remaining))
+        """The IMDS identity token and its unverified expiry (ADR 0306: retried, bounded).
+
+        Any failure is tried again after IDENTITY_PAUSES (capped at the last), each try within
+        IDENTITY_TRY_SECONDS, all within IDENTITY_BUDGET_SECONDS and the custody deadline. The
+        final ``Failure("custody")`` carries the last try's closed ``detail``."""
+        clock, sleep = IDENTITY_CLOCK, IDENTITY_SLEEP
+        end = min(self.deadline, clock() + IDENTITY_BUDGET_SECONDS)
+        attempt = 0
+        while True:
+            left = end - clock()
+            if left <= 0:
+                raise _identity_failure("identity_timeout")
+            try:
+                return self._identity_once(min(IDENTITY_TRY_SECONDS, left), clock)
+            except Failure as failure:
+                last = failure
+            pause = IDENTITY_PAUSES[min(attempt, len(IDENTITY_PAUSES) - 1)]
+            attempt += 1
+            if end - clock() <= pause:
+                raise last
+            sleep(pause)
+
+    def _identity_once(self, timeout, clock):
+        """One token fetch; ``Failure("custody")`` with a closed ``detail`` on any failure."""
+        conn = http.client.HTTPConnection("169.254.169.254", 80, timeout=timeout)
         try:
-            conn.request("GET", "/v1/token", headers={"Metadata": "true"})
-            response = conn.getresponse()
-            if response.status != 200:
-                raise Failure("custody")
-            raw = response.read(4097)
-            if len(raw) > 4096 or time.monotonic() >= self.deadline:
-                raise Failure("custody")
-            body = json.loads(raw)
-            token = body.get("jwt") if isinstance(body, dict) else None
-            if (
-                not isinstance(token, str)
-                or not 1 <= len(token) <= 1000
-                or not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", token)
-            ):
-                raise Failure("custody")
-            payload = token.split(".")[1]
-            claims = json.loads(
-                base64.b64decode(payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True)
-            )
-            expiry = claims.get("exp") if isinstance(claims, dict) else None
+            try:
+                conn.request("GET", "/v1/token", headers={"Metadata": "true"})
+                response = conn.getresponse()
+                status = response.status
+                raw = response.read(4097) if status == 200 else b""
+            except TimeoutError:
+                raise _identity_failure("identity_timeout") from None
+            except (OSError, http.client.HTTPException):
+                raise _identity_failure("identity_refused") from None
+            if status != 200:
+                raise _identity_failure("identity_status")
+            if clock() >= self.deadline:
+                raise _identity_failure("identity_timeout")
+            if len(raw) > 4096:
+                raise _identity_failure("identity_shape")
+            try:
+                body = json.loads(raw)
+                token = body.get("jwt") if isinstance(body, dict) else None
+                if (
+                    not isinstance(token, str)
+                    or not 1 <= len(token) <= 1000
+                    or not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", token)
+                ):
+                    raise ValueError
+                payload = token.split(".")[1]
+                claims = json.loads(
+                    base64.b64decode(
+                        payload + "=" * (-len(payload) % 4), altchars=b"-_", validate=True
+                    )
+                )
+                expiry = claims.get("exp") if isinstance(claims, dict) else None
+                if type(expiry) is not int:
+                    raise ValueError
+            except Exception:
+                raise _identity_failure("identity_shape") from None
             # Unverified expiry is ONLY a refresh hint. Server verifies all claims.
-            if type(expiry) is not int or expiry <= time.time():
-                raise Failure("custody")
+            if expiry <= time.time():
+                raise _identity_failure("identity_clock")
             return token, expiry
+        except Failure:
+            raise
         except Exception:
-            raise Failure("custody") from None
+            raise _identity_failure("identity_shape") from None
         finally:
             conn.close()
 
@@ -2221,6 +2279,9 @@ def execute(
     if deadline - time.monotonic() < MIN_CLAIM_SECONDS:
         raise Failure("deadline")
     custody = custody_factory(binding_of(request), deadline + UPLOAD_GRACE_SECONDS)
+    # ADR 0306: the identity fetch may have waited; the claim still needs MIN_CLAIM_SECONDS.
+    if deadline - time.monotonic() < MIN_CLAIM_SECONDS:
+        raise Failure("deadline")
     with _step("claim"):
         if custody.begin_once() is not True:
             raise Failure("custody")
@@ -2371,6 +2432,9 @@ def main(argv):
         step = getattr(exc, "step", None)
         if step in STEPS:
             line["step"] = step
+        detail = getattr(exc, "detail", None)
+        if type(detail) is str and detail in IDENTITY_DETAILS:
+            line["detail"] = detail
         exit_code = getattr(exc, "exit_code", None)
         if exit_code is not None:
             line["exit_code"] = exit_code
