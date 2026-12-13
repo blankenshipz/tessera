@@ -30,26 +30,43 @@ import sys
 from types import SimpleNamespace
 from typing import Any, Literal
 
-from fastapi import FastAPI
+from fastapi import APIRouter, FastAPI
 from fastapi.routing import APIRoute
 
 Permission = Literal["read", "propose", "decide_delegated", "owner"]
 MANIFEST_VERSION = 2
 MODULE = "tessera.research"
 # Semver (registry interface §8): minor for added tools/fields, major for removals.
-MODULE_VERSION = "0.2.0"
+MODULE_VERSION = "0.3.0"
 
 ROUTER_MODULES = (
     "tessera_control.research_module_api",
     "tessera_control.research_experiment_api",
     "tessera_control.attempt_ledger_api",
     "tessera_control.research_data_api",
+    "tessera_control.plan_seals_api",
+    "tessera_control.research_experiment_validate_api",
+    "tessera_control.gate_evidence_read_api",
 )
 MCP_MODULES = {
     "tessera_mcp.module_tools": ("MODULE_TOOL_SCOPES", "register_module_tools"),
     "tessera_mcp.experiment_tools": ("EXPERIMENT_TOOL_SCOPES", "register_experiment_tools"),
     "tessera_mcp.attempt_tools": ("ATTEMPT_TOOL_SCOPES", "register_attempt_tools"),
     "tessera_mcp.data_tools": ("DATA_TOOL_SCOPES", "register_data_tools"),
+    "tessera_mcp.gate_read_tools": ("GATE_READ_TOOL_SCOPES", "register_gate_read_tools"),
+}
+# Routers whose other operations are not research tools: only these operations are listed.
+ROUTE_SUBSETS: dict[str, frozenset[tuple[str, str]]] = {}
+# Output models for listed reads whose route returns an undeclared dict (module, name).
+OUTPUT_MODELS: dict[tuple[str, str], tuple[str, str]] = {
+    ("GET", "/gate-evidence/split-locks/{lock_id}"): (
+        "tessera_control.gate_evidence_read_models",
+        "SplitLockOut",
+    ),
+    ("GET", "/gate-evidence/experiment-attempts/{attempt_id}/split-binding"): (
+        "tessera_control.gate_evidence_read_models",
+        "AttemptSplitBindingOut",
+    ),
 }
 # ``/experiment-definitions`` is the plan-and-gate alias of ``/experiments``.
 ALIAS_PREFIXES = (("/experiment-definitions", "/experiments"),)
@@ -126,6 +143,11 @@ OPERATIONS: dict[tuple[str, str], Permission] = {
     ("POST", "/data/licence-policies/{policy_id}/approve"): OWN,
     ("POST", "/data/licence-policies/{policy_id}/reject"): OWN,
     ("POST", "/data/licence-policies/{policy_id}/revoke"): OWN,
+    ("GET", "/projects/{project_id}/plan-seals"): R,
+    ("GET", "/gate-evidence/split-locks/{lock_id}"): R,
+    ("GET", "/gate-evidence/experiment-attempts/{attempt_id}/split-binding"): R,
+    ("POST", "/experiments/validate"): R,
+    ("GET", "/experiment-schema"): R,
 }
 # The MCP tool that reaches each operation. Owner operations have none by design.
 TOOL_ROUTES: dict[str, tuple[str, str]] = {
@@ -199,6 +221,14 @@ TOOL_ROUTES: dict[str, tuple[str, str]] = {
     "tessera_data_propose_ingest": ("POST", "/data/ingests"),
     "tessera_data_propose_cut": ("POST", "/data/cuts"),
     "tessera_data_withdraw": ("POST", "/data/requests/{request_id}/withdraw"),
+    "tessera_plan_seals": ("GET", "/projects/{project_id}/plan-seals"),
+    "tessera_split_lock": ("GET", "/gate-evidence/split-locks/{lock_id}"),
+    "tessera_attempt_split_binding": (
+        "GET",
+        "/gate-evidence/experiment-attempts/{attempt_id}/split-binding",
+    ),
+    "tessera_experiment_validate": ("POST", "/experiments/validate"),
+    "tessera_experiment_schema": ("GET", "/experiment-schema"),
 }
 # Side effects a caller cannot see from the operation's own record (see the catalog).
 SIDE_EFFECTS: dict[tuple[str, str], str] = {
@@ -278,10 +308,36 @@ def _routers() -> list[Any]:
     routers = []
     for name in ROUTER_MODULES:
         try:
-            routers.append(importlib.import_module(name).router)
+            router = importlib.import_module(name).router
         except ImportError:
             continue
+        subset = ROUTE_SUBSETS.get(name)
+        if subset is not None:
+            listed = APIRouter()
+            listed.routes.extend(
+                route
+                for route in router.routes
+                if isinstance(route, APIRoute)
+                and any((method, route.path) in subset for method in route.methods)
+            )
+            router = listed
+        routers.append(router)
     return routers
+
+
+def _declare_output_models(spec: dict[str, Any]) -> None:
+    """Describe the ``OUTPUT_MODELS`` reads' 200 responses with their models."""
+    schemas = spec.setdefault("components", {}).setdefault("schemas", {})
+    for (method, path), (module, name) in OUTPUT_MODELS.items():
+        operation = spec["paths"].get(path, {}).get(method.lower())
+        if operation is None:
+            continue
+        model = getattr(importlib.import_module(module), name)
+        schema = model.model_json_schema(ref_template="#/components/schemas/{model}")
+        schemas.update(schema.pop("$defs", {}))
+        schemas[name] = schema
+        content = operation["responses"]["200"].setdefault("content", {})
+        content["application/json"] = {"schema": {"$ref": f"#/components/schemas/{name}"}}
 
 
 def _uses_idempotency_key(route: APIRoute) -> bool:
@@ -411,6 +467,7 @@ def build_manifest() -> dict[str, Any]:
     for router in _routers():
         app.include_router(router)
     spec = app.openapi()
+    _declare_output_models(spec)
     routes = {
         (method, route.path): route
         for router in _routers()

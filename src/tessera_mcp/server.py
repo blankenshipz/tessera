@@ -23,6 +23,7 @@ from tessera_mcp.config import Config
 from tessera_mcp.credential_reenroll import register_credential_reenroll_tool
 from tessera_mcp.data_tools import DATA_TOOL_SCOPES, register_data_tools
 from tessera_mcp.experiment_tools import EXPERIMENT_TOOL_SCOPES, register_experiment_tools
+from tessera_mcp.gate_read_tools import GATE_READ_TOOL_SCOPES, register_gate_read_tools
 from tessera_mcp.generated_outputs import register_generated_output_tools
 from tessera_mcp.mcp_workflow import register_workflow
 from tessera_mcp.module_tools import MODULE_TOOL_SCOPES, register_module_tools
@@ -1386,6 +1387,8 @@ def create_server(
         register_experiment_tools(server, client, experiment_actions)
         # Attempt-ledger tools reuse those same scopes (no new scope in this slice).
         register_attempt_tools(server, client, experiment_actions)
+        # Read-only gate state (plan seals) reuses experiments:read as well.
+        register_gate_read_tools(server, client, experiment_actions)
     if data_actions:
         # Registered only when the credential's live scopes include data:read/propose.
         register_data_tools(server, client, data_actions)
@@ -1655,7 +1658,11 @@ def main(argv=None):
     if live_modules:
         extra["module_actions"] = live_modules
     live_experiments = held & frozenset(
-        {*EXPERIMENT_TOOL_SCOPES.values(), *ATTEMPT_TOOL_SCOPES.values()}
+        {
+            *EXPERIMENT_TOOL_SCOPES.values(),
+            *ATTEMPT_TOOL_SCOPES.values(),
+            *GATE_READ_TOOL_SCOPES.values(),
+        }
     )
     if live_experiments:
         extra["experiment_actions"] = live_experiments

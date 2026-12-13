@@ -18,7 +18,7 @@ import json
 import sys
 import uuid
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 _READS = {
     ("modules", "list"),
@@ -28,6 +28,11 @@ _READS = {
     ("experiments", "list"),
     ("experiments", "show"),
     ("experiments", "version"),
+    ("experiments", "plan-seals"),
+    ("experiments", "split-lock"),
+    ("experiments", "split-binding"),
+    ("experiments", "validate"),
+    ("experiments", "schema"),
     ("data", "connectors"),
     ("data", "requests"),
     ("data", "request"),
@@ -37,6 +42,14 @@ _READS = {
     ("data", "availability"),
     ("data", "licence-policies"),
     ("data", "licence-policy"),
+    ("ledger", "programs"),
+    ("ledger", "program"),
+    ("ledger", "budget"),
+    ("ledger", "attempts"),
+    ("ledger", "scores"),
+    ("ledger", "score"),
+    ("ledger", "holdout-claims"),
+    ("ledger", "campaign-holdout"),
 }
 
 
@@ -56,6 +69,7 @@ def _common(sub: argparse.ArgumentParser, *, decision: bool = False) -> None:
 
 
 def add_research_owner_commands(subcommands: argparse._SubParsersAction) -> None:
+    _add_ledger_reads(subcommands)
     modules = subcommands.add_parser("modules", help="owner: research modules and proposals")
     verbs = modules.add_subparsers(dest="research_action", required=True)
     _common(verbs.add_parser("list", help="installed/enabled modules and pending proposals"))
@@ -93,6 +107,32 @@ def add_research_owner_commands(subcommands: argparse._SubParsersAction) -> None
     version = verbs.add_parser("version", help="one version")
     version.add_argument("version_id")
     _common(version)
+    seals = verbs.add_parser(
+        "plan-seals", help="snapshots locked plans pin as sealed inputs in a project (read only)"
+    )
+    seals.add_argument("--project-id", required=True)
+    _common(seals)
+    split_lock = verbs.add_parser(
+        "split-lock", help="one split lock with its leakage audits (read only)"
+    )
+    split_lock.add_argument("lock_id")
+    _common(split_lock)
+    binding = verbs.add_parser(
+        "split-binding", help="the split lock an admitted attempt is bound to (read only)"
+    )
+    binding.add_argument("attempt_id")
+    _common(binding)
+    validate = verbs.add_parser(
+        "validate",
+        help="dry-run a plan or gate document from a JSON file or - for stdin (stores nothing)",
+    )
+    validate.add_argument("plan_file", help="JSON experiment content, or - to read stdin")
+    _common(validate)
+    schema = verbs.add_parser(
+        "schema", help="the experiment JSON Schema and module extension schemas (read only)"
+    )
+    schema.add_argument("--namespace")
+    _common(schema)
     for name in ("lock", "reject"):
         decide = verbs.add_parser(name, help=f"{name} a pending version")
         decide.add_argument("version_id")
@@ -235,11 +275,81 @@ def _data_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bo
     return "POST", paths[action], body, True
 
 
+def _add_ledger_reads(subcommands: argparse._SubParsersAction) -> None:
+    """Read-only verbs over the existing attempt-ledger and holdout-claim GET routes."""
+    ledger = subcommands.add_parser(
+        "ledger", help="owner: attempt ledger, budget and N, scores, holdout claims (read only)"
+    )
+    verbs = ledger.add_subparsers(dest="research_action", required=True)
+
+    def pinned(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("--as-of-cursor", help="read as of an earlier ledger cursor")
+        _common(sub)
+
+    pinned(verbs.add_parser("programs", help="attempt programs and their budget status"))
+    for name, text in (
+        ("program", "one attempt program"),
+        ("budget", "spent and remaining ErrorBudget slices and the attempt count N"),
+        ("attempts", "the program's attempt ledger entries"),
+        ("scores", "the program's recorded scores"),
+    ):
+        sub = verbs.add_parser(name, help=text)
+        sub.add_argument("program_id")
+        pinned(sub)
+    score = verbs.add_parser("score", help="one recorded score")
+    score.add_argument("program_id")
+    score.add_argument("score_id")
+    pinned(score)
+    claims = verbs.add_parser("holdout-claims", help="holdout claims in a project")
+    claims.add_argument("--project-id", required=True)
+    claims.add_argument("--partition-digest")
+    _common(claims)
+    holdout = verbs.add_parser("campaign-holdout", help="one campaign's holdout claim state")
+    holdout.add_argument("campaign_id")
+    _common(holdout)
+
+
+def _ledger_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bool]:
+    """GET-only paths for the ``ledger`` group; nothing is written."""
+    action = arguments.research_action
+    if action == "holdout-claims":
+        path = f"/projects/{quote(arguments.project_id, safe='')}/holdout-claims"
+        if arguments.partition_digest is not None:
+            path += "?" + urlencode({"partition_digest": arguments.partition_digest})
+        return "GET", path, None, False
+    if action == "campaign-holdout":
+        return "GET", f"/campaigns/{quote(arguments.campaign_id, safe='')}/holdout", None, False
+    path = "/attempt-programs"
+    if action != "programs":
+        path += "/" + quote(arguments.program_id, safe="")
+    if action in {"budget", "attempts", "scores"}:
+        path += "/" + action
+    if action == "score":
+        path += "/scores/" + quote(arguments.score_id, safe="")
+    if arguments.as_of_cursor is not None:
+        path += "?" + urlencode({"as_of_cursor": arguments.as_of_cursor})
+    return "GET", path, None, False
+
+
+def _plan(arguments: argparse.Namespace) -> dict:
+    """The plan document from the named JSON file, or stdin for ``-``."""
+    if arguments.plan_file == "-":
+        text = sys.stdin.read()
+    else:
+        text = Path(arguments.plan_file).read_text(encoding="utf-8")
+    content = json.loads(text)
+    if not isinstance(content, dict):
+        raise ValueError("the plan document must be a JSON object")
+    return content
+
+
 def _call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bool]:
     """(method, path, body, decision) for the parsed command."""
     group, action = arguments.command, arguments.research_action
     if group == "data":
         return _data_call(arguments)
+    if group == "ledger":
+        return _ledger_call(arguments)
     if group == "modules":
         if action == "list":
             return "GET", "/modules", None, False
@@ -263,6 +373,26 @@ def _call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bool]:
         return "GET", "/experiments/" + quote(arguments.experiment_id, safe=""), None, False
     if action == "version":
         return "GET", "/experiments/versions/" + quote(arguments.version_id, safe=""), None, False
+    if action == "plan-seals":
+        path = f"/projects/{quote(arguments.project_id, safe='')}/plan-seals"
+        return "GET", path, None, False
+    if action == "split-lock":
+        return "GET", "/gate-evidence/split-locks/" + quote(arguments.lock_id, safe=""), None, False
+    if action == "split-binding":
+        path = (
+            "/gate-evidence/experiment-attempts/"
+            f"{quote(arguments.attempt_id, safe='')}/split-binding"
+        )
+        return "GET", path, None, False
+    if action == "validate":
+        return "POST", "/experiment-definitions/validate", {"content": _plan(arguments)}, False
+    if action == "schema":
+        query = (
+            ""
+            if arguments.namespace is None
+            else "?" + urlencode({"namespace": arguments.namespace})
+        )
+        return "GET", "/experiment-schema" + query, None, False
     body = {"expected_content_digest": arguments.expected_content_digest}
     if arguments.rationale:
         body["rationale"] = arguments.rationale
@@ -283,7 +413,7 @@ def run_research_owner(arguments: argparse.Namespace, transport_factory=None) ->
 
     try:
         method, path, body, decision = _call(arguments)
-    except (AttributeError, ValueError):
+    except (AttributeError, ValueError, OSError):
         print(json.dumps({"error": "Invalid arguments"}), file=sys.stderr)
         return 2
     identity = None

@@ -1,0 +1,193 @@
+# Read surfaces for gate and trading state
+
+These routes, MCP tools and CLI verbs let an operator or an agent see gate and
+trading state that was previously visible only by reading the database: plan
+seals, split locks and bindings, dry-run plan validation and the plan schema,
+the HistoricalData vendor archive status, and the attempt ledger, N, scores and
+holdout claims. The trading module itself is described in
+[trading-module-v1.md](trading-module-v1.md). Split locks and bindings are
+described in [gate-evidence.md](gate-evidence.md).
+
+None of these surfaces changes an outcome. They do not lock, seal, bind, claim,
+spend or admit anything.
+
+## Read-only guarantee
+
+- Every route added here is a `GET`. The one exception is the dry-run validation
+  `POST`, which sends a request body but does not store it.
+- No surface takes an `Idempotency-Key` and none writes state, events, idempotency
+  rows or files. The MCP tools are annotated `readOnlyHint: true`,
+  `destructiveHint: false`.
+- `tests/test_read_surfaces_audit.py` checks this. It inspects each new route's
+  method, requires each new route to refuse a caller without credentials, and
+  runs every new route and MCP tool against a fresh synthetic instance. It then
+  compares a full SQLite `iterdump` from before and after the run, and the two
+  must be identical.
+- Authorization works the same way as for the existing reads. Tenant identity
+  comes from the authenticated credential, and a request without credentials is
+  refused with 401 or 403.
+
+## Routes and MCP tools
+
+| Surface | Route | MCP tool | Scope |
+| --- | --- | --- | --- |
+| Plan seals | `GET /projects/{project_id}/plan-seals` | `tessera_plan_seals` | `experiments:read` |
+| Split lock | `GET /gate-evidence/split-locks/{lock_id}` | `tessera_split_lock` | `experiments:read` |
+| Attempt split binding | `GET /gate-evidence/experiment-attempts/{attempt_id}/split-binding` | `tessera_attempt_split_binding` | `experiments:read` |
+| Plan validation (dry run) | `POST /experiments/validate` (alias `/experiment-definitions/validate`) | `tessera_experiment_validate` | `experiments:read` |
+| Plan schema | `GET /experiment-schema?namespace=` | `tessera_experiment_schema` | `experiments:read` |
+| Vendor archive status | `GET /trading/data/historicaldata/archive-status` | `tessera_trading_historicaldata_archive_status` | `data:read` |
+
+A human of the instance can call any of these routes, as with the existing
+reads. An MCP tool is registered only when the credential holds its scope.
+Workers are refused. `experiments:propose` on its own does not grant validation.
+The two split reads return the same payload as the owner-only
+`GET /split-locks/{lock_id}` and `GET /experiment-attempts/{attempt_id}/split-binding`,
+with the same project filter, but also admit an enrolled agent holding
+`experiments:read`; a lock or attempt in another project is `not_found`. The archive-status tool comes from the Trading plugin
+and is not in the core manifest.
+
+### Plan seals
+
+Plan seals are the snapshots that locked plans pin as sealed inputs. The route
+reports which project a seal belongs to by looking up the project that stores
+the pinned snapshot.
+
+```json
+{
+  "project_id": "proj_example",
+  "state": "ok",
+  "seals": [
+    {
+      "name": "sealed_holdout",
+      "snapshot_id": "snap_example",
+      "digest": "<64 hex placeholder>",
+      "experiment_id": "rexp_example",
+      "version": 1,
+      "module_id": "<module id>"
+    }
+  ],
+  "other_projects_sealed_count": 0,
+  "withheld_sealed_count": 0,
+  "refusal": null
+}
+```
+
+- **Count only for other projects.** A seal whose snapshot belongs to another
+  project, or to no stored snapshot, is added to `other_projects_sealed_count`.
+  The response never includes that seal's campaign, experiment or snapshot id,
+  its name or its digest.
+- **Withheld.** Some seals are in the caller's project but on a plan the caller
+  may not read, such as a module-extension plan read by an agent rather than by
+  its owner or creator. These are counted in `withheld_sealed_count` and are not
+  listed.
+- **Unreadable state.** The route returns HTTP 200 with `state: "unreadable"`,
+  an empty `seals` list, zero counts and
+  `refusal: {"code": "plan_seal_unreadable", "detail": "..."}` in these cases:
+  - the seals cannot be computed;
+  - a module hook fails;
+  - two reads in the same snapshot disagree.
+
+  Experiment ids in `detail` are replaced with "an experiment". A plan seal that
+  cannot be read is reported as unreadable, never as "no seals".
+
+### Plan validation and schema
+
+The validation request is `{"content": {<experiment plan or gate document>}}`.
+The route checks the document against the experiment model and against each
+extension's module model. The response is `{"valid": bool, "errors": [{"path",
+"message"}], "digest"}`:
+
+- `path` is a dotted field path, for example `extensions.<namespace>.<field>`,
+  or `""` when the error is about the whole document.
+- `digest` is present only when the document is valid.
+
+Nothing is proposed or stored.
+
+`GET /experiment-schema` returns `{"experiment": <JSON Schema>, "extensions":
+[{"namespace", "module_id", "registered", "json_schema"}]}`. Pass `namespace` to
+get one extension. An unknown namespace returns 404.
+
+### Vendor archive status
+
+The route checks a HistoricalData vendor archive against its manifests. The
+response is `{"state": "ok" | "mismatch", "manifests": [...], "counts": {...},
+"files": [...], "files_truncated": bool, "coverage": {...}}`:
+
+- `files` lists each file whose status is not `ok`: `missing`,
+  `digest_mismatch`, `outside_root`, `extra`, `invalid_name`, `invalid_entry`
+  (no integer `bytes` or no well-formed `sha256`), `unreadable` or
+  `special_file` (a FIFO, socket or device). Each entry gives the expected
+  and actual SHA-256 and byte counts. At most 1000 are listed; past that,
+  `files_truncated` is true. `counts` always covers every file.
+- `coverage` gives, for each dataset, the number of files, rows and symbols and
+  the first and last date.
+
+Configuration and safety:
+
+- The route and the tool take **no path**. They read only the `local_root` that
+  the operator set in `research-data.json`:
+  `{"connectors": {"trading.historicaldata.archive": {"settings": {"local_root":
+  "/absolute/placeholder/path"}}}}`. They never echo that root back.
+- Names must use only letters, digits, `.`, `_`, `-` and `/`, be 1 to 255
+  characters, be relative and have no empty, `.` or `..` segment. A manifest
+  entry or file on disk whose name fails this is `invalid_name`. It is never
+  read, and its name is not echoed: `path` is a placeholder
+  (`<manifest>#entry-<n>` or `#unnamed-<n>`).
+- A manifest entry reached through a symlink is reported as `outside_root` and
+  is never read.
+- Malformed content never fails the read. A manifest that cannot be read or
+  parsed is `invalid` with a fixed `problem` text. A file that cannot be read,
+  or a CSV that cannot be parsed, is `unreadable`. No exception text or
+  absolute path reaches the output.
+- The output contains only relative file names, hashes and counts, never row
+  values.
+- The route refuses with 409 in these cases:
+  - `trading_module_disabled`: the trading module is not enabled. In that case
+    the MCP tool is not registered either. Credentials are checked first, so a
+    caller without credentials gets 401 or 403 whether or not trading is on.
+  - `archive_not_configured`, `archive_missing`, `archive_unreadable` or
+    `manifest_missing`: the archive is not set up or cannot be listed.
+  - `archive_status_busy`: another status read is running. Only one runs at a
+    time in each process.
+- Each read hashes the whole archive, so a read can be slow for a large archive.
+
+## CLI verbs
+
+Each verb sends one request and prints the JSON response. The owner verbs
+authenticate with `--owner-header <file>`.
+
+| Verb | Request |
+| --- | --- |
+| `tessera experiments plan-seals --project-id <id>` | `GET /projects/{id}/plan-seals` |
+| `tessera experiments split-lock <lock_id>` | `GET /gate-evidence/split-locks/{lock_id}` |
+| `tessera experiments split-binding <attempt_id>` | `GET /gate-evidence/experiment-attempts/{id}/split-binding` |
+| `tessera experiments validate <file or ->` | `POST /experiment-definitions/validate` (dry run) |
+| `tessera experiments schema [--namespace <ns>]` | `GET /experiment-schema` |
+| `tessera ledger programs` | `GET /attempt-programs` |
+| `tessera ledger program <program_id>` | `GET /attempt-programs/{id}` |
+| `tessera ledger budget <program_id>` | `GET /attempt-programs/{id}/budget` (includes N as `n_trials`) |
+| `tessera ledger attempts <program_id>` | `GET /attempt-programs/{id}/attempts` |
+| `tessera ledger scores <program_id>` / `score <program_id> <score_id>` | `GET /attempt-programs/{id}/scores` / `.../scores/{score_id}` |
+| `tessera ledger holdout-claims --project-id <id> [--partition-digest <d>]` | `GET /projects/{id}/holdout-claims` |
+| `tessera ledger campaign-holdout <campaign_id>` | `GET /campaigns/{id}/holdout` |
+| `tessera trading historicaldata-status <archive-path> [--state-dir <dir>]` | local only; no control-plane call |
+
+- **Ledger cursor.** The `ledger` program verbs accept `--as-of-cursor` to read
+  as of an earlier ledger cursor.
+- **Existing routes.** The `ledger` verbs call ledger routes that already
+  existed, so this work adds no HTTP routes for them.
+- **`historicaldata-status`.** This verb reads a local archive path that the
+  operator names. Like the securitymaster CLI, it first loads the instance's
+  enabled modules from `--state-dir` (default `$TESSERA_STATE_DIR`, then the
+  current directory) and refuses with `trading_module_disabled` unless the
+  trading module is enabled there. It exits with:
+  - 0 when every file verifies;
+  - 1 on any mismatch;
+  - 2 when the trading module is not enabled, or the archive or its manifest is
+    missing.
+
+## Numbering
+
+This work adds no schema migration and no decision record. It does not claim
+any migration or ADR number.
