@@ -779,9 +779,13 @@ def open_claim(
     try:
         _insert_claim(connection, claim_id, campaign, approval, stage, now)
     except sqlite3.IntegrityError:
-        # The unique keys are the final arbiter: if another writer got there between the
-        # lookup and the insert (only possible if the caller's transaction were weakened), the
-        # statement is rolled back and the caller gets the same clean refusal as above.
+        # The unique keys only cover (project_id, partition_digest, claim_scope) and the
+        # (campaign_id, stage_key) pair; they do not enforce the any-scope rule for a
+        # plan-sealed partition or the cross-digest copy rule, which rely on the caller's
+        # BEGIN IMMEDIATE transaction serialising writers. If a same-key writer got there
+        # between the lookup and the insert (only possible if that transaction were
+        # weakened), the statement is rolled back and the caller gets the same clean
+        # refusal as above.
         own = connection.execute(
             "SELECT * FROM campaign_holdout_claims WHERE campaign_id=? AND stage_key=?",
             (campaign["id"], stage.key),
