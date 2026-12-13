@@ -143,6 +143,27 @@ def test_unreadable_seals_return_the_state_not_a_500(tmp_path, monkeypatch):
     assert experiment_id not in response.text
 
 
+def test_a_non_owner_gets_a_fixed_unreadable_detail(tmp_path, monkeypatch):
+    env, client, _owner = _world(tmp_path)
+    experiment_id = _lock_pin(env, HERE)
+
+    def broken(extension):
+        raise RuntimeError("broken hook")
+
+    monkeypatch.setattr(synthetic(), "plan_sealed_inputs", broken)
+    reader = _agent(env, ["experiments:read"], "reader")
+    response = client.get(_path(env), headers=reader)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["state"] == "unreadable" and body["seals"] == []
+    assert body["refusal"] == {
+        "code": "plan_seal_unreadable",
+        "detail": "the plan seals could not be read",
+    }
+    for hidden in ("tessera.synthetic", "broken hook", experiment_id):
+        assert hidden not in response.text
+
+
 def test_requires_read_scope(tmp_path):
     env, client, _owner = _world(tmp_path)
     _lock_pin(env, HERE)

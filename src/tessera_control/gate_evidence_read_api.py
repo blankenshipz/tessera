@@ -3,10 +3,14 @@
 ``GET /split-locks/{lock_id}`` and ``GET /experiment-attempts/{attempt_id}/split-binding``
 (``gate_evidence_api``) resolve the caller without the external-agent audience, so an
 enrolled agent is refused there. These two routes return the same payloads, read with the
-same tenant and project filters (``SplitLockMixin._lock`` / ``_admitted_attempt``), but
-resolve the caller like the other research reads: a person, or an enrolled agent holding
+same tenant and project filters (``SplitLockMixin._lock_with_audits`` / ``_admitted_attempt``),
+but resolve the caller like the other research reads: a person, or an enrolled agent holding
 ``experiments:read`` whose destination matches its enrollment. A lock or attempt in another
 project is ``not_found``.
+
+Only the instance owner gets a split lock's ``created_by_principal_id`` and each audit's
+``overlap_sample`` (the overlapping member keys) from this read; any other reader gets the
+lock without those two keys.
 
 Nothing here writes: no idempotency key, no event, no persisted state.
 """
@@ -36,17 +40,11 @@ class GateEvidenceReadStore(ResearchExperimentStore):
             with _read_snapshot(connection):
                 live = self._actor(connection, principal)
                 self._require_reader(connection, live)
-                lock = SplitLockMixin._lock(connection, live, lock_id)
-                result = SplitLockMixin._lock_response(lock)
-                result["leakage_audits"] = [
-                    SplitLockMixin._audit_response(dict(row))
-                    for row in connection.execute(
-                        """SELECT * FROM gate_leakage_audits
-                        WHERE lock_id=? OR reference_lock_id=? ORDER BY created_at, id""",
-                        (lock_id, lock_id),
-                    )
-                ]
-                result["scientific_validity"] = "not_assessed"
+                result = SplitLockMixin._lock_with_audits(connection, live, lock_id)
+                if not self._is_owner(connection, live):
+                    result.pop("created_by_principal_id", None)
+                    for audit in result["leakage_audits"]:
+                        audit.pop("overlap_sample", None)
                 return result
         finally:
             connection.close()

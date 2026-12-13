@@ -30,7 +30,7 @@ import sys
 from types import SimpleNamespace
 from typing import Any, Literal
 
-from fastapi import APIRouter, FastAPI
+from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
 Permission = Literal["read", "propose", "decide_delegated", "owner"]
@@ -55,8 +55,6 @@ MCP_MODULES = {
     "tessera_mcp.data_tools": ("DATA_TOOL_SCOPES", "register_data_tools"),
     "tessera_mcp.gate_read_tools": ("GATE_READ_TOOL_SCOPES", "register_gate_read_tools"),
 }
-# Routers whose other operations are not research tools: only these operations are listed.
-ROUTE_SUBSETS: dict[str, frozenset[tuple[str, str]]] = {}
 # Output models for listed reads whose route returns an undeclared dict (module, name).
 OUTPUT_MODELS: dict[tuple[str, str], tuple[str, str]] = {
     ("GET", "/gate-evidence/split-locks/{lock_id}"): (
@@ -311,16 +309,6 @@ def _routers() -> list[Any]:
             router = importlib.import_module(name).router
         except ImportError:
             continue
-        subset = ROUTE_SUBSETS.get(name)
-        if subset is not None:
-            listed = APIRouter()
-            listed.routes.extend(
-                route
-                for route in router.routes
-                if isinstance(route, APIRoute)
-                and any((method, route.path) in subset for method in route.methods)
-            )
-            router = listed
         routers.append(router)
     return routers
 

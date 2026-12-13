@@ -44,7 +44,11 @@ Workers are refused. `experiments:propose` on its own does not grant validation.
 The two split reads return the same payload as the owner-only
 `GET /split-locks/{lock_id}` and `GET /experiment-attempts/{attempt_id}/split-binding`,
 with the same project filter, but also admit an enrolled agent holding
-`experiments:read`; a lock or attempt in another project is `not_found`. The archive-status tool comes from the Trading plugin
+`experiments:read`; a lock or attempt in another project is `not_found`. One
+exception: only the instance owner gets the split lock's
+`created_by_principal_id` and each leakage audit's `overlap_sample` (the
+overlapping member keys). Any other reader, including an enrolled agent, gets the
+lock without those two keys. The archive-status tool comes from the Trading plugin
 and is not in the core manifest.
 
 ### Plan seals
@@ -88,7 +92,9 @@ the pinned snapshot.
   - a module hook fails;
   - two reads in the same snapshot disagree.
 
-  Experiment ids in `detail` are replaced with "an experiment". A plan seal that
+  The instance owner gets the refusal's detail with experiment ids replaced
+  by "an experiment". Any other reader gets the fixed detail "the plan seals
+  could not be read", which never names a module or a hook error. A plan seal that
   cannot be read is reported as unreadable, never as "no seals".
 
 ### Plan validation and schema

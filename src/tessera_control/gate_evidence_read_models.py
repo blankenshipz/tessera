@@ -25,7 +25,7 @@ class LeakageAuditOut(_Strict):
     reference_partitions: list[str]
     key_overlap_count: int
     group_overlap_count: int
-    overlap_sample: Any
+    overlap_sample: Any = None  # owner only on the enrolled-agent read
     status: str
     audit_digest: str
     created_at: str
@@ -40,7 +40,7 @@ class SplitLockOut(_Strict):
     member_count: int
     dataset_snapshot_id: str | None
     created_at: str
-    created_by_principal_id: str
+    created_by_principal_id: str | None = None  # owner only on the enrolled-agent read
     leakage_audits: list[LeakageAuditOut]
     scientific_validity: str
 

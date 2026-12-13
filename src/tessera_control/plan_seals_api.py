@@ -9,8 +9,10 @@ not read (a module plan is private to the owner and its creator) is only counted
 (``withheld_sealed_count``). Neither count names an id, a name or a digest.
 
 When the seals cannot be read the answer is still 200, with ``state`` ``unreadable``, the
-refusal code (``plan_seal_unreadable``) and its detail with experiment ids redacted, and no
-seals: the same state that makes submit, approval and input release refuse.
+refusal code (``plan_seal_unreadable``) and a detail, and no seals: the same state that makes
+submit, approval and input release refuse. The instance owner gets the refusal's detail with
+experiment ids redacted; any other reader gets the fixed detail "the plan seals could not be
+read", so a module id or hook error is never shown to them.
 
 Nothing here writes: no idempotency key, no event, no persisted state.
 """
@@ -106,7 +108,10 @@ def _snapshot_project(connection: sqlite3.Connection, snapshot_id: str) -> str |
     return None if row is None else row[0]
 
 
-def _unreadable(project_id: str, detail: str) -> dict[str, Any]:
+_UNREADABLE_DETAIL = "the plan seals could not be read"
+
+
+def _unreadable(project_id: str, detail: str, *, owner: bool) -> dict[str, Any]:
     return {
         "project_id": project_id,
         "state": "unreadable",
@@ -115,7 +120,7 @@ def _unreadable(project_id: str, detail: str) -> dict[str, Any]:
         "withheld_sealed_count": 0,
         "refusal": {
             "code": PLAN_SEAL_UNREADABLE,
-            "detail": _EXPERIMENT_ID.sub("an experiment", detail),
+            "detail": _EXPERIMENT_ID.sub("an experiment", detail) if owner else _UNREADABLE_DETAIL,
         },
     }
 
@@ -137,9 +142,9 @@ class PlanSealReadStore(ResearchExperimentStore):
                         for snapshot_id in {seal["snapshot_id"] for seal in named}
                     }
                 except PlanSealRefused as refused:
-                    return _unreadable(project_id, refused.detail)
+                    return _unreadable(project_id, refused.detail, owner=owner)
                 except Exception:
-                    return _unreadable(project_id, "the plan seals could not be read")
+                    return _unreadable(project_id, _UNREADABLE_DETAIL, owner=owner)
                 listed: list[dict[str, Any]] = []
                 others = withheld = 0
                 readable: dict[str, bool] = {}

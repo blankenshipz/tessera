@@ -323,3 +323,21 @@ def test_refusal_codes_reuse_reserved_names_only_with_the_platform_meaning(manif
     used = {code for entry in manifest["tools"] for code in entry["refusal_codes"]}
     assert used & tm.RESERVED_CODES <= tm.MODULE_USES_RESERVED, used & tm.RESERVED_CODES
     assert tm.MODULE_USES_RESERVED <= tm.RESERVED_CODES
+
+
+def test_every_listed_router_contributes_all_of_its_routes():
+    """No router is narrowed to a subset: each of its API routes is a listed operation."""
+    from fastapi.routing import APIRoute
+
+    assert not hasattr(tm, "ROUTE_SUBSETS")
+    registered = tm.registered_routes()
+    for name in tm.ROUTER_MODULES:
+        try:
+            router = importlib.import_module(name).router
+        except ImportError:
+            continue
+        for route in router.routes:
+            if not isinstance(route, APIRoute):
+                continue
+            for method in route.methods:
+                assert (method, tm.canonical_path(route.path)) in registered, (name, route.path)

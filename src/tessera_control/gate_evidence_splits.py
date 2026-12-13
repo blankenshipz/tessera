@@ -376,22 +376,29 @@ class SplitLockMixin:
             principal, key, "POST", f"/projects/{project_id}/split-locks", digest, command
         )
 
+    @staticmethod
+    def _lock_with_audits(
+        connection: sqlite3.Connection, actor: dict[str, Any], lock_id: str
+    ) -> dict[str, Any]:
+        """One lock in the actor's project with every leakage audit naming it."""
+        lock = SplitLockMixin._lock(connection, actor, lock_id)
+        result = SplitLockMixin._lock_response(lock)
+        result["leakage_audits"] = [
+            SplitLockMixin._audit_response(dict(row))
+            for row in connection.execute(
+                """SELECT * FROM gate_leakage_audits WHERE lock_id=? OR reference_lock_id=?
+                ORDER BY created_at, id""",
+                (lock_id, lock_id),
+            )
+        ]
+        result["scientific_validity"] = "not_assessed"
+        return result
+
     def get_split_lock(self, principal: dict[str, Any], lock_id: str) -> dict[str, Any]:
         connection = _connect(self.database_path)
         try:
             actor = self._live_principal(connection, principal)
-            lock = self._lock(connection, actor, lock_id)
-            result = self._lock_response(lock)
-            result["leakage_audits"] = [
-                self._audit_response(dict(row))
-                for row in connection.execute(
-                    """SELECT * FROM gate_leakage_audits WHERE lock_id=? OR reference_lock_id=?
-                    ORDER BY created_at, id""",
-                    (lock_id, lock_id),
-                )
-            ]
-            result["scientific_validity"] = "not_assessed"
-            return result
+            return self._lock_with_audits(connection, actor, lock_id)
         finally:
             connection.close()
 

@@ -225,19 +225,49 @@ def _bound(world):
     return lock, attempt
 
 
-def test_an_enrolled_reader_gets_the_owners_payload_from_both_tools(tmp_path):
+OWNER_ONLY_LOCK_FIELDS = {"created_by_principal_id"}
+OWNER_ONLY_AUDIT_FIELDS = {"overlap_sample"}
+
+
+def test_an_enrolled_reader_gets_the_lock_without_owner_only_fields(tmp_path):
     world = GateWorld(tmp_path)
     lock, attempt = _bound(world)
     agent = _enrolled(world, ["experiments:read"])
     owner_lock = world.get(f"/split-locks/{lock['id']}")
     owner_binding = world.get(f"/experiment-attempts/{attempt}/split-binding")
+    assert owner_lock["leakage_audits"], "the lock needs at least one audit to check redaction"
     # The agent is refused by the owner-audience routes, which is why the tools use their own.
     world.get(f"/split-locks/{lock['id']}", headers=agent, status=403)
     client = _Through(world.client, agent, world.project["id"])
-    assert _call(client, READ, "tessera_split_lock", {"lock_id": lock["id"]}) == owner_lock
+    read = _call(client, READ, "tessera_split_lock", {"lock_id": lock["id"]})
+    expected = {k: v for k, v in owner_lock.items() if k not in OWNER_ONLY_LOCK_FIELDS}
+    expected["leakage_audits"] = [
+        {k: v for k, v in audit.items() if k not in OWNER_ONLY_AUDIT_FIELDS}
+        for audit in owner_lock["leakage_audits"]
+    ]
+    assert read == expected
+    SplitLockOut.model_validate(read)
     binding = _call(client, READ, "tessera_attempt_split_binding", {"attempt_id": attempt})
     assert binding == owner_binding and binding["split_lock_id"] == lock["id"]
     assert client.methods == ["GET", "GET"]
+
+
+def test_the_owner_still_gets_the_full_split_lock_from_the_read_route(tmp_path):
+    world = GateWorld(tmp_path)
+    lock, _attempt = _bound(world)
+    read = world.get(f"/gate-evidence/split-locks/{lock['id']}")
+    assert OWNER_ONLY_LOCK_FIELDS <= set(read)
+    assert read["leakage_audits"]
+    assert all(OWNER_ONLY_AUDIT_FIELDS <= set(audit) for audit in read["leakage_audits"])
+    SplitLockOut.model_validate(read)
+
+
+def test_the_read_route_and_the_owner_route_return_the_same_lock_for_the_owner(tmp_path):
+    world = GateWorld(tmp_path)
+    lock, _attempt = _bound(world)
+    assert world.get(f"/gate-evidence/split-locks/{lock['id']}") == world.get(
+        f"/split-locks/{lock['id']}"
+    )
 
 
 def test_an_agent_without_experiments_read_is_refused(tmp_path):
