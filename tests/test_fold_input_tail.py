@@ -158,11 +158,39 @@ def _tail_db(env, files, *, tail=30):
     return connection
 
 
+def _declare(monkeypatch, tail=30, horizon=1, *, hook=None):
+    """The module's split_policy hook (the plan) declares ``tail`` (None: no tail) and
+    ``horizon``; core reads these from the hook, not from the lock."""
+    from types import SimpleNamespace
+
+    import tessera_control.research_module_state as research_module_state
+    import tessera_control.research_modules as research_modules
+
+    def split_policy(config, resolve):
+        policy = {"kind": "purged_walk_forward", "label_horizon_sessions": horizon}
+        if tail:
+            policy["test_input_tail_days"] = str(tail)
+        return policy
+
+    target = SimpleNamespace(split_policy=hook or split_policy)
+    monkeypatch.setattr(
+        research_modules, "get_module", lambda module_id: SimpleNamespace(target=target)
+    )
+    monkeypatch.setattr(
+        research_module_state,
+        "enabled_rows",
+        lambda connection: [{"module_id": "tessera.trading", "enabled": True, "config": {}}],
+    )
+
+
 def _spec_for(env, *, declared=True):
-    return _test_input_spec(env, declared=declared).model_copy(update={"as_of": SPEC_AS_OF})
+    return _test_input_spec(env, declared=declared).model_copy(
+        update={"as_of": SPEC_AS_OF, "module_id": "tessera.trading"}
+    )
 
 
-def test_tail_admits_an_event_bounded_test_input(env, tmp_path):
+def test_tail_admits_an_event_bounded_test_input(env, monkeypatch, tmp_path):
+    _declare(monkeypatch)
     december = _ingested(tmp_path, DEC_DAYS)
     files = _cut(tmp_path, december, HOLDS_BAR, "bounded", event_bound="2026-12-31")
     check_spec_availability(_tail_db(env, files), _spec_for(env))
@@ -183,7 +211,8 @@ def test_tail_admits_an_event_bounded_test_input(env, tmp_path):
     assert caught.value.code == AS_OF_AFTER_FOLD_TEST_END
 
 
-def test_tail_does_not_admit_a_plain_as_of_cut(env, tmp_path):
+def test_tail_does_not_admit_a_plain_as_of_cut(env, monkeypatch, tmp_path):
+    _declare(monkeypatch)
     files = _cut(tmp_path, _ingested(tmp_path, DEC_DAYS), HOLDS_BAR, "plain")
     with pytest.raises(AvailabilityRefused) as caught:
         check_spec_availability(_tail_db(env, files), _spec_for(env))
@@ -191,7 +220,8 @@ def test_tail_does_not_admit_a_plain_as_of_cut(env, tmp_path):
     assert "2027-01-01T00:00:00Z" in str(caught.value)
 
 
-def test_bound_past_last_test_key_plus_horizon_is_refused(env, tmp_path):
+def test_bound_past_last_test_key_plus_horizon_is_refused(env, monkeypatch, tmp_path):
+    _declare(monkeypatch)
     # Label horizon 1: the limit is the next session after 2026-12-31, 2027-01-04.
     assert label_limit(_fold().test, _fold().embargo, 1).date().isoformat() == "2027-01-04"
     december = _ingested(tmp_path, DEC_DAYS)
@@ -204,25 +234,30 @@ def test_bound_past_last_test_key_plus_horizon_is_refused(env, tmp_path):
     assert "label limit" in str(caught.value)
 
 
-def test_training_inputs_keep_their_training_end_cap(env, tmp_path):
+def test_training_inputs_keep_their_training_end_cap(env, monkeypatch, tmp_path):
+    _declare(monkeypatch)
     files = _cut(tmp_path, _ingested(tmp_path, DEC_DAYS), HOLDS_BAR, "b", event_bound="2026-12-31")
     with pytest.raises(AvailabilityRefused) as caught:
         check_spec_availability(_tail_db(env, files), _spec_for(env, declared=False))
     assert caught.value.code == AS_OF_AFTER_FOLD_TRAIN_END
 
 
-# The sealed-window ceiling in a strict campaign. The module's declared split policy is the
-# usual one (no tail); the fold lock carries the tail. The sealed window starts the day after
+# The sealed-window ceiling in a strict campaign. The module's plan (its split_policy hook)
+# declares the same tail as the fold lock. The sealed window starts the day after
 # the last test day, so the cut that holds the last bar is available after its start.
 
 STRICT_AS_OF = "2027-01-02T00:00:00Z"
 
 
-def _strict_tail_check(env, monkeypatch, files, *, tail=30, declared=True, as_of=STRICT_AS_OF):
+def _strict_tail_check(
+    env, monkeypatch, files, *, tail=30, declared=True, as_of=STRICT_AS_OF, plan_tail="lock"
+):
+    plan_tail = tail if plan_tail == "lock" else plan_tail
     from test_availability_inputs import PINNED, STRICT, _bind_plan
 
     policy = {"test_years": [2026], "holdout_window": ("2027-01-01", "2027-12-31")}
     _bind_plan(monkeypatch, lambda connection, module_id: policy)
+    _declare(monkeypatch, plan_tail)
     spec = _test_input_spec(env, declared=declared).model_copy(update={**PINNED, "as_of": as_of})
     check_spec_availability(_tail_db(env, files, tail=tail), spec, STRICT)
 
@@ -290,7 +325,8 @@ def test_plan_without_a_tail_keeps_its_digest_and_behaviour():
             policy_tail_days({"test_input_tail_days": bad})
 
 
-def test_malformed_tail_on_a_lock_refuses_closed(env, tmp_path):
+def test_malformed_tail_on_a_lock_refuses_closed(env, monkeypatch, tmp_path):
+    _declare(monkeypatch)
     files = _cut(tmp_path, _ingested(tmp_path, DEC_DAYS), HOLDS_BAR, "b", event_bound="2026-12-31")
     lock = json.loads(_lock_json(_fold(30)))
     lock["policy"]["keys"] = [
@@ -313,3 +349,90 @@ def test_test_input_stage_still_cannot_feed_a_fold_stage(env):
     with pytest.raises(AvailabilityRefused) as caught:
         check_spec_availability(_two_fold_db(env), spec)
     assert caught.value.code == TEST_INPUT_FEEDS_FOLD
+
+
+# The tail is bound to the plan (its split_policy hook), never granted by a lock alone.
+
+
+def _bounded(tmp_path, bound="2026-12-31"):
+    return _cut(tmp_path, _ingested(tmp_path, DEC_DAYS), HOLDS_BAR, "b", event_bound=bound)
+
+
+def _refused(env, files, code=AS_OF_AFTER_FOLD_TEST_END, *, tail=30):
+    with pytest.raises(AvailabilityRefused) as caught:
+        check_spec_availability(_tail_db(env, files, tail=tail), _spec_for(env))
+    assert caught.value.code == code
+    return str(caught.value)
+
+
+def test_a_lock_tail_the_plan_does_not_declare_is_ignored(env, monkeypatch, tmp_path):
+    files = _bounded(tmp_path)
+    _declare(monkeypatch, None)
+    assert "after the fold's test end" in _refused(env, files)
+    # In a strict campaign the sealed ceiling stays at the sealed start.
+    detail = _sealed_refusal(env, monkeypatch, files, plan_tail=None)
+    assert detail == (
+        f"as_of_after_sealed_window_start: as_of {STRICT_AS_OF} is after the sealed "
+        "window's first day 2027-01-01"
+    )
+
+
+def test_a_lock_tail_that_differs_from_the_plan_gets_no_tail(env, monkeypatch, tmp_path):
+    files = _bounded(tmp_path)
+    _declare(monkeypatch, 31)
+    assert "after the fold's test end" in _refused(env, files, tail=30)
+    _declare(monkeypatch, 30)
+    check_spec_availability(_tail_db(env, files, tail=30), _spec_for(env))
+
+
+def test_a_plan_that_cannot_be_read_grants_no_tail(env, monkeypatch, tmp_path):
+    def broken(config, resolve):
+        raise RuntimeError("unreadable plan")
+
+    files = _bounded(tmp_path)
+    _declare(monkeypatch, hook=broken)
+    _refused(env, files)
+    # A spec that pins no module reads no plan, so the lock's tail is not honoured either.
+    _declare(monkeypatch)
+    with pytest.raises(AvailabilityRefused) as caught:
+        check_spec_availability(
+            _tail_db(env, files),
+            _spec_for(env).model_copy(update={"module_id": None}),
+        )
+    assert caught.value.code == AS_OF_AFTER_FOLD_TEST_END
+
+
+def test_the_label_limit_uses_the_plan_horizon_when_the_lock_is_larger(env, monkeypatch, tmp_path):
+    wide = purged_walk_forward(
+        CALENDAR,
+        test_start="2026-12-29",
+        test_end="2026-12-31",
+        embargo_sessions=2,
+        label_horizon=2,
+        test_input_tail_days=30,
+    )
+    files = _bounded(tmp_path, "2027-01-05")  # the lock's second session, the plan's is 01-04
+    connection = _db(env, locks=[("lock_fold1", _lock_json(wide))])
+    connection.executemany(
+        "INSERT INTO snapshot_files VALUES ('snap_test_cut', ?, ?)", list(files.items())
+    )
+    _declare(monkeypatch, 30, horizon=1)
+    with pytest.raises(AvailabilityRefused) as caught:
+        check_spec_availability(connection, _spec_for(env))
+    assert caught.value.code == AS_OF_AFTER_FOLD_TEST_END
+    assert "label limit" in str(caught.value)
+    _declare(monkeypatch, 30, horizon=2)
+    check_spec_availability(connection, _spec_for(env))
+
+
+def test_instant_keys_fall_back_to_the_last_test_key():
+    keys = ["2026-12-31T20:55:00Z", "2026-12-31T20:56:00Z"]
+    assert label_limit(keys, [], 5).isoformat() == "2026-12-31T20:56:00+00:00"
+    assert label_limit(["2026-12-31"], [], 2).date().isoformat() == "2027-01-02"
+
+
+def test_a_tail_above_the_core_bound_is_refused(env, monkeypatch, tmp_path):
+    files = _bounded(tmp_path)
+    _declare(monkeypatch, 121)
+    assert "exceeds 120" in _refused(env, files, tail=121)
+    assert "sealed window" in _sealed_refusal(env, monkeypatch, files, tail=121)

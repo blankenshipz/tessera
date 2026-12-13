@@ -955,6 +955,7 @@ def cut_available_at(manifest_bytes: bytes, rows_bytes: bytes | None) -> str | N
         raise DatedRowError("dated-rows row count does not match its manifest")
     through = _known_through(views)
     if kind == "log":
+        cut_event_coverage(manifest_bytes)  # a log carrying an event claim is refused
         return through
     as_of = manifest.get("as_of")
     if not isinstance(as_of, str) or not _AS_OF_RE.match(as_of):

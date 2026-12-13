@@ -86,8 +86,9 @@ these hold:
 1. it is a dated-rows `as_of_cut` whose verified manifest carries an `event_bound`;
 2. it is available no later than the test end plus the declared tail days;
 3. its `event_bound` is no later than the label limit: the `label_horizon`-th session after the
-   last test day, read from the lock's embargo keys (calendar days when the lock lists too few
-   sessions, which is never later);
+   last test day, read from the lock's embargo keys, with the plan's label horizon when the
+   lock's is larger (calendar days when the lock lists too few day sessions, which is never
+   later; the last test key itself for timestamp keys);
 4. its `event_bound` is before the sealed window start.
 
 ## What stays refused
@@ -98,6 +99,8 @@ these hold:
   `as_of_after_fold_test_end`.
 - A bound that reaches the sealed window: `as_of_after_sealed_window_start`.
 - A malformed tail or bound: refused closed with `as_of_after_fold_test_end`.
+- A lock whose tail the plan does not declare (or declares differently): no tail. A tail above
+  120 days: refused.
 - Training inputs keep their training-end cap; aggregating and unbound stages keep theirs.
 - A stage that declares test inputs still cannot feed a fold stage.
 - A plan without a tail behaves exactly as before.

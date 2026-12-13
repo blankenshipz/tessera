@@ -15,6 +15,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 
 TAIL_KEY = "test_input_tail_days"
+MAX_TAIL_DAYS = 120  # core's upper bound; a larger declared tail admits nothing
 _DAY = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _INSTANT = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 _TICK = timedelta(microseconds=1)
@@ -33,6 +34,19 @@ def policy_tail_days(record: Mapping[str, str]) -> int | None:
     return int(text)
 
 
+def declared_plan_tail(policy: Mapping) -> tuple[int, int] | None:
+    """``(tail_days, label_horizon_sessions)`` from a module's declared split policy (its
+    ``split_policy`` hook output), or None when the plan declares no tail. A malformed tail or
+    horizon raises ``ValueError``."""
+    if TAIL_KEY not in policy:
+        return None
+    tail = policy_tail_days({TAIL_KEY: policy[TAIL_KEY]})
+    horizon = policy.get("label_horizon_sessions")
+    if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 0:
+        raise ValueError("the declared label_horizon_sessions is not a non-negative integer")
+    return tail, horizon
+
+
 def _last_instant(key: str) -> datetime:
     """The last instant a key or bound covers: a day to its end, an instant itself."""
     if isinstance(key, str) and _DAY.match(key):
@@ -48,7 +62,9 @@ def label_limit(
 ) -> datetime:
     """The last instant the fold's labels may reach: the ``label_horizon``-th session after
     the last test key, read from the lock's own later sessions (its embargo keys); when the
-    lock lists too few, the last test key + ``label_horizon`` calendar days, never later."""
+    lock lists too few, for day keys the last test key + ``label_horizon`` calendar days
+    (never later than the true session limit, since sessions are at least a day apart); for
+    timestamp keys the last test key itself, since instant sessions may be closer together."""
     if not test_keys:
         raise ValueError("the fold has no test keys")
     if isinstance(label_horizon, bool) or not isinstance(label_horizon, int) or label_horizon < 0:
@@ -59,6 +75,8 @@ def label_limit(
         return _last_instant(last)
     if len(after) >= label_horizon:
         return _last_instant(after[label_horizon - 1])
+    if _INSTANT.match(last):
+        return _last_instant(last)
     return _last_instant(last) + timedelta(days=label_horizon)
 
 

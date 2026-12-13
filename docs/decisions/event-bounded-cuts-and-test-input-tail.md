@@ -2,7 +2,7 @@
 
 ## Status
 
-Number: unassigned (the integrator assigns it at merge). Proposed; not implemented. It narrows
+Number: unassigned (the integrator assigns it at merge). Accepted; implemented on this branch. It narrows
 the dated-rows cut contract (ADR 0199) and the fold availability rules of the research base
 (ADR 0192, section 12.1). No schema migration.
 
@@ -76,9 +76,11 @@ test end + `test_input_tail_days`, only when all of these hold:
    fold's last test key. The session is read from the lock's own members: the `embargo` keys after
    the last test key are the calendar's next sessions (the lock is verified against the
    calendar). If the lock does not list that many sessions after the test window, the limit
-   falls back to last test key + `label_horizon` calendar days, which is never later than the
-   true session limit. With `label_horizon` 0 the limit is the last test key. A timestamp-keyed
-   fold uses the same rule with instant keys;
+   falls back, for day keys, to last test key + `label_horizon` calendar days, which is never
+   later than the true session limit; for timestamp (instant) keys, whose sessions may be less
+   than a day apart, it falls back to the last test key itself. With `label_horizon` 0 the
+   limit is the last test key. `label_horizon` here is the smaller of the lock's and the plan's
+   declared `label_horizon_sessions` (a lock may purge more, never widen a test input);
 3. `event_bound` is before the policy's sealed window start (otherwise
    `as_of_after_sealed_window_start`).
 
@@ -93,6 +95,13 @@ window ceiling applies to the event bound, not to knowledge time. The campaign `
 declares a tail; any input available after the sealed window start must then be an admitted
 event-bounded test input, and everything else available after the start is refused
 `as_of_after_sealed_window_start` as today.
+
+**The tail is the plan's, not the lock's.** Core reads `test_input_tail_days` and
+`label_horizon_sessions` directly from the module's `split_policy` hook (the locked plan). A
+lock's tail is honoured only when the plan declares the same tail; a lock carrying a tail the
+plan does not declare, or a different one, gets no tail (today's refusal). A plan that cannot
+be read declares no tail. The `as_of` ceiling uses the plan's tail and reads no lock. Core
+refuses any tail above 120 days.
 
 Training inputs keep their training-end cap; aggregating and unbound stages keep their caps. A
 stage that declares `test_inputs` still cannot feed a fold stage (`_check_test_input_feeds`).

@@ -366,6 +366,7 @@ def _check_inputs(
                 test_end = window[1]
                 admitted = _instant(available_at) > test_end[0] and _tail_admits(
                     connection,
+                    spec,
                     item,
                     gate.split_lock_id,
                     stage.key,
@@ -421,38 +422,47 @@ def _after_sealed_start(
     )
 
 
-def _plan_tail_days(connection, spec: Any) -> int | None:
-    """The largest test-input tail the spec's split locks declare (their policy record), or
-    None when none declares one. An unreadable tail refuses with
-    ``as_of_after_sealed_window_start``; an unrecorded lock with ``plan_unresolvable``."""
-    from .fold_input_tail import policy_tail_days
+def _plan_declared_tail(connection, spec: Any) -> tuple[int, int] | None:
+    """``(tail_days, label_horizon_sessions)`` the spec's module plan declares, read directly
+    from the module's ``split_policy`` hook (not from any caller-built split lock), or None.
 
-    tails = []
-    for stage in getattr(spec, "stages", ()) or ():
-        gate = getattr(stage, "gate_evidence", None)
-        if gate is None:
-            continue
-        single = getattr(gate, "split_lock_id", None)
-        lock_ids = [single] if single is not None else []
-        lock_ids += list(getattr(gate, "split_lock_ids", None) or ())
-        for lock_id in lock_ids:
-            partitions = _lock_partitions(connection, lock_id, stage.key)
-            record = dict(
-                entry.partition("=")[::2] for entry in _partition_keys(partitions.get("policy"))
-            )
-            try:
-                tail = policy_tail_days(record)
-            except ValueError as error:
-                raise AvailabilityRefused(
-                    AS_OF_AFTER_SEALED_WINDOW_START, f"stage {stage.key!r}: {error}"
-                ) from None
-            if tail is not None:
-                tails.append(tail)
-    return max(tails) if tails else None
+    Fail closed: no module, no hook, no enabled config, a hook that raises or a malformed
+    tail all give None, so no lock's tail is honoured and no ceiling moves."""
+    from .fold_input_tail import declared_plan_tail
+    from .research_experiments import locked_experiment_extension
+    from .research_module_state import enabled_rows
+    from .research_modules import get_module
+
+    module_id = getattr(spec, "module_id", None)
+    if module_id is None:
+        return None
+    try:
+        hook = getattr(get_module(module_id).target, "split_policy", None)
+        config = next(
+            (
+                row["config"]
+                for row in enabled_rows(connection)
+                if row["module_id"] == module_id and row["enabled"]
+            ),
+            None,
+        )
+        if not callable(hook) or config is None:
+            return None
+
+        def resolve(experiment_id: str, content_digest: str, namespace: str) -> dict:
+            return locked_experiment_extension(connection, experiment_id, content_digest, namespace)
+
+        policy = hook(config, resolve=resolve)
+        if not isinstance(policy, Mapping) or policy.get("kind") != "purged_walk_forward":
+            return None
+        return declared_plan_tail(policy)
+    except Exception:  # noqa: BLE001 - a plan that cannot be read declares no tail
+        return None
 
 
 def _tail_admits(
     connection,
+    spec: Any,
     item: Any,
     lock_id: str,
     stage_key: str,
@@ -463,13 +473,15 @@ def _tail_admits(
     """Whether a test input available after its fold's test end is admitted under the plan's
     test-input tail (docs/decisions/event-bounded-cuts-and-test-input-tail.md).
 
-    False (today's refusal) when the lock declares no tail or the input is not an
-    event-bounded dated-rows cut. A declared tail, bound or lock that cannot be read refuses
+    False (today's refusal) when the lock declares no tail, the module's plan does not declare
+    the same tail (a lock alone cannot grant one), or the input is not an event-bounded
+    dated-rows cut. A tail above ``MAX_TAIL_DAYS``, or a lock tail, bound or lock that cannot
+    be read refuses
     with ``as_of_after_fold_test_end``; a bound reaching the sealed window refuses with
     ``as_of_after_sealed_window_start``."""
     from .campaign_models import SnapshotSource
     from .dated_rows import CUT_MANIFEST, DatedRowError, cut_event_coverage
-    from .fold_input_tail import label_limit, policy_tail_days, tail_refusal
+    from .fold_input_tail import MAX_TAIL_DAYS, label_limit, policy_tail_days, tail_refusal
 
     name = getattr(item, "name", "?")
     partitions = _lock_partitions(connection, lock_id, stage_key)
@@ -480,8 +492,18 @@ def _tail_admits(
         raise AvailabilityRefused(
             AS_OF_AFTER_FOLD_TEST_END, f"stage {stage_key!r}: {error}"
         ) from None
-    if tail is None or not isinstance(item, SnapshotSource):
+    if tail is None or record.get("kind") != "purged_walk_forward":
         return False
+    if not isinstance(item, SnapshotSource):
+        return False
+    plan = _plan_declared_tail(connection, spec)
+    if plan is None or plan[0] != tail:
+        return False  # the plan declares no tail, or a different one: the lock's is ignored
+    if tail > MAX_TAIL_DAYS:
+        raise AvailabilityRefused(
+            AS_OF_AFTER_FOLD_TEST_END,
+            f"stage {stage_key!r}: the declared tail {tail} exceeds {MAX_TAIL_DAYS} days",
+        )
     row = connection.execute(
         "SELECT content FROM snapshot_files WHERE snapshot_id=? AND relative_path=?",
         (item.snapshot_id, CUT_MANIFEST),
@@ -500,7 +522,8 @@ def _tail_admits(
         limit = label_limit(
             _partition_keys(partitions.get("test")),
             _partition_keys(partitions.get("embargo")),
-            int(record["label_horizon"]),
+            # The plan's horizon bounds the label limit; a lock may only purge more.
+            min(int(record["label_horizon"]), plan[1]),
         )
         refusal = tail_refusal(
             available_at=available_at,
@@ -776,7 +799,7 @@ def _check_plan_window(connection, spec: Any, as_of: str) -> tuple[str | None, s
     """H-2: a locked plan bound through the module's instance config bounds ``as_of``.
 
     With a declared split policy, ``as_of`` may reach the first day of its sealed window (plus
-    the largest test-input tail the spec's split locks declare, if any), and the plan's first
+    the test-input tail the plan itself declares, if any), and the plan's first
     test day (``YYYY-MM-DD``) is returned as the cap for stages with no fold
     bound, with the sealed window's first day. Without one, ``as_of`` may not pass the first
     test day and ``(None, None)`` is returned (no cap)."""
@@ -828,13 +851,17 @@ def _check_plan_window(connection, spec: Any, as_of: str) -> tuple[str | None, s
 
 
 def _within_tail(connection, spec: Any, as_of: str, sealed: str) -> bool:
-    """Whether ``as_of`` is within sealed start + the plan's largest declared test-input tail
-    (docs/decisions/event-bounded-cuts-and-test-input-tail.md); False with no tail."""
+    """Whether ``as_of`` is within sealed start + the test-input tail the module's plan
+    declares (docs/decisions/event-bounded-cuts-and-test-input-tail.md); False with no
+    declared tail or one above ``MAX_TAIL_DAYS``. Reads no split lock."""
     from datetime import timedelta
 
-    tail = _plan_tail_days(connection, spec)
-    if tail is None:
+    from .fold_input_tail import MAX_TAIL_DAYS
+
+    plan = _plan_declared_tail(connection, spec)
+    if plan is None or plan[0] > MAX_TAIL_DAYS:
         return False
+    tail = plan[0]
     return _instant(as_of) <= _instant(f"{sealed}T00:00:00Z") + timedelta(days=tail)
 
 
