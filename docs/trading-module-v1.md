@@ -47,6 +47,13 @@ on one, and installs, migrates, starts and passes its tests without them.
    tessera modules approve <proposal_id> --expected-proposal-digest <digest> ...
    ```
 
+   The plan's sealed holdout must be sealed before the lock the enable names: propose,
+   approval and every activation refuse a LOCKED plan whose `sealed_holdout.snapshot` is null
+   (`config_refused:plan_holdout_not_sealed`), unless the plan states
+   `sealed_holdout.seal_waiver` (a reason; it excludes `snapshot` and seals nothing). The plan
+   itself still validates without either, so stored plans parse; a plan without the waiver
+   keeps its digest. Test: `tests/test_trading_lock_requires_seal.py`.
+
    Disable it the same way (`POST /modules/tessera.trading/disable`, then approve), or remove
    the distribution. Restart so the tool sets and routes follow.
 

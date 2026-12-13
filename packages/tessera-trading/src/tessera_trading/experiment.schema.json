@@ -521,7 +521,7 @@
     },
     "SealedHoldout": {
       "additionalProperties": false,
-      "description": "The sealed window, cut out at ingest and claimed at most once. The core check requires\nevery walk-forward lock to carry a holdout partition inside this window.\n\n``snapshot`` pins the snapshot cut for that window and seals it: only the holdout stage\nthis plan authorises may receive it. The pin exempts no input from the fold-end bound.\n\n``claim_scope`` (optional, needs ``snapshot``) names the one holdout claim this plan\nauthorises on the pinned snapshot. Absent, the plan authorises no claim. It is left out of\nthe dump when unset, so a plan without it keeps its digest; ``snapshot`` dumps as before,\n``null`` included.",
+      "description": "The sealed window, cut out at ingest and claimed at most once. The core check requires\nevery walk-forward lock to carry a holdout partition inside this window.\n\n``snapshot`` pins the snapshot cut for that window and seals it: only the holdout stage\nthis plan authorises may receive it. The pin exempts no input from the fold-end bound.\n\n``claim_scope`` (optional, needs ``snapshot``) names the one holdout claim this plan\nauthorises on the pinned snapshot. Absent, the plan authorises no claim. It is left out of\nthe dump when unset, so a plan without it keeps its digest; ``snapshot`` dumps as before,\n``null`` included.\n\n``seal_waiver`` (optional, excludes ``snapshot``) states why a LOCKED plan seals nothing.\nWithout it, the instance-config hook refuses a LOCKED plan whose ``snapshot`` is null; the\nplan itself still parses. It is left out of the dump when unset.",
       "properties": {
         "description": {
           "maxLength": 4000,
@@ -562,6 +562,20 @@
           ],
           "default": null,
           "title": "Claim Scope"
+        },
+        "seal_waiver": {
+          "anyOf": [
+            {
+              "maxLength": 4000,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Seal Waiver"
         }
       },
       "required": [

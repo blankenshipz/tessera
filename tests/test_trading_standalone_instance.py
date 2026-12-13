@@ -643,6 +643,7 @@ def _two_year_instance(tmp_path, monkeypatch):
         "scoring": {**example["scoring"], "gate_stage": "aggregate"},
     }
     extension["sealed_holdout"].pop("snapshot", None)
+    extension["sealed_holdout"]["seal_waiver"] = "Synthetic: this plan seals no holdout."
     body = plan_content(
         dates={"start": "2004-01-01", "end": "2006-12-31", "test_dates": ["2005-01-03"]},
         extensions={"trading": extension},

@@ -145,25 +145,33 @@ class SealedHoldout(_Card):
     ``claim_scope`` (optional, needs ``snapshot``) names the one holdout claim this plan
     authorises on the pinned snapshot. Absent, the plan authorises no claim. It is left out of
     the dump when unset, so a plan without it keeps its digest; ``snapshot`` dumps as before,
-    ``null`` included."""
+    ``null`` included.
+
+    ``seal_waiver`` (optional, excludes ``snapshot``) states why a LOCKED plan seals nothing.
+    Without it, the instance-config hook refuses a LOCKED plan whose ``snapshot`` is null; the
+    plan itself still parses. It is left out of the dump when unset."""
 
     description: Text
     start: Day
     end: Day
     snapshot: HoldoutSnapshot | None = None
     claim_scope: ClaimScope | None = None
+    seal_waiver: Text | None = None
 
     @model_validator(mode="after")
     def _claim_needs_snapshot(self) -> SealedHoldout:
         if self.claim_scope is not None and self.snapshot is None:
             raise ValueError("sealed_holdout.claim_scope requires sealed_holdout.snapshot")
+        if self.seal_waiver is not None and self.snapshot is not None:
+            raise ValueError("sealed_holdout.seal_waiver excludes sealed_holdout.snapshot")
         return self
 
     @model_serializer(mode="wrap")
     def _omit_absent_claim(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data = handler(self)
-        if data.get("claim_scope") is None:
-            data.pop("claim_scope", None)
+        for key in ("claim_scope", "seal_waiver"):
+            if data.get(key) is None:
+                data.pop(key, None)
         return data
 
 
@@ -463,9 +471,16 @@ def validate_instance_config(config: dict[str, Any], *, resolve: ExperimentResol
     """Instance-config hook (ADR 0192): run on propose, approve and every activation.
 
     Refuses unless ``experiment_ref`` names the current locked version of a plan experiment
-    with a valid, non-EXAMPLE ``trading`` extension.
+    with a valid, non-EXAMPLE ``trading`` extension whose sealed holdout is pinned by a
+    snapshot, or explicitly waived by ``sealed_holdout.seal_waiver``.
     """
-    load_experiment(config, resolve=resolve)
+    experiment = load_experiment(config, resolve=resolve)
+    holdout = experiment["sealed_holdout"]
+    if holdout.get("snapshot") is None and holdout.get("seal_waiver") is None:
+        raise InstanceConfigRefused(
+            "plan_holdout_not_sealed",
+            "a locked plan must pin sealed_holdout.snapshot or set sealed_holdout.seal_waiver",
+        )
 
 
 def gate_pinned_inputs(
