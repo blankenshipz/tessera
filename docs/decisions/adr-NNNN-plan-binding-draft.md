@@ -37,7 +37,10 @@ at scoring.
    is at instance-config validation, so stored plans still parse.
 5. **Scored stage at admission.** For a strict module with a split policy, submit and approval
    refuse a campaign without the plan's `gate_stage`, or whose scored stage does not measure the
-   full lock set, with the scoring code `score_stage_not_planned` (409).
+   full lock set, with the scoring code `score_stage_not_planned` (409). This applies to every
+   strict campaign under a plan naming `gate_stage`, including a diagnostic-only campaign of
+   per-fold stages, which was admitted before. Delegated approval runs the same check and
+   records the code as a refusal reason.
 
 Every new plan field is omitted from the dump when unset, so existing plan digests do not move.
 

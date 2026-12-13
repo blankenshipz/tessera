@@ -524,7 +524,10 @@ module with a split policy) and the locked plan sets `scoring.gate_stage`, submi
 also refuse a campaign whose spec has no gate stage with that key, or whose named stage does not
 measure exactly the plan's fold locks (the full lock set; the single fold lock for a one-year
 plan). The refusal is `score_stage_not_planned` (HTTP 409), the code a gate score would get
-later, so such a campaign is refused before it runs. A plan without `gate_stage`, or whose
+later, so such a campaign is refused before it runs. This binds every strict campaign under
+such a plan, including one meant only for diagnostics: a campaign of per-fold stages alone,
+which was admitted before and could take diagnostic scores, must now also carry the scored
+stage. A plan without `gate_stage`, or whose
 scoring terms cannot be read, is admitted as before; the gate score still applies both rules
 above. Test: `tests/test_planned_stage_admission.py`.
 
