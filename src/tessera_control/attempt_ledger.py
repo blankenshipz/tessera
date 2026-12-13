@@ -1585,9 +1585,41 @@ def score_result_as_dict(
     return body
 
 
-def _row_score(row: Mapping[str, Any]) -> dict[str, Any]:
+_PLAN_ORDINAL_KEY = "plan_ordinal"
+
+
+def _gate_scores_under_plan(
+    connection: sqlite3.Connection, plan_digest: str, *, before_rowid: int | None = None
+) -> int:
+    """Gate scores already stored under ``plan_digest`` in any program (review F4).
+
+    Diagnostics carry no binding and never count. ``before_rowid`` limits the count to rows
+    stored before one row (rows are append-only, so the order is fixed)."""
+    sql = (
+        "SELECT COUNT(*) FROM research_attempt_program_scores WHERE role='gate' "
+        "AND json_extract(result_json, '$.binding.plan_digest')=?"
+    )
+    args: tuple[Any, ...] = (plan_digest,)
+    if before_rowid is not None:
+        sql += " AND rowid<?"
+        args = (plan_digest, before_rowid)
+    return int(connection.execute(sql, args).fetchone()[0])
+
+
+def _row_score(
+    row: Mapping[str, Any], connection: sqlite3.Connection | None = None
+) -> dict[str, Any]:
     result = json.loads(row["result_json"])
     binding = result.pop("binding", None) if isinstance(result, dict) else None
+    # The ordinal is stored beside the result, outside the digested fields, so a rerun of
+    # unchanged inputs names the same result digest. A row stored before the ordinal existed
+    # derives it from the append-only rows before it.
+    ordinal = result.pop(_PLAN_ORDINAL_KEY, None) if isinstance(result, dict) else None
+    plan_digest = binding.get("plan_digest") if isinstance(binding, dict) else None
+    if ordinal is None and plan_digest is not None and connection is not None:
+        ordinal = (
+            _gate_scores_under_plan(connection, plan_digest, before_rowid=int(row["rowid"])) + 1
+        )
     return {
         "id": row["id"],
         "program_id": row["program_id"],
@@ -1601,6 +1633,10 @@ def _row_score(row: Mapping[str, Any]) -> dict[str, Any]:
         "result": result,
         # R-7: the plan a gate score was bound to; absent (None) for diagnostic scores.
         "binding": binding,
+        # F4: this gate score's ordinal among gate scores under its plan digest (None for a
+        # diagnostic), and whether an earlier gate score under that plan exists.
+        "plan_ordinal": ordinal,
+        "plan_not_first": ordinal is not None and ordinal > 1,
         "created_at": row["created_at"],
         "created_by": row["created_by"],
     }
@@ -1609,21 +1645,21 @@ def _row_score(row: Mapping[str, Any]) -> dict[str, Any]:
 def list_scores(connection: sqlite3.Connection, program_id: str) -> list[dict[str, Any]]:
     get_program(connection, program_id)
     rows = connection.execute(
-        "SELECT * FROM research_attempt_program_scores WHERE program_id=? ORDER BY seq",
+        "SELECT rowid, * FROM research_attempt_program_scores WHERE program_id=? ORDER BY seq",
         (program_id,),
     ).fetchall()
-    return [_row_score(row) for row in rows]
+    return [_row_score(row, connection) for row in rows]
 
 
 def get_score(connection: sqlite3.Connection, program_id: str, score_id: str) -> dict[str, Any]:
     get_program(connection, program_id)
     row = connection.execute(
-        "SELECT * FROM research_attempt_program_scores WHERE id=? AND program_id=?",
+        "SELECT rowid, * FROM research_attempt_program_scores WHERE id=? AND program_id=?",
         (score_id, program_id),
     ).fetchone()
     if row is None:
         raise NotFound("Research attempt score not found.")
-    return _row_score(row)
+    return _row_score(row, connection)
 
 
 def record_score(
@@ -1674,6 +1710,11 @@ def record_score(
     body = score_result_as_dict(result, diagnostic=diagnostic)
     if binding is not None:
         body = {**body, "binding": dict(binding)}
+        plan_digest = binding.get("plan_digest")
+        if plan_digest is not None:
+            # Counted on this connection before the insert, inside the caller's write
+            # transaction, so two concurrent records cannot both take the same ordinal.
+            body[_PLAN_ORDINAL_KEY] = _gate_scores_under_plan(connection, plan_digest) + 1
     n = (
         int(result.deflated.n_trials)
         if result.deflated is not None

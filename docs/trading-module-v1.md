@@ -485,6 +485,14 @@ output of the same stage, or a scored stage with no output at that path, is
 `score_output_unbound`. The binding does not change. A plan without `gate_output` accepts any
 output of the scored stage, as before.
 
+**Score ordinal.** A stored gate score carries `plan_ordinal`, its position among gate scores
+recorded under the same plan digest in any program (1 for the first), and `plan_not_first`,
+true when an earlier gate score under that plan exists. It is counted from the stored rows in
+the same write transaction as the insert and kept beside the result, outside `result_digest`,
+so a rerun of unchanged inputs names the same digest and is still visible as a rerun. A
+diagnostic score has `plan_ordinal: null` and does not count. A score stored before the
+ordinal existed derives it from the append-only rows recorded before it.
+
 A module with no split policy and a plan with no `gate_stage` behaves as before: the returns may
 come from any gate stage. A diagnostic score is unaffected (see "Diagnostics"). The evidence
 series is bound to the same attempt as the returns, so it follows the scored stage.

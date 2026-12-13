@@ -373,6 +373,11 @@ class ScoreOut(_Out):
     result: dict[str, Any]
     binding: ScoreBindingOut | None = None
     result_digest: str
+    # This gate score's ordinal among gate scores under its plan digest, fixed when it was
+    # recorded (null for a diagnostic), and whether an earlier one exists. Not in
+    # ``result_digest``: a rerun of unchanged inputs names the same digest.
+    plan_ordinal: int | None = None
+    plan_not_first: bool = False
     created_at: str
     created_by: str
 
