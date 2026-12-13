@@ -164,6 +164,8 @@ class SealedHoldout(_Card):
             raise ValueError("sealed_holdout.claim_scope requires sealed_holdout.snapshot")
         if self.seal_waiver is not None and self.snapshot is not None:
             raise ValueError("sealed_holdout.seal_waiver excludes sealed_holdout.snapshot")
+        if self.seal_waiver is not None and not self.seal_waiver.strip():
+            raise ValueError("sealed_holdout.seal_waiver must state a reason, not whitespace")
         return self
 
     @model_serializer(mode="wrap")

@@ -57,3 +57,12 @@ def test_proposed_plan_without_snapshot_still_validates():
         )
         assert extension["sealed_holdout"]["snapshot"] is None
         assert "seal_waiver" not in extension["sealed_holdout"]
+
+
+@pytest.mark.parametrize("blank", [" ", "\n", "\t \r\n"])
+def test_blank_waiver_is_refused(blank):
+    # A waiver is a stated reason; whitespace states none.
+    with pytest.raises(ValueError, match="seal_waiver"):
+        trading().validate_experiment(
+            trading_plan_content(sealed_holdout=_holdout(seal_waiver=blank))
+        )
