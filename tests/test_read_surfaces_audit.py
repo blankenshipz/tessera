@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.routing import APIRoute
 from mcp.server.fastmcp import FastMCP
+from tessera_trading_historicaldata._common import trading_scope_problem
 from tessera_trading_historicaldata.status_surfaces import (
     ARCHIVE_CONNECTOR_ID,
     PREFIX,
@@ -121,6 +122,23 @@ def test_every_new_route_refuses_a_caller_without_credentials(tmp_path, trading)
     for method, path, body in [*_calls(env), *split_reads]:
         answer = client.request(method, path, json=body)
         assert answer.status_code in {401, 403}, (method, path, answer.text)
+
+
+def test_the_archive_status_route_refuses_no_credentials_before_the_module_gate(
+    tmp_path, monkeypatch
+):
+    """With trading off, an uncredentialed call is still 401/403, not trading_module_disabled."""
+    real = research_modules.module_ids
+    monkeypatch.setattr(
+        research_modules,
+        "module_ids",
+        lambda: tuple(m for m in real() if m != "tessera.trading"),
+    )
+    assert trading_scope_problem() is not None
+    _env, client, _owner = _instance(tmp_path)
+    answer = client.get(ARCHIVE_STATUS)
+    assert answer.status_code in {401, 403}, answer.text
+    assert "trading_module_disabled" not in answer.text
 
 
 def test_every_new_route_and_tool_leaves_the_database_unchanged(tmp_path, trading):

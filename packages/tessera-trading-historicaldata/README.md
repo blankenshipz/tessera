@@ -27,14 +27,18 @@ Design and verification notes: `DESIGN.md` (this package).
 
 `status.py` checks a downloaded library without ingesting it: every file each manifest lists
 is re-hashed and reported `ok`, `missing` or `digest_mismatch` (expected and actual SHA-256),
-files on disk that no manifest lists are `extra`, and a manifest entry that would leave the
-archive root (absolute, `..`, a symlink on the way) is `outside_root` and never read. Coverage
+files on disk that no manifest lists are `extra`, and a manifest entry reached through a
+symlink is `outside_root` and never read. A name outside the strict pattern (letters, digits,
+`._-/`, 1-255 characters, relative, no `.`/`..`/empty segment) is `invalid_name` and not
+echoed; an entry without `bytes`/`sha256` is `invalid_entry`; an unreadable file or CSV is
+`unreadable`; a FIFO or device is `special_file`. Coverage
 per dataset gives files, rows, distinct symbols and first/last date. The output holds
 relative file names, hashes and counts only, never row content. A missing archive root
 (`archive_missing`) or an archive with no manifest (`manifest_missing`) fails closed.
 
-* CLI, local: `tessera trading historicaldata-status <archive-path>` (exit 0 all ok,
-  1 mismatch, 2 missing archive or manifest).
+* CLI, local: `tessera trading historicaldata-status <archive-path> [--state-dir <dir>]`
+  (refuses with `trading_module_disabled` unless the module is enabled for that instance;
+  exit 0 all ok, 1 mismatch, 2 module disabled or missing archive or manifest).
 * API: `GET /trading/data/historicaldata/archive-status` (`data:read`) and the MCP tool
   `tessera_trading_historicaldata_archive_status`, mounted through the Trading plugin entry
   points. Neither takes a path: they read only the `local_root` the operator set for

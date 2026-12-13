@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -84,6 +85,10 @@ def test_reports_a_file_whose_sha256_differs_from_the_manifest(tmp_path):
         "digest_mismatch": 1,
         "outside_root": 0,
         "extra": 0,
+        "invalid_name": 0,
+        "invalid_entry": 0,
+        "unreadable": 0,
+        "special_file": 0,
     }
     item = _files(status)["day_by_symbol/BBB_day.csv"]
     assert item["status"] == "digest_mismatch"
@@ -146,11 +151,12 @@ def test_a_manifest_entry_outside_the_root_is_reported_not_read(tmp_path):
     (root / "day_by_symbol" / "linked.csv").symlink_to(secret)
     status = archive_status(root)
     files = _files(status)
-    for name in ("../../outside.csv", str(secret).lstrip("/"), "linked.csv"):
-        key = next(k for k in files if k.endswith(name))
-        assert files[key]["status"] == "outside_root", key
-        assert files[key]["actual_sha256"] is None  # never read
-    assert status["counts"]["outside_root"] == 3
+    assert files["day_by_symbol/linked.csv"]["status"] == "outside_root"
+    for index in (2, 3):  # "../../outside.csv" and the absolute name: rejected, not echoed
+        assert files[f"day_by_symbol/manifest.json#entry-{index}"]["status"] == "invalid_name"
+    assert all(item["actual_sha256"] is None for item in files.values())  # never read
+    assert status["counts"]["outside_root"] == 1 and status["counts"]["invalid_name"] == 2
+    assert "outside.csv" not in json.dumps(status) and str(tmp_path) not in json.dumps(status)
     assert status["state"] == "mismatch"
 
 
@@ -173,15 +179,156 @@ def test_a_missing_archive_or_manifest_fails_closed(tmp_path):
     assert _files(status)["day_by_date/2021-06-01_day.csv"]["status"] == "extra"
 
 
-def test_the_cli_reads_a_local_path_and_exits_by_state(tmp_path, capsys):
+def _cli(tmp_path, root) -> list[str]:
+    return ["historicaldata-status", str(root), "--state-dir", str(tmp_path / "state")]
+
+
+def test_the_cli_reads_a_local_path_and_exits_by_state(tmp_path, capsys, trading):
     root = _archive(tmp_path)
-    assert main(["historicaldata-status", str(root)]) == 0
+    assert main(_cli(tmp_path, root)) == 0
     assert json.loads(capsys.readouterr().out)["state"] == "ok"
     (root / "day_by_symbol" / "AAA_day.csv").write_text("changed")
-    assert main(["historicaldata-status", str(root)]) == 1
-    assert main(["historicaldata-status", str(tmp_path / "nowhere")]) == 2
+    assert main(_cli(tmp_path, root)) == 1
+    assert main(_cli(tmp_path, tmp_path / "nowhere")) == 2
     assert "archive_missing" in capsys.readouterr().err
     assert callable(add_parser)
+
+
+def test_the_cli_refuses_when_the_trading_module_is_off(tmp_path, capsys, trading):
+    root = _archive(tmp_path)
+    trading["on"] = False
+    assert main(_cli(tmp_path, root)) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err.startswith("trading_module_disabled:")
+
+
+# -- malformed archive content fails closed, per file, with fixed codes ---------------------
+
+
+def _one(tmp_path, extra: dict) -> dict:
+    """An archive whose day_by_symbol manifest also lists ``extra``; the status of that entry."""
+    return archive_status(_archive(tmp_path, more=[extra]))
+
+
+def _entry(status, index=2) -> dict:
+    return _files(status)[f"day_by_symbol/manifest.json#entry-{index}"]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "a" * 256,  # ENAMETOOLONG if joined and stat-ed
+        "x" * 200 + "/" + "y" * 200,
+        "\ud800.csv",  # lone surrogate: cannot be encoded
+        "SECRET NAME, 123.45, anything at all",
+        "/abs.csv",
+        "a//b.csv",
+        "./a.csv",
+        "",
+    ],
+)
+def test_a_manifest_name_outside_the_pattern_is_invalid_and_not_echoed(tmp_path, name):
+    entry = {"name": name, "bytes": 1, "sha256": "0" * 64}
+    status = _one(tmp_path, entry)
+    item = _entry(status)
+    assert item["status"] == "invalid_name" and item["actual_sha256"] is None
+    assert status["counts"]["invalid_name"] == 1 and status["state"] == "mismatch"
+    text = json.dumps(status)  # also proves it encodes (no lone surrogate survives)
+    assert (name and name not in text) or not name
+    assert str(tmp_path) not in text
+
+
+def test_a_name_at_the_length_limit_is_checked_normally(tmp_path):
+    item = _files(_one(tmp_path, {"name": "a" * 255, "bytes": 1, "sha256": "0" * 64}))
+    assert item["day_by_symbol/" + "a" * 255]["status"] == "missing"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"bytes": 1},
+        {"sha256": "0" * 64},
+        {"bytes": "1", "sha256": "0" * 64},
+        {"bytes": True, "sha256": "0" * 64},
+        {"bytes": 1, "sha256": "XYZ"},
+    ],
+)
+def test_an_entry_without_bytes_or_a_wellformed_sha256_is_invalid_entry(tmp_path, fields):
+    status = _one(tmp_path, {"name": "CCC_day.csv", **fields})
+    item = _files(status)["day_by_symbol/CCC_day.csv"]
+    assert item["status"] == "invalid_entry" and item["actual_sha256"] is None
+    assert status["counts"]["invalid_entry"] == 1 and status["counts"]["digest_mismatch"] == 0
+
+
+def test_a_deeply_nested_or_undecodable_manifest_is_invalid_not_an_error(tmp_path):
+    root = _archive(tmp_path)
+    manifest = root / "day_by_date" / "last-21-days_manifest.json"
+    manifest.write_bytes(b"[" * 200_000 + b"]" * 200_000)
+    status = archive_status(root)
+    bad = [m for m in status["manifests"] if m["state"] == "invalid"]
+    assert [m["problem"] for m in bad] == ["manifest is not JSON"]
+    manifest.write_bytes(b'{"files": [{"name": "' + b"\xff" + b'"}]}')
+    status = archive_status(root)
+    assert [m["problem"] for m in status["manifests"] if m["state"] == "invalid"] == [
+        "manifest is not JSON"
+    ]
+
+
+def test_a_csv_cell_over_the_field_limit_is_unreadable(tmp_path):
+    root = _archive(tmp_path)
+    body = (DAY_HEADER + "2020-01-02," + "9" * 200_000 + ",1,1,1,1\n").encode()
+    (root / "day_by_symbol" / "CCC_day.csv").write_bytes(body)
+    status = archive_status(root)
+    assert _files(status)["day_by_symbol/CCC_day.csv"]["status"] == "unreadable"
+    assert status["counts"]["unreadable"] == 1 and status["counts"]["extra"] == 0
+    assert status["coverage"]["day_by_symbol"]["unverified_files"] == 1
+    assert status["coverage"]["day_by_symbol"]["rows"] == 3  # its rows are not counted
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+def test_an_unreadable_file_or_manifest_is_reported_not_raised(tmp_path):
+    root = _archive(tmp_path)
+    data = root / "day_by_symbol" / "AAA_day.csv"
+    manifest = root / "day_by_date" / "last-21-days_manifest.json"
+    data.chmod(0)
+    manifest.chmod(0)
+    try:
+        status = archive_status(root)
+    finally:
+        data.chmod(0o600)
+        manifest.chmod(0o600)
+    assert _files(status)["day_by_symbol/AAA_day.csv"]["status"] == "unreadable"
+    bad = [m for m in status["manifests"] if m["state"] == "invalid"]
+    assert [(m["problem"], m["sha256"]) for m in bad] == [("manifest is unreadable", None)]
+    assert str(tmp_path) not in json.dumps(status)
+
+
+def test_a_fifo_or_an_unencodable_file_name_on_disk_is_reported(tmp_path):
+    root = _archive(tmp_path)
+    os.mkfifo(root / "day_by_symbol" / "pipe.csv")
+    (root / os.fsdecode(b"bad\xffname.csv")).write_bytes(b"x")
+    status = archive_status(root)
+    files = _files(status)
+    assert files["day_by_symbol/pipe.csv"]["status"] == "special_file"
+    assert files["#unnamed-0"]["status"] == "invalid_name"
+    assert status["state"] == "mismatch"
+    json.dumps(status).encode("utf-8")  # strict: no surrogate escapes leak out
+
+
+def test_a_date_that_is_not_a_calendar_date_is_ignored(tmp_path):
+    root = _archive(tmp_path)
+    body = (DAY_HEADER + "9999-99-99,1,1,1,1,1\n2022-01-0212,1,1,1,1,1\n").encode()
+    (root / "day_by_symbol" / "CCC_day.csv").write_bytes(body)
+    coverage = archive_status(root)["coverage"]["day_by_symbol"]
+    assert coverage["last_date"] == "2021-06-01" and coverage["rows"] == 5
+
+
+def test_the_listed_problems_are_capped_and_flagged(tmp_path):
+    more = [{"name": f"Z{i}_day.csv", "bytes": 1, "sha256": "0" * 64} for i in range(5)]
+    status = archive_status(_archive(tmp_path, more=more), max_listed=3)
+    assert len(status["files"]) == 3 and status["files_truncated"] is True
+    assert status["counts"]["missing"] == 5
 
 
 # -- route and tool ------------------------------------------------------------------------
@@ -228,6 +375,19 @@ def test_the_route_reads_only_the_configured_root_and_needs_data_read(tmp_path, 
     trading["on"] = False
     off = client.get(url, headers=reader)
     assert off.status_code == 409 and off.json()["code"] == "trading_module_disabled"
+    assert client.get(url).status_code in {401, 403}  # credentials first: no enable-state leak
+
+
+def test_the_route_answers_malformed_content_without_a_server_error(tmp_path, trading):
+    root = _archive(tmp_path, more=[{"name": "\ud800.csv", "bytes": 1, "sha256": "0" * 64}])
+    os.mkfifo(root / "day_by_symbol" / "pipe.csv")
+    (root / os.fsdecode(b"bad\xffname.csv")).write_bytes(b"x")
+    env, client = _world(tmp_path, {ARCHIVE_CONNECTOR_ID: {"settings": {"local_root": str(root)}}})
+    answer = client.get(PREFIX + STATUS_PATH, headers=_agent(env, ["data:read"], "reader"))
+    assert answer.status_code == 200, answer.text
+    counts = answer.json()["counts"]
+    assert counts["invalid_name"] == 2 and counts["special_file"] == 1
+    assert str(tmp_path) not in answer.text
 
 
 def test_the_route_refuses_without_a_configured_archive(tmp_path, trading):

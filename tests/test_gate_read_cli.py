@@ -162,13 +162,17 @@ def test_validate_prints_the_dry_run(tmp_path, capsys):
     assert _state(env) == before
 
 
-def test_historicaldata_status_prints_the_archive_status(tmp_path, capsys):
+def test_historicaldata_status_prints_the_archive_status(tmp_path, capsys, monkeypatch):
     from tessera_trading_historicaldata.status import archive_status
     from tessera_trading_historicaldata.status_surfaces import main
     from test_trading_historicaldata_status import _archive
 
+    from tessera_control import research_modules
+
+    monkeypatch.setattr(research_modules, "module_ids", lambda: ("tessera.trading",))
     root = _archive(tmp_path)
-    assert main(["historicaldata-status", str(root)]) == 0
+    argv = ["historicaldata-status", str(root), "--state-dir", str(tmp_path / "state")]
+    assert main(argv) == 0
     printed = json.loads(capsys.readouterr().out)
     assert printed == json.loads(json.dumps(archive_status(root)))
     assert printed["state"] == "ok"

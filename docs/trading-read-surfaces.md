@@ -115,8 +115,11 @@ response is `{"state": "ok" | "mismatch", "manifests": [...], "counts": {...},
 "files": [...], "files_truncated": bool, "coverage": {...}}`:
 
 - `files` lists each file whose status is not `ok`: `missing`,
-  `digest_mismatch`, `outside_root` or `extra`. Each entry gives the expected
-  and actual SHA-256 and byte counts.
+  `digest_mismatch`, `outside_root`, `extra`, `invalid_name`, `invalid_entry`
+  (no integer `bytes` or no well-formed `sha256`), `unreadable` or
+  `special_file` (a FIFO, socket or device). Each entry gives the expected
+  and actual SHA-256 and byte counts. At most 1000 are listed; past that,
+  `files_truncated` is true. `counts` always covers every file.
 - `coverage` gives, for each dataset, the number of files, rows and symbols and
   the first and last date.
 
@@ -126,15 +129,25 @@ Configuration and safety:
   the operator set in `research-data.json`:
   `{"connectors": {"trading.historicaldata.archive": {"settings": {"local_root":
   "/absolute/placeholder/path"}}}}`. They never echo that root back.
-- A manifest entry that would leave the archive root, through an absolute path,
-  `..` or a symlink, is reported as `outside_root` and is never read.
+- Names must use only letters, digits, `.`, `_`, `-` and `/`, be 1 to 255
+  characters, be relative and have no empty, `.` or `..` segment. A manifest
+  entry or file on disk whose name fails this is `invalid_name`. It is never
+  read, and its name is not echoed: `path` is a placeholder
+  (`<manifest>#entry-<n>` or `#unnamed-<n>`).
+- A manifest entry reached through a symlink is reported as `outside_root` and
+  is never read.
+- Malformed content never fails the read. A manifest that cannot be read or
+  parsed is `invalid` with a fixed `problem` text. A file that cannot be read,
+  or a CSV that cannot be parsed, is `unreadable`. No exception text or
+  absolute path reaches the output.
 - The output contains only relative file names, hashes and counts, never row
   values.
 - The route refuses with 409 in these cases:
   - `trading_module_disabled`: the trading module is not enabled. In that case
-    the MCP tool is not registered either.
-  - `archive_not_configured`, `archive_missing` or `manifest_missing`: the
-    archive is not set up.
+    the MCP tool is not registered either. Credentials are checked first, so a
+    caller without credentials gets 401 or 403 whether or not trading is on.
+  - `archive_not_configured`, `archive_missing`, `archive_unreadable` or
+    `manifest_missing`: the archive is not set up or cannot be listed.
   - `archive_status_busy`: another status read is running. Only one runs at a
     time in each process.
 - Each read hashes the whole archive, so a read can be slow for a large archive.
@@ -158,18 +171,21 @@ authenticate with `--owner-header <file>`.
 | `tessera ledger scores <program_id>` / `score <program_id> <score_id>` | `GET /attempt-programs/{id}/scores` / `.../scores/{score_id}` |
 | `tessera ledger holdout-claims --project-id <id> [--partition-digest <d>]` | `GET /projects/{id}/holdout-claims` |
 | `tessera ledger campaign-holdout <campaign_id>` | `GET /campaigns/{id}/holdout` |
-| `tessera trading historicaldata-status <archive-path>` | local only; no control-plane call |
+| `tessera trading historicaldata-status <archive-path> [--state-dir <dir>]` | local only; no control-plane call |
 
 - **Ledger cursor.** The `ledger` program verbs accept `--as-of-cursor` to read
   as of an earlier ledger cursor.
 - **Existing routes.** The `ledger` verbs call ledger routes that already
   existed, so this work adds no HTTP routes for them.
 - **`historicaldata-status`.** This verb reads a local archive path that the
-  operator names, and it does not check whether the trading module is enabled.
-  It exits with:
+  operator names. Like the securitymaster CLI, it first loads the instance's
+  enabled modules from `--state-dir` (default `$TESSERA_STATE_DIR`, then the
+  current directory) and refuses with `trading_module_disabled` unless the
+  trading module is enabled there. It exits with:
   - 0 when every file verifies;
   - 1 on any mismatch;
-  - 2 when the archive or its manifest is missing.
+  - 2 when the trading module is not enabled, or the archive or its manifest is
+    missing.
 
 ## Numbering
 

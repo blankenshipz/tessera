@@ -5,12 +5,16 @@ Exposed only through the Trading plugin entry points core reads in
 
 * ``tessera.trading.routers`` -> :func:`build_router`:
   ``GET /trading/data/historicaldata/archive-status``. ``data:read`` (or a human of the
-  instance); refuses with ``trading_module_disabled`` until the module is enabled.
+  instance); credentials are checked first (401/403 whether or not trading is on), then it
+  refuses with ``trading_module_disabled`` until the module is enabled.
 * ``tessera.trading.mcp_tools`` -> :func:`register_status_tools`: the
   ``tessera_trading_historicaldata_archive_status`` tool (``data:read``); registers nothing
   outside the trading scope.
 * ``tessera.trading.cli`` -> :func:`add_parser`: ``tessera trading historicaldata-status
-  <archive-path>``, run locally by the operator on their own path.
+  <archive-path> [--state-dir DIR]``, run locally by the operator on their own path. Like the
+  securitymaster CLI it loads the instance's enabled modules from ``--state-dir`` (default
+  ``$TESSERA_STATE_DIR`` or ``.``) and refuses with ``trading_module_disabled`` unless the
+  trading module is enabled there.
 
 The route and tool take **no path**: they read only the ``local_root`` the operator set for
 the ``trading.historicaldata.archive`` connector in ``research-data.json``, so a caller cannot
@@ -22,6 +26,7 @@ runs at a time per process (hashing a whole library is slow); a second gets
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import threading
 from pathlib import Path
@@ -48,6 +53,7 @@ CONFLICT_CODES = {
     "data_config_invalid": "research-data.json is unsafe or invalid",
     "archive_not_configured": "the operator config sets no local_root for " + ARCHIVE_CONNECTOR_ID,
     "archive_missing": "the configured archive root is not an existing directory",
+    "archive_unreadable": "a folder in the configured archive cannot be listed",
     "manifest_missing": "no manifest.json under the configured archive root",
     "archive_status_busy": "another archive status read is running; retry later",
 }
@@ -82,8 +88,8 @@ class _Out(BaseModel):
 
 class ManifestOut(_Out):
     path: str
-    sha256: str
-    bytes: int
+    sha256: str | None
+    bytes: int | None
     state: Literal["ok", "invalid"]
     problem: str | None
     entries: int
@@ -91,7 +97,17 @@ class ManifestOut(_Out):
 
 class FileOut(_Out):
     path: str
-    status: Literal["ok", "missing", "digest_mismatch", "outside_root", "extra"]
+    status: Literal[
+        "ok",
+        "missing",
+        "digest_mismatch",
+        "outside_root",
+        "extra",
+        "invalid_name",
+        "invalid_entry",
+        "unreadable",
+        "special_file",
+    ]
     expected_sha256: str | None
     actual_sha256: str | None
     expected_bytes: int | None
@@ -141,14 +157,14 @@ def build_router() -> APIRouter:
         prefix=PREFIX,
         route_class=CodedErrorRoute,
         tags=["trading-historicaldata", "experimental"],
-        dependencies=[Depends(_gate)],
     )
 
     @router.get(STATUS_PATH, response_model=ArchiveStatusOut, responses=_RESPONSES)
     def archive_status_route(actor: Actor, store: Store) -> dict[str, Any]:
         """Manifest verification and coverage counts for the operator-configured vendor
         archive: hashes and counts only, never row content. Takes no path. Writes nothing."""
-        store.authorize(actor, "read")
+        store.authorize(actor, "read")  # before the module gate: no enable-state leak
+        _gate()
         config = store.data_config()
         try:
             return operator_archive_status(config)
@@ -176,11 +192,13 @@ def register_status_tools(server, client, actions: frozenset[str] | None = None)
     @server.tool(annotations=read)
     async def tessera_trading_historicaldata_archive_status() -> dict[str, Any]:
         """Verify the operator's HistoricalData archive against its manifests and count its
-        coverage. ``files`` lists every file that is ``missing``, ``digest_mismatch``,
-        ``outside_root`` (a manifest entry escaping the archive, never read) or ``extra``
-        (on disk, in no manifest), with expected and actual SHA-256; ``coverage`` gives per
-        dataset files, rows, symbols and first/last date. Hashes and counts only; reads
-        only the operator-configured archive; changes nothing.
+        coverage. ``files`` lists (up to 1000, then ``files_truncated``) every file that is
+        ``missing``, ``digest_mismatch``, ``outside_root`` (reached through a symlink, never
+        read), ``extra`` (on disk, in no manifest), ``invalid_name`` (name not echoed),
+        ``invalid_entry`` (no bytes or sha256), ``unreadable`` or ``special_file``, with
+        expected and actual SHA-256; ``coverage`` gives per dataset files, rows, symbols and
+        first/last date. Hashes and counts only; reads only the operator-configured archive;
+        changes nothing.
         """
         return await client.research_get(PREFIX + STATUS_PATH, None, {})
 
@@ -196,6 +214,7 @@ def add_parser(subcommands) -> argparse.ArgumentParser:
         help="verify a local HistoricalData archive against its manifests (read-only)",
     )
     command.add_argument("archive_path", type=Path, help="the local archive root")
+    command.add_argument("--state-dir", type=Path, default=None, help="the instance state dir")
     command.add_argument(
         "--max-listed", type=int, default=1000, help="list at most this many problem files"
     )
@@ -205,7 +224,16 @@ def add_parser(subcommands) -> argparse.ArgumentParser:
 
 def run(arguments: argparse.Namespace) -> int:
     """Local and read-only: the operator names their own archive path. Exit 0 when every
-    file verifies, 1 on any mismatch, 2 when the archive or its manifest is missing."""
+    file verifies, 1 on any mismatch, 2 when the trading module is not enabled for the
+    instance at ``--state-dir`` or the archive or its manifest is missing."""
+    from tessera_control.trading_plugins import configure_for_state
+
+    state_dir = getattr(arguments, "state_dir", None)
+    configure_for_state(Path(state_dir or os.environ.get("TESSERA_STATE_DIR", ".")))
+    problem = trading_scope_problem()
+    if problem is not None:
+        print(f"trading_module_disabled: {problem}", file=sys.stderr)
+        return 2
     try:
         status = archive_status(arguments.archive_path, max_listed=arguments.max_listed)
     except ArchiveStatusError as error:
