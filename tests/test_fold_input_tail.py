@@ -436,3 +436,62 @@ def test_a_tail_above_the_core_bound_is_refused(env, monkeypatch, tmp_path):
     _declare(monkeypatch, 121)
     assert "exceeds 120" in _refused(env, files, tail=121)
     assert "sealed window" in _sealed_refusal(env, monkeypatch, files, tail=121)
+
+
+# Only an event-bounded dated-rows cut can use the tail (review follow-up).
+
+
+def test_tail_does_not_admit_an_artifact_test_input(env, monkeypatch, tmp_path):
+    """A prior campaign's output, even one wrapping an event-bounded cut, is dated by its
+    source campaign's as_of and gets no tail: it cannot be a declared test input, and as a
+    plain input it keeps the training-end refusal."""
+    from test_availability_inputs import _artifact, _gate, _snap, _source_json, _with_inputs
+
+    _declare(monkeypatch)
+    source = _source_json(env, _snap(env, "test_cut", "snap_test_cut"), as_of=HOLDS_BAR)
+    connection = _db(
+        env, campaigns=[("camp_src", source)], locks=[("lock_fold1", _lock_json(_fold(30)))]
+    )
+    connection.executemany(
+        "INSERT INTO snapshot_files VALUES ('snap_test_cut', ?, ?)",
+        list(_bounded(tmp_path).items()),
+    )
+    artifact = _artifact("camp_src") | {"name": "test_cut"}
+    gate = _gate(env)
+    gate["gate_evidence"]["test_inputs"] = ["test_cut"]
+    # It cannot be declared a test input at all: the spec names only snapshot inputs there.
+    with pytest.raises(ValueError, match="test_inputs must name snapshot inputs"):
+        _with_inputs(env, artifact, as_of=SPEC_AS_OF, **gate)
+    # Undeclared, it keeps the training-end cap even though the plan declares a tail.
+    spec = _with_inputs(env, artifact, as_of=SPEC_AS_OF, **_gate(env)).model_copy(
+        update={"module_id": "tessera.trading"}
+    )
+    with pytest.raises(AvailabilityRefused) as caught:
+        check_spec_availability(connection, spec)
+    assert caught.value.code == AS_OF_AFTER_FOLD_TRAIN_END
+    assert "test_cut" in str(caught.value)
+
+
+def test_tail_refuses_a_log_export_carrying_an_event_bound(env, monkeypatch, tmp_path):
+    from tessera_control.dated_rows import write_log_export
+
+    _declare(monkeypatch)
+    log = _ingested(tmp_path, ["2026-12-29", "2026-12-30", "2026-12-31"])
+    write_log_export(log, tmp_path / "log")
+    rows = (tmp_path / "log" / CUT_ROWS).read_bytes()
+    manifest = json.loads((tmp_path / "log" / CUT_MANIFEST).read_bytes())
+    assert manifest["kind"] == "log"
+    # Without an event claim a log export is not event-bounded: today's refusal.
+    spec = _spec_for(env).model_copy(update={"as_of": "2027-04-01T00:00:00Z"})
+    plain = {CUT_MANIFEST: json.dumps(manifest).encode(), CUT_ROWS: rows}
+    with pytest.raises(AvailabilityRefused) as caught:
+        check_spec_availability(_tail_db(env, plain), spec)
+    assert caught.value.code == AS_OF_AFTER_FOLD_TEST_END
+    # A hand-added event claim does not make it one; it is refused outright.
+    claim = json.loads(_bounded(tmp_path / "claim")[CUT_MANIFEST])
+    claimed = manifest | {key: claim[key] for key in ("event_bound", "row_date_coverage")}
+    with pytest.raises(AvailabilityRefused) as caught:
+        check_spec_availability(
+            _tail_db(env, {CUT_MANIFEST: json.dumps(claimed).encode(), CUT_ROWS: rows}), spec
+        )
+    assert "event" in str(caught.value)
