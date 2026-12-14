@@ -501,11 +501,17 @@ The stored binding gains `stage_key` when the plan names the scored stage, and
 lock set (`split_lock_ids`), so the score itself names every lock it rests on.
 
 **Named output.** `scoring.gate_output: "<output path>"` (optional, omitted when absent; a relative
-POSIX path with no empty, `.` or `..` segment). When the locked plan sets it, the returns must be
-the scored attempt's output recorded at that path (the stage's declared output `path`). Another
-output of the same stage, or a scored stage with no output at that path, is
-`score_output_unbound`. The binding does not change. A plan without `gate_output` accepts any
-output of the scored stage, as before.
+POSIX path with no empty, `.` or `..` segment and no leading or trailing whitespace). It requires
+`scoring.gate_stage`: without a named stage the path would bind on whichever gate stage matched
+first, so plan validation refuses `gate_output` alone (`plan_gate_output_without_stage`, carried
+in the validation message), and a stored plan that carries it alone fails closed with
+`scoring_terms_missing` when a score is proposed. When the locked plan sets it, the returns must
+be the scored attempt's output recorded at that path (the stage's declared output `path`),
+compared as an exact string. A declared output path may in principle carry edge whitespace, but a
+plan path that does would refuse every score or bind a path that only looks like another, so the
+plan refuses it. Another output of the same stage, or a scored stage with no output at that path,
+is `score_output_unbound`. The output path adds nothing to the binding. A plan without
+`gate_output` accepts any output of the scored stage, as before.
 
 **Score ordinal.** A stored gate score carries `plan_ordinal`, its position among gate scores
 recorded under the same plan digest in any program (1 for the first), and `plan_not_first`,

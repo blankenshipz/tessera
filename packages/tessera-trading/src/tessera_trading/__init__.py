@@ -237,6 +237,8 @@ def _unique(values: list[str], what: str) -> None:
         raise ValueError(f"scoring.{what} repeats a name")
 
 
+# Refusal code (carried in the validation message): an output path with no stage to bind it to.
+PLAN_GATE_OUTPUT_WITHOUT_STAGE = "plan_gate_output_without_stage"
 # The scoring keys that describe a score, so an unscored plan may set none of them.
 UNSCORED_EXCLUDES = (
     "gate_stage",
@@ -283,7 +285,10 @@ class Scoring(_OmitNone):
     def _relative_output(cls, value: str | None) -> str | None:
         problem = None if value is None else folder_path_problem(value)
         if problem is None and value is not None and value != value.strip():
-            # A recorded output path never carries it, so the plan would refuse every score.
+            # The binding compares this string exactly with the scored stage's declared output
+            # path. A declared path may in principle carry edge whitespace, but a plan path
+            # that does would refuse every score or bind a path that only looks like another,
+            # so the plan keeps one unambiguous spelling.
             problem = "must not start or end with whitespace"
         if problem is not None:
             raise ValueError(f"scoring.gate_output {problem}")
@@ -305,6 +310,12 @@ class Scoring(_OmitNone):
                     raise ValueError(
                         f"scoring.unscored excludes scoring.{name}: an unscored plan takes no score"
                     )
+        elif self.gate_output is not None and self.gate_stage is None:
+            # Without a named stage the path would bind on whichever gate stage matched first.
+            raise ValueError(
+                f"{PLAN_GATE_OUTPUT_WITHOUT_STAGE}: scoring.gate_output requires"
+                " scoring.gate_stage, the stage whose output it names"
+            )
         return self
 
 

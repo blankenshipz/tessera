@@ -53,7 +53,8 @@ def test_only_true_is_a_marker(value):
 
 @pytest.mark.parametrize("key", sorted(EXCLUDED))
 def test_the_marker_excludes_every_key_that_describes_a_score(key):
-    _validate(**{key: EXCLUDED[key]})  # valid on an ordinary plan
+    paired = {"gate_stage": EXCLUDED["gate_stage"]} if key == "gate_output" else {}
+    _validate(**paired, **{key: EXCLUDED[key]})  # valid on an ordinary plan
     with pytest.raises(ValidationError, match=f"excludes scoring.{key}"):
         _validate(unscored=True, **{key: EXCLUDED[key]})
 

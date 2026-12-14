@@ -1030,7 +1030,10 @@ def _plan_unscored(terms: Mapping[str, Any]) -> bool:
 def _plan_gate_output(terms: Mapping[str, Any]) -> str | None:
     """The optional ``scoring.gate_output``: absent means any output of the scored stage;
     present, it must be a relative POSIX path with no empty, ``.`` or ``..`` segment and no
-    leading or trailing whitespace (a recorded output path never matches one)."""
+    leading or trailing whitespace. ``check_scored_output`` compares it exactly with the
+    recorded (declared) output path, which may in principle carry edge whitespace; a plan path
+    with it would refuse every score or bind a path that only looks like another, so it is
+    invalid. ``plan_scoring_terms`` also requires ``gate_stage`` beside it."""
     from .campaign_models import folder_path_problem
 
     if "gate_output" not in terms:
@@ -1197,7 +1200,7 @@ def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
         raise ScoreTermsRefused(
             SCORING_TERMS_MISSING, "the plan's scoring.periods_per_year is invalid"
         )
-    return PlanScoringTerms(
+    read = PlanScoringTerms(
         bps_per_turn=_number(terms.get("bps_per_turn"), "bps_per_turn", minimum=0.0),
         kill_threshold=_number(terms.get("kill_threshold"), "kill_threshold"),
         evidence_class=evidence,
@@ -1215,6 +1218,15 @@ def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
         gate_output=_plan_gate_output(terms),
         unscored=_plan_unscored(terms),
     )
+    if read.gate_output is not None and read.gate_stage is None:
+        # The plan model refuses this pairing; a stored plan carrying it fails closed, since
+        # the path would otherwise bind on whichever gate stage matched first.
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING,
+            "the plan's scoring.gate_output requires scoring.gate_stage, the stage whose "
+            "output it names",
+        )
+    return read
 
 
 def resolve_terms(requested: Mapping[str, Any], plan: PlanScoringTerms) -> dict[str, Any]:

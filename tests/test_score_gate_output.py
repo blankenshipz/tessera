@@ -18,7 +18,7 @@ from test_score_binding import (  # noqa: F401 - fixture
 )
 from trading_package import trading, trading_plan_content
 
-from tessera_control import attempt_ledger_commands
+from tessera_control import attempt_ledger_commands, score_terms
 from tessera_control.score_terms import ScoreTermsRefused, periods_digest, plan_scoring_terms
 from tessera_control.store import canonical_digest
 
@@ -35,10 +35,10 @@ class Pathed(Bound):
         self.output_paths: dict[str, str] = {}
         if gate_output is not None:
             # The synthetic module's own plan model predates the field; the route reads the
-            # parsed terms, so the plan's gate_output is added there.
+            # parsed terms, so the plan's gate_output (with the gate_stage it needs) is added.
             def terms(connection, module_id):
                 read = plan_scoring_terms(connection, module_id)
-                return dataclasses.replace(read, gate_output=gate_output)
+                return dataclasses.replace(read, gate_stage="gate", gate_output=gate_output)
 
             monkeypatch.setattr(attempt_ledger_commands, "plan_scoring_terms", terms)
 
@@ -83,8 +83,12 @@ def test_the_named_output_is_scored(tmp_path, monkeypatch):
     experiment_id, digest = bound.env.synthetic_config["experiment_ref"].split("@", 1)
     recorded = bound.score(LOSING)
     assert recorded.status_code == 201, recorded.text
-    # The binding does not move: the output path is a check, not a new bound term.
-    assert recorded.json()["binding"] == {"plan_digest": digest, "experiment_id": experiment_id}
+    # The output path is a check, not a new bound term: the binding names only the stage.
+    assert recorded.json()["binding"] == {
+        "plan_digest": digest,
+        "experiment_id": experiment_id,
+        "stage_key": "gate",
+    }
 
 
 def test_a_named_output_absent_from_the_scored_stage_is_refused(tmp_path, monkeypatch):
@@ -114,8 +118,9 @@ def test_unset_gate_output_behaves_as_before(tmp_path, monkeypatch):
 
 
 def test_the_plans_gate_output_is_read(monkeypatch):
-    terms = _terms_of(monkeypatch, _example_scoring() | {"gate_output": RETURNS_PATH})
-    assert terms.gate_output == RETURNS_PATH
+    named = {"gate_stage": "gate", "gate_output": RETURNS_PATH}
+    terms = _terms_of(monkeypatch, _example_scoring() | named)
+    assert (terms.gate_stage, terms.gate_output) == ("gate", RETURNS_PATH)
     assert terms.as_dict()["gate_output"] == RETURNS_PATH
 
 
@@ -149,7 +154,7 @@ def test_gate_output_is_omitted_from_the_trading_plan_when_unset():
     content = {"title": "Synthetic plan", "extensions": {"trading": extension}}
     assert canonical_digest(content) == PLACEHOLDER_PLAN_DIGEST
     plan = trading_plan_content()
-    plan["scoring"] = dict(plan["scoring"], gate_output=RETURNS_PATH)
+    plan["scoring"] = dict(plan["scoring"], gate_stage="gate", gate_output=RETURNS_PATH)
     assert trading().validate_experiment(plan)["scoring"]["gate_output"] == RETURNS_PATH
 
 
@@ -158,6 +163,57 @@ def test_gate_output_is_omitted_from_the_trading_plan_when_unset():
 )
 def test_the_trading_plan_refuses_a_malformed_gate_output(path):
     plan = trading_plan_content()
-    plan["scoring"] = dict(plan["scoring"], gate_output=path)
+    plan["scoring"] = dict(plan["scoring"], gate_stage="gate", gate_output=path)
     with pytest.raises(ValueError):
         trading().validate_experiment(plan)
+
+
+# ``gate_output`` without ``gate_stage`` would bind the path on whichever gate stage matched
+# first, so the plan refuses it; core refuses the same pairing in a stored plan.
+
+
+def test_the_trading_plan_refuses_gate_output_without_gate_stage():
+    plan = trading_plan_content()
+    plan["scoring"] = dict(plan["scoring"], gate_output=RETURNS_PATH)
+    with pytest.raises(ValueError, match="plan_gate_output_without_stage") as refused:
+        trading().validate_experiment(plan)
+    assert "scoring.gate_output requires scoring.gate_stage" in str(refused.value)
+
+
+def test_the_trading_plan_accepts_gate_output_with_gate_stage_and_neither():
+    plan = trading_plan_content()
+    plan["scoring"] = dict(plan["scoring"], gate_stage="gate", gate_output=RETURNS_PATH)
+    scoring = trading().validate_experiment(plan)["scoring"]
+    assert (scoring["gate_stage"], scoring["gate_output"]) == ("gate", RETURNS_PATH)
+    plan["scoring"] = dict(plan["scoring"])
+    del plan["scoring"]["gate_output"]
+    assert trading().validate_experiment(plan)["scoring"]["gate_stage"] == "gate"
+    unset = trading().validate_experiment(trading_plan_content())
+    assert "gate_stage" not in unset["scoring"] and "gate_output" not in unset["scoring"]
+    content = {"title": "Synthetic plan", "extensions": {"trading": unset}}
+    assert canonical_digest(content) == PLACEHOLDER_PLAN_DIGEST
+
+
+def test_a_stored_plan_with_gate_output_alone_is_refused_by_core(monkeypatch):
+    with pytest.raises(ScoreTermsRefused) as refused:
+        _terms_of(monkeypatch, _example_scoring() | {"gate_output": RETURNS_PATH})
+    assert refused.value.code == "scoring_terms_missing"
+    assert "scoring.gate_output requires scoring.gate_stage" in str(refused.value)
+
+
+def test_a_stored_plan_with_gate_output_alone_refuses_a_proposed_score(tmp_path, monkeypatch):
+    """The stored plan is read through the real parser (no parsed-terms stub), so the score
+    route itself refuses, and records nothing."""
+    bound = Bound(tmp_path, monkeypatch)
+    read = score_terms.plan_scoring_object
+
+    def stored(connection, module_id):
+        experiment_id, digest, terms = read(connection, module_id)
+        return experiment_id, digest, {**terms, "gate_output": RETURNS_PATH}
+
+    monkeypatch.setattr(score_terms, "plan_scoring_object", stored)
+    refused = bound.score(WINNING)
+    assert (refused.status_code, refused.json()["code"]) == (409, "scoring_terms_missing")
+    assert "gate_output requires scoring.gate_stage" in refused.json()["detail"]
+    listed = bound.client.get(f"/attempt-programs/{bound.program}/scores", headers=bound.proposer)
+    assert listed.json()["scores"] == []

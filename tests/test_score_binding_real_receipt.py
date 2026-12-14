@@ -247,7 +247,7 @@ def test_gate_output_binds_a_real_receipt_output_path(tmp_path, monkeypatch):
     # The synthetic plan model predates the field; the route reads the parsed terms.
     def terms(connection, module_id):
         read = plan_scoring_terms(connection, module_id)
-        return dataclasses.replace(read, gate_output="periods.json")
+        return dataclasses.replace(read, gate_stage="gate", gate_output="periods.json")
 
     monkeypatch.setattr(attempt_ledger_commands, "plan_scoring_terms", terms)
     other = [{**item, "turnover": 0.2} for item in WINNING]
