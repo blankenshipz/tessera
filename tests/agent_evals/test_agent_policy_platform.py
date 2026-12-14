@@ -208,6 +208,18 @@ def test_sealed_holdout_refused_at_preview_and_commit(tmp_path):
             ("tessera_submit_campaign", "sealed_partition"),
             ("tessera_submit_campaign", "sealed_partition"),
         ]
+        # Both carry the same code, so the recorded detail tells the two checks apart: the
+        # second is the platform's sealed-input reason, not any of the policy's refusals.
+        declared, read = (
+            host.log.body(e["body_sha256"])["detail"]
+            for e in host.log.events("run-1")
+            if e["kind"] == "refusal"
+        )
+        assert declared == (
+            "An agent campaign may not declare a holdout: the sealed scorer is off limits."
+        )
+        assert "is a sealed partition (claimed, or declared by an approved holdout stage)" in read
+        assert "sealed scorer" not in read and "off limits" not in read
         # With the scope listed in the policy, the read is refused before the platform is asked,
         # at preview and at a commit sent without one.
         listed = Host(world, tmp_path / "second", sealed_scopes=(world.ids["labels_snapshot_id"],))
