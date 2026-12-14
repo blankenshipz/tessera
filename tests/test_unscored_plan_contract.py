@@ -11,7 +11,11 @@ from test_score_binding import _terms_of
 from test_trading_lock_requires_seal import SNAPSHOT, _holdout
 from trading_package import trading, trading_plan_content
 
-from tessera_control.score_terms import SCORING_TERMS_MISSING, ScoreTermsRefused
+from tessera_control.score_terms import (
+    SCORING_TERMS_MISSING,
+    UNSCORED_EXCLUDES,
+    ScoreTermsRefused,
+)
 
 BASE = trading().example_experiment()["scoring"]
 EXCLUDED = {
@@ -82,3 +86,9 @@ def test_the_core_refuses_a_marker_beside_a_score_key(monkeypatch, key):
         _terms_of(monkeypatch, {**BASE, "unscored": True, key: EXCLUDED[key]})
     assert refused.value.code == SCORING_TERMS_MISSING
     assert "scoring.unscored" in str(refused.value)
+
+
+def test_the_core_and_trading_exclude_the_same_scoring_keys():
+    """The package keeps its own copy (it does not import core internals); they must agree."""
+    assert trading().UNSCORED_EXCLUDES == UNSCORED_EXCLUDES
+    assert set(UNSCORED_EXCLUDES) == set(EXCLUDED)

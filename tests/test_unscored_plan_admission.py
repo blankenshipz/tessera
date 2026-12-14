@@ -1,4 +1,4 @@
-"""Probe: what an unscored (plan-0-style) study needs from the platform.
+"""An unscored (plan-0-style) study, end to end on the platform.
 
 An unscored plan is a locked plan with valid scoring terms (the format requires them) that
 marks ``scoring.unscored: true``, whose campaign has no gate stage and submits nothing for
@@ -69,7 +69,8 @@ def _unscored_spec(real: Real, keys=("summary",), outputs=(SUMMARY,)) -> dict:
 
 
 def _bypass_admission(monkeypatch) -> None:
-    """Skip the required checks so a later link can be probed while link 3 is refused."""
+    """Skip the required checks, only so a run admission refuses (a gate stage under an
+    unscored plan) exists for the score refusals to be tested against."""
     monkeypatch.setattr(campaign_store, "check_required_checks", lambda *_args: None)
 
 
@@ -157,8 +158,8 @@ def test_link2_unscored_plan_locks_and_enables_through_the_routes(tmp_path):
 
 
 def test_link3_lane3_planned_stage_check_does_not_refuse_an_unscored_plan(tmp_path):
-    """Lane 3's own check, alone: a plan that names no stage admits a spec with no gate
-    stage. (The refusal in the end-to-end tests below comes from an earlier rule.)"""
+    """The scored-stage check, alone: a plan that names no stage admits a spec with no gate
+    stage."""
     real = _unscored(tmp_path)
     spec = campaign_store.parse_spec_json(json.dumps(_unscored_spec(real)))
     connection = _connect(real.env.state / "tessera.sqlite3")
@@ -176,13 +177,9 @@ def test_link3_strict_campaign_without_gate_stage_is_admitted_at_submit(tmp_path
 
 
 @pytest.mark.parametrize("keys", [("summary",), ("prepare", "summary")])
-def test_link3_strict_campaign_without_gate_stage_is_admitted_at_approval(
-    tmp_path, monkeypatch, keys
-):
+def test_link3_strict_campaign_without_gate_stage_is_admitted_at_approval(tmp_path, keys):
     real = _unscored(tmp_path)
-    with monkeypatch.context() as patch:
-        _bypass_admission(patch)  # isolate approval from the submit-time refusal
-        submitted = real.env.submit(spec=_unscored_spec(real, keys))
+    submitted = real.env.submit(spec=_unscored_spec(real, keys))
     assert real.env.approve(submitted)["status"] != "submitted"
 
 
@@ -238,6 +235,19 @@ def test_link3_each_admission_check_alone_applies_the_unscored_rules(tmp_path, c
         _check(real, real.spec(), (check,))
     assert (refused.value.code, refused.value.check) == ("score_plan_unscored", check)
     assert "gate stage" in str(refused.value)
+
+
+def test_link3_an_unscored_campaign_binding_the_plan_at_another_digest_is_refused(tmp_path):
+    """Binding the plan's id at a digest that is not its current locked one does not count as
+    binding the unscored plan."""
+    real = _unscored(tmp_path)
+    spec = _unscored_spec(real)
+    spec["experiments"][0]["content_digest"] = "f" * 64  # placeholder digest, not the plan's
+    for check in ("purged_walk_forward", "beat_baseline_and_null"):
+        with pytest.raises(RequiredCheckRefused) as refused:
+            _check(real, spec, (check,))
+        assert refused.value.code == "score_plan_unscored"
+        assert "bind the unscored plan" in str(refused.value)
 
 
 def test_link3_a_gate_binding_without_a_gate_stage_is_refused(tmp_path):
@@ -305,15 +315,6 @@ def test_link4_unscored_run_is_receipted_and_counted_without_a_score(tmp_path):
     _assert_counted_without_score(real, _run_unscored(real, _unscored_spec(real)), n_before)
 
 
-def test_link4_ledger_half_counts_an_unscored_run(tmp_path, monkeypatch):
-    """The ledger half alone, with admission bypassed: the runner's completion counts a
-    receipted run that submitted nothing for scoring."""
-    real = _unscored(tmp_path)
-    _bypass_admission(monkeypatch)
-    n_before, _, _ = _ledger(real)
-    _assert_counted_without_score(real, _run_unscored(real, _unscored_spec(real)), n_before)
-
-
 # Link 5: nothing can score it later.
 
 
@@ -332,11 +333,9 @@ def _gate_run_under_unscored_plan(real: Real, monkeypatch) -> str:
     return campaign_id
 
 
-def test_link5_returns_from_the_unscored_campaign_cannot_be_gate_scored(tmp_path, monkeypatch):
-    """Even if a non-gate stage wrote returns bytes, they are not gate evidence (admission
-    bypassed so the run exists)."""
+def test_link5_returns_from_the_unscored_campaign_cannot_be_gate_scored(tmp_path):
+    """Even if a non-gate stage wrote returns bytes, they are not gate evidence."""
     real = _unscored(tmp_path)
-    _bypass_admission(monkeypatch)
     returns = {"name": "returns", "path": "periods.json", "kind": "other", "max_bytes": 16384}
     spec = _unscored_spec(real, outputs=(SUMMARY, returns))
     files = {"summary.json": SUMMARY_BYTES, "periods.json": periods_bytes(WINNING).decode()}
@@ -348,9 +347,8 @@ def test_link5_returns_from_the_unscored_campaign_cannot_be_gate_scored(tmp_path
 
 def test_link5_a_later_gate_campaign_under_the_unscored_plan_is_refused(tmp_path, monkeypatch):
     real = _unscored(tmp_path)
-    with monkeypatch.context() as patch:
-        _bypass_admission(patch)
-        _run_unscored(real, _unscored_spec(real))
+    first = _run_unscored(real, _unscored_spec(real))
+    assert real.world.status(first) == "succeeded", dump(real.world, first)
     later = _gate_run_under_unscored_plan(real, monkeypatch)
     _refused(real.score(later))
     assert _ledger(real)[2] == []
@@ -405,6 +403,19 @@ def test_link5_superseding_the_unscored_plan_never_scores_the_old_run(tmp_path, 
     counted = {a["campaign_id"] for a in attempts if a["counts_toward_n"]}
     assert {old, fresh} <= counted
     assert [s["campaign_id"] for s in scores] == [fresh]
+
+
+def test_link5_an_admitted_summary_run_never_scores_after_supersession(tmp_path):
+    """The honest path: a summary-only run admitted with no bypass, then the plan amended to a
+    scored version. The old run's receipt names the unscored digest, so it never scores."""
+    real = _unscored(tmp_path)
+    old = _run_unscored(real, _unscored_spec(real))
+    assert real.world.status(old) == "succeeded", dump(real.world, old)
+    real.amend_plan("p2")
+    _refused(real.score(old, key="g-old"))
+    _refused(real.score(old, key="d-old", role="diagnostic", bps_per_turn=0.0))
+    _refused(real.score(old, key="l-old", role="diagnostic", bps_per_turn=0.0, label="example"))
+    assert _ledger(real)[2] == []
 
 
 def test_link5_a_scored_plan_superseded_by_an_unscored_one_stops_scoring(tmp_path):

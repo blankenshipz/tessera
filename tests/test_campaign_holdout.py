@@ -1441,7 +1441,7 @@ def test_a_copy_is_refused_where_the_pinned_holdout_stage_is_admitted(tmp_path, 
     assert _check(world, _pinned(world.env, labels, recorded)) is None
 
 
-def _relock(world: World, holdout: dict) -> None:
+def _relock(world: World, holdout: dict, **changes) -> None:
     """Lock a new synthetic plan version and bind the enabled module to it (a relock)."""
     from synthetic_module_fixture import synthetic, synthetic_plan_content
     from test_research_split_checks import PLAN, _locked
@@ -1450,7 +1450,7 @@ def _relock(world: World, holdout: dict) -> None:
     from tessera_control.research_modules import stamp_registered_config
 
     kill = [{"metric": "synthetic.net_sharpe", "comparison": "le", "threshold": 0}]
-    content = synthetic_plan_content(**{**PLAN, "sealed_holdout": holdout})
+    content = synthetic_plan_content(**{**PLAN, "sealed_holdout": holdout, **changes})
     plan, digest = _locked(
         world.env, "plan", {"kill_conditions": kill, "extensions": {"synthetic": content}}
     )
@@ -1488,6 +1488,45 @@ def test_a_second_campaign_is_refused_even_with_a_new_scope(tmp_path, _modules, 
         assert plan_claim_problem(connection, normal, normal.stage("final")) is None
     finally:
         connection.close()
+
+
+def test_an_unscored_plan_authorises_no_claim_even_beside_a_claim_scope(
+    tmp_path, _modules, monkeypatch
+):
+    """A module whose plan model let ``scoring.unscored`` stand beside a claim scope (the
+    synthetic model refuses the pair; its readers are stubbed here) still opens nothing: the
+    claim check reads the raw marker itself, without the admission checks running."""
+    import synthetic_research_module
+    from synthetic_module_fixture import synthetic_plan_content
+    from test_research_split_checks import PLAN
+
+    from tessera_control.campaign_holdout import plan_claim_problem
+    from tessera_control.campaign_models import normalize, parse_spec
+    from tessera_control.store import _connect
+
+    world, labels, recorded = _plan_world(tmp_path)
+    spec = _pinned(world.env, labels, recorded)
+    assert _check(world, spec) is None  # the scored plan authorises this claim
+    monkeypatch.setattr(synthetic_research_module, "validate_experiment", lambda e: dict(e))
+
+    def raw_seals(extension: dict) -> list[dict]:
+        snapshot = extension["sealed_holdout"]["snapshot"]
+        return [{"name": "sealed_holdout", **snapshot}]
+
+    monkeypatch.setattr(synthetic_research_module, "plan_sealed_inputs", raw_seals)
+    pin = {"snapshot_id": labels[0], "digest": labels[1]}
+    scoring = synthetic_plan_content()["scoring"] | {"unscored": True}
+    holdout = {**PLAN["sealed_holdout"], "snapshot": pin, "claim_scope": PLANNED_SCOPE}
+    _relock(world, holdout, scoring=scoring)
+    assert _check(world, spec) == "holdout_claim_not_planned"
+    normal = normalize(parse_spec(spec))
+    connection = _connect(world.env.state / "tessera.sqlite3")
+    try:
+        problem = plan_claim_problem(connection, normal, normal.stage("final"))
+    finally:
+        connection.close()
+    assert problem is not None and problem[0] == "holdout_claim_not_planned"
+    assert "unscored" in problem[1]
 
 
 def test_open_claim_refuses_a_second_scope_inside_the_transaction(tmp_path, _modules):

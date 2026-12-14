@@ -160,3 +160,34 @@ def test_schema_read_lists_the_experiment_and_extension_schemas(tmp_path):
     missing = client.get(SCHEMA, params={"namespace": "unknown_example"}, headers=owner)
     assert missing.status_code == 404
     assert _state(env) == before
+
+
+def test_a_trading_plan_with_gate_output_alone_is_refused_with_its_code(tmp_path, monkeypatch):
+    """``plan_gate_output_without_stage`` reaches the caller in the validation message: the
+    dry run's field error on ``extensions.trading.scoring``, and the create route's 400
+    ``invalid`` detail (neither route has a per-error code field)."""
+    from trading_package import install_trading, trading_plan_content
+
+    install_trading(monkeypatch)
+    reset_modules()
+    env, client, owner = _world(tmp_path)
+    before = _state(env)
+    extension = trading_plan_content()
+    extension["scoring"] = dict(extension["scoring"], gate_output="out/returns.json")
+    content = plan(extensions={"trading": extension})
+    response = client.post(VALIDATE, json={"content": content}, headers=owner)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["valid"] is False and body["digest"] is None
+    [error] = body["errors"]
+    assert error["path"] == "extensions.trading.scoring"
+    assert "plan_gate_output_without_stage: scoring.gate_output requires" in error["message"]
+    created = client.post(
+        "/experiment-definitions",
+        json={"content": content},
+        headers=owner | {"Idempotency-Key": "create-gate-output-alone"},
+    )
+    assert created.status_code == 400, created.text
+    assert created.json()["code"] == "invalid"
+    assert "plan_gate_output_without_stage" in created.json()["detail"]
+    assert _state(env) == before

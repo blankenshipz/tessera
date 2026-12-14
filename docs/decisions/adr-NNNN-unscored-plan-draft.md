@@ -30,7 +30,9 @@ one-time sealed-holdout claim.
    has a gate stage, a `role: gate` binding or a stage declaring `evaluation.holdout`, or that
    does not bind the plan (`role: plan`). Otherwise the split policy must still be readable, and
    the gate-stage fold lock rules are skipped (there are no gate stages). All other admission
-   checks are unchanged.
+   checks are unchanged. These rules ride on those two required checks (Trading requires both);
+   independently, the sealed-holdout claim check refuses a plan-sealed claim
+   (`holdout_claim_not_planned`) while the module's current plan is unscored.
 4. **No score.** In the one function that computes every score, a request naming a campaign
    whose receipt binds an unscored plan version (any status, superseded included), or whose
    module's current plan is unscored, is refused with `score_plan_unscored`, for gate and
@@ -43,7 +45,8 @@ one-time sealed-holdout claim.
 * Writing a later scored plan version is a new pre-registration with a new digest. The old run
   never scores; `n_trials` already includes it.
 * Stage `metrics` and summary files are receipt content, never gate evidence. After the unscored
-  plan is superseded, a campaign-less diagnostic is caller-typed numbers bound to no run.
+  plan is superseded, a campaign-less diagnostic is caller-typed numbers bound to no run; so is
+  one in a program with no module, at any time.
 * Strict availability is unchanged: every input is still capped at the plan's first test day.
 * Each admission check and each score reads the module's plan once more.
 

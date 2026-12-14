@@ -202,9 +202,12 @@ def plan_claim_problem(
 
     The stage must not be a walk-forward (gate evidence) stage; the campaign must be pinned to
     the module whose current plan pins exactly this ``(snapshot_id, digest)``; and that plan
-    must declare ``sealed_holdout.claim_scope`` equal to the stage's. Anything unreadable
-    refuses (fail closed). Only called for a stage whose holdout is plan-sealed."""
+    must declare ``sealed_holdout.claim_scope`` equal to the stage's. A plan marking
+    ``scoring.unscored`` authorises no claim, whatever its module's model lets stand beside the
+    marker and whether or not admission checks ran. Anything unreadable refuses (fail closed).
+    Only called for a stage whose holdout is plan-sealed."""
     from . import research_split_checks
+    from .score_terms import plan_unscored
 
     holdout = stage.holdout
     if getattr(stage, "gate_evidence", None) is not None:
@@ -224,6 +227,8 @@ def plan_claim_problem(
     module_id = getattr(spec, "module_id", None)
     if not module_id:
         return not_planned("the campaign is pinned to no module")
+    if plan_unscored(connection, module_id):
+        return not_planned(f"module {module_id}'s current plan is unscored")
     try:
         declared = research_split_checks.declared_split_policy(connection, module_id)
     except Exception:  # noqa: BLE001 - a plan that cannot be read authorises nobody

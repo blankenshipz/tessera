@@ -504,7 +504,9 @@ lock set (`split_lock_ids`), so the score itself names every lock it rests on.
 POSIX path with no empty, `.` or `..` segment and no leading or trailing whitespace). It requires
 `scoring.gate_stage`: without a named stage the path would bind on whichever gate stage matched
 first, so plan validation refuses `gate_output` alone (`plan_gate_output_without_stage`, carried
-in the validation message), and a stored plan that carries it alone fails closed with
+in the validation message: the dry-run validate route answers 200 `valid: false` with the code in
+the field error on `extensions.trading.scoring`, and the create route answers 400 `invalid` with
+it in `detail`; neither has a per-error code field), and a stored plan that carries it alone fails closed with
 `scoring_terms_missing` when a score is proposed. When the locked plan sets it, the returns must
 be the scored attempt's output recorded at that path (the stage's declared output `path`),
 compared as an exact string. A declared output path may in principle carry edge whitespace, but a
@@ -543,8 +545,9 @@ A study that only writes a summary (no returns, no evidence series, no gate stag
 as a plan that sets `scoring.unscored: true`. Its run is still a counted ledger entry; it can
 never take a score.
 
-**The field.** `scoring.unscored` is present only as JSON `true`; `false`, `null` as a value,
-`1` or `"true"` do not validate, so one plan has one encoding. Absent means an ordinary plan,
+**The field.** `scoring.unscored` is present only as JSON `true`; `false`, `1` and `"true"` do
+not validate. An explicit `null` is the unset default and is omitted from the dump, so one plan
+has one encoding. Absent means an ordinary plan,
 and the key is omitted from the dump when unset, so existing plan digests do not move. It
 excludes every scoring key that describes a score: `gate_stage`, `gate_output`, `series`,
 `criteria`, `declarations` and `diagnostics` (`scoring.unscored excludes scoring.<name>`). It
@@ -571,7 +574,11 @@ placement checks. Skipped, because each quantifies over the fold locks of gate s
 campaign has none: `split_evidence_missing`, the per-lock and plan reconciliation checks, the
 lock-set rules and the scored-stage admission above. A plan whose scoring terms cannot be read
 is treated as not unscored, so the ordinary rules (which demand a gate stage) apply. Submit and
-approval run the same checks. The admitted run is receipted and counted (`n_trials`) with no
+approval run the same checks. These admission rules ride on the module's required checks
+`purged_walk_forward` and `beat_baseline_and_null` (Trading requires both); a module requiring
+neither gets none of them. The score refusal below and the sealed-holdout claim check do not
+depend on them: at claim time (submit and release) a plan-sealed holdout stage is refused as
+`holdout_claim_not_planned` while the module's current plan is unscored. The admitted run is receipted and counted (`n_trials`) with no
 score.
 
 **No score.** Every score request that names a campaign whose receipt binds an unscored plan
@@ -588,7 +595,8 @@ it is current; rows already recorded stay (append-only).
 
 **Limits.** Stage `metrics` and the summary file are receipt content, not ledger scores, and are
 never gate evidence. After the unscored plan is superseded, a diagnostic that names no campaign
-is caller-typed numbers bound to no run (`source_bound: false`). Strict availability still caps
+is caller-typed numbers bound to no run (`source_bound: false`); the same holds at any time in a
+program with no module, which nothing ties to any plan. Strict availability still caps
 every input at the plan's first test day; this change does not loosen it. Tests:
 `tests/test_unscored_plan_admission.py`, `tests/test_unscored_plan_contract.py`,
 `tests/test_trading_admission_e2e.py`.
