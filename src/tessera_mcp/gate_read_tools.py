@@ -53,7 +53,9 @@ def register_gate_read_tools(
             member count, dataset snapshot and every leakage audit naming it.
 
             ``scientific_validity`` is always ``not_assessed``. A lock in another project
-            is ``not_found``. Changes nothing.
+            is ``not_found``. Only the instance owner gets ``created_by_principal_id`` and
+            each audit's ``overlap_sample``; any other reader, including an enrolled agent,
+            gets the lock without them. Changes nothing.
             """
             return await client.split_lock(lock_id)
 

@@ -41,13 +41,13 @@ spend or admit anything.
 A human of the instance can call any of these routes, as with the existing
 reads. An MCP tool is registered only when the credential holds its scope.
 Workers are refused. `experiments:propose` on its own does not grant validation.
-The two split reads return the same payload as the owner-only
-`GET /split-locks/{lock_id}` and `GET /experiment-attempts/{attempt_id}/split-binding`,
-with the same project filter, but also admit an enrolled agent holding
-`experiments:read`; a lock or attempt in another project is `not_found`. One
-exception: only the instance owner gets the split lock's
-`created_by_principal_id` and each leakage audit's `overlap_sample` (the
-overlapping member keys). Any other reader, including an enrolled agent, gets the
+The two split reads also admit an enrolled agent holding `experiments:read`,
+unlike the owner-only `GET /split-locks/{lock_id}` and
+`GET /experiment-attempts/{attempt_id}/split-binding`. They apply the same
+project filter, and a lock or attempt in another project is `not_found`. They
+return the same payload, with one exception: only the instance owner gets the
+split lock's `created_by_principal_id` and each leakage audit's `overlap_sample`
+(the overlapping member keys). Any other reader, including an enrolled agent, gets the
 lock without those two keys. The archive-status tool comes from the Trading plugin
 and is not in the core manifest.
 
@@ -115,9 +115,9 @@ extension's module model. The response is `{"valid": bool, "errors": [{"path",
 - `digest` is present only when the document is valid.
 - `valid: true` does not mean the plan will lock or activate. It means the
   document's fields validate. Locking and module activation run further checks
-  this dry run does not: a pinned sealed snapshot or a `seal_waiver`, pinned
-  inputs, and the module's instance-config and activation hooks. Every
-  response carries a fixed `note` saying so.
+  this dry run does not: the module's instance-config and activation hooks, such
+  as a Trading plan's pinned sealed snapshot or `seal_waiver` and its pinned
+  inputs. Every response carries a fixed `note` saying so.
 - If a module fails while checking its extension (its hook or model raises
   something other than a field error), the answer is still HTTP 200 with
   `valid: false` and an error entry at `extensions.<namespace>` (or `""` for the

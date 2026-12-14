@@ -611,3 +611,22 @@ def test_snapshot_paths_fails_closed_without_a_readable_manifest(
     with pytest.raises(AvailabilityRefused) as caught:
         check_spec_availability(connection, _spec_for(env))
     assert caught.value.code == AS_OF_AFTER_FOLD_TEST_END
+
+
+def test_snapshot_paths_reads_a_bare_cut_stored_through_the_snapshot_store(env, tmp_path):
+    """A cut adopted through the real store has a manifest ``_snapshot_paths`` can read, and
+    it names exactly the two cut files, so the fail-closed path is not taken in production."""
+    from contextlib import closing
+
+    from tessera_control.availability import _snapshot_paths
+    from tessera_control.snapshots import SnapshotStore
+    from tessera_control.store import _connect
+    from tessera_control.workspace import capture_workspace, inventory_digest
+
+    _bounded(tmp_path)
+    capture = capture_workspace((tmp_path / "b").absolute())
+    _, snapshot = SnapshotStore(env.state).adopt_snapshot(
+        env.owner, env.project["id"], "adopt-bare-cut", inventory_digest(capture.inventory), capture
+    )
+    with closing(_connect(env.state / "tessera.sqlite3")) as connection:
+        assert _snapshot_paths(connection, snapshot["id"]) == {CUT_MANIFEST, CUT_ROWS}

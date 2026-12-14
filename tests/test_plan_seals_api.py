@@ -103,7 +103,7 @@ def test_lists_the_projects_seals_with_plan_version(tmp_path):
     assert _events(env) == before
 
 
-def test_a_waived_holdout_is_not_listed_and_the_response_says_so(tmp_path):
+def test_a_locked_plan_that_pins_no_snapshot_is_not_listed_and_the_response_says_so(tmp_path):
     # The synthetic module has no ``seal_waiver`` field; a locked plan with no pinned snapshot
     # is its stand-in for a waived holdout (Trading's hook returns [] for a waiver, pinned in
     # tests/test_trading_lock_requires_seal.py). Such a plan seals nothing.
