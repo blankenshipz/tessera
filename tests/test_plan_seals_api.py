@@ -21,6 +21,10 @@ from tessera_mcp.gate_read_tools import GATE_READ_TOOL_SCOPES, register_gate_rea
 HERE = {"snapshot_id": "snap_example_here", "digest": "a" * 64}
 THERE = {"snapshot_id": "snap_example_there", "digest": "b" * 64}
 OTHER_PROJECT = "proj_example_other"
+NOTE = (
+    "a locked plan that pins no sealed snapshot (such as a waived holdout) seals nothing and is "
+    "not listed"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -98,7 +102,7 @@ def test_lists_the_projects_seals_with_plan_version(tmp_path):
         "other_projects_sealed_count": 0,
         "withheld_sealed_count": 0,
         "refusal": None,
-        "note": "a plan locked with a seal waiver seals nothing and is not listed",
+        "note": NOTE,
     }
     assert _events(env) == before
 
@@ -118,7 +122,7 @@ def test_a_locked_plan_that_pins_no_snapshot_is_not_listed_and_the_response_says
         body = response.json()
         assert body["state"] == "ok" and body["seals"] == []
         assert body["other_projects_sealed_count"] == 0 and body["withheld_sealed_count"] == 0
-        assert body["note"] == "a plan locked with a seal waiver seals nothing and is not listed"
+        assert body["note"] == NOTE
         assert waived_id not in response.text
 
 
@@ -176,7 +180,7 @@ def test_a_non_owner_gets_a_fixed_unreadable_detail(tmp_path, monkeypatch):
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["state"] == "unreadable" and body["seals"] == []
-    assert body["note"] == "a plan locked with a seal waiver seals nothing and is not listed"
+    assert body["note"] == NOTE
     assert body["refusal"] == {
         "code": "plan_seal_unreadable",
         "detail": "the plan seals could not be read",

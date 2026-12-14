@@ -13,7 +13,8 @@ Every answer also carries the fixed ``note``: ``valid`` means the document's fie
 not that the plan will lock or activate. Locking and module activation run further checks this
 dry run does not (the module's instance-config and activation hooks, such as a trading plan's
 pinned sealed snapshot or ``seal_waiver`` and its pinned inputs). A module failure while
-checking an extension is an error entry naming only the exception class, never a 500.
+checking an extension (or an unexpected failure of the whole-document check, at path ``""``)
+is an error entry naming only the exception class, never a 500; the server logs the traceback.
 
 ``GET /experiment-schema`` returns the JSON Schema of the domain-neutral experiment and of each
 module extension model, from a registered module or else an installed, loadable one (the same
@@ -24,6 +25,7 @@ extensions to one namespace; an unknown namespace is ``not_found``.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -40,6 +42,8 @@ from .research_experiments import (
     validate_experiment_content,
 )
 from .store import NotFound
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(route_class=CodedErrorRoute)
 
@@ -88,8 +92,14 @@ def _path(*parts: Any) -> str:
     return ".".join(str(part) for part in parts)
 
 
-def _module_failure(error: Exception) -> str:
-    return f"the module's validation failed ({type(error).__name__})"
+def _failure(error: Exception, namespace: str | None) -> str:
+    """The fixed message for an unexpected failure, logged with its traceback here only."""
+    name = type(error).__name__
+    if namespace is None:
+        logger.exception("dry-run plan validation failed (%s)", name)
+        return f"validation failed ({name})"
+    logger.exception("dry-run validation of extension %r failed (%s)", namespace, name)
+    return f"the module's validation failed ({name})"
 
 
 def _errors(error: ValidationError, *prefix: Any) -> list[dict[str, str]]:
@@ -112,7 +122,7 @@ def plan_validation(content: dict[str, Any]) -> dict[str, Any]:
         try:
             errors.extend(_extension_errors(namespace, data))
         except Exception as error:
-            errors.append({"path": where, "message": _module_failure(error)})
+            errors.append({"path": where, "message": _failure(error, namespace)})
     if errors:
         return _invalid(errors)
     try:
@@ -122,7 +132,7 @@ def plan_validation(content: dict[str, Any]) -> dict[str, Any]:
     except ValueError as error:
         return _invalid([{"path": "", "message": str(error)}])
     except Exception as error:
-        return _invalid([{"path": "", "message": _module_failure(error)}])
+        return _invalid([{"path": "", "message": _failure(error, None)}])
     return {"valid": True, "errors": [], "digest": digest, "note": VALIDATION_NOTE}
 
 

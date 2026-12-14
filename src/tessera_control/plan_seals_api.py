@@ -14,8 +14,8 @@ submit, approval and input release refuse. The instance owner gets the refusal's
 experiment ids redacted; any other reader gets the fixed detail "the plan seals could not be
 read", so a module id or hook error is never shown to them.
 
-A plan locked with ``sealed_holdout.seal_waiver`` seals nothing, so it has no entry here;
-every answer carries a fixed ``note`` saying so.
+A locked plan that pins no sealed snapshot (such as a module's waived holdout) seals nothing,
+so it has no entry here; every answer carries a fixed ``note`` saying so.
 
 Nothing here writes: no idempotency key, no event, no persisted state.
 """
@@ -56,7 +56,10 @@ class PlanSealRefusalOut(BaseModel):
     detail: str
 
 
-SEALS_NOTE = "a plan locked with a seal waiver seals nothing and is not listed"
+SEALS_NOTE = (
+    "a locked plan that pins no sealed snapshot (such as a waived holdout) seals nothing and is "
+    "not listed"
+)
 
 
 class PlanSealsOut(BaseModel):
@@ -192,6 +195,6 @@ Seals = Annotated[PlanSealReadStore, Depends(plan_seal_store)]
 
 @router.get("/projects/{project_id}/plan-seals", response_model=PlanSealsOut)
 def list_plan_seals(project_id: str, actor: Actor, store: Seals) -> dict[str, Any]:
-    """The project's plan seals; other projects' seals only as a count. A plan locked with a
-    seal waiver seals nothing and is not listed. Writes nothing."""
+    """The project's plan seals; other projects' seals only as a count. A locked plan that pins
+    no sealed snapshot seals nothing and is not listed. Writes nothing."""
     return store.project_plan_seals(actor, project_id)

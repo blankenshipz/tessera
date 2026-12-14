@@ -40,8 +40,9 @@ def register_gate_read_tools(
             Each seal gives the sealed input's name, snapshot id, digest, the pinning
             experiment and locked version, and the module. Seals in other projects are only
             counted. ``state`` is ``unreadable`` (with the refusal) when the seals cannot be
-            read, which is when submit, approval and input release refuse. A plan locked
-            with a seal waiver seals nothing and is not listed. Changes nothing.
+            read, which is when submit, approval and input release refuse. A locked plan
+            that pins no sealed snapshot (such as a waived holdout) seals nothing and is
+            not listed. Changes nothing.
             """
             return await client.plan_seals()
 

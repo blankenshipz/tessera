@@ -514,8 +514,9 @@ def _tail_admits(
 
     False (today's refusal) when the lock declares no tail, the module's plan does not declare
     the same tail (a lock alone cannot grant one), or the input is not an event-bounded
-    dated-rows cut. A cut whose snapshot holds any other file refuses with
-    ``test_input_snapshot_not_bare_cut``. A tail above ``MAX_TAIL_DAYS``, or a lock tail,
+    dated-rows cut. A cut declaring an event bound whose snapshot holds any other file
+    refuses with ``test_input_snapshot_not_bare_cut``; an unbounded cut keeps today's
+    refusal whatever else its snapshot holds. A tail above ``MAX_TAIL_DAYS``, or a lock tail,
     bound, lock or snapshot file list that cannot be read refuses with
     ``as_of_after_fold_test_end``; a bound reaching the sealed window refuses with
     ``as_of_after_sealed_window_start``."""
@@ -551,15 +552,7 @@ def _tail_admits(
             AS_OF_AFTER_FOLD_TEST_END,
             f"stage {stage_key!r} test input {name!r}: the snapshot's file list cannot be read",
         )
-    if paths > cut:
-        extra = sorted(paths - cut)
-        raise AvailabilityRefused(
-            TEST_INPUT_SNAPSHOT_NOT_BARE_CUT,
-            f"stage {stage_key!r} test input {name!r} holds {extra[0]!r}: an event-bounded test "
-            f"input's snapshot holds only {CUT_MANIFEST} and {CUT_ROWS}; any other file has no "
-            "event bound",
-        )
-    if paths != cut:
+    if not paths >= cut:
         return False  # not a dated-rows cut: today's refusal
     row = connection.execute(
         "SELECT content FROM snapshot_files WHERE snapshot_id=? AND relative_path=?",
@@ -574,7 +567,15 @@ def _tail_admits(
             AS_OF_AFTER_FOLD_TEST_END, f"stage {stage_key!r} test input {name!r}: {error}"
         ) from None
     if claim is None:
-        return False
+        return False  # no event bound, whatever else the snapshot holds: today's refusal
+    if paths != cut:
+        extra = sorted(paths - cut)
+        raise AvailabilityRefused(
+            TEST_INPUT_SNAPSHOT_NOT_BARE_CUT,
+            f"stage {stage_key!r} test input {name!r} holds {extra[0]!r}: an event-bounded test "
+            f"input's snapshot holds only {CUT_MANIFEST} and {CUT_ROWS}; any other file has no "
+            "event bound",
+        )
     try:
         limit = label_limit(
             _partition_keys(partitions.get("test")),

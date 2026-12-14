@@ -156,7 +156,9 @@ def _raising_hook():
     ("hook", "name"),
     [(_raising_hook, "the hook raises"), (lambda: _Raises, "validation raises")],
 )
-def test_a_failing_module_hook_is_an_error_entry_not_a_500(tmp_path, monkeypatch, hook, name):
+def test_a_failing_module_hook_is_an_error_entry_not_a_500(
+    tmp_path, monkeypatch, caplog, hook, name
+):
     env, client, owner = _world(tmp_path)
     monkeypatch.setattr(synthetic(), "experiment_extension_model", hook)
     before = _state(env)
@@ -172,9 +174,23 @@ def test_a_failing_module_hook_is_an_error_entry_not_a_500(tmp_path, monkeypatch
     ]
     assert "secret" not in response.text
     assert _state(env) == before
+    _logged(caplog, "'synthetic'")
 
 
-def test_a_failing_final_content_check_is_an_error_entry_not_a_500(tmp_path, monkeypatch):
+def _logged(caplog, where):
+    """The server keeps the failure: one error record naming the class, with its traceback."""
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "tessera_control.research_experiment_validate_api"
+    ]
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert where in message and "RuntimeError" in message
+    assert records[0].exc_info is not None and "secret" in str(records[0].exc_info[1])
+
+
+def test_a_failing_final_content_check_is_an_error_entry_not_a_500(tmp_path, monkeypatch, caplog):
     from tessera_control import research_experiment_validate_api as api
 
     def failing(content):
@@ -185,9 +201,10 @@ def test_a_failing_final_content_check_is_an_error_entry_not_a_500(tmp_path, mon
     response = client.post(VALIDATE, json={"content": plan()}, headers=owner)
     assert response.status_code == 200, response.text
     assert response.json()["errors"] == [
-        {"path": "", "message": "the module's validation failed (RuntimeError)"}
+        {"path": "", "message": "validation failed (RuntimeError)"}
     ]
     assert "secret" not in response.text
+    _logged(caplog, "dry-run plan validation")
 
 
 def test_validation_needs_the_read_scope_not_propose(tmp_path):

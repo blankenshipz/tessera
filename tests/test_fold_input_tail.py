@@ -514,6 +514,17 @@ def test_a_cut_snapshot_carrying_another_file_is_not_admitted(env, monkeypatch, 
     _not_bare(_refused(env, files, TEST_INPUT_SNAPSHOT_NOT_BARE_CUT), "dataset-manifest.json")
 
 
+def test_an_unbounded_cut_carrying_another_file_keeps_the_fold_test_end_code(
+    env, monkeypatch, tmp_path
+):
+    _declare(monkeypatch)
+    plain = _cut(tmp_path, _ingested(tmp_path, DEC_DAYS), HOLDS_BAR, "plain")
+    files = _with_extra(plain, **{"next_year_prices.csv": b"date,close\n"})
+    detail = _refused(env, files)
+    assert "holds only" not in detail
+    assert "after the fold's test end" in detail
+
+
 def test_a_plain_snapshot_without_cut_files_keeps_the_fold_test_end_code(
     env, monkeypatch, tmp_path
 ):

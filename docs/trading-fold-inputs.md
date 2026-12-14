@@ -105,8 +105,9 @@ these hold:
 - An event-bounded input available after test end + tail, or whose bound passes the label limit:
   `as_of_after_fold_test_end`.
 - A bound that reaches the sealed window: `as_of_after_sealed_window_start`.
-- A cut snapshot holding any file besides `dated-rows.json` and `dated-rows.jsonl`:
-  `test_input_snapshot_not_bare_cut` (the extra file has no event bound).
+- A cut declaring an `event_bound` whose snapshot holds any file besides `dated-rows.json` and
+  `dated-rows.jsonl`: `test_input_snapshot_not_bare_cut` (the extra file has no event bound). A
+  cut without an `event_bound` keeps `as_of_after_fold_test_end` whatever else it holds.
 - A malformed tail or bound: refused closed with `as_of_after_fold_test_end`.
 - A lock whose tail the plan does not declare (or declares differently): no tail. A tail above
   120 days: refused.

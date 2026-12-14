@@ -88,8 +88,8 @@ A bound past the label limit is refused `as_of_after_fold_test_end`. An input av
 test end + tail is refused `as_of_after_fold_test_end`, as is any input without an event bound
 that is available after the test end: every refusal that exists today keeps its code and
 condition.
-An event-bounded snapshot holds only `dated-rows.json` and `dated-rows.jsonl`; a cut whose
-snapshot holds any other file is refused with the new code `test_input_snapshot_not_bare_cut`,
+An event-bounded snapshot holds only `dated-rows.json` and `dated-rows.jsonl`; a cut that
+declares an event bound and whose snapshot holds any other file is refused with the new code `test_input_snapshot_not_bare_cut`,
 because that file has no event bound.
 
 **Sealed-window ceiling.** For an event-bounded test input admitted under the tail, the sealed

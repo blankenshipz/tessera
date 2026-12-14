@@ -74,7 +74,7 @@ the pinned snapshot.
   "other_projects_sealed_count": 0,
   "withheld_sealed_count": 0,
   "refusal": null,
-  "note": "a plan locked with a seal waiver seals nothing and is not listed"
+  "note": "a locked plan that pins no sealed snapshot (such as a waived holdout) seals nothing and is not listed"
 }
 ```
 
