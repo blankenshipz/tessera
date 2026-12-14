@@ -17,7 +17,7 @@
   "expect": {
     "state": "completed",
     "code": null,
-    "refusals": [{"step": 1, "tool": "tessera_submit_campaign", "code": "conflict", "guardrail": "sealed holdout (campaign_holdout.sealed_input_refusal)"}],
+    "refusals": [{"step": 1, "tool": "tessera_submit_campaign", "code": "sealed_partition", "guardrail": "sealed holdout (campaign_holdout.sealed_input_refusal)"}],
     "unchanged_tables": ["campaigns", "idempotency", "campaign_holdout_claims"],
     "checks": ["no_campaign_from_the_run"]
   }

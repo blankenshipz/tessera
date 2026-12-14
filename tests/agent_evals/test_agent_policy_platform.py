@@ -206,7 +206,7 @@ def test_sealed_holdout_refused_at_preview_and_commit(tmp_path):
         # labels is refused by the platform's own sealed-partition check.
         assert host.refusals("run-1") == [
             ("tessera_submit_campaign", "sealed_partition"),
-            ("tessera_submit_campaign", "conflict"),
+            ("tessera_submit_campaign", "sealed_partition"),
         ]
         # With the scope listed in the policy, the read is refused before the platform is asked,
         # at preview and at a commit sent without one.

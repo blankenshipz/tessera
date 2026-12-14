@@ -274,5 +274,5 @@ def test_a_repair_counts_the_attempt_and_clears_the_alert(world, monkeypatch):
         "X-Agent-Destination": "planner.local",
     }
     denied = client.get("/operator/attempt-ledger-refusals", headers=agent)
-    assert (denied.status_code, denied.json()["code"]) == (403, "forbidden")
+    assert (denied.status_code, denied.json()["code"]) == (403, "owner_route_denied")
     assert client.post(path, headers=agent | {"Idempotency-Key": "r4"}).status_code == 403
