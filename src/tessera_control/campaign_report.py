@@ -73,6 +73,8 @@ _FAILURES = {
     "route ended (nothing ran)",
     "infra_salad_exit_before_custody": "the container exited as it started, before any of its "
     "work began (no output was kept)",
+    "infra_salad_startup_no_work": "the run was stopped before any of its work began, with "
+    "no output kept and no exit (nothing of the stage ran)",
     "start_failure_suspected": "the container failed to start on several cloud machines",
     "salad_container_exited_nonzero": "the container process exited with a failing code",
     "salad_interrupted": "the cloud provider interrupted the run after it had started",
@@ -115,6 +117,7 @@ _RETRY_ENDED = frozenset(
         "infra_salad_guardian_late",
         "infra_salad_never_allocated",
         "infra_salad_exit_before_custody",
+        "infra_salad_startup_no_work",
         "provider_reallocated_before_custody",
     }
 )

@@ -83,13 +83,13 @@ from .campaign_infra_retry import (
     INFRA_CONTAINER_KILLED,
     INFRA_RECONCILED_RETRYABLE,
     INFRA_RESOURCE_LIMIT,
-    INFRA_SALAD_EXIT_BEFORE_CUSTODY,
     INFRA_SALAD_STOPPED_NO_OUTPUT,
     PLACEMENT_RETRY_CLASSES,
     REALLOCATED_PRECUSTODY,
     RESOURCE_LIMIT_CLASSES,
     RETRYABLE_RECONCILE_EVENT,
     SALAD_INTERRUPTED,
+    STARTUP_BACKOFF_CLASSES,
     STARTUP_POOL_CLASSES,
     infra_attempts,
     is_infra_class,
@@ -2813,7 +2813,7 @@ class CampaignRunner:
                     return self._stage_failed(ctx, key, f"{NOT_STARTED}_campaign_stopped")
                 return self._stage_failed(ctx, key, f"{latest['failure_class']}_exhausted")
             if (
-                latest["failure_class"] == INFRA_SALAD_EXIT_BEFORE_CUSTODY
+                latest["failure_class"] in STARTUP_BACKOFF_CLASSES
                 or (
                     latest["failure_class"] == REALLOCATED_PRECUSTODY
                     and spec_stage.retry.startup_retries > 0
@@ -2824,7 +2824,8 @@ class CampaignRunner:
                 # ADR 0270: a stage that opted into startup retries backs off 1, 3, 10 minutes
                 # from the failure's recorded end (a spec without them keeps its approved
                 # immediate retry). ADR 0300: an exit before custody always backs off (the class
-                # is new, so no approved immediate retry exists to keep; it only delays).
+                # is new, so no approved immediate retry exists to keep; it only delays). ADR 0303:
+                # so does a start with nothing run after the claim.
                 self._actions.append(f"startup_backoff:{key}:{latest['attempt']}")
                 return False
             if self._lease_cap_waiting(ctx, key, spec_stage, latest):

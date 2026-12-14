@@ -27,7 +27,8 @@ a wait bounded by time, with the 1, 3, 10-minute backoff.
    pool is spent: a `failed_permanent` attempt under an infrastructure class (`infra_*` or
    `salad_interrupted`, which the provider only files as permanent once `retry.infra_retries`
    is used), or a startup-pool class (`provider_reallocated_before_custody`,
-   `infra_salad_exit_before_custody`) past `retry.startup_pool`. And only when the stage holds
+   `infra_salad_exit_before_custody`, and since [ADR 0303](0303-salad-start-classification-closes-races.md)
+   `infra_salad_startup_no_work`) past `retry.startup_pool`. And only when the stage holds
    no sealed holdout, the campaign is not stopping, the stage is below the 5 attempt-number cap,
    and no stage other than this one and its own (transitive) inputs has any attempt: no later
    stage ran. Every other class (an exit-1 crash, an undeclared exit, a task failure) is decided

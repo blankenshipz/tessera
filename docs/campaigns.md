@@ -433,7 +433,16 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
   startup pool (`max_reallocation_retries + startup_retries`), never `infra_retries`, and the next
   attempt waits 1, 3 then 10 minutes; with the pool spent the stage fails as
   `infra_salad_exit_before_custody_exhausted`. Each attempt keeps its own hold within
-  `hold_attempts`.
+  `hold_attempts`. Since ADR 0303 control's own fence landing first (`control_cancel`) gets the
+  same class when the events record names exactly one machine.
+- **Nothing ran after the claim (ADR 0303).** A closed Salad attempt whose guardian records
+  positively show no custody work, no output and no exit never ends as `route_deadline_reached`
+  or `salad_not_passed`: it is `infra_salad_startup_no_work`, in the same startup pool with the
+  same backoff. A missing or unanswered (`unavailable`, `log_quota_exhausted`) events read is
+  unknown and keeps today's class. A guardian budget stop (`cost_cap`) with those records is
+  `infra_salad_provisioning_overrun` instead (a slow start, within `retry.infra_retries`;
+  settlement unchanged). With the ADR 0308 first-step requeue turned on, a spent pool of
+  `infra_salad_startup_no_work` may be requeued like the other startup-pool classes.
 - **Resource-limit stops (ADR 0067).** A stage that stopped on a resource limit is an
   infrastructure failure: an attempt that succeeded but whose stop metric (listed in
   `retry.resource_limit_metrics`, a metric of the stage) is above zero, a kill at the time limit,

@@ -35,10 +35,13 @@ from .campaign_infra_retry import (
     INFRA_SALAD_RECONCILED_NO_OUTPUT,
     INFRA_SALAD_SAFETY_STOP,
     INFRA_SALAD_START_SILENT,
+    INFRA_SALAD_STARTUP_NO_WORK,
     REALLOCATED_PRECUSTODY,
     SAFETY_STOP_CAUSES,
     SALAD_INTERRUPTED,
     closed_stop_cause,
+    cost_cap_before_first_call,
+    guardian_nothing_after_claim,
     never_allocated_marked,
     provider_read_retryable,
     provisioning_overrun,
@@ -272,6 +275,9 @@ def _runtime_exit_on_moved_frame(final: Any, receipt: Any) -> str | None:
 # records whichever it notices first: the container's own exit, or the new instance id Salad
 # gives the group when it restarts the exited container.
 EXIT_BEFORE_CUSTODY_STOP_CAUSES = frozenset({"allocation_changed", "container_exited_nonzero"})
+# ADR 0303: control's own fence (``control_cancel``) can land before either of them. It is
+# accepted only when the events record names exactly one machine (never zero or unknown).
+EXIT_BEFORE_CUSTODY_ONE_MACHINE_CAUSES = frozenset({"control_cancel"})
 # Exit codes the events record may carry besides the first 1: a later 1 (Salad restarted the
 # container and it exited again) or 143 (the platform's SIGTERM after the guardian's stop).
 _EXIT_BEFORE_CUSTODY_LATER_CODES = frozenset({1, 143})
@@ -287,7 +293,8 @@ def _exit_before_custody(final: Any, receipt: Any) -> str | None:
       move, which keeps ``infra_salad_reallocated``), and its first non-zero exit code is 1
       with every later non-zero code 1 or 143;
     * the guardian's first stop cause (``stop_cause``, else ``reason``) is ``allocation_changed``
-      or ``container_exited_nonzero``, and its frame is closed (``stopped``/``reconciled``);
+      or ``container_exited_nonzero``, or ``control_cancel`` with exactly one machine in the
+      events record (ADR 0303), and its frame is closed (``stopped``/``reconciled``);
     * custody never began: the receipt's ``custody_work_begun`` (the guardian's status: begun,
       an input served, an output requested or written) is exactly False;
     * no output was kept: no ``retained_before_move`` record, no receipt output, zero bytes.
@@ -306,7 +313,10 @@ def _exit_before_custody(final: Any, receipt: Any) -> str | None:
     if not codes or codes[0] != 1 or any(c not in _EXIT_BEFORE_CUSTODY_LATER_CODES for c in codes):
         return None
     cause = final.get("stop_cause") or final.get("reason")
-    if cause not in EXIT_BEFORE_CUSTODY_STOP_CAUSES:
+    if cause in EXIT_BEFORE_CUSTODY_ONE_MACHINE_CAUSES:
+        if events["machines"] != 1:
+            return None
+    elif cause not in EXIT_BEFORE_CUSTODY_STOP_CAUSES:
         return None
     if final.get("status") not in ("stopped", "reconciled"):
         return None
@@ -1490,6 +1500,24 @@ class SaladRouteProvider:
                 evidence_digest=evidence,
                 manifest_id=attempt.get("manifest_id"),
             )
+        if cost_cap_before_first_call(silent_final, silent_receipt):
+            # ADR 0303: the guardian's budget stop on a run whose records positively show no
+            # custody work, no output and no exit: a slow start ate the hold (accrual counts
+            # running time from the first sighting). Classification only: settlement is
+            # unchanged (no ``provisioning_overrun`` record, so no accrued-estimate settlement).
+            return Observation(
+                "failed_transient",
+                failure_class=INFRA_SALAD_PROVISIONING_OVERRUN,
+                detail=(
+                    f"{INFRA_SALAD_PROVISIONING_OVERRUN}: the guardian's budget stop (cost_cap) "
+                    "came before any custody work began, with no output and no exit; a slow "
+                    "start, not an overspend"
+                )[:500],
+                evidence_kind="salad_live_receipt",
+                evidence_digest=evidence,
+                manifest_id=attempt.get("manifest_id"),
+            )
+        no_work = guardian_nothing_after_claim(silent_final, silent_receipt)
         stalled = silent_final.get("route_deadline") if type(silent_final) is dict else None
         if (
             stalled_before_first_call(stalled)
@@ -1564,6 +1592,8 @@ class SaladRouteProvider:
                 evidence_digest=evidence,
                 manifest_id=attempt.get("manifest_id"),
             )
+        if deadline is not None and no_work:
+            return self._startup_no_work(attempt, evidence)
         if deadline is not None:
             # The guardian stopped a run after an instance was seen because the route window
             # ran out: not a workload bug, and not retried here (retry policy is separate).
@@ -1683,11 +1713,33 @@ class SaladRouteProvider:
                 evidence_digest=evidence,
                 manifest_id=attempt.get("manifest_id"),
             )
+        if no_work:
+            return self._startup_no_work(attempt, evidence)
         detail = f"salad:{failure_detail or 'not_passed'}"[:500]
         return Observation(
             "failed_permanent",
             failure_class="salad_not_passed",
             detail=detail,
+            evidence_kind="salad_live_receipt",
+            evidence_digest=evidence,
+            manifest_id=attempt.get("manifest_id"),
+        )
+
+    @staticmethod
+    def _startup_no_work(attempt: Mapping[str, Any], evidence: Any) -> Observation:
+        """ADR 0303 (M3 part 1): the guardian's closed record positively shows nothing ran after
+        the claim (``guardian_nothing_after_claim``: no custody work, no output, no exit), so the
+        attempt never ends in a permanent class; it spends the stage's startup pool with the
+        startup backoff. Only the two permanent fall-throughs (``route_deadline_reached`` and
+        ``salad_not_passed``) reach it; every narrower class above keeps its own. Settlement is
+        unchanged; no output is accepted."""
+        return Observation(
+            "failed_transient",
+            failure_class=INFRA_SALAD_STARTUP_NO_WORK,
+            detail=(
+                f"{INFRA_SALAD_STARTUP_NO_WORK}: the guardian's record shows no custody work, no "
+                "output and no exit after the claim; nothing of the stage ran"
+            ),
             evidence_kind="salad_live_receipt",
             evidence_digest=evidence,
             manifest_id=attempt.get("manifest_id"),

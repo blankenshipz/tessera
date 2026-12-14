@@ -48,8 +48,16 @@ REALLOCATED_PRECUSTODY = "provider_reallocated_before_custody"
 # it counts against the stage's startup pool (``retry.startup_pool``) with the 1/3/10-minute
 # backoff, never against ``retry.infra_retries``.
 INFRA_SALAD_EXIT_BEFORE_CUSTODY = "infra_salad_exit_before_custody"
+# ADR 0303: the guardian's closed record positively shows that nothing ran after the claim: no
+# custody (storage) work began, no output was kept and no exit was recorded. The stage's code
+# cannot have run, so the attempt is a startup failure in the same pool, never a permanent class.
+INFRA_SALAD_STARTUP_NO_WORK = "infra_salad_startup_no_work"
 # Failure classes that spend the stage's startup pool, never ``retry.infra_retries``.
-STARTUP_POOL_CLASSES = frozenset({REALLOCATED_PRECUSTODY, INFRA_SALAD_EXIT_BEFORE_CUSTODY})
+STARTUP_POOL_CLASSES = frozenset(
+    {REALLOCATED_PRECUSTODY, INFRA_SALAD_EXIT_BEFORE_CUSTODY, INFRA_SALAD_STARTUP_NO_WORK}
+)
+# Startup-pool classes that always wait the startup backoff (no approved immediate retry).
+STARTUP_BACKOFF_CLASSES = frozenset({INFRA_SALAD_EXIT_BEFORE_CUSTODY, INFRA_SALAD_STARTUP_NO_WORK})
 
 
 # ADR (post-start interruption): the provider moved or interrupted the instance AFTER custody
@@ -314,6 +322,65 @@ def receipt_nothing_ran(receipt: object) -> bool:
         and receipt.get("exit_code") is None
         and receipt.get("workload_exit_code") is None
     )
+
+
+# ADR 0303: the guardian's budget stop. Alone it never says whether a run overspent or a slow
+# start ate the hold; only together with ``guardian_nothing_after_claim`` is it a slow start.
+COST_CAP_CAUSE = "cost_cap"
+
+
+def _events_show_no_exit(record: object) -> bool:
+    """A closed events record with no non-zero exit code and no ``instance_exited``.
+
+    A missing record is False (fail closed): the guardian makes its one post-stop events read
+    for every group stopped for a cause other than retained output, so no record means the read
+    failed or has not landed, and an exit may have happened before it (unknown is False). A
+    malformed record, or a read that could not be made or hit the log quota (``unavailable``,
+    ``log_quota_exhausted``), is False as well: only ``read`` or ``empty`` (the query answered)
+    is evidence."""
+    from .salad_events import closed_record
+
+    events = closed_record(record)
+    return (
+        events is not None
+        and events["outcome"] in ("read", "empty")
+        and not [code for code in events["exit_codes"] if code != 0]
+        and "instance_exited" not in events["events"]
+    )
+
+
+def guardian_nothing_after_claim(final: object, receipt: object) -> bool:
+    """ADR 0303: the guardian's own records positively show that nothing ran after the claim.
+
+    All of: the recorded final's frame is closed (``stopped``/``reconciled``); the live receipt
+    (whose ``custody_work_begun`` is the guardian's status) says no custody work began, no output
+    and no exit (``receipt_nothing_ran``); the final records no workload exit code, no output
+    retained, no container log (read only after an exit), no ``retained_before_move``, no
+    ``start_failure`` and no events read showing an exit; and its first stop cause is not the
+    workload's own (``workload_failed:*``). Container log text is never read. Unknown is False."""
+    if type(final) is not dict or final.get("status") not in ("stopped", "reconciled"):
+        return False
+    if not receipt_nothing_ran(receipt):
+        return False
+    if final.get("workload_exit_code") is not None or final.get("output_retained") is True:
+        return False
+    if any(
+        final.get(key) is not None
+        for key in ("container_log", "retained_before_move", "start_failure")
+    ):
+        return False
+    cause = final.get("stop_cause") or final.get("reason")
+    if type(cause) is str and cause.startswith("workload_failed"):
+        return False
+    return _events_show_no_exit(final.get("start_events"))
+
+
+def cost_cap_before_first_call(final: object, receipt: object) -> bool:
+    """ADR 0303: the guardian's first stop cause is its budget stop (``cost_cap``) on a run whose
+    records positively show nothing ran (``guardian_nothing_after_claim``): a slow start, classed
+    as ``infra_salad_provisioning_overrun``. Classification only; settlement is unchanged."""
+    cause = (final.get("stop_cause") or final.get("reason")) if type(final) is dict else None
+    return cause == COST_CAP_CAUSE and guardian_nothing_after_claim(final, receipt)
 
 
 def stalled_before_first_call(route_deadline: object) -> bool:

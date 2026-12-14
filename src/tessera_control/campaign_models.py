@@ -2608,6 +2608,8 @@ FAILURE_CLASSES = (
     "infra_salad_never_allocated",
     # ADR 0300: an exit 1 before any custody work, on the guardian's own record.
     "infra_salad_exit_before_custody",
+    # ADR 0303: the guardian's record shows nothing ran after the claim (startup pool).
+    "infra_salad_startup_no_work",
     # ADR 0278: a not-passed Salad run whose exact group the provider confirmed stopped, with
     # no output kept, in a stage that opted in (``retry.retry_salad_stopped_no_output``).
     "infra_salad_stopped_no_output",
