@@ -105,12 +105,38 @@ RUNTIME_STEPS = frozenset({"claim", "manifest", "chunk", "output_plan", "upload"
 RUNTIME_DETAILS = frozenset(
     {"identity_refused", "identity_timeout", "identity_status", "identity_shape", "identity_clock"}
 )
+# The runtime's identity-fetch timings (workloads/gpu_runtime_v1 IDENTITY_ERRORS): two small
+# integers and the closed token of the last failed try. Diagnostic only, never classification.
+RUNTIME_IDENTITY_ERRORS = frozenset(
+    {
+        "timeout", "conn_refused", "conn_reset", "http_exception", "os_error", "value_error",
+        "status", "clock", "deadline", "other",
+    }
+)  # fmt: skip
+RUNTIME_IDENTITY_COUNTS = ("identity_tries", "identity_seconds")
+# Its metadata-service status check: answered 200, answered otherwise, or no answer.
+RUNTIME_IMDS_STATES = frozenset({"ok", "bad", "down"})
+RUNTIME_IDENTITY_MAX = 9999
+
+
+def _runtime_identity_keys(body: dict) -> dict[str, Any]:
+    """The closed identity-timing keys of a runtime status line; anything else is dropped."""
+    kept: dict[str, Any] = {}
+    for key in RUNTIME_IDENTITY_COUNTS:
+        value = body.get(key)
+        if type(value) is int and 0 <= value <= RUNTIME_IDENTITY_MAX:
+            kept[key] = value
+    if type(body.get("identity_last")) is str and body["identity_last"] in RUNTIME_IDENTITY_ERRORS:
+        kept["identity_last"] = body["identity_last"]
+    if type(body.get("imds")) is str and body["imds"] in RUNTIME_IMDS_STATES:
+        kept["imds"] = body["imds"]
+    return kept
 
 
 def _runtime_status_line(body: dict) -> str | None:
     """A ``json_log`` object that is the runtime's status line, as one closed compact JSON line
-    (``schema``, ``status``, ``reason``, ``step``, ``detail`` and an integer ``exit_code``), else
-    None.
+    (``schema``, ``status``, ``reason``, ``step``, ``detail``, an integer ``exit_code`` and the
+    closed identity timings), else None.
 
     Salad may hand a JSON stdout line back parsed; without this its keys and its integer
     ``exit_code`` were dropped and the line could not be read again."""
@@ -127,6 +153,7 @@ def _runtime_status_line(body: dict) -> str | None:
     code = body.get("exit_code")
     if type(code) is int and -255 <= code <= 255:
         kept["exit_code"] = code
+    kept.update(_runtime_identity_keys(body))
     return json.dumps(kept, sort_keys=True, separators=(",", ":"))
 
 
@@ -157,6 +184,7 @@ def runtime_status_lines(container_log: Any) -> list[dict[str, Any]]:
             status["detail"] = body["detail"]
         if type(body.get("exit_code")) is int:
             status["exit_code"] = body["exit_code"]
+        status.update(_runtime_identity_keys(body))
         found.append(status)
     return found
 

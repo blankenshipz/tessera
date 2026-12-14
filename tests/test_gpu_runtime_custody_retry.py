@@ -7,7 +7,8 @@ the once-only begin-once (and the legacy single output) carry ADR 0293's keyed r
 transport failure is tried again with exponential backoff and jitter inside a 90 s budget, 30 s
 per attempt. A definite refusal (another status, an oversize or a malformed reply) is never
 tried again. Chunk and input-range callers keep their own attempt
-bounds and only pause briefly after a transport failure. Fakes only: no network.
+bounds and only pause briefly after a transport failure (their ADR 0317 backoff on a busy reply
+is in test_gpu_runtime_transient_backoff). Fakes only: no network.
 """
 
 from __future__ import annotations
@@ -20,9 +21,13 @@ from test_gpu_runtime_v1 import OP, deadline, rt
 
 
 class Reply:
-    def __init__(self, status, body):
+    def __init__(self, status, body, headers=None):
         self.status = status
         self.body = body
+        self.headers = dict(headers or {})
+
+    def getheader(self, name, default=None):
+        return self.headers.get(name, default)
 
     def read(self, n=-1):
         return self.body if isinstance(self.body, bytes) else json.dumps(self.body).encode()
@@ -247,10 +252,16 @@ def test_a_chunk_pauses_only_after_a_transport_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(rt, "CUSTODY_SLEEP", sleeps.append)
     path = tmp_path / "out.bin"
     path.write_bytes(b"abc")
-    custody = ChunkCustody([_transport(), rt.Failure("custody")])
+    custody = ChunkCustody([_transport(), _transport()])
     assert rt._put_file(custody, "out.bin", str(path), 3, "a" * 64, 8) == (6, True)
     assert custody.calls == 3
-    assert sleeps == [rt.CUSTODY_CHUNK_RETRY_PAUSE]
+    assert sleeps == [rt.CUSTODY_CHUNK_RETRY_PAUSE] * 2
+    # ADR 0317: a definite refusal (401, a bad reply) is never retried.
+    sleeps.clear()
+    custody = ChunkCustody([rt.Failure("custody")])
+    with pytest.raises(rt.Failure):
+        rt._put_file(custody, "out.bin", str(path), 3, "a" * 64, 8)
+    assert custody.calls == 1 and sleeps == []
     # The caller's bound is unchanged: CHUNK_ATTEMPTS per chunk.
     custody = ChunkCustody([_transport()] * (rt.CHUNK_ATTEMPTS + 2))
     with pytest.raises(rt.Failure):
@@ -266,3 +277,97 @@ def test_the_pause_never_passes_the_deadline(monkeypatch):
     assert sleeps == []
     rt._transport_pause(_transport(), time.monotonic() + 600)
     assert sleeps == [rt.CUSTODY_CHUNK_RETRY_PAUSE]
+
+
+# ------------------------------------------- ADR 0317: the reasons a guardian advertises
+
+
+def _advertising(value):
+    return {rt.REASONS_HEADER: value}
+
+
+def test_the_reasons_header_is_the_one_the_guardian_sends():
+    from tessera_control import salad_workload_contract as contract
+
+    assert rt.REASONS_HEADER == contract.WORKLOAD_REASONS_HEADER
+    assert contract.WORKLOAD_REASONS_HEADER_VALUE.split(" ") == list(rt.FAILURE_REASONS)
+
+
+def test_no_reason_is_known_before_a_guardian_reply_advertises_it(monkeypatch):
+    custody, _, _ = _custody(monkeypatch, [Reply(200, BEGUN)])
+    assert custody.failure_reasons == frozenset()
+    assert custody.begin_once() is True
+    assert custody.failure_reasons == frozenset()  # a v0.148.0 guardian sends no header
+
+
+def test_the_advertised_reasons_are_kept_from_any_guardian_reply(monkeypatch):
+    every = " ".join(rt.FAILURE_REASONS)
+    custody, _, _ = _custody(
+        monkeypatch,
+        [Reply(200, BEGUN, _advertising(every)), Reply(200, PLAN), Reply(502, b"")],
+    )
+    assert custody.begin_once() is True
+    assert custody.failure_reasons == frozenset(rt.FAILURE_REASONS)
+    assert custody.output_plan() == PLAN  # a later reply without the header forgets nothing
+    assert "input_fetch" in custody.failure_reasons
+    with pytest.raises(rt.Failure):
+        custody.post("/v1/workload/input", {}, retry=None)  # nor does a gateway's answer
+    assert "input_fetch" in custody.failure_reasons
+
+
+def test_a_refusal_advertises_too(monkeypatch):
+    refused = Reply(401, b'{"error":"request_rejected"}', _advertising("input input_fetch"))
+    custody, _, _ = _custody(monkeypatch, [refused])
+    with pytest.raises(rt.Failure):
+        custody.post("/v1/workload/input", {}, retry=None)
+    assert custody.failure_reasons == frozenset({"input", "input_fetch"})
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["", "INPUT_FETCH", "input_fetch,input", "x" * 2000, "input-fetch", 7, None],
+)
+def test_only_known_reason_tokens_are_kept_and_a_bad_header_never_fails_the_call(
+    monkeypatch, value
+):
+    custody, _, _ = _custody(monkeypatch, [Reply(200, PLAN, _advertising(value))])
+    assert custody.output_plan() == PLAN
+    assert custody.failure_reasons == frozenset()
+
+
+def test_a_reply_object_without_headers_never_fails_the_call(monkeypatch):
+    class Bare:
+        status = 200
+
+        def read(self, n=-1):
+            return json.dumps(PLAN).encode()
+
+    custody, _, _ = _custody(monkeypatch, [Bare()])
+    assert custody.output_plan() == PLAN and custody.failure_reasons == frozenset()
+
+
+def test_a_reported_pull_failure_follows_what_the_guardian_advertised(monkeypatch):
+    """New guardian: ``input_fetch`` is sent. Old guardian (no header): ``input`` is the first
+    and only report, so no refused attempt resets its read-failure evidence."""
+    bodies = []
+
+    def run(headers):
+        custody, sent, _ = _custody(
+            monkeypatch, [Reply(200, BEGUN, headers), Reply(200, FAILED, headers)]
+        )
+        real = custody._post_once
+
+        def post_once(path, body, cap, timeout):
+            bodies.append((path, body.get("reason")))
+            return real(path, body, cap, timeout)
+
+        custody._post_once = post_once
+        assert custody.begin_once() is True
+        failure = rt.Failure("input_fetch")
+        rt._report(custody, failure)
+        assert failure.reported is True
+        return [reason for path, reason in bodies if path == rt.FAILED_PATH]
+
+    assert run(_advertising(" ".join(rt.FAILURE_REASONS))) == ["input_fetch"]
+    bodies.clear()
+    assert run(None) == ["input"]

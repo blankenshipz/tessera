@@ -103,6 +103,19 @@ def test_a_report_without_an_exit_code_value_is_allowed_as_null(service_case):
     assert s.guardian.status(request["operation"])["workload_exit_code"] is None
 
 
+def test_an_input_fetch_report_is_recorded_as_its_own_reason(service_case):
+    s, _, request, token, *_ = service_case
+    s.workload("/v1/workload/begin-once", dict(binding=request), token)
+    assert report(s, request, token, reason="input_fetch", exit_code=None)["recorded"]
+    status = s.guardian.status(request["operation"])
+    assert status["stop_cause"] == "workload_failed:input_fetch"
+    assert status["workload_exit_code"] is None
+    # A replay with the same reason is idempotent; the folded ``input`` is now a conflict.
+    assert report(s, request, token, reason="input_fetch", exit_code=None)["recorded"]
+    with pytest.raises(ValueError, match="rejected"):
+        report(s, request, token, reason="input", exit_code=None)
+
+
 def test_a_report_after_another_stop_decision_does_not_overwrite_the_cause(service_case):
     s, b, request, token, *_ = service_case
     s.workload("/v1/workload/begin-once", dict(binding=request), token)

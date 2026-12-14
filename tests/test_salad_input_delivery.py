@@ -357,7 +357,7 @@ def test_recovery_drops_the_ticket_and_refuses_input(case):
     case.clock[0] += 31  # stale heartbeat -> loop enters stop-only recovery
     case.service.loop()
     assert case.service._row(case.body["reservation"])["recovery"] == 1
-    assert case.service.inputs.status(case.request["operation"]) == dict(ticket_held=False)
+    assert case.service.inputs.status(case.request["operation"])["ticket_held"] is False
     case.service.loop_at = case.clock[0]
     with pytest.raises(ValueError):
         ask(case)
@@ -369,7 +369,7 @@ def test_cancel_and_stop_drop_the_ticket_and_refuse_reads(case):
     give(case)
     assert ask(case)["digest"]
     case.service.admin(dict(operation="cancel", reservation=case.body["reservation"]))
-    assert case.service.inputs.status(case.request["operation"]) == dict(ticket_held=False)
+    assert case.service.inputs.status(case.request["operation"])["ticket_held"] is False
     with pytest.raises(ValueError):
         ask(case)
     requests_before = len(case.control.requests)
@@ -388,7 +388,7 @@ def test_retained_output_stop_also_drops_the_ticket(case):
     case.provider.state = "stopped"
     case.clock[0] += 5
     case.service.loop()
-    assert case.service.inputs.status(case.request["operation"]) == dict(ticket_held=False)
+    assert case.service.inputs.status(case.request["operation"])["ticket_held"] is False
     with pytest.raises(ValueError):
         ask(case)
 
@@ -475,7 +475,7 @@ def test_expired_ticket_is_dropped_and_refused(case):
     case.service.inputs.clock = lambda: case.clock[0] + 31 * 60
     with pytest.raises(ValueError):
         ask(case)
-    assert case.service.inputs.status(case.request["operation"]) == dict(ticket_held=False)
+    assert case.service.inputs.status(case.request["operation"])["ticket_held"] is False
     with pytest.raises(ValueError, match="invalid_input_ticket"):
         give(case, dict(ticket_for(case.snapshot), expires_at="2001-01-01T00:00:00Z"))
 
@@ -845,7 +845,7 @@ def test_refused_admin_ticket_holds_nothing(case):
     case.service.loop_at = None  # guardian loop not ready
     with pytest.raises(ValueError, match="guardian_loop_unready"):
         give(case)
-    assert case.service.inputs.status(case.request["operation"]) == dict(ticket_held=False)
+    assert case.service.inputs.status(case.request["operation"])["ticket_held"] is False
     case.service.loop()
     with pytest.raises(ValueError):
         ask(case)
@@ -909,7 +909,7 @@ def test_dropping_a_ticket_bypasses_stop_only_and_readiness(case):
     case.service.loop_at = None  # guardian loop unready too
     drop = dict(operation="input_ticket", reservation=case.body["reservation"], input_ticket=None)
     assert case.service.admin(drop)["state"] == "ready"
-    assert case.service.inputs.status(case.request["operation"]) == dict(ticket_held=False)
+    assert case.service.inputs.status(case.request["operation"])["ticket_held"] is False
     with pytest.raises(ValueError, match="stop_only"):
         give(case)  # installing is still refused
 

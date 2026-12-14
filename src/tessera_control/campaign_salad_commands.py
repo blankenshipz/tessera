@@ -244,6 +244,9 @@ class _GuardianFinal(BaseModel):
     # ADR 0315: present only when the guardian verified the input manifest: input ranges it
     # served and the ranges a complete pull plans (``{"served", "planned"}``).
     input_pull: _InputPull | None = None
+    # ADR 0317: present only when bytes control returned for the input failed the guardian's own
+    # verification (manifest or chunk): a bad input, never a retryable custody failure.
+    input_verification_failed: Literal[True] | None = None
     # ADR 0315 (B4): present only when the guardian counted at least one bound call or
     # header-alarm drop for the frame (``_WorkloadConnections``).
     workload_connections: _WorkloadConnections | None = None
@@ -312,6 +315,7 @@ def _stored_final(final: _GuardianFinal) -> str:
                 "stop_cause",
                 "last_refusal_provider_unknown",
                 "input_pull",
+                "input_verification_failed",
                 "workload_exit_code",
                 "workload_connections",
             )

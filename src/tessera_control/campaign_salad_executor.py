@@ -3648,6 +3648,11 @@ def project_guardian_final(
     ):
         # Additive (ADR 0315): input ranges the guardian served against a complete pull's plan.
         projected["input_pull"] = {"served": served, "planned": planned}
+    if type(delivery) is dict and delivery.get("verification_failed") not in (None, False):
+        # Additive (ADR 0317): bytes control returned for the input failed the guardian's own
+        # verification. Kept with or without a plan; any value but a plain False counts (it
+        # only ever removes a retry).
+        projected["input_verification_failed"] = True
     connections = _workload_connections(status.get("workload_connections"))
     if connections is not None:
         # Additive (ADR 0315): the guardian's own per-frame workload connection counters.

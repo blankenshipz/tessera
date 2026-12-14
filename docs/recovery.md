@@ -229,6 +229,11 @@ authenticated call) and `input_pull` (ranges served against planned) show where 
 went silent. A start-up stuck fetching its identity token shows no bound call or a long lead; the
 token comes from the provider's metadata service, not from the guardian.
 
+With `first_call_deadline_seconds` at its 300 s floor, a slow image pull lets the guardian's
+`start_silent` stop pre-empt the runtime's 240 s identity budget (the guardian's clock starts at
+machine assignment, before the pull; a pull over about 60 s is enough; ADR 0317). Both are
+retryable start-up failures, so no action is needed.
+
 Rollback to v0.148.0 after v0.149.0 (ADR 0316) is safe for stored data except: the older control
 refuses a campaign spec that sets `retry.wait_for_person_on_declined_review` and a retention policy
 that sets `maintenance_read_mib_per_second`, `pressure_defer_max_minutes` or
@@ -242,6 +247,20 @@ recorded guardian finals with its new fields (`input_pull`, `last_refusal_provid
 `workload_exit_code`, `workload_connections`). The older stored-final model forbids unknown
 fields, so it refuses to load those finals, and the attempts that carry them can no longer be
 read or settled.
+
+Rollback hazard (ADR 0317): a control and executor from v0.149.0 or earlier read the stop cause
+`workload_failed:input_fetch`, which a runtime image built from this release reports, as
+`invalid_code`. To roll back, first move the operator profiles back to the previous image digest
+(kept in `allowed_image_digests` for this reason) and let running attempts on the new image end,
+then roll control and the executor back. Keep the previous digest listed until a clean round on
+the new image. The older control also refuses a guardian final carrying
+`input_verification_failed` (its stored-final model forbids unknown fields; the field is recorded
+only after the guardian's own verification of an input failed): restart the guardian, control and
+executor together, and once such a final is recorded a rollback leaves that attempt unreadable
+and unsettled by the older control. An old image with the new guardian is unaffected by the reasons
+header (it ignores it), but its `input` reports now get the retained pull record and the
+verification flag: ADR 0315's `input_cut_off` becomes reachable, and a verification failure
+becomes permanent (ADR 0317, mixed versions).
 
 ## Post-migration verification
 

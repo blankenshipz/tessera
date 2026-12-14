@@ -9,7 +9,11 @@ import pytest
 from test_salad_http import Factory, run
 
 from tessera_control.salad_container_log import (
+    RUNTIME_IDENTITY_ERRORS,
+    RUNTIME_IMDS_STATES,
+    RUNTIME_STATUS_SCHEMA,
     closed_container_log,
+    runtime_status_lines,
     sanitize_line,
     summarize_container_log,
     unavailable,
@@ -213,3 +217,65 @@ def test_closed_rejects_bad_shapes():
         )
         is None
     )
+
+
+# -- the runtime status line's identity-fetch timings ----------------------------------------
+
+TIMED = {"schema": RUNTIME_STATUS_SCHEMA, "status": "failed", "reason": "custody",
+         "identity_tries": 23, "identity_seconds": 240,
+         "identity_last": "conn_refused", "imds": "down"}  # fmt: skip
+TIMINGS = {"identity_tries": 23, "identity_seconds": 240, "identity_last": "conn_refused",
+           "imds": "down"}  # fmt: skip
+
+
+def _status(body, key="text_log"):
+    value = json.dumps(body, sort_keys=True, separators=(",", ":")) if key == "text_log" else body
+    return runtime_status_lines(summarize_container_log([{key: value}]))
+
+
+@pytest.mark.parametrize("key", ["text_log", "json_log"])
+def test_identity_timings_are_kept_as_closed_keys(key):
+    assert _status(TIMED, key) == [{"status": "failed", "reason": "custody", **TIMINGS}]
+
+
+@pytest.mark.parametrize("key", ["text_log", "json_log"])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"identity_tries": -1},
+        {"identity_tries": 10000},
+        {"identity_tries": True},
+        {"identity_tries": "23"},
+        {"identity_seconds": 2.5},
+        {"identity_seconds": 99999},
+        {"identity_last": "ConnectionRefusedError"},
+        {"identity_last": "Connection refused by host"},
+        {"identity_last": ["timeout"]},
+        {"imds": "unreachable"},
+        {"imds": 1},
+    ],
+)
+def test_a_malformed_identity_key_is_dropped_alone(key, bad):
+    (name,) = bad
+    (line,) = _status({**TIMED, **bad}, key)
+    assert name not in line
+    assert line == {"status": "failed", "reason": "custody",
+                    **{k: v for k, v in TIMINGS.items() if k != name}}  # fmt: skip
+
+
+@pytest.mark.parametrize("key", ["text_log", "json_log"])
+def test_any_other_key_is_still_dropped(key):
+    body = {**TIMED, "identity_url": "x", "tok": 1}
+    (line,) = _status(body, key)
+    assert set(line) == {"status", "reason", *TIMINGS}
+
+
+def test_the_imds_states_are_closed():
+    assert RUNTIME_IMDS_STATES == {"ok", "bad", "down"}
+
+
+def test_the_identity_error_tokens_are_closed():
+    assert RUNTIME_IDENTITY_ERRORS == {
+        "timeout", "conn_refused", "conn_reset", "http_exception", "os_error", "value_error",
+        "status", "clock", "deadline", "other",
+    }  # fmt: skip

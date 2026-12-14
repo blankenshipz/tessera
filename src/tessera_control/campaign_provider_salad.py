@@ -146,6 +146,14 @@ RUNTIME_EXIT_SIGNAL = "runtime_exit"
 log = logging.getLogger(__name__)
 
 
+def _input_verification_failed(final: Any) -> bool:
+    """ADR 0317: the guardian's own final records that control's bytes for this snapshot failed
+    its verification (``input_verification_failed``). A bad input fails the same way on every
+    attempt, so no exit-path or reported-failure rule may class a run carrying it as
+    retryable infrastructure, whatever other evidence exists."""
+    return type(final) is dict and final.get("input_verification_failed") is not None
+
+
 def _provider_moved_final(final: Any) -> bool:
     """The guardian's own final shows a provider move: ``allocation_uncertain`` (set only by an
     allocation or machine change it could not adopt) with the ``allocation_changed`` stop, or the
@@ -235,6 +243,8 @@ def _runtime_exit_on_moved_frame(final: Any, receipt: Any) -> str | None:
     (``infra_exit_codes`` is unchanged)."""
     from .salad_container_log import runtime_status_lines
 
+    if _input_verification_failed(final):
+        return None
     evidence = _move_evidence(final)
     if evidence is None:
         return None
@@ -286,6 +296,35 @@ EXIT_BEFORE_CUSTODY_ONE_MACHINE_CAUSES = frozenset({"control_cancel"})
 _EXIT_BEFORE_CUSTODY_LATER_CODES = frozenset({1, 143})
 
 
+def _startup_diagnostics(final: dict, lines: list[dict[str, Any]]) -> str:
+    """Diagnostic suffix of an ``infra_salad_exit_before_custody`` detail, else "".
+
+    The runtime's identity-fetch timings from the last status line that carries them, next to
+    the guardian's own lead (ADR 0315 decision 8: seconds from running to the first bound
+    call). The tail is untrusted, so these only describe; they never select the class."""
+    from .salad_container_log import RUNTIME_IDENTITY_COUNTS
+
+    parts = []
+    timed = [line for line in lines if any(key in line for key in RUNTIME_IDENTITY_COUNTS)]
+    if timed:
+        last = timed[-1]
+        words = [
+            f"{key.removeprefix('identity_')}={last[key]}"
+            for key in (*RUNTIME_IDENTITY_COUNTS, "identity_last", "imds")
+            if key in last
+        ]
+        parts.append("runtime identity fetch " + " ".join(words))
+    connections = final.get("workload_connections")
+    lead = (
+        connections.get("first_bound_after_running_seconds") if type(connections) is dict else None
+    )
+    if type(lead) is int and 0 <= lead <= 1_000_000:
+        parts.append(f"guardian first bound call {lead} s after running")
+    if not parts:
+        return ""
+    return "; diagnostic only: " + "; ".join(parts)
+
+
 def _exit_before_custody(final: Any, receipt: Any) -> str | None:
     """``infra_salad_exit_before_custody`` detail (ADR 0300) for a recorded exit 1 before any
     custody work, else None (today's rules decide).
@@ -307,7 +346,7 @@ def _exit_before_custody(final: Any, receipt: Any) -> str | None:
     from .salad_container_log import runtime_status_lines
     from .salad_events import closed_record
 
-    if type(final) is not dict or type(receipt) is not dict:
+    if type(final) is not dict or type(receipt) is not dict or _input_verification_failed(final):
         return None
     events = closed_record(final.get("start_events"))
     if events is None or events["outcome"] != "read" or events["machines"] > 1:
@@ -335,7 +374,7 @@ def _exit_before_custody(final: Any, receipt: Any) -> str | None:
     return (
         f"{INFRA_SALAD_EXIT_BEFORE_CUSTODY}: the container exited with code 1 before any "
         f"custody work began (guardian stop {cause}, {events['machines']} machine(s), no output "
-        "kept); a startup failure, not the stage's own code"
+        "kept); a startup failure, not the stage's own code" + _startup_diagnostics(final, lines)
     )[:500]
 
 
@@ -379,7 +418,7 @@ def _identity_timeout_before_custody(final: Any, receipt: Any) -> str | None:
     from .salad_container_log import runtime_status_lines
     from .salad_events import closed_record
 
-    if type(final) is not dict or type(receipt) is not dict:
+    if type(final) is not dict or type(receipt) is not dict or _input_verification_failed(final):
         return None
     if final.get("status") not in ("stopped", "reconciled"):
         return None
@@ -425,6 +464,7 @@ def _identity_timeout_before_custody(final: Any, receipt: Any) -> str | None:
         f"{INFRA_SALAD_EXIT_BEFORE_CUSTODY}: signal=identity_timeout; the runtime could not get "
         f"its identity token and exited before any custody work began (guardian stop {cause}, "
         f"{machines} machine(s), no output kept); a startup failure, not the stage's own code"
+        + _startup_diagnostics(final, lines)
     )[:500]
 
 
@@ -452,10 +492,12 @@ def _runtime_exit_on_read_failures(final: Any) -> str | None:
     (no exit) is a different case, decided by ``_reported_custody_failure`` (ADR 0315; since then
     the guardian also counts output-plan and output-chunk refusals on a failed read).
     The tail is untrusted, so it only narrows the guardian's record. No status line (unavailable,
-    unread, sealed or cut) is an unknown cause and stays permanent; exit codes are never read."""
+    unread, sealed or cut) is an unknown cause and stays permanent; exit codes are never read.
+    A final carrying ``input_verification_failed`` (ADR 0317) stays permanent: the guardian
+    refused control's bytes as a bad input, which no retry fixes."""
     from .salad_container_log import runtime_status_lines
 
-    if type(final) is not dict:
+    if type(final) is not dict or _input_verification_failed(final):
         return None
     count = final.get("workload_read_failures")
     if type(count) is not int or count < 1 or final.get("last_refusal_read_failure") is not True:
@@ -515,7 +557,7 @@ def _runtime_exit_on_late_guardian(final: Any, receipt: Any) -> str | None:
     only narrows the guardian's record: the runtime's text alone never classes an exit."""
     from .salad_container_log import runtime_status_lines
 
-    if type(final) is not dict:
+    if type(final) is not dict or _input_verification_failed(final):
         return None
     late = final.get("workload_late")
     if type(late) is not int or late < 1:
@@ -542,19 +584,23 @@ def _runtime_exit_on_late_guardian(final: Any, receipt: Any) -> str | None:
 
 # ADR 0315: the reported failures (POST /v1/workload/failed) of the custody channel itself. A
 # reported failure carries the runtime's closed reason in the guardian's first stop cause; only
-# these two can come from the channel rather than the stage's code (``entry``, ``entry_timeout``,
-# ``output``, ``manifest``, ``install`` never can).
-REPORTED_CUSTODY_STOP_CAUSES = frozenset({"workload_failed:input", "workload_failed:custody"})
+# these can come from the channel rather than the stage's code (``entry``, ``entry_timeout``,
+# ``output``, ``manifest``, ``install`` never can). ``input_fetch`` (ADR 0317) is the input
+# transport reason a rebuilt runtime image reports apart from a bad input.
+REPORTED_CUSTODY_STOP_CAUSES = frozenset(
+    {"workload_failed:input", "workload_failed:input_fetch", "workload_failed:custody"}
+)
 CUSTODY_UNAVAILABLE_SIGNAL = "custody_channel_failed"
 
 
 def _reported_custody_failure(final: Any, receipt: Any) -> str | None:
     """ADR 0315: ``infra_salad_custody_unavailable`` detail for a REPORTED ``input``/``custody``
-    failure the guardian's own record explains; else None (the attempt keeps its class).
+    (ADR 0317: or ``input_fetch``) failure the guardian's own record explains; else None (the
+    attempt keeps its class).
 
     A runtime whose failure report was accepted does not exit (it waits for the guardian's
     stop), so the exit rules above never see it. Needs the guardian's first stop cause to be
-    ``workload_failed:input`` or ``workload_failed:custody``, no workload exit code recorded, no
+    ``workload_failed:input``, ``:input_fetch`` or ``:custody``, no workload exit code recorded, no
     output kept (final or receipt), no status line naming ``entry``/``entry_timeout`` in any log
     tail, and one guardian-side record of trouble on the custody channel:
 
@@ -568,15 +614,26 @@ def _reported_custody_failure(final: Any, receipt: Any) -> str | None:
       failure from long before, is never enough);
     - ``late``: it answered this frame's custody call late within GUARDIAN_LATE_WINDOW_SECONDS of
       its first stop (ADR 0293);
-    - ``input_cut_off`` (``input`` only): it served at least one input range but fewer than the
-      verified manifest plans, AND it cut off at least one reply to an input call mid-write
-      (``workload_connections.input_cut_off``; cut-offs on other paths, e.g. an output chunk
-      earlier in the run, are not counted, and an older guardian without the count gives no
-      evidence): a stall on its side of the pull.
+    - ``input_cut_off`` (``input`` or ``input_fetch``): it served at least one input range but
+      fewer than the verified manifest plans, AND it cut off at least one reply to an input call
+      mid-write (``workload_connections.input_cut_off``; cut-offs on other paths, e.g. an output
+      chunk earlier in the run, are not counted, and an older guardian without the count gives
+      no evidence): a stall on its side of the pull;
+    - ``incomplete_pull`` (``input_fetch`` only, ADR 0317): the guardian recorded the pull
+      (``input_pull``) with fewer ranges served than planned (``0 <= served < planned``). The
+      entry starts only after a complete pull, so the guardian's own count proves the stage's
+      code never ran and cannot have posted the report itself.
 
-    An incomplete pull alone is never evidence: the runtime folds ``input_chunk``,
+    For ``input`` an incomplete pull alone is never evidence: the runtime folds ``input_chunk``,
     ``input_file`` and ``input_size`` (integrity checks made during the pull, e.g. a corrupt
     middle chunk) into the same ``input`` report, and those fail the same way on every retry.
+    ``input_fetch`` rules that out by itself (a rebuilt runtime image sends it only for a
+    transport failure or a definite refusal of an input call), with one exception the guardian
+    records itself: ``input_verification_failed``. The guardian answers a definite refusal when
+    the bytes control returned fail its own verification (a corrupt stored chunk, a manifest
+    that does not match the approved digest), and the runtime reports that refusal as
+    ``input_fetch`` too. A bad input fails the same way on every attempt, so with that record an
+    ``input`` or ``input_fetch`` report is never retryable, whatever other evidence exists.
     """
     from .salad_container_log import runtime_status_lines
 
@@ -595,6 +652,8 @@ def _reported_custody_failure(final: Any, receipt: Any) -> str | None:
     if any(line.get("reason") in RUNTIME_ENTRY_REASONS for line in lines):
         return None
     reason = cause.split(":", 1)[1]
+    if reason in ("input", "input_fetch") and _input_verification_failed(final):
+        return None
     evidence = None
     count = final.get("workload_read_failures")
     late = final.get("workload_late")
@@ -616,7 +675,7 @@ def _reported_custody_failure(final: Any, receipt: Any) -> str | None:
     ):
         evidence = f"late ({late} custody call(s) answered late, {lead} s before its stop)"
     elif (
-        reason == "input"
+        reason in ("input", "input_fetch")
         and type(served) is int
         and type(planned) is int
         and 1 <= served < planned
@@ -627,6 +686,13 @@ def _reported_custody_failure(final: Any, receipt: Any) -> str | None:
             f"input_cut_off ({served} of {planned} input ranges served, {cut_off} input "
             "repl(ies) cut off mid-write)"
         )
+    elif (
+        reason == "input_fetch"
+        and type(served) is int
+        and type(planned) is int
+        and 0 <= served < planned
+    ):
+        evidence = f"incomplete_pull ({served} of {planned} input ranges served)"
     if evidence is None:
         return None
     return (
@@ -648,6 +714,8 @@ def _runtime_exit_after_safety_stop(final: Any) -> str | None:
     status line at all is an unknown cause and stays permanent."""
     from .salad_container_log import runtime_status_lines
 
+    if _input_verification_failed(final):
+        return None
     if type(final) is not dict or final.get("safety_stop_cause") not in SAFETY_STOP_CAUSES:
         return None
     lines = runtime_status_lines(final.get("container_log"))

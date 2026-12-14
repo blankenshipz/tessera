@@ -270,6 +270,11 @@ refusal itself, its count and the guardian's admission rule are unchanged.
 
 ## Deferred (needs runtime image rebuild)
 
+Implemented in the next release (CHANGELOG Unreleased) by
+[ADR 0317](0317-runtime-reports-input-fetch-and-backs-off.md) (the
+`input_fetch` reason with its control rule, bounded backoff, identity timings); the runtime
+parts take effect once the rebuilt image is rolled out. The original list:
+
 `workloads/gpu_runtime_v1/runtime.py` is baked into the images, so these wait for a separately
 built, pinned and rehearsed image:
 
@@ -283,6 +288,21 @@ built, pinned and rehearsed image:
   budget of a minute or two for an upload of completed outputs.
 - Optionally, identity-fetch timings (tries, elapsed, last failure kind) in the runtime's own
   status line, next to decision 8's guardian-side lead.
+
+## Amendment (ADR 0317, 2026-12-14): the pull record survives the stop; a bad input stays permanent
+
+- **`input_cut_off` is reachable.** As first shipped, the guardian dropped the input session when
+  it accepted the failure report (as on any stop), and `status()` then reported only
+  `ticket_held=False`, so the executor projected no `input_pull` after the stop and decision 4's
+  `input_cut_off` could not fire. The guardian now keeps the served and planned range counts of a
+  dropped ticket (in memory, bounded, outside the budget record) and reports them after the stop
+  ([ADR 0317](0317-runtime-reports-input-fetch-and-backs-off.md) decision 3). A guardian restarted
+  since the drop still reports no pull, which gives no evidence.
+- **A guardian verification failure is never retryable.** When the bytes control returned for the
+  input (manifest or chunk) fail the guardian's own verification, the final carries
+  `input_verification_failed`, and control retries neither an `input` nor an `input_fetch`
+  report, whatever evidence decision 4 finds. An older image's `input` report after such a
+  failure is therefore permanent even with `read` evidence.
 
 ## Other follow-ups (not in this change)
 

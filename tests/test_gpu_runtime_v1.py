@@ -88,6 +88,13 @@ def opener_for(blobs, calls=None):
     return opener
 
 
+def transport_failure():
+    """A custody transport failure (a timeout): retried within the callers' bounds."""
+    failure = rt.Failure("custody")
+    failure.transient = True
+    return failure
+
+
 class FakeCustody:
     """Guardian stand-in: declared plan, idempotent chunks, per-file sha256 completion."""
 
@@ -95,7 +102,7 @@ class FakeCustody:
         self.log = log
         self.outputs = outputs or [{"name": "output.json", "max_bytes": 4096}]
         self.parts, self.done = {}, set()
-        self.fail = dict(fail or {})  # (name, seq) -> remaining failures
+        self.fail = dict(fail or {})  # (name, seq) -> remaining transport failures
 
     def begin_once(self):
         self.log.append("begin")
@@ -112,7 +119,7 @@ class FakeCustody:
         self.log.append(("chunk", name, seq))
         if self.fail.get((name, seq)):
             self.fail[(name, seq)] -= 1
-            raise rt.Failure("custody")
+            raise transport_failure()
         self.parts.setdefault(name, {})[seq] = data
         chunks = max(1, -(-size // rt.OUTPUT_CHUNK_BYTES))
         whole = b"".join(self.parts[name].get(i, b"") for i in range(chunks))
@@ -475,11 +482,17 @@ def test_custody_posts_binding_and_protocol(monkeypatch):
     custody = rt.HTTPSCustody(binding, deadline())
     assert custody.begin_once() is True
     assert custody.retain(b'{"a":1}', sha(b'{"a":1}')) is True
-    assert [s[2] for s in sent] == ["/v1/token", "/v1/workload/begin-once", "/v1/workload/output"]
-    assert sent[0][0] == "169.254.169.254" and sent[1][0] == "custody.example.com"
-    assert json.loads(sent[1][3]) == {"binding": binding, "key": custody.begin_key}  # ADR 0293
+    # The one diagnostic GET /v1/status check comes before the token, on the same service.
+    assert [s[2] for s in sent] == [
+        "/v1/status", "/v1/token", "/v1/workload/begin-once", "/v1/workload/output"
+    ]  # fmt: skip
+    assert [s[:2] for s in sent[:2]] == [("169.254.169.254", "GET")] * 2
+    assert sent[0][4] == sent[1][4] == {"Metadata": "true"}  # no bearer token, no other header
+    assert sent[2][0] == sent[3][0] == "custody.example.com"
+    assert json.loads(sent[2][3]) == {"binding": binding, "key": custody.begin_key}  # ADR 0293
     assert re.fullmatch(r"[0-9a-f]{32}", custody.begin_key)
-    assert sent[1][4]["Authorization"].startswith("Bearer aaa.")
+    assert sent[2][4]["Authorization"].startswith("Bearer aaa.")
+    assert sent[3][4]["Authorization"] == sent[2][4]["Authorization"]
 
 
 def test_main_prints_detail_free_failure(capsys):
@@ -753,7 +766,8 @@ def test_plan_that_disagrees_with_the_reviewed_argv_is_refused_before_the_entry(
     assert err.value.code == "output_plan"
 
 
-def test_chunk_retries_are_bounded_per_chunk_and_overall(tmp_path):
+def test_chunk_retries_are_bounded_per_chunk_and_overall(tmp_path, monkeypatch):
+    monkeypatch.setattr(rt, "CUSTODY_SLEEP", lambda seconds: None)
     flaky = FakeCustody([], outputs=MULTI, fail={("weights.bin", 1): 2})
     run_multi(tmp_path / "a", write_all, custody=flaky)
     assert flaky.file("weights.bin") == WEIGHTS

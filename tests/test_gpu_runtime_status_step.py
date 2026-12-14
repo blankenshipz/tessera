@@ -12,7 +12,13 @@ import pytest
 pytest.importorskip("cryptography")
 from test_gpu_runtime_failure_custody import OUTPUTS, Custody, exits, main_argv
 from test_gpu_runtime_v1 import BLOBS, OP, opener_for, rt
-from test_salad_input_path import InputCustody, argv_for, small_chunks, snapshot_of  # noqa: F401
+from test_salad_input_path import (  # noqa: F401
+    InputCustody,
+    argv_for,
+    no_custody_sleep,
+    small_chunks,
+    snapshot_of,
+)
 
 
 class Refusing(Custody):
@@ -34,6 +40,8 @@ class BrokenUpload(Custody):
 
 
 class InputWithReport(InputCustody):
+    failure_reasons = frozenset(rt.FAILURE_REASONS)  # a guardian that knows input_fetch
+
     def __init__(self, log, snap, **kw):
         super().__init__(log, snap, **kw)
         self.reports = []
@@ -87,7 +95,7 @@ def test_an_input_manifest_failure_names_the_manifest_step(monkeypatch, capsys, 
     code, line = drive(monkeypatch, capsys, tmp_path, argv_for(snap), custody)
     assert line == {"schema": rt.STATUS_SCHEMA, "status": "failed", "reason": "input_fetch",
                     "step": "manifest"}  # fmt: skip
-    assert custody.reports == [("input", None)]
+    assert custody.reports == [("input_fetch", None)]
 
 
 def test_an_input_chunk_failure_names_the_chunk_step(monkeypatch, capsys, tmp_path):
@@ -96,7 +104,7 @@ def test_an_input_chunk_failure_names_the_chunk_step(monkeypatch, capsys, tmp_pa
     code, line = drive(monkeypatch, capsys, tmp_path, argv_for(snap), custody)
     assert line == {"schema": rt.STATUS_SCHEMA, "status": "failed", "reason": "input_fetch",
                     "step": "chunk"}  # fmt: skip
-    assert custody.reports == [("input", None)]
+    assert custody.reports == [("input_fetch", None)]
 
 
 def test_an_output_plan_refusal_names_the_output_plan_step(monkeypatch, capsys, tmp_path):
@@ -156,3 +164,53 @@ def test_the_failure_report_body_is_unchanged_by_the_step():
         "/v1/workload/failed",
         {"binding": {"operation": OP, "epoch": "7"}, "reason": "custody", "exit_code": None},
     )]  # fmt: skip
+
+
+# -- identity-fetch timings next to the step -----------------------------------------------
+
+
+def _fetched(custody_class, tally):
+    """A custody fake whose construction stands in for the identity fetch's tally."""
+
+    class Fetched(custody_class):
+        def begin_once(self):
+            rt._IDENTITY_TALLY.update(tally)
+            return super().begin_once()
+
+    return Fetched
+
+
+TALLY = {"calls": 2, "tries": 4, "seconds": 21.5, "last": "conn_refused"}
+TIMINGS = {"identity_tries": 4, "identity_seconds": 22, "identity_last": "conn_refused"}
+
+
+def test_a_step_failure_line_carries_the_identity_timings(monkeypatch, capsys, tmp_path):
+    custody = _fetched(BrokenUpload, TALLY)([], OUTPUTS)
+
+    def entry(out, supervisor):
+        (out / "output.json").write_text('{"answer":42}')
+        (out / "weights.bin").write_bytes(b"w" * 100)
+        (out / rt.CHECKPOINT_NAME).write_bytes(b"ckpt")
+
+    code, line = drive(monkeypatch, capsys, tmp_path, plain_argv(), custody, entry)
+    assert line == {"schema": rt.STATUS_SCHEMA, "status": "failed", "reason": "custody",
+                    "step": "upload", **TIMINGS}  # fmt: skip
+    assert custody.reports == [("custody", None)]  # the report body never carries them
+
+
+def test_a_retained_line_carries_the_identity_timings(monkeypatch, capsys, tmp_path):
+    custody = _fetched(Custody, dict(TALLY, last=None))([], OUTPUTS)
+
+    def entry(out, supervisor):
+        (out / "output.json").write_text('{"answer":42}')
+        (out / "weights.bin").write_bytes(b"w" * 100)
+        (out / rt.CHECKPOINT_NAME).write_bytes(b"ckpt")
+
+    code, line = drive(monkeypatch, capsys, tmp_path, plain_argv(), custody, entry)
+    assert code == 0 and line["status"] == "retained"
+    # A retained line lists every output's digest, so it is past control's line cap anyway
+    # and keeps the timings for the full container log.
+    assert len(rt.encode(line)) > rt.STATUS_LINE_MAX_CHARS
+    assert {k: v for k, v in line.items() if k.startswith("identity_")} == {
+        "identity_tries": 4, "identity_seconds": 22,
+    }  # fmt: skip

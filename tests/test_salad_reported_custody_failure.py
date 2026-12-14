@@ -260,6 +260,162 @@ def test_a_kept_output_on_the_receipt_keeps_it_permanent():
     assert outcome(CUSTODY_REFUSED, dict(RECEIPT, output_sha256="a" * 64))[:2] == PERMANENT
 
 
+# -- ADR 0317: the runtime reports ``input_fetch`` apart from a bad input ---------------------
+
+FETCH_RECEIPT = dict(RECEIPT, guardian_stop_cause="workload_failed:input_fetch")
+# Event A again, from a rebuilt image: the pull died at range 2 of 30, no other guardian record.
+FETCH_STALL = dict(
+    REPORTED, stop_cause="workload_failed:input_fetch", input_pull=dict(served=2, planned=30)
+)
+
+
+def fetch_outcome(final):
+    return outcome(final, FETCH_RECEIPT)
+
+
+@pytest.mark.parametrize("served", [0, 2, 29])
+def test_an_input_fetch_report_on_an_incomplete_pull_is_retryable(served):
+    result = fetch_outcome(dict(FETCH_STALL, input_pull=dict(served=served, planned=30)))
+    assert result[:2] == RETRYABLE
+    assert "the runtime reported input_fetch and the guardian's own record shows" in result[2]
+    assert f"incomplete_pull ({served} of 30 input ranges served)" in result[2]
+
+
+@pytest.mark.parametrize(
+    ("evidence", "kind"),
+    [
+        (dict(workload_read_failures=1, last_refusal_read_failure=True), "read ("),
+        (dict(last_refusal_provider_unknown=True), "provider_unknown ("),
+        (dict(workload_late=1, workload_late_lead_seconds=40), "late ("),
+        (
+            dict(
+                input_pull=dict(served=3, planned=10),
+                workload_connections=dict(bound=9, served=7, cut_off=1, input_cut_off=1),
+            ),
+            "input_cut_off (",
+        ),
+    ],
+    ids=["read", "provider_unknown", "late", "input_cut_off"],
+)
+def test_an_input_fetch_report_accepts_every_existing_kind_of_evidence(evidence, kind):
+    # Each on a complete pull (or with the cut-off's own partial pull), so only it can count.
+    final = dict(
+        REPORTED, stop_cause="workload_failed:input_fetch", input_pull=dict(served=30, planned=30)
+    )
+    result = fetch_outcome(dict(final, **evidence))
+    assert result[:2] == RETRYABLE and kind in result[2]
+
+
+@pytest.mark.parametrize(
+    "pull",
+    [
+        dict(served=30, planned=30),  # a complete pull: something else failed, no evidence
+        None,  # an older guardian or a failure before the manifest was verified
+        dict(served=31, planned=30),
+        dict(served=-1, planned=30),
+        dict(served="2", planned=30),
+        dict(served=2, planned=None),
+        dict(served=True, planned=30),
+        "2/30",
+    ],
+    ids=["complete", "absent", "over", "negative", "text", "no_plan", "bool", "unclosed"],
+)
+def test_an_input_fetch_report_without_an_incomplete_pull_or_evidence_stays_permanent(pull):
+    final = dict(REPORTED, stop_cause="workload_failed:input_fetch")
+    if pull is not None:
+        final["input_pull"] = pull
+    assert fetch_outcome(final)[:2] == PERMANENT
+
+
+@pytest.mark.parametrize("served", [0, 2, 29])
+def test_an_input_report_on_an_incomplete_pull_alone_stays_permanent(served):
+    # ``input`` (an old image, or a bad input from a new one) is unchanged: it may be a corrupt
+    # chunk, so the incomplete pull alone never makes it retryable.
+    final = dict(
+        REPORTED, stop_cause="workload_failed:input", input_pull=dict(served=served, planned=30)
+    )
+    assert outcome(final)[:2] == PERMANENT
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(workload_exit_code=1),
+        dict(workload_exit_code=0),
+        dict(output_retained=True),
+        dict(container_log=status_line("entry")),
+        dict(container_log=status_line("entry_timeout")),
+    ],
+)
+def test_an_input_fetch_with_an_exit_code_an_output_or_an_entry_line_stays_permanent(change):
+    assert fetch_outcome(dict(FETCH_STALL, **change))[:2] == PERMANENT
+
+
+@pytest.mark.parametrize("reason", ["input", "input_fetch"])
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        dict(input_pull=dict(served=2, planned=30)),
+        dict(workload_read_failures=1, last_refusal_read_failure=True),
+        dict(last_refusal_provider_unknown=True),
+        dict(workload_late=1, workload_late_lead_seconds=40),
+        dict(
+            input_pull=dict(served=3, planned=10),
+            workload_connections=dict(bound=9, served=7, cut_off=1, input_cut_off=1),
+        ),
+    ],
+    ids=["incomplete_pull", "read", "provider_unknown", "late", "input_cut_off"],
+)
+@pytest.mark.parametrize("flag", [True, False, 1, "yes"])
+def test_a_guardian_verification_failure_is_never_retryable(reason, evidence, flag):
+    # ADR 0317 (S1): the guardian refused bytes that failed its own verification. A bad input
+    # fails the same way on every attempt, whatever else its record shows. Only True is ever
+    # stored; any other present value is refused too (it can only remove a retry).
+    final = dict(
+        REPORTED, stop_cause=f"workload_failed:{reason}", input_verification_failed=flag, **evidence
+    )
+    assert fetch_outcome(final)[:2] == PERMANENT
+
+
+def test_a_custody_report_is_not_judged_by_the_input_verification_record():
+    # An upload refused on the guardian's failed provider read keeps ADR 0315's rule.
+    assert outcome(dict(CUSTODY_REFUSED, input_verification_failed=True))[:2] == RETRYABLE
+
+
+def test_an_input_fetch_with_output_on_the_receipt_stays_permanent():
+    assert outcome(FETCH_STALL, dict(FETCH_RECEIPT, output_sha256="a" * 64))[:2] == PERMANENT
+    assert outcome(FETCH_STALL, dict(FETCH_RECEIPT, output_bytes=12))[:2] == PERMANENT
+
+
+def test_an_input_fetch_stop_cause_survives_every_report_surface():
+    from test_salad_live_check import LocalSession, drive
+
+    from tessera_control.campaign_infra_retry import closed_stop_cause
+    from tessera_control.campaign_provider_salad import REPORTED_CUSTODY_STOP_CAUSES
+    from tessera_control.salad_live_check import _stop_cause
+
+    cause = "workload_failed:input_fetch"
+    assert cause in REPORTED_CUSTODY_STOP_CAUSES
+    assert _stop_cause(cause) == cause and closed_stop_cause(cause) == cause
+    projected = project_guardian_final(
+        _status(
+            stop_cause=cause,
+            input_delivery=dict(
+                ticket_held=False, chunks_served=2, planned_ranges=30, verification_failed=False
+            ),
+        )
+    )
+    assert projected["stop_cause"] == cause
+    stored = json.loads(_stored_final(_GuardianFinal.model_validate(projected)))
+    assert stored["stop_cause"] == cause and stored["input_pull"] == {"served": 2, "planned": 30}
+    assert fetch_outcome(dict(REPORTED, **stored))[:2] == RETRYABLE
+    session = LocalSession()
+    session.proof.update(output_retained=False, stop_confirmed=True, stop_cause=cause)
+    receipt = drive(session)
+    assert receipt["status"] != "passed"
+    assert receipt["reason"] == cause and receipt["guardian_stop_cause"] == cause
+
+
 def test_the_class_is_a_known_retryable_infrastructure_class():
     assert INFRA_SALAD_CUSTODY_UNAVAILABLE in PLACEMENT_RETRY_CLASSES
     assert INFRA_SALAD_CUSTODY_UNAVAILABLE in FAILURE_CLASSES
@@ -288,7 +444,9 @@ def _status(**extra):
 def test_the_projection_keeps_the_pull_the_refusal_and_the_reported_exit_code():
     projected = project_guardian_final(
         _status(
-            input_delivery=dict(chunks_served=2, planned_ranges=30, bytes_served=9, ticket_held=1),
+            input_delivery=dict(
+                ticket_held=False, chunks_served=2, planned_ranges=30, verification_failed=False
+            ),
             last_workload_refusal="provider_unknown",
             last_provider_read_failure="provider_unavailable",
             last_provider_read_failure_at=1000.0,
@@ -324,6 +482,47 @@ def test_the_projection_leaves_out_anything_unclosed(extra):
     projected = project_guardian_final(_status(**extra))
     for key in ("input_pull", "last_refusal_provider_unknown", "workload_exit_code"):
         assert key not in projected
+
+
+@pytest.mark.parametrize("planned", [30, None])
+@pytest.mark.parametrize("flag", [True, 1, "yes"])
+def test_the_projection_keeps_a_guardian_verification_failure(planned, flag):
+    # With or without a verified plan (a refused manifest records none), stored as True only.
+    delivery = dict(
+        ticket_held=False, chunks_served=0, planned_ranges=planned, verification_failed=flag
+    )
+    projected = project_guardian_final(_status(input_delivery=delivery))
+    assert projected["input_verification_failed"] is True
+    assert ("input_pull" in projected) is (planned is not None)
+    stored = _stored_final(_GuardianFinal.model_validate(projected))
+    assert '"input_verification_failed":true' in stored
+
+
+@pytest.mark.parametrize(
+    "delivery",
+    [
+        dict(ticket_held=False),  # an older guardian, or one restarted since
+        dict(ticket_held=False, chunks_served=2, planned_ranges=30, verification_failed=False),
+        dict(ticket_held=False, chunks_served=2, planned_ranges=30, verification_failed=None),
+        None,
+        "verification_failed",
+    ],
+)
+def test_the_projection_and_the_stored_final_omit_the_record_without_a_failure(delivery):
+    projected = project_guardian_final(_status(input_delivery=delivery))
+    assert "input_verification_failed" not in projected
+    assert "input_verification_failed" not in _stored_final(
+        _GuardianFinal.model_validate(projected)
+    )
+
+
+def test_a_stored_final_refuses_any_other_value_for_the_verification_record():
+    from pydantic import ValidationError
+
+    projected = project_guardian_final(_status())
+    for value in (False, "yes", 0):
+        with pytest.raises(ValidationError):
+            _GuardianFinal.model_validate(dict(projected, input_verification_failed=value))
 
 
 @pytest.mark.parametrize(

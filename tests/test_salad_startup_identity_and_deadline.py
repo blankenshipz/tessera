@@ -157,6 +157,67 @@ def test_a_guardian_move_record_is_never_taken_by_the_identity_rule(request, mov
     assert observation.failure_class == expected
 
 
+# The runtime's identity-fetch timings (diagnostic only) ride along in the detail.
+TIMED_LINE = status_line(
+    "custody", detail="identity_timeout", identity_tries=23, identity_seconds=240,
+    identity_last="conn_refused", imds="ok",
+)  # fmt: skip
+
+
+def test_the_identity_timings_are_appended_to_the_detail_not_used_to_classify():
+    final = dict(FENCED, container_log=tail(TIMED_LINE))
+    observation = observe(final, NOT_BEGUN)
+    assert startup(observation)
+    assert observation.detail.endswith(
+        "; diagnostic only: runtime identity fetch tries=23 seconds=240 last=conn_refused imds=ok"
+    )
+    plain = observe(FENCED, NOT_BEGUN)
+    assert (plain.outcome, plain.failure_class) == (observation.outcome, observation.failure_class)
+    assert "diagnostic only" not in plain.detail
+
+
+def test_the_guardian_lead_sits_next_to_the_runtime_timings():
+    final = dict(
+        FENCED,
+        container_log=tail(TIMED_LINE),
+        workload_connections={"first_bound_after_running_seconds": 7},
+    )
+    detail = _identity_timeout_before_custody(final, NOT_BEGUN)
+    assert detail.endswith(
+        "; diagnostic only: runtime identity fetch tries=23 seconds=240 last=conn_refused imds=ok; "
+        "guardian first bound call 7 s after running"
+    )
+    assert len(detail) <= 500
+
+
+def test_the_adr_0300_exit_rule_appends_the_timings_too():
+    final = dict(
+        FENCED, allocation_uncertain=True, reason="allocation_changed",
+        stop_cause="allocation_changed", start_events=READ_NO_MACHINE,
+        container_log=tail(TIMED_LINE),
+    )  # fmt: skip
+    assert _identity_timeout_before_custody(final, NOT_BEGUN) is None  # the move record wins
+    observation = observe(final, NOT_BEGUN)
+    assert observation.failure_class == INFRA_SALAD_EXIT_BEFORE_CUSTODY
+    assert "signal=identity_timeout" not in observation.detail
+    assert observation.detail.endswith(
+        "runtime identity fetch tries=23 seconds=240 last=conn_refused imds=ok"
+    )
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"identity_tries": 23, "identity_seconds": 240, "identity_last": "conn_refused"},
+        {"identity_tries": 99999},  # out of range: dropped, nothing appended
+    ],
+)
+def test_timings_alone_never_make_a_line_identity_evidence(extra):
+    # Without ``detail`` ``identity_timeout`` the identity rule stays off whatever the timings.
+    final = dict(FENCED, container_log=tail(status_line("custody", **extra)))
+    assert _identity_timeout_before_custody(final, NOT_BEGUN) is None
+
+
 # -- 2. a deadline stop with no custody call ever --------------------------------------------
 
 

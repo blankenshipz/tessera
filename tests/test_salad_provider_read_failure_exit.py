@@ -24,6 +24,9 @@ from tessera_control.campaign_models import DEFAULT_INFRA_EXIT_CODES, FAILURE_CL
 from tessera_control.campaign_provider_salad import (
     READ_FAILURE_SIGNAL,
     SaladRouteProvider,
+    _runtime_exit_after_safety_stop,
+    _runtime_exit_on_late_guardian,
+    _runtime_exit_on_moved_frame,
     _runtime_exit_on_read_failures,
 )
 from tessera_control.campaign_report import _RETRY_ENDED
@@ -174,6 +177,56 @@ def test_exit_codes_are_never_consulted():
     assert 1 not in DEFAULT_INFRA_EXIT_CODES
     final = dict(READ_FAILED, container_log=tail(status_line("input_fetch")))
     assert _runtime_exit_on_read_failures(final) == _runtime_exit_on_read_failures(final)
+
+
+@pytest.mark.parametrize("step", ["chunk", "manifest"])
+def test_a_guardian_verification_failure_keeps_the_exit_permanent(step):
+    # ADR 0317: the guardian refused control's bytes as a bad input, then refused the failure
+    # reports on its own failed provider reads, so the runtime exited 1. A bad input fails the
+    # same way on every attempt: the read-failure record never makes that exit retryable.
+    final = dict(READ_FAILED, container_log=tail(status_line("input_fetch", step=step)))
+    assert outcome(observe(final)) == RETRYABLE
+    flagged = dict(final, input_verification_failed=True)
+    assert _runtime_exit_on_read_failures(flagged) is None
+    assert outcome(observe(flagged)) == PERMANENT
+
+
+@pytest.mark.parametrize(
+    ("rule", "final"),
+    [
+        (
+            lambda final: _runtime_exit_after_safety_stop(final),
+            dict(
+                STOPPED,
+                safety_stop_cause="missed_poll",
+                container_log=tail(status_line("input_fetch", step="chunk")),
+            ),
+        ),
+        (
+            lambda final: _runtime_exit_on_late_guardian(final, CUSTODY_BEGAN),
+            dict(
+                STOPPED,
+                workload_late=1,
+                workload_late_lead_seconds=40,
+                container_log=tail(status_line("custody")),
+            ),
+        ),
+        (
+            lambda final: _runtime_exit_on_moved_frame(final, CUSTODY_BEGAN),
+            dict(
+                STOPPED,
+                reason="allocation_changed",
+                allocation_uncertain=True,
+                container_log=tail(status_line("input_fetch", step="chunk")),
+            ),
+        ),
+    ],
+    ids=["safety_stop", "guardian_late", "moved_frame"],
+)
+def test_no_other_exit_rule_retries_a_verification_failure(rule, final):
+    assert rule(final) is not None
+    assert rule(dict(final, input_verification_failed=True)) is None
+    assert outcome(observe(dict(final, input_verification_failed=True))) == PERMANENT
 
 
 def test_the_class_is_a_known_retryable_infrastructure_class():

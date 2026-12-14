@@ -88,6 +88,8 @@ from .salad_workload_contract import (
     OUTPUT_CHUNK_BYTES,
     RESERVED_UPLOAD_GRACE_SECONDS,
     WORKLOAD_FAILURE_REASONS,
+    WORKLOAD_REASONS_HEADER,
+    WORKLOAD_REASONS_HEADER_VALUE,
     output_call_budget,
 )
 from .salad_workload_jwt import SaladWorkloadJWT, normalized_uuid, strict_json
@@ -460,7 +462,9 @@ def custody_refusal_status(error, status):
     """ADR 0315: the HTTPS status of a refused workload call. A call refused only because the
     guardian's own fresh provider read failed or timed out, after its token was verified for the
     bound machine (``custody_transient``, set by ``_bound_workload``), is 503: the runtime retries
-    it as transient. Every other refusal keeps ``status`` (401 for identity and scope)."""
+    it as transient. So is an input call refused because the guardian's own control fetch failed
+    (``salad_input_delivery``, ADR 0317). Every other refusal keeps ``status`` (401 for identity
+    and scope)."""
     if status == 401 and getattr(error, "custody_transient", False) is True:
         return 503
     return status
@@ -6449,6 +6453,7 @@ class SafetyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Connection", "close")
+        self.send_header(WORKLOAD_REASONS_HEADER, WORKLOAD_REASONS_HEADER_VALUE)  # ADR 0317
         self.end_headers()
         self.wfile.write(raw)
         self.wfile.flush()

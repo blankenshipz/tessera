@@ -50,11 +50,21 @@ DIAGNOSTIC_MIN_BYTES = 1024
 # ones plus the final one); each supersedes the previous.
 MAX_CHECKPOINT_UPLOADS = 10
 # Closed reasons of POST /v1/workload/failed; the guardian records ``workload_failed:<reason>``.
+# ``input_fetch`` (ADR 0317) is an input pull the runtime could not complete over the channel
+# (exhausted transport or a definite refusal), told apart from a bad input (``input``).
 WORKLOAD_FAILURE_REASONS = (
     "entry", "entry_timeout", "output", "output_plan", "custody", "deadline", "input", "fetch",
-    "install", "manifest", "internal",
+    "install", "manifest", "internal", "input_fetch",
 )  # fmt: skip
 WORKLOAD_FAILED_CAUSE_PREFIX = "workload_failed:"
+# ADR 0317: every guardian JSON reply names, in this response header, the failure reasons the
+# guardian accepts (space separated). A reply body is closed and older runtimes check its exact
+# keys, so a header is the additive place. The runtime sends a reason a v0.149.0 or earlier
+# guardian does not know (``input_fetch``) only to a guardian that advertises it; to one that
+# does not it reports ``input`` directly, because a refused report would erase that guardian's
+# ADR 0315 read evidence (``last_refusal_read_failure``) before the fallback report.
+WORKLOAD_REASONS_HEADER = "Tessera-Workload-Failure-Reasons"
+WORKLOAD_REASONS_HEADER_VALUE = " ".join(WORKLOAD_FAILURE_REASONS)
 # Shape the original single-object endpoint (/v1/workload/output) still accepts.
 LEGACY_OUTPUT_NAME = "output.json"
 LEGACY_OUTPUT_MAX_BYTES = 65536

@@ -19,7 +19,17 @@ import pytest
 pytest.importorskip("cryptography")
 import test_salad_input_delivery as tid
 from pydantic import ValidationError
-from test_gpu_runtime_v1 import BLOBS, OP, WATCHDOG, FakeCustody, mf, opener_for, rt, sha
+from test_gpu_runtime_v1 import (
+    BLOBS,
+    OP,
+    WATCHDOG,
+    FakeCustody,
+    mf,
+    opener_for,
+    rt,
+    sha,
+    transport_failure,
+)
 from test_salad_input_delivery import case, server_case, tiny_chunks  # noqa: F401
 from test_salad_live_check import LocalSession, concrete_session, drive
 from test_salad_live_setup import inputs, private_file, setup_script  # noqa: F401
@@ -66,6 +76,12 @@ def small_chunks(monkeypatch):
     monkeypatch.setattr(chunked_inputs, "CHUNK_BYTES", CHUNK)
 
 
+@pytest.fixture(autouse=True)
+def no_custody_sleep(monkeypatch):
+    """Custody retry pauses (ADR 0317 backoff included) take no real time here."""
+    monkeypatch.setattr(rt, "CUSTODY_SLEEP", lambda seconds: None)
+
+
 def snapshot_of(files=FILES, entries=None, snapshot_id="snapshot_x"):
     """A chunked snapshot as the guardian relays it: manifest, digest, index, chunk bodies."""
     entries = entries or [
@@ -106,7 +122,7 @@ class InputCustody(FakeCustody):
         self.log.append(("input", key))
         if self.fail.get(key):
             self.fail[key] -= 1
-            raise rt.Failure("custody")
+            raise transport_failure()
         if key == "manifest":
             reply = dict(schema="tessera.input-manifest.v1", snapshot_id=self.snap["id"],
                          digest=self.snap["digest"], manifest=self.snap["manifest"],
@@ -320,12 +336,26 @@ def test_expected_input_not_delivered_fails_with_bounded_retries(tmp_path):
     snap = snapshot_of()
     custody = InputCustody([], snap, fail={"manifest": 99})  # guardian holds no ticket
     _refused(tmp_path, argv_for(snap), custody, "input_fetch")
-    assert custody.input_calls == ["manifest"] * rt.INPUT_CHUNK_ATTEMPTS
+    # INPUT_CHUNK_ATTEMPTS quick attempts, then the pull's backed-off tries (ADR 0317).
+    assert custody.input_calls == ["manifest"] * (rt.INPUT_CHUNK_ATTEMPTS + rt.INPUT_BACKOFF_TRIES)
     # Transient failures within the per-item and overall budget are retried.
     flaky = InputCustody([], snap, fail={"manifest": 1, 0: 2, 1: 2})
     run(tmp_path / "flaky", argv_for(snap), flaky)
-    exhausted = InputCustody([], snap, fail={i: 2 for i in range(5)})  # 10 > budget 8
+    # 30 failures > 8 quick + 16 backed-off retries in the whole pull.
+    exhausted = InputCustody([], snap, fail={i: 5 for i in range(len(snap["chunks"]))})
     _refused(tmp_path / "exhausted", argv_for(snap), exhausted, "input_fetch")
+    failed = sum(5 - left for left in exhausted.fail.values())
+    assert failed == rt.INPUT_RETRY_BUDGET + rt.INPUT_BACKOFF_TRIES + 1
+    # A definite refusal (a 401: not transient) is never retried.
+    refused = InputCustody([], snap)
+
+    def refuse(body):
+        refused.input_calls.append(body["request"])
+        raise rt.Failure("custody")
+
+    refused.input_request = refuse
+    _refused(tmp_path / "refused", argv_for(snap), refused, "input_fetch")
+    assert refused.input_calls == ["manifest"]
 
 
 def test_malformed_guardian_replies_are_refused(tmp_path):
@@ -1110,7 +1140,9 @@ def test_slow_client_multi_chunk_pull_and_a_cut_off_reply_does_not_burn_the_budg
         payload = json.loads(rt.encode(body))
         status, raw, _ = _http(case.service, path, payload, case.token, cut, extended)
         if status != 200 or len(raw) > cap:
-            raise rt.Failure("custody")
+            failure = rt.Failure("custody")
+            failure.transient = cut is not None  # a cut-off reply, as _post_once marks it
+            raise failure
         replies.append(len(raw))
         return json.loads(raw)
 
@@ -1180,7 +1212,7 @@ def test_ticket_drop_bypasses_recovery_deadline_and_stop_only(case, gate):  # no
         dict(operation="input_ticket", reservation=reservation, input_ticket=None)
     )
     assert reply["state"] == "ready"  # ... but dropping always succeeds
-    assert case.service.inputs.status(case.request["operation"]) == dict(ticket_held=False)
+    assert case.service.inputs.status(case.request["operation"])["ticket_held"] is False
 
 
 # ------------------------------------------------- review fixes: parity guard

@@ -1,6 +1,8 @@
 """gpu_runtime_v1 failure custody: closed failure report, partial outputs, checkpoint,
 diagnostic tail and the stop wait. Offline: fake custody, no provider, no network."""
 
+import base64
+import contextlib
 import json
 import signal
 import time
@@ -21,7 +23,10 @@ OUTPUTS = [
 
 
 class Custody(FakeCustody):
-    """FakeCustody plus the failure report and the superseding checkpoint."""
+    """FakeCustody plus the failure report and the superseding checkpoint. Like a current
+    guardian it advertises every failure reason (ADR 0317)."""
+
+    failure_reasons = frozenset(rt.FAILURE_REASONS)
 
     def __init__(self, log, outputs=None):
         super().__init__(log, outputs=outputs or OUTPUTS)
@@ -127,7 +132,9 @@ def test_an_unconfirmed_report_is_retried_once_then_not_claimed(tmp_path):
 @pytest.mark.parametrize(
     "code,reason",
     [("entry", "entry"), ("input_chunk", "input"), ("manifest_digest", "manifest"),
-     ("redirect", "fetch"), ("argv", "manifest"), ("surprise", "internal")],
+     ("redirect", "fetch"), ("argv", "manifest"), ("surprise", "internal"),
+     ("input_fetch", "input_fetch"), ("input", "input"), ("input_digest", "input"),
+     ("input_size", "input"), ("input_item", "input"), ("input_file", "input")],
 )  # fmt: skip
 def test_failure_codes_map_onto_the_closed_reasons(code, reason):
     assert rt.failure_reason(code) == reason
@@ -155,6 +162,236 @@ def test_custody_client_posts_only_binding_reason_and_exit_code(monkeypatch):
         "/v1/workload/failed",
         {"binding": {"operation": OP, "epoch": "7"}, "reason": "entry", "exit_code": 3},
     )]  # fmt: skip
+
+
+# ------------------------------------------- ADR 0317: input_fetch and its fallback
+
+
+def _input_case(monkeypatch, **kw):
+    """An input-fed run against the fake guardian input custody, recording failure reports."""
+    pytest.importorskip("cryptography")
+    from test_salad_input_path import CHUNK, InputCustody, argv_for, snapshot_of
+
+    monkeypatch.setattr(rt, "INPUT_CHUNK_BYTES", CHUNK)
+    monkeypatch.setattr(rt, "CUSTODY_SLEEP", lambda seconds: None)
+
+    class Reporting(InputCustody):
+        reports = None
+        failure_reasons = frozenset(rt.FAILURE_REASONS)  # a guardian that knows input_fetch
+
+        def report_failed(self, reason, exit_code):
+            self.reports = (self.reports or []) + [(reason, exit_code)]
+            return True
+
+    snap = snapshot_of()
+    return snap, argv_for, lambda served=snap, **more: Reporting([], served, **{**kw, **more})
+
+
+def _refused_pull(tmp_path, argv, custody):
+    from test_salad_input_path import run as run_input
+
+    with pytest.raises(rt.Failure) as caught:
+        run_input(tmp_path, argv, custody)
+    assert "entry" not in custody.log
+    return caught.value
+
+
+def test_an_input_pull_that_cannot_complete_reports_input_fetch(tmp_path, monkeypatch):
+    snap, argv_for, custody_of = _input_case(monkeypatch)
+    custody = custody_of(fail={0: 99})  # every read of the first range fails
+    failure = _refused_pull(tmp_path, argv_for(snap), custody)
+    assert failure.code == "input_fetch" and failure.reported is True
+    assert custody.reports == [("input_fetch", None)]
+
+
+def test_a_definite_refusal_of_an_input_call_reports_input_fetch(tmp_path, monkeypatch):
+    snap, argv_for, custody_of = _input_case(monkeypatch)
+    custody = custody_of()
+
+    def refuse(body):
+        custody.log.append(("input", body["request"]))
+        raise rt.Failure("custody")  # a 401: not transient
+
+    custody.input_request = refuse
+    failure = _refused_pull(tmp_path, argv_for(snap), custody)
+    assert failure.code == "input_fetch" and custody.reports == [("input_fetch", None)]
+
+
+def _flip(seq):
+    def tamper(key, reply):
+        if key == seq:
+            data = bytearray(base64.b64decode(reply["content_base64"]))
+            data[0] ^= 1
+            reply["content_base64"] = base64.b64encode(bytes(data)).decode()
+
+    return tamper
+
+
+def _inline_manifest(key, reply):
+    if key == "manifest":
+        reply["delivery"] = "inline"  # a manifest of the wrong shape
+
+
+@pytest.mark.parametrize("case", ["digest", "size", "chunk", "shape"])
+def test_an_input_integrity_failure_still_reports_input(tmp_path, monkeypatch, case):
+    snap, argv_for, custody_of = _input_case(monkeypatch)
+    argv = argv_for(snap)
+    if case == "digest":
+        from test_salad_input_path import snapshot_of
+
+        custody, code = custody_of(snapshot_of({"o.txt": b"other"})), "input_digest"
+    elif case == "size":
+        total = snap["manifest"]["total_bytes"]
+        custody, code = custody_of(), "input_size"
+        argv = argv_for(snap, max_bytes=total - 1)
+    elif case == "chunk":
+        custody, code = custody_of(tamper=_flip(2)), "input_chunk"
+    else:
+        custody, code = custody_of(tamper=_inline_manifest), "input"
+    failure = _refused_pull(tmp_path, argv, custody)
+    assert failure.code == code and custody.reports == [("input", None)]
+
+
+@pytest.mark.parametrize(
+    "code,reason",
+    [("input_fetch", "input_fetch"), ("input_digest", "input"), ("input_size", "input"),
+     ("input_item", "input"), ("input_chunk", "input"), ("input_file", "input"),
+     ("input", "input")],
+)  # fmt: skip
+def test_the_report_carries_input_fetch_only_for_an_incomplete_pull(code, reason):
+    custody = Custody([])
+    rt._report(custody, rt.Failure(code))
+    assert custody.reports == [(reason, None)]
+
+
+def refusal(status):
+    failure = rt.Failure("custody")
+    failure.status = status
+    return failure
+
+
+def lost(status=None):
+    failure = rt.Failure("custody")
+    failure.transient, failure.status = True, status
+    return failure
+
+
+class OldGuardian(Custody):
+    """The unexpected case: a guardian that advertised ``input_fetch`` (or a stand-in that says
+    so) and still refuses the reason (a definite answer, not 200), recording nothing."""
+
+    def __init__(self, log, refuse_with):
+        super().__init__(log)
+        self.refuse_with = refuse_with
+
+    def report_failed(self, reason, exit_code):
+        super().report_failed(reason, exit_code)
+        if reason not in set(contract.WORKLOAD_FAILURE_REASONS) - {"input_fetch"}:
+            raise self.refuse_with
+        if self.report_ok is not True:
+            raise self.refuse_with  # this guardian refuses the known reason too
+        return True
+
+
+@pytest.mark.parametrize("status", [400, 401, 403])
+def test_a_refused_input_fetch_report_falls_back_once_to_input(status):
+    custody = OldGuardian([], refusal(status))
+    failure = rt.Failure("input_fetch")
+    rt._report(custody, failure)
+    assert custody.reports == [("input_fetch", None), ("input", None)]
+    assert failure.reported is True
+    rt._report(custody, failure)  # one report per failure, never repeated
+    assert len(custody.reports) == 2
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [lost(), lost(502), lost(503), rt.Failure("custody"), False],
+    ids=["timeout", "502", "503", "bad-reply", "unconfirmed"],
+)
+def test_an_unknown_outcome_replays_input_fetch_and_never_falls_back(outcome):
+    """N1: the first report may have landed (its reply lost), so ``input`` would conflict; the
+    second attempt replays the same reason, which the guardian answers the same."""
+    custody = Custody([])
+    answers = [outcome, True]
+
+    def report_failed(reason, exit_code):
+        custody.reports.append((reason, exit_code))
+        answer = answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    custody.report_failed = report_failed
+    failure = rt.Failure("input_fetch")
+    rt._report(custody, failure)
+    assert custody.reports == [("input_fetch", None), ("input_fetch", None)]
+    assert failure.reported is True
+
+
+def test_an_unconfirmed_fallback_is_not_claimed():
+    custody = OldGuardian([], refusal(400))
+    custody.report_ok = False
+    failure = rt.Failure("input_fetch")
+    rt._report(custody, failure)
+    assert custody.reports == [("input_fetch", None), ("input", None)]
+    assert failure.reported is False
+
+
+class SilentGuardian(OldGuardian):
+    """A v0.149.0 or earlier guardian: it advertises no reasons and would refuse ``input_fetch``."""
+
+    failure_reasons = frozenset()
+
+
+@pytest.mark.parametrize("advertised", [frozenset(), (), frozenset({"input", "entry"})])
+def test_a_guardian_that_does_not_advertise_input_fetch_gets_input_with_no_refused_attempt(
+    advertised,
+):
+    """S4: a refused ``input_fetch`` would reset the old guardian's read-failure evidence
+    (ADR 0315) before the ``input`` report, so that report must be the first and only one."""
+    custody = SilentGuardian([], refusal(401))
+    custody.failure_reasons = advertised
+    failure = rt.Failure("input_fetch")
+    rt._report(custody, failure)
+    assert custody.reports == [("input", None)]
+    assert failure.reported is True and failure.code == "input_fetch"
+
+
+def test_a_custody_without_the_attribute_is_treated_as_not_knowing_input_fetch():
+    class Bare:
+        reports = []
+
+        def report_failed(self, reason, exit_code):
+            self.reports.append((reason, exit_code))
+            return True
+
+    custody, failure = Bare(), rt.Failure("input_fetch")
+    rt._report(custody, failure)
+    assert custody.reports == [("input", None)] and failure.reported is True
+
+
+def test_a_guardian_that_advertises_input_fetch_gets_input_fetch():
+    custody, failure = Custody([]), rt.Failure("input_fetch")
+    rt._report(custody, failure)
+    assert custody.reports == [("input_fetch", None)] and failure.reported is True
+
+
+def test_a_pull_failure_against_a_silent_guardian_reports_input_once(tmp_path, monkeypatch):
+    snap, argv_for, custody_of = _input_case(monkeypatch)
+    custody = custody_of(fail={0: 99})
+    custody.failure_reasons = frozenset()  # a v0.149.0 or earlier guardian
+    failure = _refused_pull(tmp_path, argv_for(snap), custody)
+    assert failure.code == "input_fetch"  # the status line still names the pull failure
+    assert custody.reports == [("input", None)]
+
+
+def test_a_refused_report_of_another_reason_is_replayed_unchanged():
+    custody = OldGuardian([], refusal(400))
+    custody.report_ok = False
+    failure = rt.Failure("entry")
+    rt._report(custody, failure)
+    assert custody.reports == [("entry", None), ("entry", None)]
 
 
 # ---------------------------------------------------------------- partial outputs
@@ -338,6 +575,60 @@ def test_the_snapshot_reads_only_the_declared_name_never_a_symlink_or_oversize_f
     (out / rt.CHECKPOINT_NAME).write_bytes(b"y" * 100)
     name, path, size, digest = rt.snapshot_checkpoint(str(out), str(stage), 100, 4)
     assert (name, size, digest) == (rt.CHECKPOINT_NAME, 100, sha(b"y" * 100))
+
+
+class QuickCustody(Custody):
+    """A custody that records whether each chunk was sent under ``quick_identity``; with
+    ``expired`` set, a quick call fails at once (as HTTPSCustody._refresh does when the token
+    is in its expiry margin and the one short try failed)."""
+
+    quick = False
+    expired = False
+
+    @contextlib.contextmanager
+    def quick_identity(self):
+        self.quick = True
+        try:
+            yield
+        finally:
+            self.quick = False
+
+    def put_chunk(self, name, size, digest, seq, data):
+        self.log.append(("mode", name, self.quick))
+        if self.quick and self.expired:
+            raise rt.Failure("custody")
+        return super().put_chunk(name, size, digest, seq, data)
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_the_periodic_checkpoint_never_waits_on_the_full_identity_fetch(tmp_path, expired):
+    """S3: the periodic upload runs under ``quick_identity`` (it is inside the supervisor's wait
+    loop); with an expired token it is skipped, and the final upload still sends everything."""
+    custody = QuickCustody([])
+    custody.expired = expired
+    seen = {}
+
+    def entry(out, supervisor):
+        clock = [0.0]
+        supervisor.clock = lambda: clock[0]
+        supervisor.tick()
+        (out / ".t").write_bytes(b"v1")
+        (out / ".t").replace(out / rt.CHECKPOINT_NAME)
+        clock[0] += 500
+        supervisor.tick()  # never raises
+        seen["after_tick"] = (
+            custody.file(rt.CHECKPOINT_NAME) if rt.CHECKPOINT_NAME in custody.parts else None
+        )
+        full(out, supervisor)
+
+    go, custody, log = run(tmp_path, entry, custody=custody)
+    outputs = go()
+    periodic = [e for e in log if e[0] == "mode" and e[2]]
+    assert periodic and {e[1] for e in periodic} == {rt.CHECKPOINT_NAME}
+    assert seen["after_tick"] == (None if expired else b"v1")
+    assert not [e for e in log if e[0] == "mode" and e[2] and e[1] != rt.CHECKPOINT_NAME]
+    assert custody.quick is False and custody.file(rt.CHECKPOINT_NAME) == b"ckpt"
+    assert {o["name"] for o in outputs} == {o["name"] for o in OUTPUTS}
 
 
 def test_a_failed_periodic_upload_never_fails_the_entry():

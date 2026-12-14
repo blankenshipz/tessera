@@ -38,6 +38,7 @@ import hashlib
 import http.client
 import inspect
 import json
+import math
 import os
 import random
 import re
@@ -91,17 +92,87 @@ CUSTODY_KEYED_TIMEOUT_SECONDS = 30
 CUSTODY_KEYED_BUDGET_SECONDS = 90
 CUSTODY_KEYED_PAUSE_BASE = 1.0
 CUSTODY_KEYED_PAUSE_CAP = 8.0
+# ADR 0317: bounded backoff (``_Backoff``) after a transient failure of an input read or an output
+# chunk, shared per pull and per upload_outputs call. The budget starts at the first transient
+# failure and ends TRANSIENT_BUDGET_SECONDS later, or a margin before the limit if sooner: the run
+# deadline less MIN_CLAIM_SECONDS for input, the custody deadline less
+# UPLOAD_BACKOFF_MARGIN_SECONDS (one failure report) for output. Pauses follow the keyed ones.
+# Count caps keep the backed-off tries inside the guardian's request bounds, which charge a
+# refused call too: INPUT_RETRY_BUDGET + INPUT_BACKOFF_TRIES stays under INPUT_REQUEST_SLACK, and
+# two upload_outputs calls of UPLOAD_RETRY_BUDGET + UPLOAD_BACKOFF_TRIES each (plus the plan
+# read's retries) under OUTPUT_REQUEST_SLACK. A definite refusal is never retried.
+TRANSIENT_BUDGET_SECONDS = 120
+UPLOAD_BACKOFF_MARGIN_SECONDS = 10
+INPUT_BACKOFF_TRIES = 16  # per pull
+UPLOAD_BACKOFF_TRIES = 6  # per upload_outputs call; a refused connect is bounded by time only
+# The guardian (or a gateway) answering it is busy: nothing was stored, so the call is backed off.
+CUSTODY_BUSY_STATUSES = frozenset({429, 503})
 # ADR 0306: the identity token from the instance metadata service. The fetch has no side effect,
 # so any failure is tried again: each try waits up to IDENTITY_TRY_SECONDS, the pauses double
-# from 1 s to a cap of 8 s, and the whole fetch stays inside IDENTITY_BUDGET_SECONDS and the
-# custody deadline. The final failure is still ``custody``; the status line adds one closed
-# ``detail`` token naming the last try's failure.
-IDENTITY_BUDGET_SECONDS = 90
+# from 1 s to a cap of 12 s, each jittered by 0.75..1.25 (so at most 15 s), and the whole fetch
+# stays inside IDENTITY_BUDGET_SECONDS and the custody deadline. The final failure is still
+# ``custody``; the status line adds one closed ``detail`` token naming the last try's failure.
+#
+# The budget must end well before the guardian's first-call deadline (salad_guardian
+# MIN_FIRST_CALL_SECONDS, 300 s at the least; 900 s by default). That deadline runs on the
+# guardian's clock from its first fresh provider read showing the machine assigned (the
+# persisted ``instance_seen_at``), not from this process's start: it already includes the image
+# pull and container start, which this runtime cannot see. IDENTITY_FIRST_CALL_MARGIN_SECONDS
+# is what the budget leaves of the 300 s floor for process start-up and the first custody call
+# (begin-once counts as custody work the moment it arrives). On a slow pull the guardian's
+# ``start_silent`` stop may land first; both ends are retryable start-up failures.
+IDENTITY_BUDGET_SECONDS = 240
+IDENTITY_FIRST_CALL_MARGIN_SECONDS = 60
 IDENTITY_TRY_SECONDS = 10
-IDENTITY_PAUSES = (1.0, 2.0, 4.0, 8.0)  # the last one repeats
+IDENTITY_PAUSES = (1.0, 2.0, 4.0, 8.0, 12.0)  # the last one repeats; each jittered
+# Before the token, one quick GET /v1/status on the same service (same address, header and no
+# proxy), once per fetch (the first one and each refresh), inside the same budget. It only tells
+# "metadata service unreachable" (``down``: no answer) from "token endpoint failing" (``ok``: it
+# answered 200; ``bad``: another answer) on the status line's ``imds`` key; its result never
+# ends or shortens the fetch. Once per full fetch rather than per try: at most
+# IDENTITY_STATUS_SECONDS in all (an overall limit, not one per socket operation) of a budget,
+# and a later try's failure is already named by ``identity_last``. A proactive refresh skips it.
+IDENTITY_STATUS_SECONDS = 2
+# Salad's identity JWT lasts 5 minutes, a new one is issued before expiry, a fetch may return a
+# cached one, and Salad advises fetching every 2-3 minutes. Before a custody call the token is
+# refreshed once it is TOKEN_REFRESH_AGE_SECONDS old or within
+# TOKEN_REFRESH_BEFORE_EXPIRY_SECONDS of its (unverified) expiry. While the token is still valid
+# such a refresh is ONE short try (no status check, at most IDENTITY_SHORT_TRY_SECONDS in all,
+# and never past TOKEN_EXPIRY_MARGIN_SECONDS before the current token expires), so it takes
+# little from the call; if it fails, or brings no later expiry (a cached JWT), the current token
+# is kept and no proactive refresh is tried again for IDENTITY_REFRESH_PAUSE_SECONDS. Only a
+# token within the margin of expiry (checked again after a failed short try) takes the full
+# bounded fetch first, as before (a call with it would be refused). The periodic checkpoint
+# upload, which runs inside the entry supervisor's wait loop, never takes that full fetch: with
+# an expired token it makes one short try and otherwise skips the upload.
+TOKEN_REFRESH_AGE_SECONDS = 150
+TOKEN_REFRESH_BEFORE_EXPIRY_SECONDS = 90
+TOKEN_EXPIRY_MARGIN_SECONDS = 5
+IDENTITY_SHORT_TRY_SECONDS = 3
+IDENTITY_REFRESH_PAUSE_SECONDS = 20
+IMDS_STATES = ("ok", "bad", "down")
 IDENTITY_DETAILS = frozenset(
     {"identity_refused", "identity_timeout", "identity_status", "identity_shape", "identity_clock"}
 )
+# Identity-fetch timings, kept across the first fetch and every refresh of this process and
+# printed on the status line (``identity_tries``, ``identity_seconds``, ``identity_last``) once a
+# fetch was tried. ``identity_last`` names the last failed try in this closed set: the
+# exception's class (``TimeoutError``, ``ConnectionRefusedError``, ``ConnectionResetError``,
+# ``HTTPException``, ``OSError``, ``ValueError``, else ``other``) as a short token, or, for a
+# try that failed without an exception, ``status`` (a non-200 answer), ``clock`` (an expired
+# token) or ``deadline`` (the answer came after the custody deadline). Short lowercase tokens,
+# because control's log sanitizer redacts any 20-character run such as
+# ``ConnectionRefusedError``. No token, URL, header or exception text is ever recorded.
+IDENTITY_ERRORS = (
+    "timeout", "conn_refused", "conn_reset", "http_exception", "os_error", "value_error",
+    "status", "clock", "deadline", "other",
+)  # fmt: skip
+IDENTITY_TALLY_MAX = 9999
+# Control keeps at most this many characters of a container log line (salad_container_log
+# MAX_LINE_CHARS); a longer status line would be cut and could no longer be parsed, so the
+# identity keys are dropped (least useful first: ``imds`` before ``identity_last``) rather than
+# make a line too long.
+STATUS_LINE_MAX_CHARS = 200
 OUTPUT_JSON = "output.json"
 _OUTPUT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 MIN_CLAIM_SECONDS = 60  # never spend the single claim with less than this left
@@ -134,13 +205,25 @@ _WHOLE = re.compile(r"[1-9][0-9]{0,3}")
 _QUOTA_NUMBER = re.compile(r"[0-9]{1,15}")
 FAILURE_REASONS = (
     "entry", "entry_timeout", "output", "output_plan", "custody", "deadline", "input", "fetch",
-    "install", "manifest", "internal",
+    "install", "manifest", "internal", "input_fetch",
 )  # fmt: skip
+# ADR 0317: a guardian names the failure reasons it accepts (space separated) in this response
+# header of every reply (an equal copy of control's WORKLOAD_REASONS_HEADER). ``input_fetch`` is
+# newer than the first guardians this runtime meets, and a guardian that does not know it
+# refuses the report, which also erases its record that the last refused call was a failed
+# provider read (ADR 0315 evidence the ``input`` report then needs). So ``input_fetch`` is
+# sent only to a guardian that advertises it; to any other the pull failure is reported as
+# ``input`` at once, with no refused attempt.
+REASONS_HEADER = "Tessera-Workload-Failure-Reasons"
 MONOTONIC = time.monotonic  # hooks, so a test can run the linger on a fake clock
 CUSTODY_SLEEP = time.sleep  # hook, so a test can run custody retries without waiting
 CUSTODY_JITTER = random.random  # hook: jitter in [0, 1) for keyed custody retry pauses
 IDENTITY_CLOCK = time.monotonic  # hooks, so a test can run the identity retry on a fake clock
 IDENTITY_SLEEP = time.sleep
+IDENTITY_JITTER = random.random  # hook: jitter in [0, 1) for identity retry pauses
+IDENTITY_WALL = time.time  # hook: the wall clock a token's ``exp`` is read against
+# This process's identity-fetch tally (see IDENTITY_ERRORS); ``main`` starts it afresh.
+_IDENTITY_TALLY = {"calls": 0, "tries": 0, "seconds": 0.0, "last": None, "imds": None}
 SLEEP = time.sleep
 _STOP = threading.Event()  # set by SIGTERM: the guardian (or Salad) is ending the container
 KINDS = ("wheel", "file", "entry")
@@ -182,7 +265,7 @@ MAX_INPUT_MANIFEST_BYTES = 4 * 1024 * 1024
 INPUT_RANGE_BYTES = 1 << 20
 INPUT_REPLY_BYTES = INPUT_RANGE_BYTES * 4 // 3 + 4096
 INPUT_CHUNK_ATTEMPTS = 3  # transport failures only; equals the guardian's per-item bound
-INPUT_RETRY_BUDGET = 8  # extra attempts across the whole pull (guardian allows 12)
+INPUT_RETRY_BUDGET = 8  # quick extra attempts across the whole pull (see INPUT_BACKOFF_TRIES)
 _HEX64 = re.compile(r"[a-f0-9]{64}")
 # Reviewed redirects (equal to salad_workload_contract's rules; tests assert it).
 MAX_REDIRECTS = 3
@@ -227,6 +310,7 @@ class Failure(Exception):
         self.detail = None  # ADR 0306: why the identity fetch failed (one of IDENTITY_DETAILS)
         self.transient = False  # a custody transport failure (timeout, reset, 429/502/503/504)
         self.unsent = False  # the custody request provably never reached the guardian
+        self.status = None  # the HTTP status of a custody reply that was not 200
         self.reported = False  # the guardian recorded the failure and will stop the container
 
 
@@ -1369,8 +1453,50 @@ def _transport_pause(failure, deadline):
     failure (the busy guardian may answer next pass), never past ``deadline``."""
     if getattr(failure, "transient", False) is not True:
         return
-    if deadline is None or deadline - time.monotonic() > CUSTODY_CHUNK_RETRY_PAUSE + 1:
+    if deadline is None or deadline - MONOTONIC() > CUSTODY_CHUNK_RETRY_PAUSE + 1:
         CUSTODY_SLEEP(CUSTODY_CHUNK_RETRY_PAUSE)
+
+
+class _Backoff:
+    """ADR 0317: bounded exponential backoff after transient custody failures, shared by every
+    call of one pull or one upload_outputs call, so the worst case adds the budget once.
+
+    ``start`` fixes the end at the first transient failure: TRANSIENT_BUDGET_SECONDS later, or
+    ``margin`` before ``limit`` if sooner. ``wait`` pauses CUSTODY_KEYED_PAUSE_BASE * 2**n (capped
+    at CUSTODY_KEYED_PAUSE_CAP, with jitter) and returns True, or returns False when no pause
+    fits before the end or (``counted``) no try is left. A success resets the exponent."""
+
+    def __init__(self, limit, margin, tries):
+        self.limit, self.margin, self.tries = limit, margin, tries
+        self.end = None
+        self.exponent = 0
+
+    def start(self):
+        if self.end is None:
+            end = MONOTONIC() + TRANSIENT_BUDGET_SECONDS
+            self.end = end if self.limit is None else min(end, self.limit - self.margin)
+
+    def succeeded(self):
+        self.exponent = 0
+
+    def wait(self, counted=True):
+        self.start()
+        if counted and self.tries <= 0:
+            return False
+        base = min(CUSTODY_KEYED_PAUSE_CAP, CUSTODY_KEYED_PAUSE_BASE * (2 ** min(self.exponent, 8)))
+        pause = base * (0.5 + 0.5 * CUSTODY_JITTER())
+        if self.end - MONOTONIC() <= pause:
+            return False
+        self.exponent += 1
+        if counted:
+            self.tries -= 1
+        CUSTODY_SLEEP(pause)
+        return True
+
+
+def _busy(failure):
+    """Nothing was stored: the connection was refused, or the reply was 429/503."""
+    return failure.unsent is True or getattr(failure, "status", None) in CUSTODY_BUSY_STATUSES
 
 
 def fetch_input(custody, expected, work, deadline):
@@ -1381,24 +1507,43 @@ def fetch_input(custody, expected, work, deadline):
     the manifest's plan. Each stored chunk is read in ranges of at most
     INPUT_RANGE_BYTES (exact range fields, canonical base64), reassembled and
     checked against its index size and sha256 before it is written; then every
-    file's size and sha256 and the total. Transport failures are retried
-    within INPUT_CHUNK_ATTEMPTS per range and INPUT_RETRY_BUDGET overall; a
-    verification mismatch is never retried. Any failure removes the partial tree.
+    file's size and sha256 and the total. A transport failure (timeout, reset,
+    cut-off reply, 502/504) is retried after a short pause within
+    INPUT_CHUNK_ATTEMPTS per range and INPUT_RETRY_BUDGET overall; a busy reply
+    (429/503, refused connect), or one past those bounds, is backed off within
+    the pull's ``_Backoff`` (ADR 0317). A definite refusal (400/401/403, a bad
+    reply) and a verification mismatch are never retried. Any failure removes
+    the partial tree.
+
+    ADR 0317: a call that could not be completed (transport exhausted, or a definite refusal
+    of the call) raises ``input_fetch``, reported as its own reason; an integrity failure
+    (``input_digest``, ``input_size``, ``input_chunk``, ``input_file``, a bad shape ``input``)
+    is raised outside ``call`` and is reported as ``input``.
     """
     spare = [INPUT_RETRY_BUDGET]
+    backoff = _Backoff(deadline, MIN_CLAIM_SECONDS, INPUT_BACKOFF_TRIES)
 
     def call(**body):
-        for attempt in range(INPUT_CHUNK_ATTEMPTS):
-            if time.monotonic() >= deadline:
+        attempts = 0
+        while True:
+            if MONOTONIC() >= deadline:
                 raise Failure("deadline")
             try:
-                return custody.input_request(body)
+                reply = custody.input_request(body)
             except Failure as failure:
-                if attempt + 1 == INPUT_CHUNK_ATTEMPTS or spare[0] == 0:
-                    raise Failure("input_fetch") from None
-                spare[0] -= 1
-                _transport_pause(failure, deadline)
-        raise Failure("input_fetch")  # pragma: no cover
+                if failure.transient is not True:
+                    raise Failure("input_fetch") from None  # a definite refusal
+                backoff.start()
+                attempts += 1
+                if not _busy(failure) and attempts < INPUT_CHUNK_ATTEMPTS and spare[0] > 0:
+                    spare[0] -= 1
+                    _transport_pause(failure, deadline)
+                    continue
+                if backoff.wait():
+                    continue
+                raise Failure("input_fetch") from None
+            backoff.succeeded()
+            return reply
 
     with _step("manifest"):
         reply = call(request="manifest")
@@ -1502,10 +1647,85 @@ def _custody_transient(error):
     )
 
 
-def _identity_failure(detail):
+def _identity_failure(detail, error=None):
     failure = Failure("custody")
     failure.detail = detail
+    failure.identity_error = error  # one of IDENTITY_ERRORS: what the failed try saw
     return failure
+
+
+def _identity_error(error):
+    """The closed IDENTITY_ERRORS token of a failed identity try's exception (never its text)."""
+    for kind, token in (
+        (TimeoutError, "timeout"),
+        (ConnectionRefusedError, "conn_refused"),
+        (ConnectionResetError, "conn_reset"),
+        (http.client.HTTPException, "http_exception"),
+        (OSError, "os_error"),
+        (ValueError, "value_error"),
+    ):
+        if isinstance(error, kind):
+            return token
+    return "other"
+
+
+def _within(seconds, call):
+    """``call()``'s result (or its exception), or ``TimeoutError`` once ``seconds`` have passed
+    in all. A socket timeout bounds each operation, not their sum (connect, send, every read),
+    so a slow peer could hold a call several times longer; this bounds the whole. A call still
+    running then finishes (closing its connection) on its own daemon thread, unused."""
+    box = {}
+
+    def run():
+        try:
+            box["value"] = call()
+        except BaseException as error:  # handed to the caller as is
+            box["error"] = error
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(max(0.0, seconds))
+    if "error" in box:
+        raise box["error"]
+    if "value" in box:
+        return box["value"]
+    raise TimeoutError
+
+
+def reset_identity_tally():
+    _IDENTITY_TALLY.update(calls=0, tries=0, seconds=0.0, last=None, imds=None)
+
+
+def identity_status_keys():
+    """The status line's closed identity-timing keys, or {} when no fetch was tried."""
+    tally = _IDENTITY_TALLY
+    if not tally["calls"]:
+        return {}
+    keys = {
+        "identity_tries": min(tally["tries"], IDENTITY_TALLY_MAX),
+        "identity_seconds": min(math.ceil(tally["seconds"]), IDENTITY_TALLY_MAX),
+    }
+    if tally["last"] in IDENTITY_ERRORS:
+        keys["identity_last"] = tally["last"]
+    if tally["imds"] in IMDS_STATES:
+        keys["imds"] = tally["imds"]
+    return keys
+
+
+def _with_identity_keys(line):
+    """``line`` plus the identity keys. A line control can parse whole (at most
+    STATUS_LINE_MAX_CHARS) keeps only as many as leave it parseable; a line already longer
+    (a retained line lists every output's digest) is cut by control anyway and carries them all
+    for the full container log."""
+    keys = identity_status_keys()
+    if len(encode(line)) > STATUS_LINE_MAX_CHARS:
+        return {**line, **keys}
+    # ``imds`` goes first; ``identity_last`` only when it does not fit even without ``imds``.
+    for drop in ((), ("imds",), ("identity_last",), ("imds", "identity_last"), tuple(keys)):
+        candidate = {**line, **{k: v for k, v in keys.items() if k not in drop}}
+        if len(encode(candidate)) <= STATUS_LINE_MAX_CHARS:
+            return candidate
+    return line
 
 
 class HTTPSCustody:
@@ -1515,36 +1735,99 @@ class HTTPSCustody:
     redirects, management key, or env lookup. Binding comes from argv.
     """
 
+    token_fetched = None  # IDENTITY_CLOCK time the current token arrived (None: unknown)
+    refresh_after = None  # no proactive refresh before this IDENTITY_CLOCK time
+    _quick = False  # inside ``quick_identity``: never the full fetch (the checkpoint path)
+    failure_reasons = frozenset()  # reasons the guardian advertised (REASONS_HEADER); none yet
+
     def __init__(self, binding, deadline):
         self.binding = binding
         self.deadline = deadline
         self.context = ssl.create_default_context()
         self.token, self.token_expires = self.identity()
+        self.token_fetched = IDENTITY_CLOCK()
         # ADR 0293: this process's begin-once idempotency key (never reused by a replacement).
         self.begin_key = secrets.token_hex(16)
 
-    def identity(self):
+    def identity(self, budget=None):
         """The IMDS identity token and its unverified expiry (ADR 0306: retried, bounded).
 
         Any failure is tried again after IDENTITY_PAUSES (capped at the last), each try within
-        IDENTITY_TRY_SECONDS, all within IDENTITY_BUDGET_SECONDS and the custody deadline. The
-        final ``Failure("custody")`` carries the last try's closed ``detail``."""
-        clock, sleep = IDENTITY_CLOCK, IDENTITY_SLEEP
-        end = min(self.deadline, clock() + IDENTITY_BUDGET_SECONDS)
+        IDENTITY_TRY_SECONDS, all within ``budget`` (IDENTITY_BUDGET_SECONDS by default) and the
+        custody deadline. The final ``Failure("custody")`` carries the last try's closed
+        ``detail``."""
+        clock = IDENTITY_CLOCK
+        begun = clock()
+        _IDENTITY_TALLY["calls"] += 1
+        try:
+            return self._identity_tries(
+                begun, clock, IDENTITY_BUDGET_SECONDS if budget is None else budget
+            )
+        finally:
+            _IDENTITY_TALLY["seconds"] += max(0.0, clock() - begun)
+
+    def _identity_tries(self, begun, clock, budget):
+        sleep = IDENTITY_SLEEP
+        end = min(self.deadline, begun + budget)
+        if end - clock() > 0:
+            _IDENTITY_TALLY["imds"] = self._imds_status(min(IDENTITY_STATUS_SECONDS, end - clock()))
         attempt = 0
         while True:
             left = end - clock()
             if left <= 0:
                 raise _identity_failure("identity_timeout")
+            _IDENTITY_TALLY["tries"] += 1
             try:
                 return self._identity_once(min(IDENTITY_TRY_SECONDS, left), clock)
             except Failure as failure:
                 last = failure
-            pause = IDENTITY_PAUSES[min(attempt, len(IDENTITY_PAUSES) - 1)]
+                _IDENTITY_TALLY["last"] = getattr(failure, "identity_error", None) or "other"
+            base = IDENTITY_PAUSES[min(attempt, len(IDENTITY_PAUSES) - 1)]
+            pause = base * (0.75 + 0.5 * IDENTITY_JITTER())
             attempt += 1
             if end - clock() <= pause:
                 raise last
             sleep(pause)
+
+    def _imds_status(self, timeout):
+        """One GET /v1/status: ``ok`` (200), ``bad`` (another answer) or ``down`` (no answer
+        within ``timeout`` seconds in all).
+
+        Diagnostic only: it never raises, and nothing of the reply is kept but the token."""
+
+        def check():
+            conn = http.client.HTTPConnection("169.254.169.254", 80, timeout=timeout)
+            try:
+                conn.request("GET", "/v1/status", headers={"Metadata": "true"})
+                response = conn.getresponse()
+                response.read(4097)
+                return "ok" if response.status == 200 else "bad"
+            finally:
+                conn.close()
+
+        try:
+            return _within(timeout, check)
+        except Exception:
+            return "down"
+
+    def _short_identity(self, seconds):
+        """ONE token try, no status check, at most ``seconds`` in all (a proactive refresh or
+        the checkpoint path); counted in the tally like any fetch. ``Failure("custody")`` with
+        a closed ``detail`` on any failure."""
+        clock = IDENTITY_CLOCK
+        begun = clock()
+        _IDENTITY_TALLY["calls"] += 1
+        _IDENTITY_TALLY["tries"] += 1
+        try:
+            try:
+                return _within(seconds, lambda: self._identity_once(seconds, clock))
+            except TimeoutError:
+                raise _identity_failure("identity_timeout", "timeout") from None
+        except Failure as failure:
+            _IDENTITY_TALLY["last"] = getattr(failure, "identity_error", None) or "other"
+            raise
+        finally:
+            _IDENTITY_TALLY["seconds"] += max(0.0, clock() - begun)
 
     def _identity_once(self, timeout, clock):
         """One token fetch; ``Failure("custody")`` with a closed ``detail`` on any failure."""
@@ -1556,15 +1839,15 @@ class HTTPSCustody:
                 status = response.status
                 raw = response.read(4097) if status == 200 else b""
             except TimeoutError:
-                raise _identity_failure("identity_timeout") from None
-            except (OSError, http.client.HTTPException):
-                raise _identity_failure("identity_refused") from None
+                raise _identity_failure("identity_timeout", "timeout") from None
+            except (OSError, http.client.HTTPException) as error:
+                raise _identity_failure("identity_refused", _identity_error(error)) from None
             if status != 200:
-                raise _identity_failure("identity_status")
+                raise _identity_failure("identity_status", "status")
             if clock() >= self.deadline:
-                raise _identity_failure("identity_timeout")
+                raise _identity_failure("identity_timeout", "deadline")
             if len(raw) > 4096:
-                raise _identity_failure("identity_shape")
+                raise _identity_failure("identity_shape", "value_error")
             try:
                 body = json.loads(raw)
                 token = body.get("jwt") if isinstance(body, dict) else None
@@ -1583,16 +1866,16 @@ class HTTPSCustody:
                 expiry = claims.get("exp") if isinstance(claims, dict) else None
                 if type(expiry) is not int:
                     raise ValueError
-            except Exception:
-                raise _identity_failure("identity_shape") from None
+            except Exception as error:
+                raise _identity_failure("identity_shape", _identity_error(error)) from None
             # Unverified expiry is ONLY a refresh hint. Server verifies all claims.
-            if expiry <= time.time():
-                raise _identity_failure("identity_clock")
+            if expiry <= IDENTITY_WALL():
+                raise _identity_failure("identity_clock", "clock")
             return token, expiry
         except Failure:
             raise
-        except Exception:
-            raise _identity_failure("identity_shape") from None
+        except Exception as error:
+            raise _identity_failure("identity_shape", _identity_error(error)) from None
         finally:
             conn.close()
 
@@ -1667,10 +1950,12 @@ class HTTPSCustody:
                 failure.transient = failure.unsent = True
                 raise
             response = conn.getresponse()
+            self._note_reasons(response)
             if response.status != 200:
                 # A gateway or a busy service (never one of the guardian's own refusals,
                 # which are 400/401) is transient; every other status is definite.
                 failure.transient = response.status in CUSTODY_RETRY_STATUSES
+                failure.status = response.status
                 raise failure
             raw = response.read(cap + 1)
             if len(raw) > cap or time.monotonic() >= self.deadline:
@@ -1685,6 +1970,19 @@ class HTTPSCustody:
             raise failure from None
         finally:
             conn.close()
+
+    def _note_reasons(self, response):
+        """Keep the failure reasons a guardian reply advertises (REASONS_HEADER): known closed
+        tokens only, added to those seen before (a gateway's own answer carries none). Never
+        fails the call."""
+        try:
+            named = response.getheader(REASONS_HEADER)
+            if isinstance(named, str) and len(named) <= 1024:
+                self.failure_reasons = self.failure_reasons | (
+                    frozenset(named.split(" ")) & frozenset(FAILURE_REASONS)
+                )
+        except Exception:
+            pass
 
     def begin_once(self):
         # Once-only at the guardian (a second begin is refused) but keyed (ADR 0293): a replay of
@@ -1703,9 +2001,7 @@ class HTTPSCustody:
         }
 
     def retain(self, output, digest):
-        # At most one proactive refresh, solely for upload, never claim/compute retry.
-        if time.time() >= self.token_expires - 15:
-            self.token, self.token_expires = self.identity()
+        self._refresh()
         result = self.post(
             "/v1/workload/output",
             {"binding": self.binding, "sha256": digest, "output": json.loads(output)},
@@ -1723,9 +2019,63 @@ class HTTPSCustody:
             "retained": True,
         }
 
+    @contextlib.contextmanager
+    def quick_identity(self):
+        """Custody calls inside never wait on the full identity fetch (the periodic checkpoint
+        runs in the entry supervisor's wait loop, which sends the soft and hard deadlines): a
+        token in its expiry margin gets one short try, else the call fails at once."""
+        self._quick = True
+        try:
+            yield
+        finally:
+            self._quick = False
+
+    def _try_short(self, seconds):
+        """One short try; True when it brought a token with a later expiry (now in use)."""
+        try:
+            token, expires = self._short_identity(seconds)
+        except Failure:
+            return False
+        if expires <= self.token_expires:
+            return False  # the same (cached) JWT or an earlier expiry
+        self.token, self.token_expires = token, expires
+        self.token_fetched, self.refresh_after = IDENTITY_CLOCK(), None
+        return True
+
     def _refresh(self):
-        if time.time() >= self.token_expires - 15:
-            self.token, self.token_expires = self.identity()
+        """Refresh the token before a custody call when it is old or near expiry (see
+        TOKEN_REFRESH_AGE_SECONDS). While the token is valid this is one short try that never
+        holds the call past it; a token in its expiry margin takes the full bounded fetch
+        (never under ``quick_identity``), so no call goes out with an expired token."""
+        clock = IDENTITY_CLOCK
+        margin = TOKEN_EXPIRY_MARGIN_SECONDS
+        left = self.token_expires - IDENTITY_WALL()
+        tried = False
+        if left > margin:
+            now = clock()
+            aged = (
+                self.token_fetched is not None
+                and now - self.token_fetched >= TOKEN_REFRESH_AGE_SECONDS
+            )
+            if not aged and left > TOKEN_REFRESH_BEFORE_EXPIRY_SECONDS:
+                return
+            if self.refresh_after is not None and now < self.refresh_after:
+                return
+            tried = True
+            if self._try_short(min(IDENTITY_SHORT_TRY_SECONDS, left - margin)):
+                return
+            # Keep the current token and do not ask again at once.
+            self.refresh_after = clock() + IDENTITY_REFRESH_PAUSE_SECONDS
+            if self.token_expires - IDENTITY_WALL() > margin:
+                return
+            # The try ran the token into its margin: a call with it could be refused.
+        if self._quick:
+            if not tried and self._try_short(IDENTITY_SHORT_TRY_SECONDS):
+                return
+            raise Failure("custody")  # skip this call rather than wait on the full fetch
+        # (Nearly) expired: a call with it would be refused, so the full bounded fetch.
+        self.token, self.token_expires = self.identity()
+        self.token_fetched, self.refresh_after = clock(), None
 
     def input_request(self, request):
         """One read of the staged input from the guardian (manifest or one chunk).
@@ -1761,6 +2111,10 @@ class HTTPSCustody:
 
     def output_plan(self):
         """The guardian's declared outputs for this operation (after begin-once)."""
+        # Like every custody call; it comes right after begin-once (before the pull and the
+        # entry), so the token is fresh here. The post-entry calls (put_chunk, report_failed)
+        # are the ones that refresh after a long entry.
+        self._refresh()
         # A read of the plan: idempotent.
         result = self.post("/v1/workload/outputs", {"binding": self.binding}, retry="idempotent")
         if (
@@ -2183,22 +2537,41 @@ def snapshot_checkpoint(out_dir, stage_dir, cap, serial):
     return CHECKPOINT_NAME, target, size, digest
 
 
-def _put_file(custody, name, path, size, digest, spare):
-    """Upload one staged file in idempotent chunks; returns (spare, complete flag)."""
+def _put_file(custody, name, path, size, digest, spare, backoff=None):
+    """Upload one staged file in idempotent chunks; returns (spare, complete flag).
+
+    A definite refusal is never retried. A busy reply (429/503) or a refused connect is backed
+    off within ``backoff`` (ADR 0317; the 429/503 tries counted, since the guardian charges them
+    to its output request bound); any other transport failure, which may have landed, spends
+    ``spare`` within CHUNK_ATTEMPTS per chunk. The periodic checkpoint passes no backoff and no
+    spare: it must not stall the entry supervisor."""
     chunks = max(1, -(-size // OUTPUT_CHUNK_BYTES))
     file_complete = complete = False
     with open(path, "rb") as handle:
         for seq in range(chunks):
             data = handle.read(OUTPUT_CHUNK_BYTES)
-            for attempt in range(CHUNK_ATTEMPTS):
+            attempts = 0
+            while True:
                 try:
                     file_complete, complete = custody.put_chunk(name, size, digest, seq, data)
-                    break
                 except Failure as failure:
-                    if attempt + 1 == CHUNK_ATTEMPTS or spare == 0:
+                    if failure.transient is not True:
+                        raise  # a definite refusal (400/401/403, a bad reply)
+                    if backoff is not None and _busy(failure):
+                        if backoff.wait(counted=failure.unsent is not True):
+                            continue
+                        raise
+                    if backoff is not None:
+                        backoff.start()
+                    attempts += 1
+                    if attempts >= CHUNK_ATTEMPTS or spare == 0:
                         raise
                     spare -= 1
                     _transport_pause(failure, getattr(custody, "deadline", None))
+                    continue
+                if backoff is not None:
+                    backoff.succeeded()
+                break
     if not file_complete:
         raise Failure("custody")
     return spare, complete
@@ -2207,18 +2580,22 @@ def _put_file(custody, name, path, size, digest, spare):
 def upload_outputs(custody, staged, require_complete=True):
     """Chunked, idempotent upload of every staged output, with bounded retries.
 
-    One chunk is in memory at a time. Each chunk is retried at most
-    CHUNK_ATTEMPTS times and UPLOAD_RETRY_BUDGET extra attempts in total; the
-    guardian independently bounds chunk calls. Success requires every file to be
+    One chunk is in memory at a time. A transport failure that may have landed
+    is retried at most CHUNK_ATTEMPTS times per chunk and UPLOAD_RETRY_BUDGET
+    extra attempts in total; a busy reply is backed off within one ``_Backoff``
+    for the call (ADR 0317); the guardian independently bounds chunk calls.
+    A definite refusal is never retried. Success requires every file to be
     reported complete and, unless ``require_complete`` is False (a partial upload,
     where declared files may be absent), the final chunk to report all declared
     outputs complete.
     """
     spare = UPLOAD_RETRY_BUDGET
+    limit = getattr(custody, "deadline", None)
+    backoff = _Backoff(limit, UPLOAD_BACKOFF_MARGIN_SECONDS, UPLOAD_BACKOFF_TRIES)
     complete = False
     with _step("upload"):
         for name, path, size, digest in staged:
-            spare, complete = _put_file(custody, name, path, size, digest, spare)
+            spare, complete = _put_file(custody, name, path, size, digest, spare, backoff)
         if require_complete and not complete:
             raise Failure("custody")
     return [{"name": n, "sha256": d, "bytes": z} for n, _, z, d in staged]
@@ -2233,20 +2610,41 @@ def _accepts(function, name):
 
 
 def _report(custody, exc):
-    """Best-effort closed failure report; at most two attempts, never raises."""
+    """Best-effort closed failure report; at most two attempts, never raises.
+
+    ADR 0317: ``input_fetch`` (the pull could not be completed; the input is not known to be
+    bad) goes only to a guardian that knows ``input_fetch`` (it advertised the reason, see
+    REASONS_HEADER); to any other the failure is reported as ``input`` from the start, because
+    a refused report would cost that guardian its record of the failed provider read. Should a
+    guardian that advertised it still definitely refuse it (an answer that is not 200 and not
+    transient; nothing is recorded), it is reported once more as ``input``. After a lost or
+    unknown outcome (a transport failure, a reply of the wrong shape) the first report may have
+    been recorded, so the second attempt replays the same reason: ``input`` would then be
+    refused as a conflicting one."""
     report = getattr(custody, "report_failed", None)
     if report is None or getattr(exc, "report_attempted", False):
         return
     exc.report_attempted = True
     code = exc.code if isinstance(exc, Failure) else "internal"
     exit_code = getattr(exc, "exit_code", None)
+    reason = failure_reason(code)
+    if reason == "input_fetch" and reason not in getattr(custody, "failure_reasons", ()):
+        reason = "input"  # this guardian does not know it: no refused attempt
     for _ in range(2):
         try:
-            if report(failure_reason(code), exit_code) is True:
+            if report(reason, exit_code) is True:
                 exc.reported = True
                 return
+        except Failure as failure:
+            if reason == "input_fetch" and _refused(failure):
+                reason = "input"
         except BaseException:
             pass
+
+
+def _refused(failure):
+    """A custody call the guardian definitely refused: it answered, not 200, not transient."""
+    return getattr(failure, "status", None) is not None and failure.transient is not True
 
 
 def execute(
@@ -2317,9 +2715,13 @@ def _run_claimed(
         if found is None:
             return
         name, path, size, digest = found
+        # The checkpoint path never waits on the full identity fetch: with an expired token
+        # the upload is skipped (the next interval or the final upload tries again).
+        quick = getattr(custody, "quick_identity", None)
         try:
             if digest != state["digest"]:
-                _put_file(custody, name, path, size, digest, 0)
+                with quick() if quick is not None else contextlib.nullcontext():
+                    _put_file(custody, name, path, size, digest, 0)
                 state["digest"] = digest
                 state["uploads"] += 1
         finally:
@@ -2413,6 +2815,7 @@ def main(argv):
     armed = False
     work = WORK_ROOT
     stay = False
+    reset_identity_tally()
     try:
         request = parse_argv(argv)
 
@@ -2424,7 +2827,8 @@ def main(argv):
         armed = True
         deadline = time.monotonic() + request["max_seconds"]
         outputs = execute(request, deadline, work)
-        print(encode({"schema": STATUS_SCHEMA, "status": "retained", "outputs": outputs}).decode())
+        line = {"schema": STATUS_SCHEMA, "status": "retained", "outputs": outputs}
+        print(encode(_with_identity_keys(line)).decode())
         code, stay = 0, True
     except BaseException as exc:
         reason = exc.code if isinstance(exc, Failure) else "failed"
@@ -2440,7 +2844,7 @@ def main(argv):
             line["exit_code"] = exit_code
         if getattr(exc, "partial", False):
             line.update(partial=True, outputs=exc.outputs)
-        print(encode(line).decode())
+        print(encode(_with_identity_keys(line)).decode())
         code, stay = 1, bool(getattr(exc, "reported", False))
     finally:
         if armed:

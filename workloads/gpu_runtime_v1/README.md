@@ -266,7 +266,12 @@ redirect hosts produce the same argv as before and run on older images.
 7. Upload each staged file in 1 MiB chunks (`/v1/workload/output-chunk`) with its
    whole-file sha256 and each chunk's sha256. A chunk is idempotent at the
    guardian, so a failed call is retried (at most 3 attempts per chunk, 8 extra
-   attempts in total). Success requires every file to be reported complete and
+   attempts in total). A busy reply (429/503) or a refused connect is backed off
+   instead (ADR 0317: pauses 1 s doubling to 8 s with jitter, within 120 s of the
+   first one and 10 s before the custody deadline, at most 6 busy replies per
+   upload; a refused connect is bounded by time only). A definite refusal
+   (400/401/403, a bad reply) is not retried. The periodic checkpoint upload is
+   never backed off. Success requires every file to be reported complete and
    the last chunk to report all declared outputs complete; the guardian then
    stops the group. Upload may use the guardian's 120 s grace (the process alarm
    is `WORKLOAD_SECONDS + 100`). If the final response is lost, the retry of the
@@ -303,22 +308,52 @@ for begin-once, `manifest` and `chunk` for the input reads, `output_plan`, `uplo
 for the output chunks and final post; omitted for any other phase, e.g. argv, fetch,
 install, entry or staging), when the entry itself failed, its `exit_code` and, for a partial upload,
 `"partial":true` and the uploaded `outputs`; no exception text or provider detail.
-When the identity-token fetch failed (ADR 0306: retried on any failure, 10 s per try, pauses
-1, 2, 4, 8 s, at most 90 s), `reason` stays `custody` and a closed `detail` names the last
-try's failure: `identity_refused`, `identity_timeout`, `identity_status`, `identity_shape`
-or `identity_clock`.
+When the identity-token fetch failed (ADR 0306, ADR 0317: retried on any failure, 10 s per
+try, pauses doubling from 1 s to 12 s with jitter, at most 240 s and never past the custody
+deadline), `reason` stays `custody` and a closed `detail` names the last try's failure:
+`identity_refused`, `identity_timeout`, `identity_status`, `identity_shape` or `identity_clock`.
+Each fetch first makes one `GET /v1/status` on the metadata service (at most 2 s in all),
+inside that budget; it never ends the fetch. Before a custody call the token is refreshed once
+it is 150 s old or within 90 s of its expiry. While the token is valid that is one short try (no
+status check, at most 3 s in all, ending 5 s before the current token expires); a failed try
+keeps the current token and pauses refreshes for 20 s. Only a token within 5 s of expiry takes
+the full fetch. The periodic checkpoint upload never waits on it: with a token in its expiry
+margin it makes one short try and otherwise skips that upload.
+
+Once an identity fetch was tried, the `retained` and `failed` lines also carry (ADR 0317)
+`identity_tries` and `identity_seconds` (ints, at most 9999, across the first fetch and every
+refresh), `identity_last` (the last failed try: `timeout`, `conn_refused`, `conn_reset`,
+`http_exception`, `os_error`, `value_error`, `status`, `clock`, `deadline` or `other`; absent
+when none failed) and `imds` (`ok`, `bad` or `down`, the status check's answer). A line that
+control can parse whole (at most 200 characters) keeps only as many of these as fit,
+`imds` dropped first, then `identity_last`. They are diagnostics only; an older control drops
+them.
 
 ## Failure custody (ADR 0198)
 
 After begin-once, any failure is reported to the guardian with one closed call,
 `POST /v1/workload/failed` `{binding, reason, exit_code}`. `reason` is one of
 `entry, entry_timeout, output, output_plan, custody, deadline, input, fetch, install,
-manifest, internal`; `exit_code` is the entry's exit status or null. The guardian
+manifest, internal, input_fetch`; `exit_code` is the entry's exit status or null. The guardian
 records the stop cause `workload_failed:<reason>` and stops the group at once; the
 route ends `failed` with that reason, never as a provider move. A report is
 attempted at most twice. When the guardian confirmed it, the runtime waits up to
 120 s for the stop (exit 0 at the bound); an unconfirmed report, or a failure
 before the claim, exits 1 at once as before.
+
+`input_fetch` (ADR 0317) means an input call could not be completed: transport retries ran out
+or the guardian refused it. The integrity failures of the pull (digest, size, item, chunk, file,
+manifest shape) are still reported as `input`. **`input_fetch` is sent only to a guardian that
+advertises it**: the guardian from this release names its accepted reasons in the
+`Tessera-Workload-Failure-Reasons` header of every JSON reply. To a guardian without that header the
+pull failure is reported as `input` from the start, because a refused report would also cost
+that guardian its record of a failed provider read. If an advertising guardian still definitely
+refuses `input_fetch`, the runtime reports once more as `input`; after a lost or unknown outcome
+it replays `input_fetch`. Control retries `workload_failed:input_fetch` as
+`infra_salad_custody_unavailable` when the guardian's own record shows a pull it served only in
+part, or ADR 0315's evidence; `workload_failed:input` keeps ADR 0315's rule. When the guardian's
+own verification of the bytes control returned failed (`input_verification_failed`), neither
+report is retried.
 
 **Partial outputs.** If the entry exits non-zero or is cut off, each declared
 output that exists as a regular file within its cap is staged and uploaded inside
@@ -395,7 +430,13 @@ that is also a directory). Files are created with `O_EXCL|O_NOFOLLOW` through
 directory descriptors under a fresh `<work>/input`, then made 0444 and their
 directories 0555. A transport failure is retried at most 3 times per range and 8
 extra times overall (the guardian allows 3 and 12); a verification mismatch is
-never retried. Any failure removes the partial tree. The tree is removed again
+never retried. A busy reply (429/503, which the guardian from this release also sends
+when its own fetch from control failed) or a refused connect is backed off, and so is
+a read whose quick retries ran out (ADR 0317: pauses 1 s doubling to 8 s with jitter,
+within 120 s of the first one and never past the run deadline less 60 s, at most 16
+backed-off tries per pull, so 24 with the quick ones, under the guardian's slack of
+32). A definite refusal (400/401/403, a bad reply) is not retried; the pull then
+fails `input_fetch`. Any failure removes the partial tree. The tree is removed again
 at exit and at the next start. Each stored 4 MiB chunk is requested as ranges of
 at most 1 MiB (`{"request":"chunk","seq","offset","length"}`, reply schema
 `tessera.input-range.v1`); every range reply's fields and canonical base64 are

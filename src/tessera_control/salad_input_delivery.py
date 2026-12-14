@@ -90,6 +90,12 @@ class _Session:
         # without another control fetch. Bounded to one 4 MiB chunk per operation.
         self.cached: tuple[int, bytes] | None = None
         self.refunds = 0
+        # Ranges a complete pull needs, known once the manifest is verified; kept (with the flag
+        # below) over a refresh, a drop and a re-install for the same snapshot.
+        self.planned_ranges: int | None = None
+        # ADR 0317: bytes control returned for this snapshot failed the guardian's own
+        # verification (manifest or chunk) at least once. Never cleared: a bad input.
+        self.verification_failed = False
 
 
 class GuardianInputs:
@@ -113,6 +119,10 @@ class GuardianInputs:
         self._sessions: dict[str, _Session] = {}
         # operation -> (snapshot_id, digest, chunks_served, bytes_served, refunds, failures)
         self._carried: dict[str, tuple] = {}
+        # operation -> (snapshot_id, digest, planned_ranges, verification_failed) of a dropped
+        # ticket (ADR 0317), so ``status`` still reports the pull after the stop that dropped
+        # it. Memory only, bounded like ``_carried``, never part of the budget record.
+        self._pulls: dict[str, tuple] = {}
 
     # ---- admin side --------------------------------------------------------------------
     def install(
@@ -152,12 +162,19 @@ class GuardianInputs:
             fresh.chunks_served, fresh.bytes_served = old.chunks_served, old.bytes_served
             fresh.failures = old.failures
             fresh.cached, fresh.refunds = old.cached, old.refunds
+            fresh.planned_ranges = old.planned_ranges
+            fresh.verification_failed = old.verification_failed
         else:
             carried = self._carried.get(operation)
             if carried is not None and carried[:2] == (fresh.snapshot_id, fresh.digest):
                 # Re-install after a drop (expiry or revoke): budgets continue, never reset.
                 (_, _, fresh.chunks_served, fresh.bytes_served, fresh.refunds,
                  fresh.failures) = carried  # fmt: skip
+            pull = self._pulls.get(operation)
+            if pull is not None and pull[:2] == (fresh.snapshot_id, fresh.digest):
+                fresh.planned_ranges, fresh.verification_failed = pull[2:]
+        # The held session is the record again (a different snapshot starts a new one).
+        self._pulls.pop(operation, None)
         self._sessions[operation] = fresh
 
     def drop(self, operation: str) -> None:
@@ -170,6 +187,13 @@ class GuardianInputs:
             )  # fmt: skip
             while len(self._carried) > MAX_CARRIED_OPERATIONS:
                 self._carried.pop(next(iter(self._carried)))
+            self._pulls.pop(operation, None)
+            self._pulls[operation] = (
+                session.snapshot_id, session.digest, session.planned_ranges,
+                session.verification_failed,
+            )  # fmt: skip
+            while len(self._pulls) > MAX_CARRIED_OPERATIONS:
+                self._pulls.pop(next(iter(self._pulls)))
             session.token = None
             session.snapshot = None
             session.cached = None
@@ -255,10 +279,25 @@ class GuardianInputs:
         return carried is not None and bool(carried[2] or carried[3])
 
     def status(self, operation: str) -> dict[str, Any]:
-        """Metadata only; the token is never reported."""
+        """Metadata only; the token is never reported.
+
+        After a drop (a stop, a failure report, expiry, revoke) the pull's record stays
+        readable (ADR 0317): ranges served, the ranges a complete pull plans (None when the
+        manifest was never verified) and whether a verification failed. It is what control
+        reads after the stop; without it a workload failure report erased its own evidence.
+        A ticket that was never installed, or a guardian restarted since, reports only
+        ``ticket_held=False``."""
         session = self._sessions.get(operation)
         if session is None:
-            return dict(ticket_held=False)
+            pull, carried = self._pulls.get(operation), self._carried.get(operation)
+            if pull is None or carried is None or pull[:2] != carried[:2]:
+                return dict(ticket_held=False)
+            return dict(
+                ticket_held=False,
+                chunks_served=carried[2],
+                planned_ranges=pull[2],
+                verification_failed=pull[3],
+            )
         return dict(
             ticket_held=self.clock() < session.expires_at,
             expires_at=session.expires_at,
@@ -271,6 +310,8 @@ class GuardianInputs:
             planned_ranges=(
                 None if session.snapshot is None else self.planned_requests(operation) - 1
             ),
+            # ADR 0317: control's bytes failed the guardian's verification at least once.
+            verification_failed=session.verification_failed,
         )
 
     # ---- workload side -----------------------------------------------------------------
@@ -319,47 +360,64 @@ class GuardianInputs:
         ):
             raise ValueError(REJECTED)
 
+    def _fetch(self, session: _Session, path: str, limit: int, timeout: float) -> dict[str, Any]:
+        """One control fetch. Its own failure (transport, control's status or reply shape) is
+        refused ``custody_transient`` (ADR 0317): over HTTPS it is answered 503, so the runtime
+        backs off and retries, bounded by MAX_FAILED_PER_ITEM / MAX_FAILED_PER_TICKET, whose
+        refusal stays a definite 401. A verification failure after the fetch stays 401."""
+        try:
+            with self.fetch_budget(timeout):
+                return _get(self.opener, self.base, path, session.token, limit, timeout)
+        except Exception:
+            error = ValueError(REJECTED)
+            error.custody_transient = True  # type: ignore[attr-defined]
+            raise error from None
+
     def _verified(self, session: _Session) -> dict[str, Any]:
         if session.snapshot is not None:
             return session.snapshot
         self._may_fetch(session, "manifest")
         timeout = self._timeout(session)
         try:
-            with self.fetch_budget(timeout):
-                body = _get(
-                    self.opener,
-                    self.base,
-                    "/provider-inputs/manifest",
-                    session.token,
-                    MAX_MANIFEST_RESPONSE_BYTES,
-                    timeout,
-                )
+            body = self._fetch(
+                session, "/provider-inputs/manifest", MAX_MANIFEST_RESPONSE_BYTES, timeout
+            )
             self._check_deadline(session)
-            snapshot = {
-                "id": body.get("snapshot_id"),
-                "digest": body.get("digest"),
-                "manifest": body.get("manifest"),
-                "delivery": body.get("delivery"),
-                "chunks": body.get("chunks"),
-            }
-            if (
-                snapshot["id"] != session.snapshot_id
-                or snapshot["digest"] != session.digest
-                or snapshot["delivery"] != "chunked"
-            ):
-                raise ValueError(REJECTED)
-            # Re-derives sha256 of the canonical manifest and compares it to the approved digest.
-            _verify_manifest(snapshot, session.digest)
-            _verify_index(snapshot)
-            if snapshot["manifest"]["total_bytes"] > min(MAX_BYTES, session.max_bytes):
-                raise ValueError(REJECTED)
-            # The manifest reply must fit one rate-bounded guardian reply.
-            if len(_encoded(self._manifest_reply(snapshot))) > INPUT_REPLY_BYTES:
-                raise ValueError(REJECTED)
-        except Exception:
+            try:
+                snapshot = {
+                    "id": body.get("snapshot_id"),
+                    "digest": body.get("digest"),
+                    "manifest": body.get("manifest"),
+                    "delivery": body.get("delivery"),
+                    "chunks": body.get("chunks"),
+                }
+                if (
+                    snapshot["id"] != session.snapshot_id
+                    or snapshot["digest"] != session.digest
+                    or snapshot["delivery"] != "chunked"
+                ):
+                    raise ValueError(REJECTED)
+                # Re-derives sha256 of the canonical manifest and compares it to the approved
+                # digest.
+                _verify_manifest(snapshot, session.digest)
+                _verify_index(snapshot)
+                if snapshot["manifest"]["total_bytes"] > min(MAX_BYTES, session.max_bytes):
+                    raise ValueError(REJECTED)
+                # The manifest reply must fit one rate-bounded guardian reply.
+                if len(_encoded(self._manifest_reply(snapshot))) > INPUT_REPLY_BYTES:
+                    raise ValueError(REJECTED)
+            except Exception:
+                # ADR 0317: what control returned is not the approved input. Recorded so the
+                # runtime's ``input_fetch`` report of this definite refusal is never retried.
+                session.verification_failed = True
+                raise
+        except Exception as error:
             session.failures["manifest"] = session.failures.get("manifest", 0) + 1
+            if getattr(error, "custody_transient", False) is True:
+                raise
             raise ValueError(REJECTED) from None
         session.snapshot = snapshot
+        session.planned_ranges = sum(-(-c["size"] // INPUT_RANGE_BYTES) for c in snapshot["chunks"])
         return snapshot
 
     @staticmethod
@@ -385,19 +443,20 @@ class GuardianInputs:
         self._may_fetch(session, seq)
         timeout = self._timeout(session)
         try:
-            with self.fetch_budget(timeout):
-                chunk = _get(
-                    self.opener,
-                    self.base,
-                    f"/provider-inputs/chunks/{seq}",
-                    session.token,
-                    MAX_CHUNK_RESPONSE_BYTES,
-                    timeout,
-                )
+            chunk = self._fetch(
+                session, f"/provider-inputs/chunks/{seq}", MAX_CHUNK_RESPONSE_BYTES, timeout
+            )
             self._check_deadline(session)
-            content = _decode_chunk(snapshot, item, chunk)  # sha256, size and index agreement
-        except Exception:
+            try:
+                content = _decode_chunk(snapshot, item, chunk)  # sha256, size, index agreement
+            except Exception:
+                # ADR 0317: a corrupt stored chunk fails the same way on every retry.
+                session.verification_failed = True
+                raise
+        except Exception as error:
             session.failures[seq] = session.failures.get(seq, 0) + 1
+            if getattr(error, "custody_transient", False) is True:
+                raise
             raise ValueError(REJECTED) from None
         session.cached = (seq, content)
         return content
