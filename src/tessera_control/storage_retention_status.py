@@ -179,10 +179,14 @@ def schedule_status(state_dir: Path, *, now: datetime | None = None) -> dict[str
         )
     status = None
     reason = None
+    recent_at = None
     if newest is not None:
+        recent = newest.get("recent_backup")
+        if isinstance(recent, dict):
+            recent_at = _text(recent.get("created_at"), 40)
         status = _text(newest["status"], 20)
         reason = _text(newest.get("reason"))
-        if status == "skipped" and reason == "up_to_date":
+        if status == "skipped" and reason in {"up_to_date", "recent_verified_backup"}:
             status = "up_to_date"
     live = newest.get("live_watermark") if newest else None
     return {
@@ -192,6 +196,8 @@ def schedule_status(state_dir: Path, *, now: datetime | None = None) -> dict[str
         "status": status if newest is not None else "none",
         "reason": reason,
         "finished_at": _text(newest.get("finished_at"), 40) if newest else None,
+        # Time of the verified backup that stood in for a pass (ADR 0313), else None.
+        "recent_backup_at": recent_at if reason == "recent_verified_backup" else None,
         "live_watermark": live if isinstance(live, int) and not isinstance(live, bool) else None,
         "newest_backup_event_watermark": _watermark(newest) if newest else None,
         "quarantined_count_7d": quarantined,

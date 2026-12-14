@@ -249,8 +249,13 @@ def _read_all_campaigns(
     A project with exactly ``LIST_MAX_PAGES`` x ``LIST_LIMIT`` campaigns (50 x 200) ends on
     a full last page, so it is reported as ``page_limit`` (incomplete) although nothing was
     missed; the cap cannot tell, and reporting incomplete is the safe direction.
+
+    Paging by offset can return a campaign twice when rows shift between pages; a campaign id
+    seen on an earlier page is not added again (the first copy is kept). Entries without a
+    string id are kept as they are.
     """
     campaigns: list[Any] = []
+    seen: set[str] = set()
     pages = 0
     reason: str | None = "page_limit"
     while pages < LIST_MAX_PAGES:
@@ -264,7 +269,13 @@ def _read_all_campaigns(
             reason = "malformed"
             break
         pages += 1
-        campaigns.extend(page)
+        for campaign in page:
+            key = campaign.get("id") if isinstance(campaign, dict) else None
+            if isinstance(key, str):
+                if key in seen:
+                    continue
+                seen.add(key)
+            campaigns.append(campaign)
         if len(page) < LIST_LIMIT:
             reason = None
             break

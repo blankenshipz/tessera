@@ -100,8 +100,25 @@ def create_recovery_schema(connection: sqlite3.Connection) -> None:
     )
 
 
+def _require_regular(path: Path, limit: int) -> None:
+    """``_open_regular``'s checks without a descriptor, for a live SQLite database.
+
+    Never ``open()`` a database that this process may have open in SQLite: SQLite's locks
+    are POSIX ``fcntl`` locks owned by the process, and closing *any* descriptor of the file
+    cancels every one of them, so another process can then commit under this process's
+    read and write transactions (ADR 0314). ``lstat`` reports a symlink as a symlink, so the
+    ``O_NOFOLLOW`` refusal still holds, and a missing file still raises ``OSError``."""
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise StoreError("Recovery input must be a bounded regular file with one link.")
+    if info.st_size > limit:
+        raise _size_error("Recovery input exceeds the backup size limit")
+
+
 @contextmanager
 def _open_regular(path: Path, limit: int):
+    """Open a bounded, single-link regular file read-only (manifests, objects, finished
+    snapshots). Not for a database this process may have open: use ``_require_regular``."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     descriptor = os.open(path, flags)
     try:
@@ -698,8 +715,8 @@ def _backup_state(state_dir: Path, output: Path) -> dict[str, Any]:
     require_sqlite_runtime()
     if state_dir.is_symlink() or not state_dir.is_dir():
         raise StoreError("Source state directory is unsafe.")
-    with _open_regular(state_dir / DATABASE_NAME, _limit()):
-        pass
+    # lstat only: a descriptor on the live file would cancel this process's SQLite locks.
+    _require_regular(state_dir / DATABASE_NAME, _limit())
     if (
         output.exists()
         or output.is_symlink()

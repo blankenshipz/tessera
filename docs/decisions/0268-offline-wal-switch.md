@@ -82,6 +82,9 @@ database.
 - A reader that never ends lets the WAL grow without limit; the warning and the 2 GB trigger
   are the safeguard, not a hard cap.
 - Restores produce rollback-journal databases; the switch must be run again after a restore.
+- Precondition (ADR 0314): no code that runs while the database is open in the process may hold
+  a non-SQLite descriptor on the database or its `-wal`/`-shm`; closing one cancels the process's
+  POSIX locks, which in WAL mode is at least as dangerous as in rollback mode.
 - Closing the last connection runs a checkpoint, so with per-call connections some request may
   occasionally pay for one; measured cost in the lab was not separated.
 

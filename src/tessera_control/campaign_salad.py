@@ -1042,7 +1042,9 @@ class SaladStageDriver:
                 "invalid": list(problem.invalid)[:8],
                 "detail": "the operator provider files changed, were removed or cannot be "
                 "read since this process started; the stage is held until they match the "
-                "config read again (undo the change, or restart tessera serve)",
+                "config read again (undo the change, or restart tessera serve; an executor "
+                "profiles file must also match control's profile, or the stage is refused as "
+                "operator_profile_mismatch after the restart)",
             },
         )
         self.runner._actions.append(f"held:{key}:{problem.code}")

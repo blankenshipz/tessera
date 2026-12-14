@@ -245,6 +245,10 @@ def _scheduled_backup_health(
                 if finished.tzinfo is None:
                     finished = finished.replace(tzinfo=UTC)
                 explains_stale = timedelta(0) <= now - finished <= BACKUP_STALE_AFTER
+                if explains_stale and scheduled.get("reason") == "recent_verified_backup":
+                    # The skip only stands in for a backup while that backup is itself fresh.
+                    taken = _parse_utc(scheduled.get("recent_backup_at"))
+                    explains_stale = timedelta(0) <= now - taken <= BACKUP_STALE_AFTER
             except (TypeError, ValueError):
                 explains_stale = False
         return scheduled, alerts, explains_stale

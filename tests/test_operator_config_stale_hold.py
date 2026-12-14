@@ -121,10 +121,15 @@ def test_an_unreadable_executor_copy_holds_and_a_differing_one_refuses(tmp_path)
     profiles_file.unlink()  # the executor's copy cannot be read now
     found = fresh.launch_check(profile.name, profile)
     assert (found.code, found.hold) == ("operator_config_stale", True)
-    write(country="ZZ")  # readable, and different: refused as before
+    write(country="ZZ")  # readable, and different from start: held as stale (ADR 0313)
+    found = fresh.launch_check(profile.name, profile)
+    assert (found.code, found.hold) == ("operator_config_stale", True)
+    assert found.files == ("executor-profiles.json",)
+    fresh.record([], executor_config=config)  # a restart on a copy that differs: refused
     found = fresh.launch_check(profile.name, profile)
     assert (found.code, found.hold) == ("operator_profile_mismatch", False)
     write()
+    fresh.record([], executor_config=config)
     assert fresh.launch_check(profile.name, profile) is None
 
 

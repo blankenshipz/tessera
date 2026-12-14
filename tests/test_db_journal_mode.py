@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from sqlite_lock_probe import other_process_exclusive
 
 from tessera_control import (
     db_journal,
@@ -30,7 +31,13 @@ from tessera_control import (
 )
 from tessera_control.cli import main as cli_main
 from tessera_control.db_compact import compact_state
-from tessera_control.store import DATABASE_NAME, Store, StoreError, initialize_state
+from tessera_control.store import (
+    DATABASE_NAME,
+    Store,
+    StoreError,
+    bounded_lock_wait,
+    initialize_state,
+)
 
 SIDECARS = ("-wal", "-shm", "-journal")
 
@@ -261,6 +268,31 @@ def test_stopped_backup_succeeds_after_a_clean_stop(state: Path, tmp_path: Path,
     db_journal.require_no_live_wal(state / DATABASE_NAME)
     db_journal.switch_journal_mode(state, None)
     assert _sidecars(state) == []
+
+
+@pytest.mark.parametrize("mode", ["delete", "wal"])
+def test_checkpoint_on_stop_keeps_other_connections_locks(state: Path, mode: str) -> None:
+    """A stopping service may still have threads mid-transaction: the stop checkpoint asks
+    SQLite for the journal mode instead of reading the header through a raw descriptor,
+    whose close cancelled every lock of the process (ADR 0314). Rollback mode: a read
+    transaction must keep another process out; WAL mode: a write transaction must."""
+    _switch(state, mode)
+    database = state / DATABASE_NAME
+    holder = store._connect(database)
+    try:
+        holder.execute("BEGIN")
+        holder.execute("SELECT count(*) FROM projects").fetchone()
+        if mode == "wal":
+            _add_projects(holder, 1)  # WAL readers never block a writer; a writer does
+        assert other_process_exclusive(database).startswith("refused: database is locked")
+        with bounded_lock_wait(0.5):
+            db_journal.checkpoint_on_stop(database)
+        assert other_process_exclusive(database).startswith("refused: database is locked")
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+    assert other_process_exclusive(database) == "got exclusive"
+    assert db_journal.checkpoint_on_stop(database) == (None if mode == "delete" else [0, 0, 0])
 
 
 def test_stopped_backup_refuses_with_a_live_wal(state: Path, tmp_path: Path) -> None:

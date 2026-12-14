@@ -84,6 +84,11 @@ def _open(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
 
 
 def _read_header(path: Path) -> tuple[os.stat_result, bytes]:
+    """The file's stat and first 100 bytes, through a raw descriptor.
+
+    Offline tools only (alone, under or probing the maintenance lock). Not for a database
+    this process may have open: closing the descriptor cancels every POSIX lock the process
+    holds on the file (ADR 0314); ask SQLite (``PRAGMA journal_mode``) instead."""
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         return os.fstat(descriptor), os.pread(descriptor, 100, 0)

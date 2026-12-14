@@ -1712,7 +1712,8 @@ def _serve_startup(arguments: argparse.Namespace, *, check_only: bool) -> _Serve
             raise ValueError("--salad-executor-config must be an absolute path")
         # Fingerprint before loading: a file edited after this point is loaded as the
         # new bytes but compared with the old digest, so a later launch holds or refuses.
-        # A launch holds or refuses when any of these files changes before the next start.
+        # A launch holds or refuses when any of these files changes before the next start,
+        # including the executor profiles file the executor config names (ADR 0313).
         # (In memory only: digests of the files, nothing is written.)
         operator_config_freshness.record(
             [
@@ -1722,6 +1723,11 @@ def _serve_startup(arguments: argparse.Namespace, *, check_only: bool) -> _Serve
             ],
             executor_config=arguments.salad_executor_config,
             validators=_operator_config_validators(arguments),
+            kinds={
+                arguments.campaign_providers: "campaign_providers",
+                arguments.salad_campaign_profiles: "salad_campaign_profiles",
+                arguments.provider_trust: "provider_trust",
+            },
         )
         from .provider_trust import builtin_policy, load_policy_file
 

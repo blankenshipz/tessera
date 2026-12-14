@@ -19,6 +19,13 @@ on the hold (a restart would refuse it too). Nothing is re-read or swapped in mi
 executor profile that differs while control's own files are fresh stays refused
 (``operator_profile_mismatch``). The first detection of each stale state is logged once with
 the changed file paths (never contents).
+
+ADR 0313: the executor profiles file the executor config names (``profiles_file``) is recorded
+too (kind ``executor_profiles``), so an edit to it after start holds launches like an edit to the
+executor config, rather than refusing the stage when the edited profile differs. Like the
+executor config it is not loaded by ``tessera serve`` at start: a broken one only stops
+launches. Once the executor config names another profiles file, the file recorded at start is
+no longer the executor's copy: it still marks the config stale, but is never asked to be fixed.
 """
 
 from __future__ import annotations
@@ -34,6 +41,13 @@ MISMATCH_CODE = "operator_profile_mismatch"
 _UNREADABLE = "unreadable"
 _RECORDED: dict[str, str] = {}
 _EXECUTOR: dict[str, str] = {}
+# Path -> what the file is (``campaign_providers``, ``executor_profiles``, ...; ADR 0313).
+_KINDS: dict[str, str] = {}
+# Recorded paths ``tessera serve`` does not load at start (the executor's files): a broken one
+# stops launches, never a restart.
+_LAUNCH_ONLY: set[str] = set()
+EXECUTOR_CONFIG_KIND = "executor_config"
+EXECUTOR_PROFILES_KIND = "executor_profiles"
 # Path -> a loader that raises when the file's current bytes are not a valid document.
 _VALIDATORS: dict[str, Callable[[Path], object]] = {}
 # Stale states already logged: (config read, the changed paths with their current digests).
@@ -61,34 +75,75 @@ def _digest(path: str) -> str:
         return _UNREADABLE
 
 
+def _executor_profiles_path(config: str) -> str | None:
+    """The absolute profiles file the executor config names now, or None when the config
+    cannot be read or names none (nothing else in it is opened)."""
+    try:
+        from .deploy_state import _config_names
+
+        profiles_file, _names = _config_names(Path(config))
+    except Exception:  # noqa: BLE001 - a broken config is its own stale/mismatch case
+        return None
+    return profiles_file if Path(profiles_file).is_absolute() else None
+
+
+def _load_executor_profiles(path: Path) -> object:
+    from .salad_campaign_profiles import load_profiles
+
+    return load_profiles(path)
+
+
 def record(
     paths: Iterable[Path | str | None],
     executor_config: Path | str | None = None,
     *,
     validators: Mapping[Path | str, Callable[[Path], object]] | None = None,
+    kinds: Mapping[Path | str, str] | None = None,
 ) -> None:
     """Fingerprint the operator files the process was started with (replaces any earlier set).
 
     ``executor_config`` is the executor's config file; the profiles file it names is the
-    second copy of the Salad profiles that a launch is compared with. ``validators`` maps a
-    recorded path to its loader: any changed file holds the launch, and one the loader refuses
-    is also named in the hold's ``invalid`` list."""
+    second copy of the Salad profiles that a launch is compared with, and is recorded too
+    (ADR 0313). ``validators`` maps a recorded path to its loader: any changed file holds the
+    launch, and one the loader refuses is also named in the hold's ``invalid`` list. ``kinds``
+    names what each path is (health reports it next to the file name)."""
     clear()
+    served: set[str] = set()
     for path in paths:
         if path is not None:
             _RECORDED[str(path)] = _digest(str(path))
+            served.add(str(path))
+    for path, kind in (kinds or {}).items():
+        if path is not None and str(path) in _RECORDED:
+            _KINDS[str(path)] = str(kind)
     if executor_config is not None:
-        _RECORDED[str(executor_config)] = _digest(str(executor_config))
-        _EXECUTOR["config"] = str(executor_config)
+        config = str(executor_config)
+        _RECORDED[config] = _digest(config)
+        _EXECUTOR["config"] = config
+        _KINDS.setdefault(config, EXECUTOR_CONFIG_KIND)
+        if config not in served:
+            _LAUNCH_ONLY.add(config)
+        profiles = _executor_profiles_path(config)
+        # The same path served at start keeps its served kind and its restart reason.
+        if profiles is not None and profiles not in _RECORDED:
+            _EXECUTOR["profiles"] = profiles
+            _RECORDED[profiles] = _digest(profiles)
+            _VALIDATORS[profiles] = _load_executor_profiles
+            _KINDS[profiles] = EXECUTOR_PROFILES_KIND
+            _LAUNCH_ONLY.add(profiles)
     for path, validator in (validators or {}).items():
         if path is not None and str(path) in _RECORDED:
             _VALIDATORS[str(path)] = validator
+    for path in _RECORDED:
+        _KINDS.setdefault(path, "operator_file")
 
 
 def clear() -> None:
     _RECORDED.clear()
     _EXECUTOR.clear()
     _VALIDATORS.clear()
+    _KINDS.clear()
+    _LAUNCH_ONLY.clear()
     _LOGGED.clear()
 
 
@@ -97,6 +152,17 @@ def generation() -> str:
     same files; a restart on edited files gives a new one)."""
     joined = "\n".join(f"{path}={digest}" for path, digest in sorted(_RECORDED.items()))
     return hashlib.sha256(joined.encode()).hexdigest()[:16]
+
+
+def _retired(path: str) -> bool:
+    """The executor profiles file recorded at start, once the executor config names another
+    one: no longer the executor's copy, so it is never asked to be fixed or named invalid (the
+    changed executor config already marks the config stale, and its own validator checks the
+    file it names now)."""
+    if path != _EXECUTOR.get("profiles"):
+        return False
+    config = _EXECUTOR.get("config")
+    return config is not None and _executor_profiles_path(config) != path
 
 
 def _stale_problem() -> LaunchProblem | None:
@@ -113,7 +179,7 @@ def _stale_problem() -> LaunchProblem | None:
         name = Path(path).name
         held.append(name)
         validator = _VALIDATORS.get(path)
-        if now == _UNREADABLE or validator is None:
+        if now == _UNREADABLE or validator is None or _retired(path):
             continue
         try:
             validator(Path(path))
@@ -157,6 +223,12 @@ RESTART_REMEDY = (
     "restart control (tessera serve) to apply the changed file(s), or undo the change; "
     "held stages then go on by themselves"
 )
+# An executor profiles edit: a restart alone is not enough when the executor's copy then
+# differs from control's profile (the stage is refused as operator_profile_mismatch).
+PROFILES_RESTART_REMEDY = (
+    RESTART_REMEDY + "; the executor's profiles copy must also match control's profile, or the "
+    "stage is refused as operator_profile_mismatch after the restart"
+)
 FIX_FIRST_REMEDY = (
     "fix or restore the named file(s) first{reasons}. Then restart control "
     "(tessera serve) or undo the change; held stages then go on by themselves"
@@ -178,6 +250,10 @@ def fix_first_reasons(restart_files: Iterable[str], launch_files: Iterable[str])
 
 
 def _fix_first_files() -> list[str]:
+    return sorted({Path(path).name for path in _fix_first_paths()})
+
+
+def _fix_first_paths() -> list[str]:
     """Stale recorded files that cannot be used as they are: removed, unreadable, or refused by
     their own loader (file names only). Runs only while stale, calls the validators directly (no
     log line, unlike ``_stale_problem``) and keeps no error text, which could quote contents. A
@@ -185,10 +261,10 @@ def _fix_first_files() -> list[str]:
     names: list[str] = []
     for path, digest in sorted(_RECORDED.items()):
         now = _digest(path)
-        if now == digest:
+        if now == digest or _retired(path):
             continue
         if now == _UNREADABLE:
-            names.append(Path(path).name)
+            names.append(path)
             continue
         validator = _VALIDATORS.get(path)
         if validator is None:
@@ -196,8 +272,8 @@ def _fix_first_files() -> list[str]:
         try:
             validator(Path(path))
         except Exception:  # noqa: BLE001 - refused by its loader: a restart would refuse it too
-            names.append(Path(path).name)
-    return sorted(names)
+            names.append(path)
+    return names
 
 
 def health() -> dict[str, object]:
@@ -209,29 +285,48 @@ def health() -> dict[str, object]:
     files that were removed, are unreadable or invalid; when any is named the remedy is to fix
     or restore them first, and only when none is named is it to restart control. For the files
     ``tessera serve`` loads at start a restart would fail; ``launch_only_files`` (a subset: the
-    executor config, which serve does not load) only stops launches. File names only, never
+    executor config and the executor profiles file it names, which serve does not load) only
+    stops launches. File names only, never
     paths or contents."""
     if not _RECORDED:
         return {"status": "not_recorded", "stale_files": []}
     files = stale_files()
     if not files:
         return {"status": "fresh", "stale_files": []}
-    fix_first = _fix_first_files()
-    executor = _EXECUTOR.get("config")
-    launch_only = [n for n in fix_first if executor is not None and n == Path(executor).name]
-    restart = [n for n in fix_first if n not in launch_only]
+    broken = _fix_first_paths()
+    fix_first = sorted({Path(p).name for p in broken})
+    # Classified by path: a served and an executor file may share a name (ADR 0313).
+    launch_only = sorted({Path(p).name for p in broken if p in _LAUNCH_ONLY})
+    restart = sorted({Path(p).name for p in broken if p not in _LAUNCH_ONLY})
     remedy = (
         FIX_FIRST_REMEDY.format(reasons=fix_first_reasons(restart, launch_only))
         if fix_first
         else RESTART_REMEDY
     )
+    kinds = _stale_kinds()
+    if not fix_first and any(k["kind"] == "executor_profiles" for k in kinds):
+        remedy = PROFILES_RESTART_REMEDY
     return {
         "status": "stale",
         "stale_files": files,
+        "stale_kinds": kinds,
         "fix_first_files": fix_first,
         "launch_only_files": launch_only,
         "remedy": remedy,
     }
+
+
+def _stale_kinds() -> list[dict[str, str]]:
+    """Each stale file's name with its kind (ADR 0313; names only, never paths). Two files may
+    share a name (a served and an executor ``profiles.json``): the kind tells them apart."""
+    return sorted(
+        (
+            {"file": Path(path).name, "kind": _KINDS.get(path, "operator_file")}
+            for path, digest in _RECORDED.items()
+            if _digest(path) != digest
+        ),
+        key=lambda item: (item["file"], item["kind"]),
+    )
 
 
 def refuse_if_stale() -> None:

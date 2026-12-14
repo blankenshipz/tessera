@@ -206,16 +206,22 @@ def checkpoint_on_stop(database: Path) -> list[int] | None:
 
     Returns ``[busy, log_frames, checkpointed_frames]`` from ``wal_checkpoint(TRUNCATE)``, or
     None when the database is not in WAL mode or the checkpoint could not run. Another process
-    that still has the database open keeps the files; the last one to close removes them."""
+    that still has the database open keeps the files; the last one to close removes them.
+
+    The journal mode comes from SQLite on this connection, never from a raw read of the
+    header: other threads of the stopping service may still hold transactions, and closing
+    a non-SQLite descriptor of the file would cancel their locks (ADR 0314)."""
     try:
-        if not Path(database).is_file() or _header_journal(Path(database)) != "wal":
+        if not Path(database).is_file():
             return None
         with bounded_lock_wait(STOP_CHECKPOINT_WAIT_SECONDS):
             connection = _connect(Path(database))
-        try:
-            result = list(connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
-        finally:
-            connection.close()
+            try:
+                if str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+                    return None
+                result = list(connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
+            finally:
+                connection.close()
     except Exception as error:  # noqa: BLE001 - a stopping service must not fail on this
         _LOG.warning("wal_checkpoint_on_stop failed error=%s", type(error).__name__)
         return None

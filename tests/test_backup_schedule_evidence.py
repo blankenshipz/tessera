@@ -572,3 +572,120 @@ def test_timer_tick_counts_a_room_prune_as_its_one_prune(tmp_path, monkeypatch):
     state, _root = setup(tmp_path)
     storage_retention.tick(state, None)
     assert seen["pruned"] is True
+
+
+def test_a_real_refused_pass_after_a_room_prune_prunes_nothing_more_this_tick(
+    tmp_path, monkeypatch
+):
+    """The room is still short after the room prune: the real ``_locked_pass`` refuses, runs no
+    post-backup prune, and the tick's disk-pressure pass is told this tick already pruned."""
+    state, root, deps_ = _room_setup(tmp_path)
+    # A threshold above any real disk's free space: the pressure pass would prune if allowed.
+    policy_file = state / storage_retention.POLICY_FILE
+    knobs = json.loads(policy_file.read_text())
+    policy_file.write_text(json.dumps({**knobs, "disk_free_min_bytes": 1 << 62}))
+
+    def tight(_path):
+        return 100 * GIB, 100 * GIB - GIB // 2, GIB // 2  # never room, whatever is pruned
+
+    real = deps_
+    monkeypatch.setattr(
+        backup_schedule,
+        "Deps",
+        lambda: Deps(usage=tight, watermark=real.watermark, estimate=real.estimate),
+    )
+    seen: dict = {}
+    from tessera_control import storage_retention_pressure
+
+    real_pressure = storage_retention_pressure.pressure_pass
+
+    def pressure(state_dir, policy, *, stop=None, pruned_this_tick=False):
+        seen["pruned"] = pruned_this_tick
+        seen["before"] = _live_backups(root)
+        seen["result"] = real_pressure(
+            state_dir, policy, stop=stop, pruned_this_tick=pruned_this_tick
+        )
+
+    monkeypatch.setattr(storage_retention_pressure, "pressure_pass", pressure)
+    storage_retention.tick(state, None)
+    [saved] = receipts(state)
+    assert saved["status"] == "refused" and saved["trigger"] == "timer"
+    assert saved["room_prune"]["status"] == "complete" and saved["room_prune"]["deleted"] == 2
+    assert saved["retention"] is None  # no second prune after a refused pass
+    assert seen["pruned"] is True
+    assert seen["result"]["reason"] == "pruned_this_tick"
+    assert _live_backups(root) == seen["before"] == ["backup-0", "backup-1"]
+
+
+def test_concurrent_deferrals_keep_one_receipt_and_its_since(tmp_path, monkeypatch):
+    """Two deferral passes at once (the timer and a manual pass, say): the in-process lock
+    serializes the fold, so there is one receipt, no lost count and the streak start holds."""
+    import threading
+
+    state, _root = setup(tmp_path)
+    errors = deps(recent_db_errors=lambda: ["SQLITE_CORRUPT"])
+    start = scheduled_pass(state, now=T0, deps=errors)
+    assert start["reason"] == "control_db_errors_recent"
+    real_start = backup_schedule._streak_start
+    inside = {"now": 0, "most": 0}
+    guard = threading.Lock()
+
+    def slow_start(*args, **kwargs):
+        with guard:
+            inside["now"] += 1
+            inside["most"] = max(inside["most"], inside["now"])
+        try:
+            threading.Event().wait(0.2)  # widen the read-modify-write window
+            return real_start(*args, **kwargs)
+        finally:
+            with guard:
+                inside["now"] -= 1
+
+    monkeypatch.setattr(backup_schedule, "_streak_start", slow_start)
+    barrier = threading.Barrier(2)
+    results: list = []
+
+    def run(offset: int) -> None:
+        barrier.wait()
+        results.append(scheduled_pass(state, now=T0 + timedelta(hours=offset), deps=errors))
+
+    threads = [threading.Thread(target=run, args=(hours,)) for hours in (1, 2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert len(results) == 2 and inside["most"] == 1
+    [saved] = receipts(state)
+    assert saved["reason"] == "control_db_errors_recent"
+    assert saved["deferred"]["since"] == T0.isoformat()
+    assert saved["repeat_count"] == 3
+    assert all(r["deferred"]["since"] == T0.isoformat() for r in results)
+
+
+def test_concurrent_first_deferrals_start_one_streak(tmp_path, monkeypatch):
+    import threading
+
+    state, _root = setup(tmp_path)
+    errors = deps(recent_db_errors=lambda: ["SQLITE_CORRUPT"])
+    real_start = backup_schedule._streak_start
+
+    def slow_start(*args, **kwargs):
+        threading.Event().wait(0.2)
+        return real_start(*args, **kwargs)
+
+    monkeypatch.setattr(backup_schedule, "_streak_start", slow_start)
+    barrier = threading.Barrier(2)
+    results: list = []
+
+    def run(offset: int) -> None:
+        barrier.wait()
+        results.append(scheduled_pass(state, now=T0 + timedelta(minutes=offset), deps=errors))
+
+    threads = [threading.Thread(target=run, args=(m,)) for m in (0, 1)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    [saved] = receipts(state)
+    assert saved["repeat_count"] == 2
+    assert {r["deferred"]["since"] for r in results} == {saved["deferred"]["since"]}

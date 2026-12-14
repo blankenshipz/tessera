@@ -97,6 +97,15 @@ two verified current-schema backups, the newest among them). A pass that ends `f
 one prune before the disk-pressure pass. Tests: `tests/test_backup_schedule_evidence.py`
 (`test_room_prune_*`) and the updated `test_prune_for_room_then_backup`.
 
+### Amendment (v0.147.0): the root cause was a raw open of the live database
+
+The failures this decision set out to expose, including the scheduled passes' failures of 13-14
+December and serve's `DatabaseError` bursts during them, were one bug: `_backup_state` opened and
+closed the live `tessera.sqlite3` with `os.open` inside `tessera serve`, which cancelled every
+POSIX lock serve's other connections held, so the executor process committed under them. ADR 0314
+removes that open (and a second one in the stop checkpoint) and sets the rule: no descriptor on a
+live SQLite file except SQLite's own. The evidence, retry and deferral above stay.
+
 ## Consequences
 
 Safety: the floor never drops below two verified current-schema backups that exist before the

@@ -236,15 +236,16 @@ reference, unknown providers refused, [ADR 0081](docs/decisions/0081-validated-p
 Through the API a human manages only its own organization's Salad profiles (checked against the
 database), and deployment-wide entries (local-docker, self-hosted, plugins) need the deployment's root
 owner. A change applies at the next start, and a launch never runs on the old values: the
-files `tessera serve` read are fingerprinted at start, and a Salad stage whose operator provider,
-profile or trust file changed since (or whose profile differs from the executor's own copy named by
+files `tessera serve` read are fingerprinted at start (and, since ADR 0313, the executor config and
+the executor profiles file it names), and a Salad stage whose operator provider, profile, trust or
+executor file changed since (or whose profile differs from the executor's own copy named by
 `--salad-executor-config`) does not launch; a run already started is untouched. A changed, removed,
 unreadable or invalid control file holds the stage (ADR 0304: `campaign.stage_waiting_operator_config_stale`,
 listed under the stage's `waiting` in status, reason `operator_config_stale`): no attempt number is used,
 nothing is reserved or sent, and the hold clears by itself once the files match the config read again
 or the service restarts on the fresh files. The first time each stale state is seen, control logs one
 warning naming the changed paths. Only an executor profile copy that differs while control's files are
-fresh is still refused (`operator_profile_mismatch`). Provider trust remains operator-edited.
+fresh (already at start) is still refused (`operator_profile_mismatch`); one edited after start holds. Provider trust remains operator-edited.
 Descriptors are validated at registration. `--provider-trust` sets which data classes each
 provider's worker may receive (public only by default); a provider entry may also list
 `allowed_license_labels`, and a stage whose inputs (or the data they derive from) carry any other
@@ -576,7 +577,7 @@ Console scripts installed by the package, one line each:
   `tessera retention plan|apply|verify` prunes old backups and unreferenced artifacts by an
   operator policy: a dry run first, never the last restorable backup or anything a live
   campaign, lineage or hold references, every deletion on a receipt ([ADR 0094](docs/decisions/0094-storage-retention-policy.md), [recovery](docs/recovery.md)).
-  `tessera serve` also takes scheduled control database backups when the retention policy sets `scheduled_backup: true` (opt-in), keeps at least two restorable ones when it prunes, and reports disk space in health ([ADR 0285](docs/decisions/0285-scheduled-backup-retention-disk-guard.md)).
+  `tessera serve` also takes scheduled control database backups when the retention policy sets `scheduled_backup: true` (opt-in), keeps at least two restorable ones when it prunes, and reports disk space in health ([ADR 0285](docs/decisions/0285-scheduled-backup-retention-disk-guard.md)). A timer pass takes no backup while the newest verified one (a deploy's included) is under `scheduled_backup_recent_hours` (default 6) old ([ADR 0313](docs/decisions/0313-recent-backup-suppresses-scheduled-and-executor-profiles-freshness.md)).
   `tessera db table-sizes` reports each table's rows and bytes from the stopped database, read-only
   ([ADR 0271](docs/decisions/0271-faster-retention-and-unrestorable-removal.md)).
   `tessera db compact` reclaims free space in the control database while the service is

@@ -389,6 +389,35 @@ def test_an_active_campaign_past_the_first_page_is_shown():
     assert "deep-sets s103" in text
 
 
+def test_a_campaign_repeated_across_pages_is_shown_once_first_copy_kept():
+    first = {"id": LIVE, "status": "running"}
+    repeat = {"id": LIVE, "status": "running"}  # a shifted row seen again on page two
+    page_one = [*_done(199), first]
+    page_two = [repeat, *_done(3, start=199)]
+    transport = FakeTransport(_paged_routes([page_one, page_two]))
+    gathered = status_cli.gather(transport, "p1")
+    view = status_cli.build_view(gathered, NOW)
+    assert view["campaign_list"] == {"complete": True, "pages": 2, "reason": None}
+    assert [c["campaign_id"] for c in view["campaigns"]] == [LIVE]  # once, not twice
+
+
+def test_read_all_campaigns_keeps_the_first_copy_by_id():
+    pages = {
+        0: [{"id": "a", "n": 1}, {"id": "b", "n": 1}, *[{"id": f"x{i}"} for i in range(198)]],
+        200: [{"id": "a", "n": 2}, {"id": "c", "n": 1}, {"n": "no id"}, {"n": "no id"}],
+    }
+
+    def read(_what, path):
+        offset = int(path.split("offset=")[1].split("&")[0])
+        return {"campaigns": pages[offset]}
+
+    listed, info = status_cli._read_all_campaigns(read, "p1")
+    assert info == {"complete": True, "pages": 2, "reason": None}
+    ids = [c.get("id") for c in listed]
+    assert ids.count("a") == 1 and listed[0] == {"id": "a", "n": 1}
+    assert ids[-3:] == ["c", None, None] and len(listed) == 203
+
+
 def test_a_failed_page_says_the_list_is_incomplete_never_no_active_campaigns():
     transport = FakeTransport(
         _paged_routes([_done(200), [{"id": LIVE, "status": "running"}]], fail_at=1)

@@ -74,6 +74,12 @@ DEFER_WINDOW = timedelta(minutes=5)
 DEFER_ALERT_AFTER = timedelta(hours=6)
 DEFER_STALE_AFTER = timedelta(hours=24)
 REASON_DEFERRED = "control_db_errors_recent"
+# ADR 0313: the newest verified backup (a deploy's or a scheduled one) is recent enough that a
+# timer pass does not take another. Counted as an up-to-date check, never as a failure.
+REASON_RECENT = "recent_verified_backup"
+_UP_TO_DATE = frozenset({"up_to_date", REASON_RECENT})
+# A backup stamped later than this ahead of the pass clock is not trusted as recent.
+_CLOCK_SKEW = timedelta(minutes=5)
 # Skips that only mean another pass was busy: they do not end a deferral streak.
 _BUSY_REASONS = frozenset({"maintenance_busy", "pass_busy"})
 _DEFER_LOCK = threading.Lock()
@@ -174,7 +180,7 @@ def _is_attempt(receipt: dict[str, Any]) -> bool:
         return False
     if status in {"complete", "failed", "refused"}:
         return True
-    return status == "skipped" and reason == "up_to_date"
+    return status == "skipped" and reason in _UP_TO_DATE
 
 
 def last_attempt(state_dir: Path) -> dict[str, Any] | None:
@@ -193,6 +199,12 @@ def due(state_dir: Path, policy: RetentionPolicy, now: datetime) -> tuple[bool, 
     if last is None:
         return True, "due"
     at = _parse(last.get("finished_at")) or _parse(last.get("started_at"))
+    if last.get("reason") == REASON_RECENT:
+        # The recent backup stood in for this one: the interval runs from when it was taken,
+        # so the skip never pushes the next backup later than the interval promises.
+        taken = _parse((last.get("recent_backup") or {}).get("created_at"))
+        if taken is not None and at is not None and taken <= at:
+            at = taken
     if at is None:
         return True, "due"
     elapsed = now - at
@@ -697,7 +709,7 @@ def _defer_locked(state_dir: Path, run: _Pass, recent: list[str]) -> dict[str, A
     since = carried or run.now
     last_good = None
     for receipt in latest_receipts(state_dir, _SCAN_LIMIT):
-        if receipt.get("status") == "complete" or receipt.get("reason") == "up_to_date":
+        if receipt.get("status") == "complete" or receipt.get("reason") in _UP_TO_DATE:
             last_good = _parse(receipt.get("finished_at")) or _parse(receipt.get("started_at"))
             break
     alert = run.now - since >= DEFER_ALERT_AFTER or (
@@ -825,6 +837,33 @@ def _pre_prune(
     }
 
 
+def _recent_backup(
+    policy: RetentionPolicy, run: _Pass, candidate: Any, manifest: dict[str, Any], delta: int
+) -> dict[str, Any]:
+    """Whether the newest verified backup is recent enough to stand in for this timer pass's
+    backup (ADR 0313): younger than ``scheduled_backup_recent_hours`` (capped at the interval)
+    and, when ``scheduled_backup_recent_max_events`` is set, at most that many events behind
+    the live watermark (``delta`` is positive: a regressed watermark never reaches here). A
+    backup with no readable time, or one stamped in the future, never suppresses."""
+    hours = min(policy.scheduled_backup_recent_hours, policy.scheduled_backup_interval_hours)
+    window = timedelta(hours=hours)
+    limit = policy.scheduled_backup_recent_max_events
+    created = _parse(candidate.created_at) if candidate.created_at else None
+    if created is None:
+        created = _parse(manifest.get("created_at"))
+    age = None if created is None else run.now - created
+    young = age is not None and -_CLOCK_SKEW <= age < window
+    close = limit is None or delta <= limit
+    return {
+        "created_at": None if created is None else created.isoformat(),
+        "age_seconds": None if age is None else int(age.total_seconds()),
+        "window_seconds": int(window.total_seconds()),
+        "event_delta": delta,
+        "max_events": limit,
+        "suppresses": bool(hours > 0 and young and close),
+    }
+
+
 def _locked_pass(
     state_dir: Path,
     policy: RetentionPolicy,
@@ -860,6 +899,11 @@ def _locked_pass(
                 status, reason, attempt_backup = "skipped", "up_to_date", False
             elif live < mark:
                 run.receipt["watermark_regressed"] = True
+            elif not force and run.receipt["trigger"] == "timer":
+                recent = _recent_backup(policy, run, candidate, manifest, live - mark)
+                run.receipt["recent_backup"] = recent
+                if recent["suppresses"]:
+                    status, reason, attempt_backup = "skipped", REASON_RECENT, False
     run.save()
 
     max_bytes = policy.scheduled_backup_max_bytes or recovery.MAX_CONFIGURABLE_BACKUP_BYTES
@@ -980,6 +1024,7 @@ __all__ = [
     "DEFER_WINDOW",
     "Deps",
     "REASON_DEFERRED",
+    "REASON_RECENT",
     "RETRY_AFTER",
     "SCHEDULE_KEEP",
     "SCHEDULE_SUFFIX",

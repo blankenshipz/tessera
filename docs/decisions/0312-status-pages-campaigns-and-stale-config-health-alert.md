@@ -69,7 +69,8 @@ nothing lost" alerts (`scheduled_backup_deferred`, `credential_expiring`).
   `stage-status` and the stuck scan.
 - An executor profiles file reached only through `--salad-executor-config` that becomes
   unreadable holds the profile's launches (ADR 0304) but is not in the recorded set, so it does
-  not raise this alert.
+  not raise this alert. (Superseded by ADR 0313: that file is now recorded at start, kind
+  `executor_profiles`, and is launch-only like the executor config.)
 - A project past 10,000 campaigns gets an explicit incomplete line rather than a silent cut.
   Paging by offset can skip or repeat a row if campaigns are deleted between pages; campaigns are
   not deleted by any current route, and new ones sort last.

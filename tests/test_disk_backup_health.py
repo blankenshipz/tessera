@@ -157,6 +157,27 @@ def test_stale_alert_suppressed_only_by_fresh_up_to_date_receipt(tmp_path: Path)
     assert "backup_stale" in _codes(client.get("/operator/health", headers=owner).json())
 
 
+def test_a_recent_backup_skip_explains_staleness_only_while_that_backup_is_fresh(
+    tmp_path: Path,
+) -> None:
+    state, client, owner = _setup(tmp_path)
+    _make_stale(state)
+    now = datetime.now(UTC)
+
+    def recent(stamp: str, age_hours: int) -> None:
+        taken = (now - timedelta(hours=age_hours)).isoformat()
+        _receipt(
+            state, stamp, "skipped", "recent_verified_backup", recent_backup={"created_at": taken}
+        )
+
+    recent("20260101T000000", 30)  # the skip is new, the backup it leaned on is not
+    assert "backup_stale" in _codes(client.get("/operator/health", headers=owner).json())
+    _receipt(state, "20260102T000000", "skipped", "recent_verified_backup")  # no backup time
+    assert "backup_stale" in _codes(client.get("/operator/health", headers=owner).json())
+    recent("20260103T000000", 5)
+    assert "backup_stale" not in _codes(client.get("/operator/health", headers=owner).json())
+
+
 def test_status_skips_malformed_and_ignores_other_receipts(tmp_path: Path) -> None:
     state = tmp_path / "state"
     initialize_state(state)

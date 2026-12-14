@@ -118,9 +118,13 @@ def test_matching_executor_copy_is_accepted_and_an_edit_after_start_is_stale(tmp
     config = _executor_files(tmp_path, profile)
     fresh.record([], executor_config=config)
     assert fresh.launch_problem(profile.name, profile) is None
-    # The executor profile file is edited after start: the copy now differs.
+    # The executor profile file is edited after start: recorded at start (ADR 0313), so the
+    # launch is held as stale, not refused as a mismatch.
     _executor_files(tmp_path, profile, country="ZZ")
-    assert fresh.launch_problem(profile.name, profile) == "operator_profile_mismatch"
+    assert fresh.launch_problem(profile.name, profile) == "operator_config_stale"
+    assert fresh.stale_files() == ["executor-profiles.json"]
+    _executor_files(tmp_path, profile)  # undone: fresh again
+    assert fresh.launch_problem(profile.name, profile) is None
     # The executor config itself is edited or unreadable: stale or mismatch, never silent.
     config.write_text("{}")
     assert fresh.launch_problem(profile.name, profile) == "operator_config_stale"

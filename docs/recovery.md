@@ -329,6 +329,13 @@ to `backup-extra<N>-<stamp>` backups of extra state directories.
 
 ### Scheduled backups, retention and disk guard
 
+The online backup never opens the live database outside SQLite (ADR 0314): closing any other
+descriptor of the file cancels the SQLite locks of the whole process, which let the executor
+commit under `tessera serve`'s transactions and tore the scheduled backups of v0.146.1 and
+earlier (validation failures, live `SQLITE_CORRUPT`). Do not add raw reads, copies or header
+peeks of `tessera.sqlite3` or its `-journal`/`-wal`/`-shm` to anything that runs while a service
+has it open.
+
 Since ADR 0285, `tessera serve` takes control database backups on its own once the policy
 sets `scheduled_backup: true` (with a `backup_root`), keeps a floor of restorable backups when
 it prunes, and reports disk space. Scheduled backups are opt-in: a policy with only a
@@ -348,6 +355,8 @@ copies after 24 hours). Artifacts, large artifacts and test scratch still need `
 |---|---|---|
 | `scheduled_backup` | null | `true`: on (needs `backup_root`). null or `false`: off |
 | `scheduled_backup_interval_hours` | 24 | 1 to 720; how often a backup is due |
+| `scheduled_backup_recent_hours` | 6 | 0 to 168; a timer pass skips as `recent_verified_backup` while the newest verified backup (a deploy's or a scheduled one) is younger than this (capped at the interval); 0 turns the skip off (ADR 0313) |
+| `scheduled_backup_recent_max_events` | null | 0 to 10,000,000; when set, the skip above also needs the live event watermark to be at most this many events ahead of that backup. null: age only |
 | `scheduled_backup_max_bytes` | null | 1 GiB to 64 GiB; null means 64 GiB. The disk guard, not this cap, protects free space |
 | `scheduled_backup_prune` | null | null: prune after a backup when `auto_apply` or `scheduled_backup` is true |
 | `disk_pressure_auto_apply` | null | below `disk_free_min_bytes`, every tick prunes backups only, under the floor (ADR 0289). null: only when the scheduled pass may prune; `true`: also without `auto_apply`; `scheduled_backup_prune: false` always wins |
@@ -367,6 +376,21 @@ How a pass behaves:
 - A backup is skipped as `up_to_date` when the live event watermark equals the newest verified
   backup's watermark. Writes that add no event (worker heartbeats, last-seen times) do not
   trigger a backup.
+- A timer pass is also skipped as `recent_verified_backup` (ADR 0313) when the newest verified
+  current-schema backup, whoever took it (`tessera deploy-upgrade`'s services-stopped backup
+  into the same `backup_root`, or a scheduled one), is younger than
+  `scheduled_backup_recent_hours` (default 6, capped at the interval) and, if
+  `scheduled_backup_recent_max_events` is set, the live watermark is at most that many events
+  ahead of it. Without this a deploy was followed, seconds after control started, by a second
+  full backup because a few events had landed since the deploy backup. The skip counts like
+  `up_to_date`: it writes a receipt (with `recent_backup`: the backup's time, age, the window,
+  the event delta and the bound; no path), it is not a failure and is not retried after an
+  hour, health shows the pass as `up_to_date`, and the next backup is due one interval after
+  the recent backup was taken (not after the skip), so the skip never delays the next backup
+  beyond the interval. A regressed watermark (the live database behind the backup), a newest
+  backup that does not verify (only verified backups count; an older verified one must itself
+  be recent), a backup stamped more than 5 minutes in the future, a manual pass and `--force`
+  never skip this way.
 - The pass takes the maintenance lock in shared mode without waiting. If a stop-the-service
   maintenance command holds it exclusively, the pass records `skipped` with reason
   `maintenance_busy` and tries again on the next tick.
@@ -442,8 +466,8 @@ uv run --locked tessera retention scheduled --state-dir .tessera --apply   # per
 uv run --locked tessera retention scheduled --state-dir .tessera --apply --force   # even if up to date
 ```
 
-A pass that backs up, or that ends `skipped` for `maintenance_busy`, `pass_busy`, `up_to_date`
-or `stopping`, `refused` or `failed`, writes a private receipt `<stamp>Z-<run id>.backup.json`
+A pass that backs up, or that ends `skipped` for `maintenance_busy`, `pass_busy`, `up_to_date`,
+`recent_verified_backup` or `stopping`, `refused` or `failed`, writes a private receipt `<stamp>Z-<run id>.backup.json`
 under `storage-retention/` (newest 90 kept) with the status, reason, watermarks, disk levels, the
 bundle and anything quarantined or pruned. A pass that is disabled or not due, and a dry run,
 write none (a dry run prints the result it would have had). Health (`GET /operator/health`, owner only) shows `backups.scheduled` and a
@@ -456,8 +480,14 @@ started, so Salad launches are held (ADR 0304); its `operator_config` section na
 (names only) and the fix: restart control, or undo the change. A changed file that was removed,
 cannot be read or no longer validates is also listed in `fix_first_files`, and the fix is then
 to fix or restore the named file(s) first: a restart now would fail on a trust, provider or
-profile file (`tessera serve` loads those at start), while for the executor config (not loaded
-at start, listed also in `launch_only_files`) launches cannot proceed on it. A quiet system whose newest pass
+profile file (`tessera serve` loads those at start), while for the executor config and the
+executor profiles file it names (`profiles_file`, recorded at start since ADR 0313; neither is
+loaded at start, both are listed also in `launch_only_files`) launches cannot proceed on it.
+`stale_kinds` gives each stale file's kind (`executor_profiles`, `executor_config`,
+`campaign_providers`, `salad_campaign_profiles`, `provider_trust`), which tells apart two files
+with the same name. When the executor config names a different profiles file than at start,
+the config itself is stale; the file recorded at start is then only reported as changed, never
+as one to fix first. A quiet system whose newest pass
 was `up_to_date` keeps `backups.freshness: stale` but does not raise `backup_stale`; nothing is
 faked as fresh.
 `tessera deploy-check` reports the same disk levels as `disk.state`.

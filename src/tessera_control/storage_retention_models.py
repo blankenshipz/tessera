@@ -70,6 +70,12 @@ class RetentionPolicy(BaseModel):
     # Scheduled backups. Opt-in: only ``true`` turns them on, and it needs ``backup_root``.
     scheduled_backup: bool | None = None
     scheduled_backup_interval_hours: int = Field(default=24, ge=1, le=720)
+    # ADR 0313: a timer pass skips (``recent_verified_backup``, counted like ``up_to_date``)
+    # while the newest verified backup, a deploy's or a scheduled one, is younger than this many
+    # hours (capped at the interval) and, when ``scheduled_backup_recent_max_events`` is set, at
+    # most that many events behind the live watermark. 0 turns the skip off.
+    scheduled_backup_recent_hours: int = Field(default=6, ge=0, le=168)
+    scheduled_backup_recent_max_events: int | None = Field(default=None, ge=0, le=10_000_000)
     # None: the largest configurable size (the disk guard is what protects free space). An
     # explicit value uses the same 1 GiB to 64 GiB range as ``tessera backup --max-backup-bytes``.
     scheduled_backup_max_bytes: int | None = Field(
