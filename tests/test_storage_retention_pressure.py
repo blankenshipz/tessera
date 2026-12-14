@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import time
 from datetime import timedelta
 from pathlib import Path
 
@@ -168,18 +170,27 @@ def test_auto_apply_covers_pressure_and_the_step_stays_out(tmp_path):
     assert len(names(root)) == 4 and pressure_files(state) == []
 
 
+def assert_one_skipped(state: Path, reason: str) -> dict:
+    [path] = pressure_files(state)
+    receipt = read(path)
+    assert receipt["status"] == "skipped" and receipt["reason"] == reason
+    assert receipt["deleted"] == [] and receipt["alerts"] == []
+    return receipt
+
+
 def test_the_knob_turns_the_step_off(tmp_path):
     state, root = setup(tmp_path, disk_pressure_auto_apply=False)
     assert pressure_pass(state, now=NOW, free_bytes=LOW)["status"] == "disabled"
-    assert len(names(root)) == 4 and pressure_files(state) == []
+    assert len(names(root)) == 4
+    assert_one_skipped(state, "disabled: disk_pressure_auto_apply_false")
 
 
 def test_one_prune_per_tick(tmp_path):
     state, root = setup(tmp_path)
     result = pressure_pass(state, now=NOW, free_bytes=LOW, pruned_this_tick=True)
     assert result["status"] == "skipped" and result["reason"] == "pruned_this_tick"
-    assert len(names(root)) == 4
-    assert pressure_files(state) == [] and retention_files(state) == []
+    assert len(names(root)) == 4 and retention_files(state) == []
+    assert assert_one_skipped(state, "pruned_this_tick")["free_bytes"] == 10
 
 
 def test_run_with_disk_pressure_rechecks_free_space_and_is_timer_only(tmp_path):
@@ -226,7 +237,13 @@ def test_explicit_prune_false_wins_over_the_knob(tmp_path, monkeypatch):
     assert result["status"] == "disabled"
     assert result["reason"] == "scheduled_backup_prune_false"
     _tick_under_pressure(state, monkeypatch)
-    assert len(names(root)) == 4 and pressure_files(state) == []
+    assert len(names(root)) == 4
+    # The direct pass (at NOW) and the tick (now) are months apart, so they do not fold.
+    receipts = list(map(read, pressure_files(state)))
+    assert len(receipts) == 2
+    assert {(r["status"], r["reason"]) for r in receipts} == {
+        ("skipped", "disabled: scheduled_backup_prune_false")
+    }
     # The tick still only reports: every plan receipt it wrote is a dry run.
     reports = [r for r in map(read, retention_files(state)) if r.get("mode") != "verify"]
     assert all(r["mode"] == "dry_run" for r in reports)
@@ -246,7 +263,12 @@ def test_an_existing_policy_without_pruning_stays_report_only(tmp_path, monkeypa
     result = pressure_pass(state, now=NOW, free_bytes=LOW)
     assert result["status"] == "disabled" and result["reason"] == "pruning_not_enabled"
     _tick_under_pressure(state, monkeypatch)
-    assert len(names(root)) == 4 and pressure_files(state) == []
+    assert len(names(root)) == 4
+    receipts = list(map(read, pressure_files(state)))
+    assert len(receipts) == 2 and all(r["deleted"] == [] for r in receipts)
+    assert {(r["status"], r["reason"]) for r in receipts} == {
+        ("skipped", "disabled: pruning_not_enabled")
+    }
     reports = [r for r in map(read, retention_files(state)) if r.get("mode") != "verify"]
     assert all(r["mode"] == "dry_run" for r in reports)
 
@@ -263,3 +285,121 @@ def test_explicit_opt_in_deletes_without_other_authority(tmp_path, monkeypatch):
     _tick_under_pressure(state, monkeypatch)
     assert "backup-1" not in names(root) and "backup-4" in names(root)
     assert read(pressure_files(state)[-1])["status"] == "complete"
+
+
+def _report_only(tmp_path: Path):
+    return setup(tmp_path, disk_pressure_auto_apply=None, scheduled_backup=False)
+
+
+def test_a_disabled_step_under_pressure_leaves_a_skipped_receipt_and_a_log_line(
+    tmp_path, monkeypatch, caplog
+):
+    state, root = _report_only(tmp_path)
+    monkeypatch.setattr(storage_retention, "free_space_reader", lambda policy: LOW)
+    logger = "tessera_control.storage_retention_pressure"
+    with caplog.at_level(logging.INFO, logger=logger):
+        storage_retention.tick(state, None)
+    receipt = assert_one_skipped(state, "disabled: pruning_not_enabled")
+    assert receipt["free_bytes"] == 10 and receipt["repeat_count"] == 1
+    assert len(names(root)) == 4
+    warnings = [r for r in caplog.records if r.name == logger and r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and "pruning_not_enabled" in warnings[0].getMessage()
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=logger):
+        storage_retention.tick(state, None)
+    receipt = assert_one_skipped(state, "disabled: pruning_not_enabled")
+    assert receipt["repeat_count"] == 2
+    assert not [r for r in caplog.records if r.name == logger and r.levelno >= logging.WARNING]
+    assert len(names(root)) == 4
+
+
+def test_a_disabled_step_above_the_threshold_writes_nothing(tmp_path, monkeypatch, caplog):
+    state, root = _report_only(tmp_path)
+    monkeypatch.setattr(storage_retention, "free_space_reader", lambda policy: HIGH)
+    logger = "tessera_control.storage_retention_pressure"
+    with caplog.at_level(logging.DEBUG, logger=logger):
+        result = pressure_pass(state, now=NOW)
+        storage_retention.tick(state, None)
+    assert result["status"] == "disabled" and "run_id" not in result
+    assert pressure_files(state) == [] and len(names(root)) == 4
+    assert not [r for r in caplog.records if r.name == logger]
+
+
+def test_a_stay_out_receipt_does_not_hide_an_earlier_refusal(tmp_path):
+    state, root = setup(tmp_path, backup_min_restorable=4)
+    assert pressure_pass(state, now=NOW, free_bytes=LOW)["status"] == "refused"
+    [refused] = pressure_files(state)
+    policy = json.loads((state / POLICY_FILE).read_text())
+    (state / POLICY_FILE).write_text(json.dumps({**policy, "disk_pressure_auto_apply": False}))
+    later = NOW + timedelta(hours=1)
+    assert pressure_pass(state, now=later, free_bytes=LOW)["status"] == "disabled"
+    assert pressure_pass(state, now=later, free_bytes=LOW, pruned_this_tick=True)
+    assert pressure_files(state) == [refused]
+    assert read(refused)["status"] == "refused"
+    # Once free space recovers, the refusal still ends in one cleared receipt.
+    (state / POLICY_FILE).write_text(json.dumps(policy))
+    assert pressure_pass(state, now=later, free_bytes=HIGH)["status"] == "cleared"
+    assert len(names(root)) == 4
+
+
+def _wait_for(condition, seconds: float = 10.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return condition()
+
+
+def _dry_runs(state: Path) -> list[dict]:
+    return [r for r in map(read, retention_files(state)) if r.get("mode") == "dry_run"]
+
+
+def _timer_setup(tmp_path: Path, monkeypatch):
+    state, root = setup(
+        tmp_path, disk_pressure_auto_apply=None, scheduled_backup=False, timer_interval_seconds=3600
+    )
+    monkeypatch.setattr(storage_retention, "free_space_reader", lambda policy: LOW)
+    monkeypatch.setattr(storage_retention, "POLICY_POLL_SECONDS", 0.05)
+    return state, root
+
+
+def test_policy_enabled_during_a_tick_is_applied_without_waiting_the_interval(
+    tmp_path, monkeypatch
+):
+    state, root = _timer_setup(tmp_path, monkeypatch)
+    handle = storage_retention.start_background(state)
+    try:
+        assert _wait_for(lambda: _dry_runs(state))
+        assert "backup-1" in names(root)
+        policy = json.loads((state / POLICY_FILE).read_text())
+        # Indented, so the size changes too: detection must not rest on mtime alone.
+        edited = {**policy, "disk_pressure_auto_apply": True}
+        (state / POLICY_FILE).write_text(json.dumps(edited, indent=2))
+        assert _wait_for(
+            lambda: any(read(p)["status"] == "complete" for p in pressure_files(state))
+        )
+        assert "backup-1" not in names(root) and len(names(root)) >= 2
+    finally:
+        handle.stop()
+    assert not handle.thread.is_alive()
+
+
+def test_unchanged_policy_does_not_tick_early(tmp_path, monkeypatch):
+    state, _root = _timer_setup(tmp_path, monkeypatch)
+    calls: list[int] = []
+    real_tick = storage_retention.tick
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return real_tick(*args, **kwargs)
+
+    monkeypatch.setattr(storage_retention, "tick", counting)
+    handle = storage_retention.start_background(state)
+    try:
+        assert _wait_for(lambda: _dry_runs(state))
+        time.sleep(0.5)  # ten poll periods
+        assert len(calls) == 1
+    finally:
+        handle.stop()
+    assert not handle.thread.is_alive()

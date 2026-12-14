@@ -75,16 +75,22 @@ def _digest(path: str) -> str:
         return _UNREADABLE
 
 
-def _executor_profiles_path(config: str) -> str | None:
-    """The absolute profiles file the executor config names now, or None when the config
-    cannot be read or names none (nothing else in it is opened)."""
+def _executor_profiles_now(config: str) -> tuple[bool, str | None]:
+    """``(resolved, path)``: whether the executor config could be read and parsed now, and the
+    absolute profiles file it names (``None`` when it names none). Nothing else is opened."""
     try:
         from .deploy_state import _config_names
 
         profiles_file, _names = _config_names(Path(config))
     except Exception:  # noqa: BLE001 - a broken config is its own stale/mismatch case
-        return None
-    return profiles_file if Path(profiles_file).is_absolute() else None
+        return False, None
+    return True, (profiles_file if Path(profiles_file).is_absolute() else None)
+
+
+def _executor_profiles_path(config: str) -> str | None:
+    """The absolute profiles file the executor config names now, or None when the config
+    cannot be read or names none (nothing else in it is opened)."""
+    return _executor_profiles_now(config)[1]
 
 
 def _load_executor_profiles(path: Path) -> object:
@@ -158,11 +164,15 @@ def _retired(path: str) -> bool:
     """The executor profiles file recorded at start, once the executor config names another
     one: no longer the executor's copy, so it is never asked to be fixed or named invalid (the
     changed executor config already marks the config stale, and its own validator checks the
-    file it names now)."""
+    file it names now). A config that cannot be read or parsed names nothing known: the
+    recorded file stays the executor's last known copy and is still checked."""
     if path != _EXECUTOR.get("profiles"):
         return False
     config = _EXECUTOR.get("config")
-    return config is not None and _executor_profiles_path(config) != path
+    if config is None:
+        return False
+    resolved, now = _executor_profiles_now(config)
+    return resolved and now != path
 
 
 def _stale_problem() -> LaunchProblem | None:

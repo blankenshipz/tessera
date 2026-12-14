@@ -26,6 +26,7 @@ import logging
 import os
 import shutil
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
@@ -603,6 +604,16 @@ def _verify_due(state_dir: Path, policy: RetentionPolicy, now: datetime) -> bool
     return True
 
 
+def _deleted(part: object) -> bool:
+    """A scheduled-pass prune summary that deleted at least one backup."""
+    if not isinstance(part, dict):
+        return False
+    try:
+        return int(part.get("deleted") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 def tick(
     state_dir: Path, last_dry_digest: str | None, stop: threading.Event | None = None
 ) -> str | None:
@@ -621,8 +632,10 @@ def tick(
             from . import backup_schedule
 
             scheduled = backup_schedule.scheduled_pass(state_dir, trigger="timer", stop=stop)
+            # Only a prune that deleted something counts: a no-op or refused prune must not
+            # keep the disk-pressure step out for the hour (ADR 0289).
             pruned = isinstance(scheduled, dict) and (
-                scheduled.get("retention") is not None or scheduled.get("room_prune") is not None
+                _deleted(scheduled.get("retention")) or _deleted(scheduled.get("room_prune"))
             )
         except Exception as error:  # noqa: BLE001 - a failing backup must never block the plan
             log.error("scheduled backup pass failed: %s", type(error).__name__)
@@ -642,21 +655,53 @@ def tick(
     return plan.digest()
 
 
+# While waiting out the interval, the timer looks at the policy file this often (ADR 0289).
+POLICY_POLL_SECONDS: float = 30
+
+
+def _policy_signature(state_dir: Path) -> tuple[int, int, int] | None:
+    """Identity of the policy file (in-place write, rename or removal all change it).
+
+    Limit: a same-size in-place rewrite inside one filesystem timestamp tick is not noticed;
+    the next interval tick still picks it up.
+    """
+    try:
+        info = (state_dir / POLICY_FILE).stat()
+    except OSError:
+        return None
+    return (info.st_mtime_ns, info.st_size, info.st_ino)
+
+
+def _wait(state_dir: Path, stop: threading.Event, interval: float, seen: object) -> None:
+    """Wait ``interval`` seconds, returning early on stop or when the policy file changed."""
+    deadline = time.monotonic() + interval
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or stop.wait(min(POLICY_POLL_SECONDS, remaining)):
+            return
+        if _policy_signature(state_dir) != seen:
+            log.info("storage retention policy changed; running a pass now")
+            return
+
+
 def start_background(state_dir: Path) -> TimerHandle:
-    """Control-plane timer; the interval is read from the policy each pass."""
+    """Control-plane timer; the interval is read from the policy each pass, and a policy edit
+    starts the next pass early (one extra pass per edit)."""
     stop = threading.Event()
 
     def loop() -> None:
-        digest: str | None = None
+        digest: str | None = None  # kept across an early pass: an unchanged plan is not re-sent
         while not stop.is_set():
             interval = 3600
+            # Before the load: an edit made while this pass runs is caught on the first poll.
+            seen = _policy_signature(state_dir)
             try:
                 policy = load_policy(state_dir)
                 interval = policy.timer_interval_seconds if policy else interval
                 digest = tick(state_dir, digest, stop)
             except Exception as error:  # noqa: BLE001 - keep the timer alive, log no payloads
                 log.error("storage retention pass failed: %s", loop_error_label(error))
-            stop.wait(interval)
+            _wait(state_dir, stop, interval, seen)
 
     thread = threading.Thread(target=loop, name="storage-retention", daemon=True)
     thread.start()

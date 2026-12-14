@@ -511,7 +511,10 @@ authority (`auto_apply`, `scheduled_backup: true` or `scheduled_backup_prune: tr
 existing policy gains no deletion; set it to `true` to turn the step on even with `auto_apply`
 false, or `false` to keep the tick a report. An explicit `scheduled_backup_prune: false` always
 keeps it off. When it is off the tick stays report-only under pressure (its dry run lists the
-plan). With `auto_apply: true` the tick's own apply already covers disk pressure and this step
+plan), and since v0.147.1 it leaves a `skipped` pressure receipt with reason
+`disabled: <why>` and a warning line, so a step that stays out is visible. A skipped receipt
+(`disabled`, `pruned_this_tick`) has no `cleared` follow-up, so status keeps showing the last
+skipped reason after free space recovers; check `last_seen_at` and `free_bytes`. With `auto_apply: true` the tick's own apply already covers disk pressure and this step
 stands aside.
 The step applies the whole backups-only plan: the policy's `max_age` and daily rules run too,
 and disk pressure adds the oldest remaining backups until the threshold is met.
@@ -525,7 +528,13 @@ and disk pressure adds the oldest remaining backups until the threshold is met.
   (`disk_pressure`, or the policy's own `max_age` / `beyond_daily`) on the ordinary retention
   receipt, marked `disk_pressure: true`.
 - At most one prune runs per tick: the step does not run when the scheduled pass already
-  pruned in the same tick.
+  deleted a backup in the same tick (`skipped` / `pruned_this_tick`). A scheduled prune that
+  deleted nothing, or was refused, does not keep it out.
+- These stay-out receipts are not written while the newest pressure receipt is a refusal or
+  failure, so that alert and its later `cleared` stay visible.
+- An edit to the policy file wakes the timer: it checks the file every 30 seconds while it
+  waits and runs the next pass early once it changed (one extra pass per edit), instead of
+  waiting out `timer_interval_seconds`.
 - It never deletes below `backup_min_restorable` (at least 2) restorable current-schema
   backups, never a backup newer than the newest surviving verified one, never one that does not
   verify (it is skipped), never a rollback point, and never one a running `tessera restore` is

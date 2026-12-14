@@ -17,7 +17,7 @@ from tessera_control import backup_schedule, recovery, sqlite_diagnostics, stora
 from tessera_control.backup_schedule import Deps, due, scheduled_pass
 from tessera_control.recovery import backup_state
 from tessera_control.storage_retention_backups import CONTENT, _restore_refusal
-from tessera_control.storage_retention_models import RetentionPolicy
+from tessera_control.storage_retention_models import RetentionPolicy, receipt_dir
 from tessera_control.storage_retention_pressure import pressure_pass
 from tessera_control.storage_retention_quarantine import drop_failed_backups, failed_backup_entries
 from tessera_control.storage_retention_status import schedule_status
@@ -615,6 +615,90 @@ def test_a_real_refused_pass_after_a_room_prune_prunes_nothing_more_this_tick(
     assert seen["pruned"] is True
     assert seen["result"]["reason"] == "pruned_this_tick"
     assert _live_backups(root) == seen["before"] == ["backup-0", "backup-1"]
+
+
+def _pressure_receipts(state: Path) -> list[dict]:
+    paths = sorted(receipt_dir(state).glob("*.pressure.json"))
+    return [json.loads(p.read_text()) for p in paths]
+
+
+@pytest.mark.parametrize(
+    "retention",
+    [
+        {"status": "complete", "deleted": 0, "reason": "recent_verified_backup"},
+        {"status": "complete", "deleted": 0, "reason": "up_to_date"},
+        {"status": "refused", "deleted": 0, "reason": "RetentionError"},
+    ],
+    ids=["recent_verified_backup", "up_to_date", "refused"],
+)
+def test_a_skipped_pass_with_a_no_op_prune_does_not_stop_the_pressure_prune(
+    tmp_path, monkeypatch, retention
+):
+    """The scheduled pass skips and its post-pass prune deletes nothing; free space is below
+    the threshold: the tick's disk-pressure prune still runs (ADR 0289)."""
+    state, root = setup(
+        tmp_path,
+        backup_keep_last=2,
+        disk_free_min_bytes=1 << 62,
+        disk_pressure_auto_apply=True,
+    )
+    for n in range(4):
+        make_bundle(root, f"backup-{n}", n + 1, age_days=n)
+    summary = {
+        "status": "skipped",
+        "reason": retention["reason"],
+        "room_prune": None,
+        "retention": {"run_id": None, "bytes_freed": 0, **retention},
+    }
+    monkeypatch.setattr(backup_schedule, "scheduled_pass", lambda *_a, **_k: summary)
+    monkeypatch.setattr(storage_retention, "free_space_reader", lambda _policy: lambda: 10)
+    storage_retention.tick(state, None)
+    [receipt] = _pressure_receipts(state)
+    assert receipt["status"] == "complete" and receipt["deleted"]
+    assert len(_live_backups(root)) == 2  # pruned down to the floor, never below
+
+
+def test_a_real_recent_backup_skip_leaves_the_pressure_step_its_turn(tmp_path, monkeypatch):
+    """Un-stubbed: a verified bundle minutes old makes the real ``_locked_pass`` take the
+    ``recent_verified_backup`` skip; its post-pass prune deletes nothing, so the pressure step
+    is not told this tick pruned and leaves its own receipt."""
+    state, root = setup(
+        tmp_path,
+        scheduled_backup_prune=True,
+        backup_keep_last=3,
+        disk_free_min_bytes=1 << 62,  # above any real disk's free space
+        disk_pressure_auto_apply=True,
+    )
+    for n in range(2):
+        make_bundle(root, f"backup-{n}", n + 1, age_days=2 + n)
+    fresh = make_bundle(root, "backup-deploy", 9, age_days=2 / 1440)
+    mark = json.loads((fresh / "manifest.json").read_text())["event_watermark"]
+    monkeypatch.setattr(
+        backup_schedule,
+        "Deps",
+        lambda: Deps(
+            usage=lambda _p: (100 * GIB, 50 * GIB, 50 * GIB), watermark=lambda _s: mark + 1
+        ),
+    )
+    seen: dict = {}
+    from tessera_control import storage_retention_pressure
+
+    real_pressure = storage_retention_pressure.pressure_pass
+
+    def pressure(state_dir, policy, *, stop=None, pruned_this_tick=False):
+        seen["pruned"] = pruned_this_tick
+        return real_pressure(state_dir, policy, stop=stop, pruned_this_tick=pruned_this_tick)
+
+    monkeypatch.setattr(storage_retention_pressure, "pressure_pass", pressure)
+    storage_retention.tick(state, None)
+    [saved] = receipts(state)
+    assert (saved["status"], saved["reason"]) == ("skipped", "recent_verified_backup")
+    assert saved["retention"] is not None and saved["retention"]["deleted"] == 0
+    assert seen["pruned"] is False
+    [pressure_receipt] = _pressure_receipts(state)
+    assert pressure_receipt["reason"] != "pruned_this_tick"
+    assert pressure_receipt["status"] in {"complete", "refused"}
+    assert len(_live_backups(root)) >= 2  # never below the floor
 
 
 def test_concurrent_deferrals_keep_one_receipt_and_its_since(tmp_path, monkeypatch):

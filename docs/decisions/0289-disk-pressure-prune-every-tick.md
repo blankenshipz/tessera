@@ -121,3 +121,46 @@ The pressure prune removes quarantined failed-backup evidence before planning an
 deletion, and the scheduled pass runs one disk-pressure prune before writing when the new
 backup would land below `disk_free_min_bytes` (floor: two verified current-schema backups). See
 ADR 0311.
+
+## Amendment (v0.147.1): no silent stay-out, policy edits wake the timer
+
+A timer pass read the policy once at its start, while `scheduled_backup` was briefly `false`;
+the step was not enabled, returned `disabled` without a receipt or log line, and the policy
+edit made seconds later waited an hour for the next tick. Three changes:
+
+1. **A step that stays out under pressure leaves a receipt.** When the step is not enabled but
+   the policy has `backup_root` and `disk_free_min_bytes`, it still reads free space (an
+   unreadable disk stays silent, as before). Below the threshold it writes a `skipped`
+   pressure receipt with reason `disabled: <why>` (`pruning_not_enabled`,
+   `scheduled_backup_prune_false`, `disk_pressure_auto_apply_false`) and `free_bytes`, and logs
+   a warning; nothing is deleted, so decision 2's "an existing policy gains no deletion" holds.
+   The step that stays out because the scheduled pass already deleted a backup this tick now
+   writes `skipped` / `pruned_this_tick` and an info line; `stopping` logs only. These skips
+   fold like any other (decision 8): one receipt per 24 hours, and the warning is logged only
+   when a new receipt is written, not when a repeat is folded. `skipped` is not alerting, so no
+   new health alert. **Neither skip is written while the newest pressure receipt is `refused`
+   or `failed`**: a skip becoming the newest receipt would hide that alert from
+   `disk_pressure` health and suppress its later `cleared`. The existing busy skips
+   (`maintenance_busy`, `pass_busy`) are unchanged. `pressure_pass` still returns
+   `status: disabled` for a step that is not enabled (with `run_id` when a receipt was
+   written or folded). A skipped receipt (`disabled`, `pruned_this_tick`) has no `cleared`
+   follow-up, so status keeps showing the last skipped reason after free space recovers;
+   operators check `last_seen_at` and `free_bytes`.
+2. **`pruned_this_tick` means "deleted something".** The tick tells the step the scheduled
+   pass pruned only when its post-pass prune or room prune deleted at least one backup. A
+   no-op prune (`up_to_date`, the ADR 0313 `recent_verified_backup` skip) or a refused one no
+   longer keeps the step out for the hour; decision 6's "at most one prune per tick" now
+   counts deleting prunes.
+3. **A policy edit wakes the timer.** While waiting out `timer_interval_seconds`, the timer
+   looks at the policy file every 30 seconds (its mtime, size and inode, taken before the
+   pass loads the policy, so an edit made during a pass is caught on the first poll; a
+   removal or rename counts). A change logs `storage retention policy changed; running a pass
+   now` and runs the next pass early. Bounded: one extra pass per edit, and that pass is safe
+   (the sweep and the scheduled pass are due-gated, the pressure step is threshold-gated). An
+   unchanged dry-run plan is not receipted again by the early pass.
+
+Verification: `tests/test_storage_retention_pressure.py` (skipped receipts and their folding,
+no receipt above the threshold, an earlier refusal not hidden, the early pass after a policy
+edit, no early pass without one) and `tests/test_backup_schedule_evidence.py` (stubbed
+no-op and refused scheduled prunes, and the real `recent_verified_backup` skip, leave the
+pressure prune its turn).

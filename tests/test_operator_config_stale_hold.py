@@ -15,6 +15,7 @@ import logging
 
 import pytest
 from salad_campaign_fixture import SaladWorld, salad_provider_reset  # noqa: F401
+
 from tessera_control import operator_config_freshness as fresh
 
 HELD = "campaign.stage_waiting_operator_config_stale"
@@ -131,6 +132,75 @@ def test_an_unreadable_executor_copy_holds_and_a_differing_one_refuses(tmp_path)
     write()
     fresh.record([], executor_config=config)
     assert fresh.launch_check(profile.name, profile) is None
+
+
+def _executor_files(tmp_path):
+    """An executor config naming an absolute profiles file, recorded with the executor-config
+    validator ``tessera serve`` registers (``cli._operator_config_validators``)."""
+    import argparse
+
+    from tessera_control.cli import _operator_config_validators
+
+    world = SaladWorld(tmp_path)
+    profile = world.profiles.profiles[0]
+    profiles_file = tmp_path / "executor-profiles.json"
+    document = {
+        "schema": "tessera.salad.campaign-profiles.v1",
+        "profiles": [profile.model_dump(mode="json", by_alias=True)],
+    }
+    profiles_file.write_text(json.dumps(document))
+    profiles_file.chmod(0o600)
+    config = tmp_path / "executor.json"
+    config.write_text(json.dumps({"profiles_file": str(profiles_file), "profile": profile.name}))
+    config.chmod(0o600)
+    arguments = argparse.Namespace(
+        campaign_providers=None,
+        salad_campaign_profiles=None,
+        provider_trust=None,
+        salad_executor_config=config,
+    )
+    fresh.record([], executor_config=config, validators=_operator_config_validators(arguments))
+    assert fresh.launch_check(profile.name, profile) is None
+    return profile, config, profiles_file
+
+
+def test_an_unparseable_executor_config_does_not_retire_a_removed_profiles_file(tmp_path):
+    """ADR 0313 nit: a config that cannot be parsed names no other file, so the recorded
+    profiles file is still the executor's copy and its removal is a fix-first item."""
+    _profile, config, profiles_file = _executor_files(tmp_path)
+    config.write_text("{not json")
+    profiles_file.unlink()
+    section = fresh.health()
+    assert section["stale_files"] == ["executor-profiles.json", "executor.json"]
+    assert section["fix_first_files"] == ["executor-profiles.json", "executor.json"]
+    assert section["launch_only_files"] == ["executor-profiles.json", "executor.json"]
+    assert "fix or restore the named file(s) first" in section["remedy"]
+    assert str(tmp_path) not in json.dumps(section)
+
+
+def test_an_unparseable_executor_config_keeps_an_invalid_profiles_file_named(tmp_path):
+    profile, config, profiles_file = _executor_files(tmp_path)
+    config.write_text("{not json")
+    profiles_file.write_text('{"not": "profiles"}')
+    found = fresh.launch_check(profile.name, profile)
+    assert (found.code, found.hold) == ("operator_config_stale", True)
+    assert found.files == ("executor-profiles.json", "executor.json")
+    assert found.invalid == ("executor-profiles.json", "executor.json")
+
+
+def test_a_validly_retargeted_config_still_retires_the_old_profiles_file(tmp_path):
+    profile, config, profiles_file = _executor_files(tmp_path)
+    new = tmp_path / "executor-profiles-v2.json"
+    new.write_bytes(profiles_file.read_bytes())
+    new.chmod(0o600)
+    config.write_text(json.dumps({"profiles_file": str(new), "profile": profile.name}))
+    profiles_file.unlink()
+    section = fresh.health()
+    assert section["stale_files"] == ["executor-profiles.json", "executor.json"]
+    assert section["fix_first_files"] == [] and section["launch_only_files"] == []
+    assert section["remedy"] == fresh.PROFILES_RESTART_REMEDY
+    found = fresh.launch_check(profile.name, profile)
+    assert (found.hold, found.invalid) == (True, ())
 
 
 # -- before any attempt (scaffold) --------------------------------------------------------------

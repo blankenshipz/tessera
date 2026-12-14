@@ -7,7 +7,9 @@ the same on every tick, through the same code path:
 
 1. Cheap check: read free space on the backup filesystem. At or above the threshold the tick
    does nothing else and writes nothing (unless the last pressure receipt was a refusal or a
-   failure: then one ``cleared`` receipt ends the alert).
+   failure: then one ``cleared`` receipt ends the alert). A report-only policy (the step not
+   enabled) still reads free space when it has a threshold: below it, the step leaves a
+   ``skipped`` receipt with reason ``disabled: <why>`` and a warning, and deletes nothing.
 2. Below it: take the maintenance lock shared (a restore, compaction or other exclusive
    maintenance makes the step wait for the next tick) and the retention pass lock (a manual or
    agent apply, or the scheduled pass, makes it wait too), build the backups-only plan under
@@ -18,8 +20,10 @@ the same on every tick, through the same code path:
    cannot be proven or nothing left to remove ends in a ``refused`` pressure receipt, which
    operator health reports. Nothing is deleted.
 
-At most one prune runs per tick: the step does not run when the scheduled pass already pruned
-in this tick, nor when ``auto_apply`` is set (the tick's own apply already covers disk pressure).
+At most one prune runs per tick: the step does not run when the scheduled pass already deleted
+a backup in this tick (a ``skipped`` / ``pruned_this_tick`` receipt), nor when ``auto_apply`` is
+set (the tick's own apply already covers disk pressure). These stay-out receipts are not written
+while the newest pressure receipt is a refusal or failure, so that alert is not hidden.
 A repeated identical refusal or skip updates the newest pressure receipt instead of adding one.
 The step never raises.
 
@@ -200,7 +204,7 @@ def pressure_pass(
             policy = storage_retention.load_policy(state_dir)
         if policy is None or not disk_pressure_enabled(policy):
             # Report-only: the tick's dry run lists the plan; nothing is deleted (ADR 0289).
-            return {"kind": KIND, "status": "disabled", "reason": _disabled_reason(policy)}
+            return _disabled(state_dir, policy, now or _now(), free_bytes)
         if policy.auto_apply:
             # The tick's own apply plans backups with disk pressure under the same floor.
             return {"kind": KIND, "status": "covered_by_auto_apply"}
@@ -208,6 +212,52 @@ def pressure_pass(
     except Exception as error:  # noqa: BLE001 - the timer must survive anything
         log.error("disk pressure prune failed: %s", type(error).__name__)
         return {"kind": KIND, "status": "failed", "reason": type(error).__name__}
+
+
+def _alerting(state_dir: Path) -> bool:
+    found = latest(state_dir)
+    return found is not None and found[1].get("status") in ALERTING
+
+
+def _stay_out(step: _Step, reason: str) -> tuple[dict[str, Any], bool]:
+    """A ``skipped`` receipt for a step that stays out under pressure, and whether it is new.
+
+    Nothing is written while the newest receipt is a refusal or failure: that alert and its
+    later ``cleared`` stay visible (ADR 0289). A repeat folds into the newest receipt."""
+    if _alerting(step.state_dir):
+        return {"kind": KIND, "status": "skipped", "reason": reason}, False
+    receipt = step.finish("skipped", reason)
+    return receipt, receipt.get("run_id") == step.run_id
+
+
+def _disabled(
+    state_dir: Path,
+    policy: RetentionPolicy | None,
+    now: datetime,
+    free_bytes: Callable[[], int] | None,
+) -> dict[str, Any]:
+    reason = _disabled_reason(policy)
+    summary: dict[str, Any] = {"kind": KIND, "status": "disabled", "reason": reason}
+    if policy is None or policy.backup_root is None or policy.disk_free_min_bytes is None:
+        return summary
+    try:
+        free = int((free_bytes or storage_retention.free_space_reader(policy))())
+    except Exception:  # noqa: BLE001 - not enabled: an unreadable disk stays silent
+        return summary
+    if free >= policy.disk_free_min_bytes:
+        return summary
+    step = _Step(state_dir, policy, now)
+    step.receipt["free_bytes"] = free
+    receipt, new = _stay_out(step, f"disabled: {reason}")
+    if new:
+        log.warning(
+            "disk pressure prune not enabled (%s): free space is below disk_free_min_bytes; "
+            "nothing was deleted",
+            reason,
+        )
+    if receipt.get("run_id"):
+        summary["run_id"] = receipt["run_id"]
+    return summary
 
 
 def _pressure(
@@ -234,8 +284,12 @@ def _pressure(
             return step.finish("cleared", "free_space_above_threshold")
         return {"kind": KIND, "status": "ok", "free_bytes": free}
     if pruned_this_tick:
-        return {"kind": KIND, "status": "skipped", "reason": "pruned_this_tick"}
+        receipt, new = _stay_out(step, "pruned_this_tick")
+        if new:
+            log.info("disk pressure prune skipped: the scheduled pass already pruned this tick")
+        return receipt
     if stop is not None and stop.is_set():
+        log.info("disk pressure prune skipped: the timer is stopping")
         return {"kind": KIND, "status": "skipped", "reason": "stopping"}
     with ExitStack() as stack:
         try:

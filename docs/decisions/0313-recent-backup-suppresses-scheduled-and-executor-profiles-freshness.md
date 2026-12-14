@@ -107,3 +107,17 @@ stamp, window 0, the interval cap, the event bound, manual and force back up; a 
 watermark keeps the existing behaviour; key ranges). `tests/test_operator_config_executor_profiles.py`
 (unchanged is fresh; an edit is stale with the health alert; removed or invalid is fix-first,
 launch-only; same-name files classified per path; retargeted profiles file; no paths leaked).
+
+## Amendment (v0.147.1): an unparseable executor config does not retire the profiles file
+
+Only a readable config that names a different profiles file retires the file recorded at
+start. Before, a config edited into something that cannot be read or parsed also counted as
+"names another file", so a removed or invalid recorded profiles file was left out of
+`fix_first_files`, `launch_only_files` and the hold's `invalid` list (it stayed in
+`stale_files`, so the hold itself was correct). Now an unknown target is not a retirement: the
+recorded file stays the executor's last known copy and is checked by its own validator until a
+readable config names another one. `tessera serve` already registers the executor config's own
+validator (`cli._operator_config_validators`: the config must parse and its profiles file must
+load), so an unparseable config is named fix-first and invalid as well; `record` adds no
+default validator. Tests: `tests/test_operator_config_stale_hold.py` (unparseable config with
+the profiles file removed, or invalid; a valid retarget still retires the old file).
