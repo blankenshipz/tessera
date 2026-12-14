@@ -1,0 +1,354 @@
+"""Subscription sync for HistoricalData.net: manifest first, then checksum-verified files.
+
+Verified (product README, FAQ, terms and API page, Nov 27, 2026):
+
+* Paid files are delivered through the purchase's **download link** (no API key; the public
+  coverage API at ``/api/*`` is metadata only and cannot fetch paid files). Download links
+  and access credentials may only be shared with covered users (licence section 3).
+* Subscribers fetch ``day_by_date/last-21-days_manifest.json``; each collection has its own
+  ``manifest.json`` listing ``name``, ``bytes``, ``sha256`` (plus ``delisted``,
+  ``trading_days_missing``, ``corrections``). Files can be corrected: follow the current
+  manifest and its checksums, not file names.
+
+Not published (so configurable, default unverified): how a collection path joins onto a
+download link. ``file_url_template`` defaults to ``{link}/{path}``; ``{link_path}`` and
+``{link_query}`` are available for signed links with a query string. The supplied
+``update.py`` that ships with a purchase is the authority; set the template from it.
+
+Secrets: the download link is a bearer capability, so it is a ``credential-ref:`` secret
+(``download_link``) exactly like a key. It is never written into a payload reference, a
+journal, a report, an error, ``repr`` or ``public_config``; references use the logical
+``historicaldata.net:<path>``. An optional header secret (``api_key`` + ``auth_header``) is
+supported for operators whose delivery needs one; it is not documented by the vendor.
+Requests are spaced, retried with backoff on 429/5xx/transport errors, and every file is
+verified against the manifest (size + SHA-256) before it is yielded.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from collections.abc import Callable, Iterable, Mapping
+from typing import Annotated, Any, ClassVar, Literal
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from tessera_control.connector_kit import (
+    Connector,
+    ConnectorError,
+    ConnectorLimits,
+    FetchContext,
+    Observation,
+    RawPayload,
+)
+
+from ._common import (
+    DATA_CLASS,
+    DEFAULT_LICENCE_LABEL,
+    MODULE_SCOPE,
+    check_data_class,
+    licence_label_of,
+    require_trading_scope,
+)
+from .hdnet import (
+    DAILY_MANIFEST,
+    Manifest,
+    bar_observations,
+    manifest_observations,
+    parse_file_name,
+    parse_manifest,
+    symbols_observations,
+)
+
+REFERENCE_SCHEME = "historicaldata.net:"
+Symbol = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9.\-]{0,31}$")]
+_DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_HEADER = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
+_TEMPLATE_FIELDS = {"link", "link_path", "link_query", "path"}
+_RETRY_STATUS = {429, 500, 502, 503, 504}
+MIN_INTERVAL_FLOOR = 0.25
+MAX_RETRIES_CAP = 5
+MAX_RETRY_AFTER_SECONDS = 60.0
+DEFAULT_MAX_BYTES = 1024 * 1024 * 1024
+Collection = Literal["day_by_date", "day_by_symbol", "minute_by_symbol"]
+
+
+class SyncRequest(BaseModel):
+    """What an agent may propose. Dates come from the ingest window."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    collection: Collection = "day_by_date"
+    # Per-security collections: which symbols. Every lifecycle of a symbol (listed and each
+    # delisted one) is fetched as its own file and kept as its own entity.
+    symbols: list[Symbol] = Field(default_factory=list, max_length=200)
+    include_symbols_csv: bool = False
+
+
+def manifest_path(collection: str) -> str:
+    return DAILY_MANIFEST if collection == "day_by_date" else f"{collection}/manifest.json"
+
+
+class HistoricalDataHttpConnector(Connector):
+    connector_id = "trading.historicaldata.http"
+    connector_version = "2"
+    licence_label = DEFAULT_LICENCE_LABEL
+    known_at_basis = "source"
+    request_model = SyncRequest
+    secret_names: ClassVar[tuple[str, ...]] = ("download_link", "api_key")
+    # Subscription data is paid; the operator config must declare the real per-run cost.
+    # Core's default daily_cost_cents_max (0) refuses runs until the owner allows spend.
+    limits = ConnectorLimits(max_runs_per_day=4, max_window_days=3660, cost_cents_per_run=1)
+    module_scope: ClassVar[str] = MODULE_SCOPE
+    data_class: ClassVar[str] = DATA_CLASS
+
+    @classmethod
+    def from_operator(cls, settings: Mapping[str, Any], secrets: Mapping[str, str]):
+        require_trading_scope()
+        options = {
+            name: settings[name]
+            for name in (
+                "file_url_template",
+                "auth_header",
+                "min_interval_seconds",
+                "max_retries",
+                "max_files",
+                "unfinished_bars",
+            )
+            if name in settings
+        }
+        return cls(
+            download_link=secrets.get("download_link", ""),
+            api_key=secrets.get("api_key", ""),
+            settings=settings,
+            **options,
+        )
+
+    def __init__(
+        self,
+        *,
+        download_link: str,
+        api_key: str = "",
+        settings: Mapping[str, Any] | None = None,
+        file_url_template: str = "{link}/{path}",
+        auth_header: str = "Authorization",
+        min_interval_seconds: float = 1.0,
+        max_retries: int = 3,
+        max_files: int = 500,
+        unfinished_bars: str = "drop",
+        timeout_seconds: float = 60.0,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+        client: httpx.Client | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+    ):
+        settings = dict(settings or {})
+        check_data_class(settings)
+        split = urlsplit(download_link or "")
+        if split.scheme != "https" or not split.netloc or split.fragment or "@" in split.netloc:
+            raise ConnectorError("the download link is missing or not a plain https URL")
+        if len(download_link) < 16 or not (split.path.strip("/") or split.query):
+            raise ConnectorError("the download link must carry its capability path or query")
+        if api_key and len(api_key) < 8:
+            raise ConnectorError("the header secret is too short to be redacted safely")
+        fields = set(re.findall(r"\{([a-z_]+)\}", file_url_template or ""))
+        if not fields <= _TEMPLATE_FIELDS or "path" not in fields:
+            raise ConnectorError("file_url_template uses {link}/{link_path}/{link_query}/{path}")
+        if not (fields & {"link", "link_path"}) or not file_url_template.startswith("{link"):
+            raise ConnectorError("file_url_template must start from the download link")
+        if not _HEADER.match(auth_header or ""):
+            raise ConnectorError("auth_header must be a header name")
+        if float(min_interval_seconds) < MIN_INTERVAL_FLOOR:
+            raise ConnectorError(f"min_interval_seconds must be at least {MIN_INTERVAL_FLOOR}")
+        if not isinstance(max_retries, int) or not 0 <= max_retries <= MAX_RETRIES_CAP:
+            raise ConnectorError(f"max_retries must be 0-{MAX_RETRIES_CAP}")
+        if not isinstance(max_files, int) or not 1 <= max_files <= 5000:
+            raise ConnectorError("max_files must be 1-5000")
+        if unfinished_bars not in ("drop", "refuse"):
+            raise ConnectorError("unfinished_bars must be drop or refuse")
+        self._link = download_link.rstrip("/")
+        self._link_path = urlunsplit((split.scheme, split.netloc, split.path.rstrip("/"), "", ""))
+        self._link_query = split.query
+        self._host = split.netloc.lower()  # the only host the header secret may reach
+        self._api_key = api_key
+        self._hidden = tuple(v for v in (self._link, self._link_query, api_key) if len(v) >= 8)
+        self.file_url_template = file_url_template
+        self.auth_header = auth_header
+        self.min_interval_seconds = float(min_interval_seconds)
+        self.max_retries = max_retries
+        self.max_files = max_files
+        self.unfinished_bars = unfinished_bars
+        self.timeout_seconds = float(timeout_seconds)
+        self.max_bytes = int(max_bytes)
+        self.licence_label = licence_label_of(settings)
+        self._client = client
+        self._sleep = sleep
+        self._monotonic = monotonic
+        self._last_request: float | None = None
+
+    def __repr__(self) -> str:  # never show the link or the key
+        return "HistoricalDataHttpConnector()"
+
+    def public_config(self) -> Mapping[str, Any]:
+        return {
+            "data_class": DATA_CLASS,
+            "file_url_template": self.file_url_template,  # placeholders only, no link
+            "max_files": self.max_files,
+            "max_retries": self.max_retries,
+            "min_interval_seconds": self.min_interval_seconds,
+            "module_scope": MODULE_SCOPE,
+            "source": "historicaldata.net",
+            "unfinished_bars": self.unfinished_bars,
+        }
+
+    # -- fetch -------------------------------------------------------------------------
+
+    def fetch(self, request: Mapping[str, Any], context: FetchContext) -> Iterable[RawPayload]:
+        try:
+            parsed = SyncRequest.model_validate({k: v for k, v in request.items() if k != "window"})
+        except ValueError:
+            raise ConnectorError("the historicaldata.net request is invalid") from None
+        window = request.get("window") or {}
+        start, end = str(window.get("start", "")), str(window.get("end", ""))
+        if not (_DATE.match(start) and _DATE.match(end)) or start > end:
+            raise ConnectorError("a historicaldata.net sync needs a window (YYYY-MM-DD dates)")
+        if parsed.collection != "day_by_date" and not parsed.symbols:
+            raise ConnectorError("a per-security collection needs symbols")
+        query = {"start": start, "end": end}
+        client = self._client or httpx.Client(timeout=self.timeout_seconds, follow_redirects=False)
+        try:
+            path = manifest_path(parsed.collection)
+            content = self._get(client, path)
+            manifest = parse_manifest(content, path)
+            yield self._payload(path, content, "manifest", query, context)
+            for file_path in self._select(manifest, parsed, start, end):
+                body = self._get(client, file_path)
+                manifest.verify(file_path, body)  # size + SHA-256 before it is kept
+                yield self._payload(file_path, body, "bars", query, context)
+            if parsed.include_symbols_csv:
+                body = self._get(client, "symbols.csv")
+                yield self._payload("symbols.csv", body, "symbols-unlisted", query, context)
+        finally:
+            if self._client is None:
+                client.close()
+
+    def _select(self, manifest: Manifest, parsed: SyncRequest, start: str, end: str):
+        wanted = set(parsed.symbols)
+        chosen: list[str] = []
+        for name in sorted(manifest.entries):
+            try:
+                named = parse_file_name(name)
+            except ConnectorError:
+                continue  # e.g. a README listed in a manifest: not a bar file
+            if parsed.collection == "day_by_date":
+                if named.day is None or not start <= named.day <= end:
+                    continue
+            elif named.symbol not in wanted:
+                continue
+            prefix = f"{manifest.base}/" if manifest.base else ""
+            chosen.append(prefix + name)
+        if len(chosen) > self.max_files:
+            raise ConnectorError(f"more than {self.max_files} files selected; narrow the request")
+        return chosen
+
+    def _payload(self, path, content, kind, query, context) -> RawPayload:
+        described = urlencode(sorted({**query, "kind": kind}.items()))
+        return RawPayload(
+            reference=f"{REFERENCE_SCHEME}{path}?{described}",  # logical: never the link
+            content=content,
+            retrieved_at=context.now(),
+            media_type="application/json" if kind == "manifest" else "text/csv",
+        )
+
+    def _url(self, path: str) -> str:
+        return self.file_url_template.format(
+            link=self._link, link_path=self._link_path, link_query=self._link_query, path=path
+        )
+
+    def _get(self, client: httpx.Client, path: str) -> bytes:
+        headers = {}
+        if self._api_key:
+            headers[self.auth_header] = self._api_key
+        url = self._url(path)
+        target = urlsplit(url)
+        if target.scheme != "https" or target.netloc.lower() != self._host:
+            # The header secret goes only to the download link's own host (review F-m7).
+            raise ConnectorError(f"historicaldata.net {path}: not the download link's host")
+        for attempt in range(self.max_retries + 1):
+            self._space()
+            try:
+                # A redirect is never followed: it could carry the secret to another host.
+                response = client.get(url, headers=headers, follow_redirects=False)
+            except httpx.HTTPError as failure:
+                # Fixed text: an httpx error carries the URL, and the URL is the link.
+                if attempt < self.max_retries:
+                    self._backoff(attempt, None)
+                    continue
+                raise ConnectorError(
+                    f"historicaldata.net {path}: request failed ({type(failure).__name__})"
+                ) from None
+            status = response.status_code
+            if status in _RETRY_STATUS and attempt < self.max_retries:
+                self._backoff(attempt, response.headers.get("Retry-After"))
+                continue
+            if status in (401, 403, 404, 410):
+                raise ConnectorError(
+                    f"historicaldata.net {path}: HTTP {status} (expired link or not entitled)"
+                )
+            if status != 200:
+                raise ConnectorError(f"historicaldata.net {path}: HTTP {status}")
+            content = response.content
+            if len(content) > self.max_bytes:
+                raise ConnectorError(f"historicaldata.net {path}: over {self.max_bytes} bytes")
+            if any(secret.encode() in content for secret in self._hidden):
+                raise ConnectorError(f"historicaldata.net {path}: echoed a secret; refusing it")
+            return content
+        raise ConnectorError("historicaldata.net request failed after retries")  # pragma: no cover
+
+    def _space(self) -> None:
+        if self._last_request is not None:
+            wait = self.min_interval_seconds - (self._monotonic() - self._last_request)
+            if wait > 0:
+                self._sleep(wait)
+        self._last_request = self._monotonic()
+
+    def _backoff(self, attempt: int, retry_after: str | None) -> None:
+        delay = self.min_interval_seconds * (2**attempt)
+        if retry_after is not None and retry_after.strip().isdigit():
+            delay = max(delay, float(retry_after.strip()))
+        self._sleep(min(delay, MAX_RETRY_AFTER_SECONDS))
+
+    # -- normalize ---------------------------------------------------------------------
+
+    def normalize(self, payload: RawPayload) -> Iterable[Observation]:
+        if not payload.reference.startswith(REFERENCE_SCHEME):
+            raise ConnectorError("not a historicaldata.net payload")
+        path, _, raw = payload.reference[len(REFERENCE_SCHEME) :].partition("?")
+        query = {k: v[0] for k, v in parse_qs(raw).items()}
+        kind = query.get("kind")
+        if kind == "manifest":
+            yield from manifest_observations(
+                parse_manifest(payload.content, path), payload.retrieved_at
+            )
+        elif kind == "symbols-unlisted":
+            yield from symbols_observations(payload.content, payload.retrieved_at)
+        elif kind == "bars":
+            yield from _bars(payload, path, query, self.unfinished_bars)
+        else:
+            raise ConnectorError("unknown historicaldata.net payload kind")
+
+
+def _bars(payload: RawPayload, path: str, query: Mapping[str, str], unfinished: str):
+    window = (query["start"], query["end"]) if "start" in query else None
+    yield from bar_observations(
+        payload.content,
+        path=path,
+        retrieved_at=payload.retrieved_at,
+        unfinished=unfinished,
+        window=window,
+    )
+
+
+__all__ = ["HistoricalDataHttpConnector", "SyncRequest", "manifest_path"]

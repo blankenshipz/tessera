@@ -123,10 +123,13 @@ def gather(
 
     findings: list[Finding] = []
     if state_dir is not None:
+        from .storage_backends import deploy_finding
+
         findings.append(deploy_state.check_schema(state_dir))
         findings.append(deploy_state.check_backup_cap(state_dir, max_backup_bytes))
         findings.append(disk_guard.check_disk(state_dir))
         findings.extend(deploy_stored_state.check_stored_state(state_dir))
+        findings.append(deploy_finding(state_dir))  # platform storage bucket profiles
     findings.extend(sc.check_all(list(startup_checks)))
     for index, path in enumerate([*executor_configs, *live_configs], start=1):
         findings.extend(deploy_config.check_config(path, label=str(index)))

@@ -9,6 +9,7 @@ certify that the split is scientifically valid (`scientific_validity` stays
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -28,6 +29,18 @@ def _dumps(value: Any) -> str:
 
 def _placeholders(values: list[str]) -> str:
     return ",".join("?" for _ in values)
+
+
+def lock_set_digest(pairs: list[tuple[str, str]] | list[list[str]]) -> str:
+    """The membership digest of a lock set: sha256 of the canonical JSON
+    ``[[lock_id, membership_digest], ...]`` in the listed (ascending) order."""
+    encoded = json.dumps(
+        [[lock_id, digest] for lock_id, digest in pairs],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def lock_audit_status(
@@ -78,6 +91,53 @@ def lock_audit_status(
         "within_lock": "missing" if within is None else within[0],
         "cross_set": {ref: cross(ref) for ref in reference_lock_ids},
     }
+
+
+def verified_lock_members(
+    connection: sqlite3.Connection, lock_id: str
+) -> dict[str, list[str]] | None:
+    """A lock's stored membership by partition, or ``None`` if the lock is missing or its
+    members no longer reproduce its recorded partition and membership digests.
+
+    Pure read with no tenant filter (callers scope it). The digests are recomputed exactly as
+    ``create_split_lock`` computed them, so a verifier never trusts a row it cannot re-derive.
+    """
+    lock = connection.execute(
+        "SELECT membership_digest, partitions_json FROM gate_split_locks WHERE id=?", (lock_id,)
+    ).fetchone()
+    if lock is None:
+        return None
+    members: dict[str, list[tuple[str, str | None]]] = {}
+    for row in connection.execute(
+        """SELECT partition, member_key, group_key FROM gate_split_lock_members
+        WHERE lock_id=? ORDER BY partition, member_key""",
+        (lock_id,),
+    ):
+        members.setdefault(row[0], []).append((row[1], row[2]))
+    try:
+        recorded = {part["name"]: part.get("digest") for part in json.loads(lock[1])}
+    except (TypeError, ValueError, KeyError):
+        return None
+    if set(recorded) != set(members):
+        return None
+    digests = {
+        name: canonical_digest({"partition": name, "members": [[k, g] for k, g in sorted(pairs)]})
+        for name, pairs in members.items()
+    }
+    if any(recorded[name] != digest for name, digest in digests.items()):
+        return None
+    if canonical_digest({"version": 1, "partitions": digests}) != lock[0]:
+        return None
+    return {name: [key for key, _ in sorted(pairs)] for name, pairs in members.items()}
+
+
+def _binding_lock_ids(metrics: list[dict[str, Any]] | None) -> list[str] | None:
+    """The lock set a binding's stored metrics name, or ``None`` for a single lock."""
+    for metric in metrics or ():
+        locks = metric.get("locks")
+        if locks:
+            return [item["lock_id"] for item in locks]
+    return None
 
 
 class SplitLockMixin:
@@ -316,22 +376,29 @@ class SplitLockMixin:
             principal, key, "POST", f"/projects/{project_id}/split-locks", digest, command
         )
 
+    @staticmethod
+    def _lock_with_audits(
+        connection: sqlite3.Connection, actor: dict[str, Any], lock_id: str
+    ) -> dict[str, Any]:
+        """One lock in the actor's project with every leakage audit naming it."""
+        lock = SplitLockMixin._lock(connection, actor, lock_id)
+        result = SplitLockMixin._lock_response(lock)
+        result["leakage_audits"] = [
+            SplitLockMixin._audit_response(dict(row))
+            for row in connection.execute(
+                """SELECT * FROM gate_leakage_audits WHERE lock_id=? OR reference_lock_id=?
+                ORDER BY created_at, id""",
+                (lock_id, lock_id),
+            )
+        ]
+        result["scientific_validity"] = "not_assessed"
+        return result
+
     def get_split_lock(self, principal: dict[str, Any], lock_id: str) -> dict[str, Any]:
         connection = _connect(self.database_path)
         try:
             actor = self._live_principal(connection, principal)
-            lock = self._lock(connection, actor, lock_id)
-            result = self._lock_response(lock)
-            result["leakage_audits"] = [
-                self._audit_response(dict(row))
-                for row in connection.execute(
-                    """SELECT * FROM gate_leakage_audits WHERE lock_id=? OR reference_lock_id=?
-                    ORDER BY created_at, id""",
-                    (lock_id, lock_id),
-                )
-            ]
-            result["scientific_validity"] = "not_assessed"
-            return result
+            return self._lock_with_audits(connection, actor, lock_id)
         finally:
             connection.close()
 
@@ -432,17 +499,76 @@ class SplitLockMixin:
 
     @staticmethod
     def _binding_response(row: dict[str, Any]) -> dict[str, Any]:
-        return {
+        metrics = json.loads(row["metrics_json"]) if row.get("metrics_json") else None
+        result = {
             "attempt_id": row["attempt_id"],
             "project_id": row["project_id"],
             "split_lock_id": row["lock_id"],
             "seed": row["seed"],
-            "metrics": json.loads(row["metrics_json"]) if row.get("metrics_json") else None,
+            "metrics": metrics,
             "membership_digest": row["membership_digest"],
             "attempt_state_at_binding": row["attempt_state_at_binding"],
             "bound_at": row["bound_at"],
             "bound_by_principal_id": row["bound_by_principal_id"],
         }
+        lock_ids = _binding_lock_ids(metrics)
+        if lock_ids is not None:
+            result["split_lock_ids"] = lock_ids
+        return result
+
+    @staticmethod
+    def _lock_set(
+        connection: sqlite3.Connection,
+        actor: dict[str, Any],
+        lock_ids: list[str],
+        project_id: str,
+        partitions: list[str],
+    ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+        """Load every lock of a set; refuse another project's lock, a lock without a
+        declared partition, and member keys shared by two locks in a declared partition.
+
+        Returns the locks in listed order and, per declared partition, the stored
+        ``locks`` entries ``{lock_id, membership_digest, member_count}``.
+        """
+        locks = [SplitLockMixin._lock(connection, actor, lock_id) for lock_id in lock_ids]
+        for lock in locks:
+            if lock["project_id"] != project_id:
+                raise Conflict("Split lock belongs to a different project than the attempt.")
+        per_partition: dict[str, list[dict[str, Any]]] = {}
+        for partition in sorted(set(partitions)):
+            entries = []
+            for lock in locks:
+                counts = {p["name"]: p["member_count"] for p in json.loads(lock["partitions_json"])}
+                if partition not in counts:
+                    raise Conflict(
+                        f"Declared partition {partition!r} is not part of split lock "
+                        f"{lock['id']!r}."
+                    )
+                entries.append(
+                    {
+                        "lock_id": lock["id"],
+                        "membership_digest": lock["membership_digest"],
+                        "member_count": counts[partition],
+                    }
+                )
+            per_partition[partition] = entries
+        if per_partition:
+            parts = sorted(per_partition)
+            overlap = connection.execute(
+                f"""SELECT partition, member_key FROM gate_split_lock_members
+                WHERE lock_id IN ({_placeholders(lock_ids)})
+                AND partition IN ({_placeholders(parts)})
+                GROUP BY partition, member_key HAVING COUNT(DISTINCT lock_id)>1
+                ORDER BY partition, member_key LIMIT ?""",
+                (*lock_ids, *parts, SAMPLE_LIMIT),
+            ).fetchall()
+            if overlap:
+                sample = ", ".join(f"{row[0]}:{row[1]}" for row in overlap)
+                raise Conflict(
+                    "split_lock_set_overlap: the locks of the set share member keys in a "
+                    f"declared partition ({sample})."
+                )
+        return locks, per_partition
 
     def bind_attempt_split(
         self,
@@ -462,7 +588,8 @@ class SplitLockMixin:
 
             assert_gate_binding_matches(connection, actor, body)
             attempt = self._admitted_attempt(connection, actor, attempt_id)
-            lock = self._lock(connection, actor, body["split_lock_id"])
+            lock_ids = body.get("split_lock_ids")
+            lock = self._lock(connection, actor, lock_ids[0] if lock_ids else body["split_lock_id"])
             if attempt["state"] != "admitted":
                 raise Conflict("A split can only be bound to an admitted attempt before dispatch.")
             if attempt["revision"] != body["expected_revision"]:
@@ -494,13 +621,27 @@ class SplitLockMixin:
                 ({k: m[k] for k in ("name", "partition", "unit")} for m in body["metrics"]),
                 key=lambda m: m["name"],
             )
+            membership_digest = lock["membership_digest"]
+            if lock_ids:
+                locks, per_partition = self._lock_set(
+                    connection,
+                    actor,
+                    lock_ids,
+                    attempt["project_id"],
+                    [m["partition"] for m in metrics],
+                )
+                membership_digest = lock_set_digest(
+                    [(item["id"], item["membership_digest"]) for item in locks]
+                )
+                for metric in metrics:
+                    metric["locks"] = per_partition[metric["partition"]]
             row = {
                 "attempt_id": attempt_id,
                 "project_id": lock["project_id"],
                 "lock_id": lock["id"],
                 "seed": body["seed"],
                 "metrics_json": _dumps(metrics),
-                "membership_digest": lock["membership_digest"],
+                "membership_digest": membership_digest,
                 "attempt_state_at_binding": "admitted",
                 "bound_at": utc_now(),
                 "bound_by_principal_id": actor["id"],
@@ -514,6 +655,15 @@ class SplitLockMixin:
                 row,
             )
             revision = _bump_admitted_attempt_revision(connection, attempt)
+            event = {
+                "attempt_id": attempt_id,
+                "lock_id": lock["id"],
+                "seed": body["seed"],
+                "metrics": metrics,
+                "membership_digest": membership_digest,
+            }
+            if lock_ids:
+                event["lock_ids"] = list(lock_ids)
             Store._event(
                 connection,
                 actor,
@@ -521,13 +671,7 @@ class SplitLockMixin:
                 None,
                 "gate.attempt_split_bound",
                 revision,
-                {
-                    "attempt_id": attempt_id,
-                    "lock_id": lock["id"],
-                    "seed": body["seed"],
-                    "metrics": metrics,
-                    "membership_digest": lock["membership_digest"],
-                },
+                event,
             )
             result = self._binding_response(row)
             result["attempt_revision"] = revision

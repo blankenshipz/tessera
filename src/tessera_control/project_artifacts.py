@@ -13,7 +13,7 @@ import stat
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import BinaryIO, Protocol
 
 
 class ProjectArtifactStorageError(ValueError):
@@ -65,6 +65,59 @@ class ProjectArtifactBackend(Protocol):
     def delete(
         self, tenant_id: str, project_id: str, artifact_id: str, placement: ProjectArtifactPlacement
     ) -> bool: ...
+
+
+@dataclass(frozen=True)
+class ProjectArtifactHead:
+    """A cheap metadata check: existence and size, never content."""
+
+    size: int
+    sha256: str | None = None
+
+
+class StreamingProjectArtifactBackend(ProjectArtifactBackend, Protocol):
+    """Optional streaming additions on the same contract: large objects
+    move in bounded chunks and never as one ``bytes``. ``verify`` is a hashed read; ``head``
+    never proves content. Bytes methods stay for small objects, unchanged."""
+
+    def stage_stream(
+        self,
+        tenant_id: str,
+        project_id: str,
+        artifact_id: str,
+        source: BinaryIO,
+        sha256: str,
+        size: int,
+    ) -> ProjectArtifactPlacement: ...
+
+    def read_stream(
+        self,
+        tenant_id: str,
+        project_id: str,
+        artifact_id: str,
+        placement: ProjectArtifactPlacement,
+        sink: BinaryIO,
+    ) -> None: ...
+
+    def head(self, tenant_id: str, project_id: str, artifact_id: str): ...
+
+    def verify(
+        self, tenant_id: str, project_id: str, artifact_id: str, placement: ProjectArtifactPlacement
+    ) -> bool: ...
+
+
+STREAM_CHUNK = 1024 * 1024
+
+
+def _check_declared(sha256: str, size: int) -> None:
+    if (
+        not isinstance(sha256, str)
+        or len(sha256) != 64
+        or any(char not in "0123456789abcdef" for char in sha256)
+        or type(size) is not int
+        or size < 0
+    ):
+        raise ProjectArtifactStorageError("Project artifact checksum or size is invalid.")
 
 
 def verify_project_artifact_placement(
@@ -425,6 +478,137 @@ class FilesystemProjectArtifactBackend:
             ) from error
         return True
 
+    # -- streaming additions; bytes methods above are unchanged ---------------
+
+    def stage_stream(
+        self,
+        tenant_id: str,
+        project_id: str,
+        artifact_id: str,
+        source: BinaryIO,
+        sha256: str,
+        size: int,
+    ) -> ProjectArtifactPlacement:
+        """Stream ``size`` bytes into a private stage (1 MiB at a time), check the declared
+        sha256, then publish with the same link-not-replace rule as ``commit``."""
+        _check_declared(sha256, size)
+        tenant, project, object_key = self._names(tenant_id, project_id, artifact_id)
+        namespace = self._namespace(tenant, project)
+        target = namespace / object_key
+        self._recover_published_stage(namespace, target)
+        if target.exists() or target.is_symlink():
+            if not self._read(target, sha256, size):
+                raise ProjectArtifactStorageError(
+                    "Project artifact identity conflicts with content."
+                )
+            return ProjectArtifactPlacement(tenant, project, object_key, sha256, size)
+        temporary = namespace / (".stage-" + uuid.uuid4().hex)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        digest = hashlib.sha256()
+        written = 0
+        try:
+            try:
+                while written < size:
+                    chunk = source.read(min(STREAM_CHUNK, size - written))
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    view = memoryview(chunk)
+                    while view:
+                        count = os.write(descriptor, view)
+                        if count <= 0:
+                            raise OSError("short artifact write")
+                        view = view[count:]
+                    written += len(chunk)
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            if written != size or source.read(1) or digest.hexdigest() != sha256:
+                raise ProjectArtifactStorageError(
+                    "Project artifact checksum does not match content."
+                )
+        except BaseException:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+        return self.commit(
+            ProjectArtifactStage(tenant_id, project_id, artifact_id, sha256, size, temporary.name)
+        )
+
+    def read_stream(
+        self,
+        tenant_id: str,
+        project_id: str,
+        artifact_id: str,
+        placement: ProjectArtifactPlacement,
+        sink: BinaryIO,
+    ) -> None:
+        """Stream one exact object into ``sink``; fails closed (after writing) on a digest
+        or size mismatch, so the caller stages ``sink`` and discards it on error."""
+        if placement.object_key != self._names(tenant_id, project_id, artifact_id)[2]:
+            raise ProjectArtifactStorageError("Project artifact placement is missing or conflicts.")
+        self._root()
+        namespace = self.root / placement.tenant_namespace / placement.project_namespace
+        self._directory(namespace)
+        target = namespace / placement.object_key
+        digest = hashlib.sha256()
+        total = 0
+        try:
+            descriptor = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                info = os.fstat(descriptor)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                    or info.st_size != placement.size
+                ):
+                    raise ProjectArtifactStorageError(
+                        "Project artifact placement is corrupt or conflicts."
+                    )
+                while chunk := os.read(descriptor, STREAM_CHUNK):
+                    total += len(chunk)
+                    if total > placement.size:
+                        raise ProjectArtifactStorageError(
+                            "Project artifact placement is corrupt or conflicts."
+                        )
+                    digest.update(chunk)
+                    sink.write(chunk)
+            finally:
+                os.close(descriptor)
+        except OSError as error:
+            raise ProjectArtifactStorageError(
+                "Project artifact placement is unavailable."
+            ) from error
+        if total != placement.size or digest.hexdigest() != placement.sha256:
+            raise ProjectArtifactStorageError("Project artifact placement is corrupt or conflicts.")
+
+    def head(self, tenant_id: str, project_id: str, artifact_id: str) -> ProjectArtifactHead | None:
+        tenant, project, object_key = self._names(tenant_id, project_id, artifact_id)
+        namespace = self._existing_namespace(tenant, project)
+        if namespace is None:
+            return None
+        try:
+            info = (namespace / object_key).lstat()
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise ProjectArtifactStorageError("Project artifact placement is corrupt or conflicts.")
+        return ProjectArtifactHead(info.st_size)
+
+    def verify(
+        self, tenant_id: str, project_id: str, artifact_id: str, placement: ProjectArtifactPlacement
+    ) -> bool:
+        """A full hashed read (``inspect`` already is one on this backend)."""
+        try:
+            observed = self.inspect(
+                tenant_id, project_id, artifact_id, placement.sha256, placement.size
+            )
+        except ProjectArtifactStorageError:
+            return False
+        return observed == placement
+
 
 class FakeProjectArtifactBackend:
     """Injectable deterministic backend with one-shot stage/commit fault seams."""
@@ -530,3 +714,57 @@ class FakeProjectArtifactBackend:
             raise ProjectArtifactStorageError("Project artifact deletion identity conflicts.")
         del self.objects[(tenant_id, project_id, artifact_id)]
         return True
+
+    # -- streaming additions ------------------------------------------------
+
+    def stage_stream(
+        self,
+        tenant_id: str,
+        project_id: str,
+        artifact_id: str,
+        source: BinaryIO,
+        sha256: str,
+        size: int,
+    ) -> ProjectArtifactPlacement:
+        _check_declared(sha256, size)
+        content = source.read(size)
+        if len(content) != size or source.read(1):
+            raise ProjectArtifactStorageError("Project artifact checksum does not match content.")
+        stage = self.stage(tenant_id, project_id, artifact_id, sha256, content)
+        return self.commit(stage)
+
+    def read_stream(
+        self,
+        tenant_id: str,
+        project_id: str,
+        artifact_id: str,
+        placement: ProjectArtifactPlacement,
+        sink: BinaryIO,
+    ) -> None:
+        sink.write(self.read(tenant_id, project_id, artifact_id, placement))
+
+    def head(self, tenant_id: str, project_id: str, artifact_id: str) -> ProjectArtifactHead | None:
+        content = self.objects.get((tenant_id, project_id, artifact_id))
+        return None if content is None else ProjectArtifactHead(len(content))
+
+    def verify(
+        self, tenant_id: str, project_id: str, artifact_id: str, placement: ProjectArtifactPlacement
+    ) -> bool:
+        try:
+            observed = self.inspect(
+                tenant_id, project_id, artifact_id, placement.sha256, placement.size
+            )
+        except ProjectArtifactStorageError:
+            return False
+        return observed == placement
+
+
+def project_artifact_backend_kinds() -> dict[str, str]:
+    """The registered ``backend_kind`` values and what implements each (registry seam).
+    Today's consumers still construct the filesystem backend directly; rewiring them to
+    dispatch on a placement's own kind is a follow-up."""
+    return {
+        FilesystemProjectArtifactBackend.kind: "tessera_control.project_artifacts",
+        FakeProjectArtifactBackend.kind: "tessera_control.project_artifacts (tests)",
+        "s3-compatible-v1": "tessera_control.s3_compatible",
+    }

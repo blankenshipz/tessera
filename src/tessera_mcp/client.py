@@ -45,6 +45,59 @@ def segment(value: str) -> str:
     return quote(value, safe="")
 
 
+def _as_of(as_of_cursor) -> str:
+    """The ``as_of_cursor`` query suffix of a pinned research read."""
+    return "" if as_of_cursor is None else "?" + urlencode({"as_of_cursor": as_of_cursor})
+
+
+# Stable codes a lock commit relays to the agent; prose is never relayed.
+LOCK_COMMIT_REFUSALS = frozenset(
+    {
+        "preview_stale",
+        "lock_escalated",
+        "experiment_version_not_pending",
+        "experiment_digest_stale",
+        "experiment_current_changed",
+        "experiment_content_invalid",
+        "experiment_content_digest_changed",
+    }
+)
+
+# Stable codes a score compute or record relays to the agent; prose never is.
+SCORE_REFUSALS = frozenset(
+    {
+        "score_result_changed",
+        "receipt_missing",
+        "ledger_chain_broken",
+        "campaign_required",
+        "campaign_not_in_program",
+        "scoring_terms_missing",
+        "score_terms_differ_from_plan",
+        "score_output_unbound",
+        "score_plan_mismatch",
+        "score_pinned_input_missing",
+        "score_input_invalid",
+        "score_series_incomplete",
+        "score_series_unplanned",
+        "score_evidence_missing",
+        "score_evidence_unplanned",
+        "score_evidence_unbound",
+        "score_evidence_misaligned",
+        "score_declaration_missing",
+        "score_declaration_unbound",
+        "score_declaration_rule_mismatch",
+        "score_declaration_basis_mismatch",
+        "score_stage_not_planned",
+        "score_stage_partial",
+        "score_plan_unscored",
+        "honesty_battery_failed",
+    }
+)
+
+# A pinned read whose state moved (``as_of_cursor``).
+CURSOR_REFUSALS = frozenset({"cursor_moved", "cursor_unstable"})
+
+
 class ControlClient:
     def __init__(self, config: Config, transport=None):
         self.config = config
@@ -107,11 +160,13 @@ class ControlClient:
                         # Only a stable code from the caller's allowlist is relayed, never text.
                         raw = await response.aread()
                         try:
-                            detail = json.loads(raw[:8192]).get("detail")
+                            parsed = json.loads(raw[:8192])
+                            candidates = (parsed.get("code"), parsed.get("detail"))
                         except (ValueError, AttributeError):
-                            detail = None
-                        if isinstance(detail, str) and detail in refusal_codes:
-                            raise ControlRefusal(detail)
+                            candidates = ()
+                        for candidate in candidates:
+                            if isinstance(candidate, str) and candidate in refusal_codes:
+                                raise ControlRefusal(candidate)
                     if response.status_code == 409 and relay_refusal:
                         # Only for routes whose refusal body is {status, reason} operator text
                         # (provider registration): the model needs the reason to fix its request.
@@ -659,6 +714,533 @@ class ControlClient:
         if not 0 <= offset or not 1 <= limit <= 100:
             raise ControlError("Pagination requires offset >= 0 and limit 1–100")
         return f"/projects/{segment(self.config.project_id)}/{name}?offset={offset}&limit={limit}"
+
+    async def list_modules(self):
+        return await self._request("GET", "/modules")
+
+    async def module_status(self, module_id):
+        return await self._request("GET", "/modules/" + segment(module_id))
+
+    async def list_module_proposals(self, status=None):
+        query = f"?status={segment(status)}" if status else ""
+        return await self._request("GET", "/modules/proposals" + query)
+
+    async def propose_module_enable(self, module_id, config, expected_revision, idempotency_key):
+        body = {"config": config, "expected_revision": expected_revision}
+        return await self._request(
+            "POST",
+            f"/modules/{segment(module_id)}/enable",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def propose_module_configure(self, module_id, config, expected_revision, idempotency_key):
+        body = {"config": config, "expected_revision": expected_revision}
+        return await self._request(
+            "POST",
+            f"/modules/{segment(module_id)}/configure",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def propose_module_disable(self, module_id, expected_revision, idempotency_key):
+        body = {"expected_revision": expected_revision}
+        return await self._request(
+            "POST",
+            f"/modules/{segment(module_id)}/disable",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def get_module_proposal(self, proposal_id):
+        return await self._request("GET", "/modules/proposals/" + segment(proposal_id))
+
+    async def withdraw_module_proposal(
+        self, proposal_id, expected_proposal_digest, reason, idempotency_key
+    ):
+        body = {"expected_proposal_digest": expected_proposal_digest}
+        if reason is not None:
+            body["reason"] = reason
+        return await self._request(
+            "POST",
+            f"/modules/proposals/{segment(proposal_id)}/withdraw",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def module_delegated_decision(
+        self,
+        proposal_id,
+        delegation_id,
+        decision,
+        expected_proposal_digest,
+        rationale,
+        idempotency_key,
+    ):
+        body = {
+            "delegation_id": delegation_id,
+            "decision": decision,
+            "expected_proposal_digest": expected_proposal_digest,
+        }
+        if rationale is not None:
+            body["rationale"] = rationale
+        return await self._request(
+            "POST",
+            f"/modules/proposals/{segment(proposal_id)}/delegated-decision",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def experiment_version(self, version_id, as_of_cursor=None):
+        return await self._request(
+            "GET", "/experiments/versions/" + segment(version_id) + _as_of(as_of_cursor)
+        )
+
+    async def experiment_delegated_decision(
+        self,
+        version_id,
+        delegation_id,
+        decision,
+        expected_content_digest,
+        rationale,
+        idempotency_key,
+    ):
+        body = {
+            "delegation_id": delegation_id,
+            "decision": decision,
+            "expected_content_digest": expected_content_digest,
+        }
+        if rationale is not None:
+            body["rationale"] = rationale
+        return await self._request(
+            "POST",
+            f"/experiment-definitions/versions/{segment(version_id)}/delegated-decision",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def experiment_lock_preview(self, version_id):
+        return await self._request(
+            "GET", f"/experiments/versions/{segment(version_id)}/lock-preview"
+        )
+
+    async def experiment_lock_commit(
+        self,
+        version_id,
+        preview_digest,
+        expected_content_digest,
+        delegation_id,
+        rationale,
+        idempotency_key,
+    ):
+        body = {
+            "preview_digest": preview_digest,
+            "expected_content_digest": expected_content_digest,
+        }
+        if delegation_id is not None:
+            body["delegation_id"] = delegation_id
+        if rationale is not None:
+            body["rationale"] = rationale
+        return await self._request(
+            "POST",
+            f"/experiments/versions/{segment(version_id)}/lock-commit",
+            body=body,
+            key=idempotency_key,
+            relay_outside_delegation=True,
+            refusal_codes=LOCK_COMMIT_REFUSALS,
+        )
+
+    async def check_experiment_bindings(self, experiments):
+        return await self._request(
+            "POST", "/experiment-definitions/bindings/check", body={"experiments": experiments}
+        )
+
+    async def judge_experiment(self, experiment_id, metrics, version=None):
+        body = {"metrics": metrics}
+        if version is not None:
+            body["version"] = version
+        return await self._request(
+            "POST", f"/experiment-definitions/{segment(experiment_id)}/judge", body=body
+        )
+
+    async def withdraw_experiment_version(
+        self, version_id, expected_content_digest, reason, idempotency_key
+    ):
+        body = {"expected_content_digest": expected_content_digest}
+        if reason is not None:
+            body["reason"] = reason
+        return await self._request(
+            "POST",
+            f"/experiments/versions/{segment(version_id)}/withdraw",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def list_experiments(self, type=None, kind=None, project_id=None, as_of_cursor=None):
+        """List experiments. ``type`` is run, plan, gate or all (the default: one typed read
+        of every type the caller can see). ``kind`` is a plan/gate alias kept for the
+        compatibility list. ``project_id`` scopes runs and defaults to this client's project."""
+        chosen = type or kind or "all"
+        query: dict[str, str] = {"type": chosen}
+        pid = project_id or self.config.project_id
+        if chosen in {"run", "all"} and pid:
+            query["project_id"] = pid
+        if as_of_cursor is not None:
+            query["as_of_cursor"] = as_of_cursor
+        return await self._request("GET", "/experiments?" + urlencode(query))
+
+    async def experiment_status(self, experiment_id, as_of_cursor=None):
+        return await self._request(
+            "GET", "/experiments/" + segment(experiment_id) + _as_of(as_of_cursor)
+        )
+
+    async def propose_experiment(self, content, idempotency_key):
+        return await self._request(
+            "POST", "/experiments", body={"content": content}, key=idempotency_key
+        )
+
+    async def propose_experiment_version(
+        self, experiment_id, content, reason, expected_current_version, idempotency_key
+    ):
+        body = {"content": content}
+        if reason is not None:
+            body["reason"] = reason
+        if expected_current_version is not None:
+            body["expected_current_version"] = expected_current_version
+        return await self._request(
+            "POST",
+            f"/experiments/{segment(experiment_id)}/versions",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def plan_seals(self, project_id=None):
+        """The project's plan seals; other projects' only as a count (read only)."""
+        project = segment(project_id or self.config.project_id)
+        return await self._request("GET", f"/projects/{project}/plan-seals")
+
+    async def validate_experiment_plan(self, content):
+        """Field errors in a plan or gate document, or its digest (read only; stores nothing)."""
+        return await self._request(
+            "POST", "/experiment-definitions/validate", body={"content": content}
+        )
+
+    async def experiment_schema(self, namespace=None):
+        """The experiment JSON Schema and each module's extension schema (read only)."""
+        query = "" if namespace is None else "?" + urlencode({"namespace": namespace})
+        return await self._request("GET", "/experiment-schema" + query)
+
+    async def split_lock(self, lock_id):
+        """One split lock with its leakage audits (read only)."""
+        return await self._request("GET", f"/gate-evidence/split-locks/{segment(lock_id)}")
+
+    async def attempt_split_binding(self, attempt_id):
+        """The split lock an admitted attempt is bound to (read only)."""
+        return await self._request(
+            "GET", f"/gate-evidence/experiment-attempts/{segment(attempt_id)}/split-binding"
+        )
+
+    async def _pinned_get(self, path, as_of_cursor):
+        return await self._request(
+            "GET", path + _as_of(as_of_cursor), refusal_codes=CURSOR_REFUSALS
+        )
+
+    async def list_attempt_programs(self, as_of_cursor=None):
+        return await self._pinned_get("/attempt-programs", as_of_cursor)
+
+    async def attempt_program_status(self, program_id, as_of_cursor=None):
+        return await self._pinned_get("/attempt-programs/" + segment(program_id), as_of_cursor)
+
+    async def attempt_budget(self, program_id, as_of_cursor=None):
+        return await self._pinned_get(
+            "/attempt-programs/" + segment(program_id) + "/budget", as_of_cursor
+        )
+
+    async def list_attempts(self, program_id, as_of_cursor=None):
+        return await self._pinned_get(
+            "/attempt-programs/" + segment(program_id) + "/attempts", as_of_cursor
+        )
+
+    async def attempt_status(self, program_id, entry_id, as_of_cursor=None):
+        return await self._pinned_get(
+            "/attempt-programs/" + segment(program_id) + "/attempts/" + segment(entry_id),
+            as_of_cursor,
+        )
+
+    async def list_attempt_scores(self, program_id, as_of_cursor=None):
+        return await self._pinned_get(
+            "/attempt-programs/" + segment(program_id) + "/scores", as_of_cursor
+        )
+
+    async def attempt_score_status(self, program_id, score_id, as_of_cursor=None):
+        return await self._pinned_get(
+            "/attempt-programs/" + segment(program_id) + "/scores/" + segment(score_id),
+            as_of_cursor,
+        )
+
+    async def list_attempt_enrollment_proposals(self, program_id, status=None, as_of_cursor=None):
+        query = {
+            name: value
+            for name, value in (("status", status), ("as_of_cursor", as_of_cursor))
+            if value is not None
+        }
+        suffix = "?" + urlencode(query) if query else ""
+        return await self._request(
+            "GET",
+            "/attempt-programs/" + segment(program_id) + "/enrollment-proposals" + suffix,
+            refusal_codes=CURSOR_REFUSALS,
+        )
+
+    async def attempt_enrollment_proposal(self, program_id, proposal_id, as_of_cursor=None):
+        return await self._pinned_get(
+            "/attempt-programs/"
+            + segment(program_id)
+            + "/enrollment-proposals/"
+            + segment(proposal_id),
+            as_of_cursor,
+        )
+
+    async def compute_attempt_score(
+        self,
+        program_id,
+        periods,
+        evidence_class,
+        bps_per_turn,
+        role,
+        campaign_id,
+        n_resamples,
+        seed,
+        kill_threshold,
+        periods_per_year=None,
+        evidence_series=None,
+        declarations=None,
+        label=None,
+    ):
+        body = _score_body(
+            periods,
+            evidence_class,
+            bps_per_turn,
+            role,
+            campaign_id,
+            n_resamples,
+            seed,
+            kill_threshold,
+            periods_per_year,
+            evidence_series=evidence_series,
+            declarations=declarations,
+            label=label,
+        )
+        return await self._request(
+            "POST",
+            "/attempt-programs/" + segment(program_id) + "/scores/compute",
+            body=body,
+            refusal_codes=SCORE_REFUSALS,
+        )
+
+    async def propose_attempt_enrollment(self, program_id, experiment_id, reason, idempotency_key):
+        body = {"experiment_id": experiment_id}
+        if reason is not None:
+            body["reason"] = reason
+        return await self._request(
+            "POST",
+            f"/attempt-programs/{segment(program_id)}/enrollment-proposals",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def propose_attempt_score(
+        self,
+        program_id,
+        periods,
+        evidence_class,
+        bps_per_turn,
+        role,
+        campaign_id,
+        n_resamples,
+        seed,
+        kill_threshold,
+        idempotency_key,
+        expected_result_digest=None,
+        periods_per_year=None,
+        evidence_series=None,
+        declarations=None,
+        label=None,
+    ):
+        body = _score_body(
+            periods,
+            evidence_class,
+            bps_per_turn,
+            role,
+            campaign_id,
+            n_resamples,
+            seed,
+            kill_threshold,
+            periods_per_year,
+            evidence_series=evidence_series,
+            declarations=declarations,
+            label=label,
+        )
+        if expected_result_digest is not None:
+            body["expected_result_digest"] = expected_result_digest
+        return await self._request(
+            "POST",
+            f"/attempt-programs/{segment(program_id)}/scores",
+            body=body,
+            key=idempotency_key,
+            refusal_codes=SCORE_REFUSALS,
+        )
+
+    # -- research data (ADR 0199): reads and proposals only ------------------------
+
+    async def _data_get(self, path, as_of_cursor, query=None):
+        params = {name: value for name, value in (query or {}).items() if value is not None}
+        if as_of_cursor is not None:
+            params["as_of_cursor"] = as_of_cursor
+        suffix = "?" + urlencode(params) if params else ""
+        return await self._request("GET", path + suffix, refusal_codes=CURSOR_REFUSALS)
+
+    async def research_get(self, path, as_of_cursor=None, query=None):
+        """Public read of a research route (plugin tool sets use this, not ``_data_get``)."""
+        return await self._data_get(path, as_of_cursor, query)
+
+    async def research_post(self, path, body, key):
+        """Public idempotent write of a research proposal route (``key`` is required)."""
+        return await self._request("POST", path, body=body, key=key)
+
+    async def data_connectors(self, as_of_cursor=None):
+        return await self._data_get("/data/connectors", as_of_cursor)
+
+    async def data_storage(self, as_of_cursor=None):
+        return await self._data_get("/data/storage", as_of_cursor)
+
+    async def data_requests(self, kind=None, status=None, as_of_cursor=None):
+        return await self._data_get(
+            "/data/requests", as_of_cursor, {"kind": kind, "status": status}
+        )
+
+    async def data_request(self, request_id, as_of_cursor=None):
+        return await self._data_get("/data/requests/" + segment(request_id), as_of_cursor)
+
+    async def data_journal(self, connector_id, as_of_cursor=None):
+        return await self._data_get("/data/journal/" + segment(connector_id), as_of_cursor)
+
+    async def data_verify_log(self, connector_id, as_of_cursor=None):
+        return await self._data_get(f"/data/logs/{segment(connector_id)}/verify", as_of_cursor)
+
+    async def data_cut_export(self, request_id, as_of_cursor=None):
+        return await self._data_get(f"/data/cuts/{segment(request_id)}/export", as_of_cursor)
+
+    async def data_cut_availability(self, request_id, as_of_cursor=None):
+        return await self._data_get(f"/data/cuts/{segment(request_id)}/availability", as_of_cursor)
+
+    async def data_snapshot_availability(self, snapshot_id, as_of_cursor=None):
+        return await self._data_get(
+            f"/data/snapshots/{segment(snapshot_id)}/availability", as_of_cursor
+        )
+
+    async def data_availability_check(self, spec):
+        return await self._request("POST", "/data/availability-check", body={"spec": spec})
+
+    async def data_propose_ingest(
+        self, connector_id, request, window_start, window_end, idempotency_key
+    ):
+        body = {
+            "connector_id": connector_id,
+            "request": request,
+            "window": {"start": window_start, "end": window_end},
+        }
+        return await self._request("POST", "/data/ingests", body=body, key=idempotency_key)
+
+    async def data_propose_cut(self, body, idempotency_key):
+        return await self._request("POST", "/data/cuts", body=body, key=idempotency_key)
+
+    async def data_withdraw(self, request_id, expected_request_digest, rationale, idempotency_key):
+        body = {"expected_request_digest": expected_request_digest}
+        if rationale is not None:
+            body["rationale"] = rationale
+        return await self._request(
+            "POST",
+            f"/data/requests/{segment(request_id)}/withdraw",
+            body=body,
+            key=idempotency_key,
+        )
+
+    # Licence policies (read and propose; approval is the owner's)
+    async def data_licence_policies(self, licence_label=None, as_of_cursor=None):
+        return await self._data_get(
+            "/data/licence-policies", as_of_cursor, {"licence_label": licence_label}
+        )
+
+    async def data_licence_policy(self, policy_id, as_of_cursor=None):
+        return await self._data_get("/data/licence-policies/" + segment(policy_id), as_of_cursor)
+
+    async def data_propose_licence_policy(self, policy, idempotency_key):
+        return await self._request(
+            "POST", "/data/licence-policies", body=policy, key=idempotency_key
+        )
+
+    async def data_withdraw_licence_policy(
+        self, policy_id, expected_policy_digest, rationale, idempotency_key
+    ):
+        body = {"expected_policy_digest": expected_policy_digest}
+        if rationale is not None:
+            body["rationale"] = rationale
+        return await self._request(
+            "POST",
+            f"/data/licence-policies/{segment(policy_id)}/withdraw",
+            body=body,
+            key=idempotency_key,
+        )
+
+    async def data_revoke_licence_policy(
+        self, policy_id, expected_policy_digest, rationale, idempotency_key
+    ):
+        """Owner credential only (the control API refuses any other)."""
+        body = {"expected_policy_digest": expected_policy_digest}
+        if rationale is not None:
+            body["rationale"] = rationale
+        return await self._request(
+            "POST",
+            f"/data/licence-policies/{segment(policy_id)}/revoke",
+            body=body,
+            key=idempotency_key,
+        )
+
+
+def _score_body(
+    periods,
+    evidence_class,
+    bps_per_turn,
+    role,
+    campaign_id,
+    n_resamples,
+    seed,
+    kill_threshold,
+    periods_per_year=None,
+    *,
+    evidence_series=None,
+    declarations=None,
+    label=None,
+):
+    """A gate score leaves cost, threshold, evidence class, annualisation and the bootstrap's
+    resamples and seed to the locked plan (None is omitted); a diagnostic score names its own.
+    ``evidence_series`` (criterion name to per-period values), ``declarations`` (stage
+    declaration files) and ``label`` (a diagnostic's label) are sent only when given."""
+    body = {"periods": periods, "role": role}
+    optional = {
+        "n_resamples": n_resamples,
+        "seed": seed,
+        "evidence_class": evidence_class,
+        "bps_per_turn": bps_per_turn,
+        "kill_threshold": kill_threshold,
+        "periods_per_year": periods_per_year,
+        "campaign_id": campaign_id,
+        "evidence_series": evidence_series,
+        "declarations": declarations,
+        "label": label,
+    }
+    body.update({key: value for key, value in optional.items() if value is not None})
+    return body
 
 
 class SubmissionActionClient:

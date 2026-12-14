@@ -1,0 +1,896 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "DeflatedSharpe": {
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Method",
+          "type": "string"
+        },
+        "attempt_counting": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Attempt Counting",
+          "type": "string"
+        },
+        "non_normality": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Non Normality",
+          "type": "string"
+        }
+      },
+      "required": [
+        "method",
+        "attempt_counting",
+        "non_normality"
+      ],
+      "title": "DeflatedSharpe",
+      "type": "object"
+    },
+    "DelistingPolicyRef": {
+      "additionalProperties": false,
+      "description": "The delisting-return policy every gate stage must receive and apply, pinned by the\nsha256 of its canonical file. Core refuses a gate score unless every gate stage received\nthat file; the policy may be price-only and need not involve the security master. Its\nvalues are policy data on the instance, never in this plan.",
+      "properties": {
+        "policy_digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Policy Digest",
+          "type": "string"
+        },
+        "accept_assumed": {
+          "default": false,
+          "title": "Accept Assumed",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "policy_digest"
+      ],
+      "title": "DelistingPolicyRef",
+      "type": "object"
+    },
+    "HoldoutSnapshot": {
+      "additionalProperties": false,
+      "description": "A reference to the snapshot cut for the sealed window: its id and digest, never data.",
+      "properties": {
+        "snapshot_id": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Snapshot Id",
+          "type": "string"
+        },
+        "digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Digest",
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot_id",
+        "digest"
+      ],
+      "title": "HoldoutSnapshot",
+      "type": "object"
+    },
+    "Labels": {
+      "additionalProperties": false,
+      "properties": {
+        "primary": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Primary",
+          "type": "string"
+        },
+        "residualization": {
+          "anyOf": [
+            {
+              "maxLength": 4000,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Residualization"
+        },
+        "diagnostic": {
+          "anyOf": [
+            {
+              "maxLength": 4000,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Diagnostic"
+        }
+      },
+      "required": [
+        "primary"
+      ],
+      "title": "Labels",
+      "type": "object"
+    },
+    "Models": {
+      "additionalProperties": false,
+      "properties": {
+        "baseline": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Baseline",
+          "type": "string"
+        },
+        "second_baseline": {
+          "anyOf": [
+            {
+              "maxLength": 4000,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Second Baseline"
+        },
+        "normalization": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Normalization",
+          "type": "string"
+        },
+        "excluded_inputs": {
+          "default": [],
+          "items": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Excluded Inputs",
+          "type": "array"
+        }
+      },
+      "required": [
+        "baseline",
+        "normalization"
+      ],
+      "title": "Models",
+      "type": "object"
+    },
+    "Portfolio": {
+      "additionalProperties": false,
+      "properties": {
+        "side": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Side",
+          "type": "string"
+        },
+        "selection": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Selection",
+          "type": "string"
+        },
+        "weighting": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Weighting",
+          "type": "string"
+        },
+        "gross_exposure": {
+          "exclusiveMinimum": 0,
+          "title": "Gross Exposure",
+          "type": "number"
+        },
+        "single_name_cap": {
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "title": "Single Name Cap",
+          "type": "number"
+        },
+        "no_trade_band_bps": {
+          "minimum": 0,
+          "title": "No Trade Band Bps",
+          "type": "number"
+        },
+        "turnover_definition": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Turnover Definition",
+          "type": "string"
+        }
+      },
+      "required": [
+        "side",
+        "selection",
+        "weighting",
+        "gross_exposure",
+        "single_name_cap",
+        "no_trade_band_bps",
+        "turnover_definition"
+      ],
+      "title": "Portfolio",
+      "type": "object"
+    },
+    "Scoring": {
+      "additionalProperties": false,
+      "description": "The pre-registered scoring terms. A gate score reads these from the locked plan and\nrefuses a different value (core ``score_terms``); a caller never chooses them.",
+      "properties": {
+        "bps_per_turn": {
+          "maximum": 100000,
+          "minimum": 0,
+          "title": "Bps Per Turn",
+          "type": "number"
+        },
+        "kill_threshold": {
+          "maximum": 1000,
+          "minimum": -1000,
+          "title": "Kill Threshold",
+          "type": "number"
+        },
+        "evidence_class": {
+          "enum": [
+            "replay",
+            "revised"
+          ],
+          "title": "Evidence Class",
+          "type": "string"
+        },
+        "periods_per_year": {
+          "maximum": 100000,
+          "minimum": 1,
+          "title": "Periods Per Year",
+          "type": "integer"
+        },
+        "n_resamples": {
+          "maximum": 5000,
+          "minimum": 20,
+          "title": "N Resamples",
+          "type": "integer"
+        },
+        "seed": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "title": "Seed",
+          "type": "integer"
+        },
+        "series": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScoringSeries"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "criteria": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ScoringCriterion"
+              },
+              "maxItems": 8,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Criteria"
+        },
+        "declarations": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ScoringDeclaration"
+              },
+              "maxItems": 8,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Declarations"
+        },
+        "diagnostics": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ScoringDiagnostic"
+              },
+              "maxItems": 32,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Diagnostics"
+        },
+        "gate_stage": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gate Stage"
+        },
+        "gate_output": {
+          "anyOf": [
+            {
+              "maxLength": 4000,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Gate Output"
+        },
+        "unscored": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Unscored"
+        }
+      },
+      "required": [
+        "bps_per_turn",
+        "kill_threshold",
+        "evidence_class",
+        "periods_per_year",
+        "n_resamples",
+        "seed"
+      ],
+      "title": "Scoring",
+      "type": "object"
+    },
+    "ScoringCriterion": {
+      "additionalProperties": false,
+      "description": "A pre-registered statistic of a named per-period evidence series. The scorer\nbootstraps it with the plan's ``n_resamples`` and ``seed``; it kills the gate when\n``kill_when`` holds against ``threshold``. ``block_size`` absent means the default.",
+      "properties": {
+        "name": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "statistic": {
+          "const": "mean",
+          "title": "Statistic",
+          "type": "string"
+        },
+        "level": {
+          "exclusiveMaximum": 1,
+          "exclusiveMinimum": 0.5,
+          "title": "Level",
+          "type": "number"
+        },
+        "block_size": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Block Size"
+        },
+        "kill_when": {
+          "enum": [
+            "interval_low_le",
+            "estimate_le"
+          ],
+          "title": "Kill When",
+          "type": "string"
+        },
+        "threshold": {
+          "title": "Threshold",
+          "type": "number"
+        }
+      },
+      "required": [
+        "name",
+        "statistic",
+        "level",
+        "kill_when",
+        "threshold"
+      ],
+      "title": "ScoringCriterion",
+      "type": "object"
+    },
+    "ScoringDeclaration": {
+      "additionalProperties": false,
+      "description": "A declaration file every gate stage must write and bind as an output. ``basis``\noptionally names the pinned input the rule read.",
+      "properties": {
+        "name": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "kind": {
+          "const": "row_exclusion",
+          "title": "Kind",
+          "type": "string"
+        },
+        "rule_id": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Rule Id",
+          "type": "string"
+        },
+        "basis": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9_]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Basis"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "rule_id"
+      ],
+      "title": "ScoringDeclaration",
+      "type": "object"
+    },
+    "ScoringDiagnostic": {
+      "additionalProperties": false,
+      "description": "A diagnostic the plan declares in advance: its terms come from here, not the caller.",
+      "properties": {
+        "label": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Label",
+          "type": "string"
+        },
+        "bps_per_turn": {
+          "maximum": 100000,
+          "minimum": 0,
+          "title": "Bps Per Turn",
+          "type": "number"
+        },
+        "series": {
+          "anyOf": [
+            {
+              "enum": [
+                "absolute",
+                "reference_adjusted",
+                "reference_unit_scale"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Series"
+        }
+      },
+      "required": [
+        "label",
+        "bps_per_turn"
+      ],
+      "title": "ScoringDiagnostic",
+      "type": "object"
+    },
+    "ScoringSeries": {
+      "additionalProperties": false,
+      "description": "Which per-period series the gate scores. ``reference_adjusted`` means the scorer\nsubtracts ``reference_scale * reference_return`` from each period's gross return before\ncost; absent means the absolute series.",
+      "properties": {
+        "kind": {
+          "const": "reference_adjusted",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "ScoringSeries",
+      "type": "object"
+    },
+    "SealedHoldout": {
+      "additionalProperties": false,
+      "description": "The sealed window, cut out at ingest and claimed at most once. The core check requires\nevery walk-forward lock to carry a holdout partition inside this window.\n\n``snapshot`` pins the snapshot cut for that window and seals it: only the holdout stage\nthis plan authorises may receive it. The pin exempts no input from the fold-end bound.\n\n``claim_scope`` (optional, needs ``snapshot``) names the one holdout claim this plan\nauthorises on the pinned snapshot. Absent, the plan authorises no claim. It is left out of\nthe dump when unset, so a plan without it keeps its digest; ``snapshot`` dumps as before,\n``null`` included.\n\n``seal_waiver`` (optional, excludes ``snapshot``) states why a LOCKED plan seals nothing.\nWithout it, the instance-config hook refuses a LOCKED plan whose ``snapshot`` is null; the\nplan itself still parses. It is left out of the dump when unset.",
+      "properties": {
+        "description": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Description",
+          "type": "string"
+        },
+        "start": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "Start",
+          "type": "string"
+        },
+        "end": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "End",
+          "type": "string"
+        },
+        "snapshot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HoldoutSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "claim_scope": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9][a-z0-9._:/-]{0,127}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Claim Scope"
+        },
+        "seal_waiver": {
+          "anyOf": [
+            {
+              "maxLength": 4000,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Seal Waiver"
+        }
+      },
+      "required": [
+        "description",
+        "start",
+        "end"
+      ],
+      "title": "SealedHoldout",
+      "type": "object"
+    },
+    "TestInputTailDeclaration": {
+      "additionalProperties": false,
+      "description": "How long after a fold's test end its event-bounded test inputs may be available\n(``days``) and the label horizon their event bound may reach (``horizon_sessions``, which\nmust equal ``label_horizon_sessions``). See docs/trading-fold-inputs.md.",
+      "properties": {
+        "days": {
+          "maximum": 120,
+          "minimum": 1,
+          "title": "Days",
+          "type": "integer"
+        },
+        "horizon_sessions": {
+          "maximum": 10000,
+          "minimum": 1,
+          "title": "Horizon Sessions",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "days",
+        "horizon_sessions"
+      ],
+      "title": "TestInputTailDeclaration",
+      "type": "object"
+    },
+    "WalkForward": {
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "Start",
+          "type": "string"
+        },
+        "end": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "End",
+          "type": "string"
+        },
+        "folds": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Folds",
+          "type": "string"
+        },
+        "test_years": {
+          "items": {
+            "type": "integer"
+          },
+          "maxItems": 200,
+          "minItems": 1,
+          "title": "Test Years",
+          "type": "array"
+        },
+        "keying": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Keying",
+          "type": "string"
+        },
+        "one_split_lock_per_fold": {
+          "title": "One Split Lock Per Fold",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "folds",
+        "test_years",
+        "keying",
+        "one_split_lock_per_fold"
+      ],
+      "title": "WalkForward",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "The format of a Trading plan experiment. Values belong to the instance.\n\n``test_input_tail`` is optional and left out of the dump when unset, so a plan without it\nkeeps its digest and its split policy.",
+  "properties": {
+    "status": {
+      "enum": [
+        "EXAMPLE",
+        "DRAFT",
+        "LOCKED"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "status_note": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Status Note",
+      "type": "string"
+    },
+    "program": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Program",
+      "type": "string"
+    },
+    "module_id": {
+      "const": "tessera.trading",
+      "title": "Module Id",
+      "type": "string"
+    },
+    "calendar": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Calendar",
+      "type": "string"
+    },
+    "period": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Period",
+      "type": "string"
+    },
+    "walk_forward": {
+      "$ref": "#/$defs/WalkForward"
+    },
+    "purge": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Purge",
+      "type": "string"
+    },
+    "embargo_sessions": {
+      "maximum": 10000,
+      "minimum": 0,
+      "title": "Embargo Sessions",
+      "type": "integer"
+    },
+    "label_horizon_sessions": {
+      "maximum": 10000,
+      "minimum": 1,
+      "title": "Label Horizon Sessions",
+      "type": "integer"
+    },
+    "sealed_holdout": {
+      "$ref": "#/$defs/SealedHoldout"
+    },
+    "universe": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Universe",
+      "type": "string"
+    },
+    "delisting": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Delisting",
+      "type": "string"
+    },
+    "delisting_policy_ref": {
+      "$ref": "#/$defs/DelistingPolicyRef"
+    },
+    "labels": {
+      "$ref": "#/$defs/Labels"
+    },
+    "honest_evaluation": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Honest Evaluation",
+      "type": "string"
+    },
+    "models": {
+      "$ref": "#/$defs/Models"
+    },
+    "portfolio": {
+      "$ref": "#/$defs/Portfolio"
+    },
+    "cost_model": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Cost Model",
+      "type": "string"
+    },
+    "scoring": {
+      "$ref": "#/$defs/Scoring"
+    },
+    "deflated_sharpe": {
+      "$ref": "#/$defs/DeflatedSharpe"
+    },
+    "error_budget": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Error Budget",
+      "type": "string"
+    },
+    "planted_signal_and_null": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Planted Signal And Null",
+      "type": "string"
+    },
+    "required_checks": {
+      "items": {
+        "enum": [
+          "purged_walk_forward",
+          "lookahead_reidentification",
+          "beat_baseline_and_null",
+          "kill_rule"
+        ],
+        "type": "string"
+      },
+      "title": "Required Checks",
+      "type": "array"
+    },
+    "features": {
+      "items": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "type": "string"
+      },
+      "maxItems": 10000,
+      "minItems": 1,
+      "title": "Features",
+      "type": "array"
+    },
+    "kill_rule": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "title": "Kill Rule",
+      "type": "string"
+    },
+    "metric_categories": {
+      "items": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Metric Categories",
+      "type": "array"
+    },
+    "pinned_inputs": {
+      "anyOf": [
+        {
+          "maxProperties": 32,
+          "patternProperties": {
+            "^[a-z][a-z0-9_]{0,63}$": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Pinned Inputs"
+    },
+    "test_input_tail": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TestInputTailDeclaration"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    }
+  },
+  "required": [
+    "status",
+    "status_note",
+    "program",
+    "module_id",
+    "calendar",
+    "period",
+    "walk_forward",
+    "purge",
+    "embargo_sessions",
+    "label_horizon_sessions",
+    "sealed_holdout",
+    "universe",
+    "delisting",
+    "delisting_policy_ref",
+    "labels",
+    "honest_evaluation",
+    "models",
+    "portfolio",
+    "cost_model",
+    "scoring",
+    "deflated_sharpe",
+    "error_budget",
+    "planted_signal_and_null",
+    "required_checks",
+    "features",
+    "kill_rule",
+    "metric_categories"
+  ],
+  "title": "TradingExperiment",
+  "type": "object"
+}

@@ -1,0 +1,1280 @@
+"""A gate score reads its pre-registered terms from the locked plan (ADR 0201).
+
+The cost, the kill threshold, the evidence class and the annualisation of a gate score are
+pre-registered quantities, so a caller may not choose them at scoring time. A campaign pinned
+to a research module reads them from the ``scoring`` object of that module's extension in the
+locked plan experiment the module's instance config names (``experiment_ref``). A request may
+repeat a value, but a value that differs from the plan is refused; one it omits is filled from
+the plan. The returns must be the campaign's own output: the receipt (verified against its
+stored digest) must list an output whose sha256 is the digest of the canonical JSON of the
+returns (``periods_digest``).
+
+Domain-neutral: the module decides what the terms are (its extension model validates them);
+core reads the six base terms and the optional ones it knows. ``scoring.unscored: true`` marks
+a plan that takes no score at all (no gate stage, no gate or diagnostic score, no holdout
+claim); the marker is plan content, so a digest is unscored for ever or never.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import sqlite3
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from .scoring_harness import SERIES_KINDS, StatisticCriterion
+
+SCORING_KEY = "scoring"
+# No ``live``: a gate score needs a clock-sealed run, which does not exist yet (GB-m4).
+PLAN_EVIDENCE_CLASSES = ("replay", "revised")
+
+SCORING_TERMS_MISSING = "scoring_terms_missing"
+SCORE_TERMS_DIFFER = "score_terms_differ_from_plan"
+SCORE_OUTPUT_UNBOUND = "score_output_unbound"
+CAMPAIGN_REQUIRED = "campaign_required"
+CAMPAIGN_NOT_IN_PROGRAM = "campaign_not_in_program"
+SCORE_PLAN_MISMATCH = "score_plan_mismatch"
+SCORE_PINNED_INPUT_MISSING = "score_pinned_input_missing"
+SCORE_SERIES_INCOMPLETE = "score_series_incomplete"
+SCORE_SERIES_UNPLANNED = "score_series_unplanned"
+SCORE_EVIDENCE_MISSING = "score_evidence_missing"
+SCORE_EVIDENCE_UNPLANNED = "score_evidence_unplanned"
+SCORE_EVIDENCE_UNBOUND = "score_evidence_unbound"
+SCORE_EVIDENCE_MISALIGNED = "score_evidence_misaligned"
+SCORE_DECLARATION_MISSING = "score_declaration_missing"
+SCORE_DECLARATION_UNBOUND = "score_declaration_unbound"
+SCORE_DECLARATION_RULE_MISMATCH = "score_declaration_rule_mismatch"
+SCORE_DECLARATION_BASIS_MISMATCH = "score_declaration_basis_mismatch"
+SCORE_INPUT_INVALID = "score_input_invalid"
+SCORE_STAGE_NOT_PLANNED = "score_stage_not_planned"
+SCORE_STAGE_PARTIAL = "score_stage_partial"
+SCORE_PLAN_UNSCORED = "score_plan_unscored"
+# The scoring keys that describe a score, so an unscored plan may set none of them.
+UNSCORED_EXCLUDES = (
+    "gate_stage",
+    "gate_output",
+    "series",
+    "criteria",
+    "declarations",
+    "diagnostics",
+)
+
+
+class ScoreTermsRefused(ValueError):  # noqa: N818 - condition name
+    def __init__(self, code: str, detail: str) -> None:
+        self.code = code
+        super().__init__(f"{code}: {detail}")
+
+
+# The kinds of declaration file a plan may demand from every gate stage.
+DECLARATION_KINDS = ("row_exclusion",)
+# Caps on the optional plan lists; a module's plan format may be stricter, never looser.
+MAX_CRITERIA = 8
+MAX_DECLARATIONS = 8
+MAX_DIAGNOSTICS = 32
+_IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+@dataclass(frozen=True)
+class PlanDeclaration:
+    """A declaration file the plan demands from every gate stage (``scoring.declarations``)."""
+
+    name: str
+    kind: str
+    rule_id: str
+    basis: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"name": self.name, "kind": self.kind, "rule_id": self.rule_id}
+        if self.basis is not None:
+            out["basis"] = self.basis
+        return out
+
+
+@dataclass(frozen=True)
+class PlanDiagnostic:
+    """A diagnostic the plan declares in advance (``scoring.diagnostics``). ``series`` is
+    ``None`` when the plan leaves it unset."""
+
+    label: str
+    bps_per_turn: float
+    series: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"label": self.label, "bps_per_turn": self.bps_per_turn}
+        if self.series is not None:
+            out["series"] = self.series
+        return out
+
+
+def _criterion_dict(criterion: StatisticCriterion) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "name": criterion.name,
+        "statistic": criterion.statistic,
+        "level": float(criterion.level),
+        "kill_when": criterion.kill_when,
+        "threshold": float(criterion.threshold),
+    }
+    if criterion.block_size is not None:
+        out["block_size"] = criterion.block_size
+    return out
+
+
+@dataclass(frozen=True)
+class PlanScoringTerms:
+    bps_per_turn: float
+    kill_threshold: float
+    evidence_class: str
+    periods_per_year: int
+    n_resamples: int
+    seed: int
+    experiment_id: str
+    plan_digest: str
+    # Optional plan terms; the defaults are what a plan that does not set them means.
+    series: str = "absolute"
+    criteria: tuple[StatisticCriterion, ...] = ()
+    declarations: tuple[PlanDeclaration, ...] = ()
+    diagnostics: tuple[PlanDiagnostic, ...] = ()
+    # The stage whose output must be the returns; ``None`` means any gate stage.
+    gate_stage: str | None = None
+    # The output path on the scored stage that must hold the returns; ``None`` means any output.
+    gate_output: str | None = None
+    # ``scoring.unscored: true``: the plan takes no score, ever.
+    unscored: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "bps_per_turn": self.bps_per_turn,
+            "kill_threshold": self.kill_threshold,
+            "evidence_class": self.evidence_class,
+            "periods_per_year": self.periods_per_year,
+            "n_resamples": self.n_resamples,
+            "seed": self.seed,
+            "experiment_id": self.experiment_id,
+            "plan_digest": self.plan_digest,
+        }
+        # Only non-default terms appear, so a plan without them reads exactly as before.
+        if self.series != "absolute":
+            out["series"] = self.series
+        if self.criteria:
+            out["criteria"] = [_criterion_dict(item) for item in self.criteria]
+        if self.declarations:
+            out["declarations"] = [item.as_dict() for item in self.declarations]
+        if self.diagnostics:
+            out["diagnostics"] = [item.as_dict() for item in self.diagnostics]
+        if self.gate_stage is not None:
+            out["gate_stage"] = self.gate_stage
+        if self.gate_output is not None:
+            out["gate_output"] = self.gate_output
+        if self.unscored:
+            out["unscored"] = True
+        return out
+
+
+_REFERENCE_KEYS = ("reference_return", "reference_scale")
+
+
+def _canonical(value: Any) -> bytes:
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return encoded.encode("utf-8")
+
+
+def periods_bytes(periods: list[Mapping[str, Any]]) -> bytes:
+    """The canonical bytes of a returns list: each row's ``period``, ``gross_return`` and
+    ``turnover`` only, the two numbers as floats (so ``0`` is written ``0.0``, as the score API
+    parses it), as JSON with sorted keys, compact separators and ASCII escapes. A campaign stage
+    that produces the returns writes its output file as exactly these bytes (GB-m1).
+
+    When every row also carries ``reference_return`` and ``reference_scale`` (a
+    reference-adjusted series), both are written as floats too (five keys). When no row carries
+    either, the bytes are exactly the three-key form. A key whose value is ``None`` counts as
+    absent. Rows that mix the two forms, or carry one reference key without the other, are
+    refused with ``ValueError``."""
+    present = [tuple(item.get(key) is not None for key in _REFERENCE_KEYS) for item in periods]
+    with_reference = any(any(flags) for flags in present)
+    if with_reference and not all(all(flags) for flags in present):
+        raise ValueError(
+            "every period must carry both reference_return and reference_scale, or neither"
+        )
+    rows = []
+    for item in periods:
+        row = {
+            "period": str(item["period"]),
+            "gross_return": float(item["gross_return"]),
+            "turnover": float(item["turnover"]),
+        }
+        if with_reference:
+            row["reference_return"] = float(item["reference_return"])
+            row["reference_scale"] = float(item["reference_scale"])
+        rows.append(row)
+    return _canonical(rows)
+
+
+def check_series(periods: list[Mapping[str, Any]], plan: PlanScoringTerms) -> None:
+    """Refuse returns whose form is not the plan's series. A plan that scores a reference
+    series needs both reference fields on every period (``score_series_incomplete``); an
+    absolute plan refuses periods that carry either (``score_series_unplanned``), so a reference
+    leg is never silently ignored. A ``None`` value counts as absent."""
+    carried = [
+        tuple(isinstance(row, Mapping) and row.get(key) is not None for key in _REFERENCE_KEYS)
+        for row in periods
+    ]
+    if plan.series == "absolute":
+        if any(any(flags) for flags in carried):
+            raise ScoreTermsRefused(
+                SCORE_SERIES_UNPLANNED,
+                "the periods carry a reference leg, but the locked plan scores the absolute series",
+            )
+        return
+    if not carried or not all(all(flags) for flags in carried):
+        raise ScoreTermsRefused(
+            SCORE_SERIES_INCOMPLETE,
+            f"the locked plan scores the {plan.series} series: every period needs "
+            "reference_return and reference_scale",
+        )
+
+
+def periods_digest(periods: list[Mapping[str, Any]]) -> str:
+    """sha256 of ``periods_bytes``: the digest a gate score's returns output must carry."""
+    return hashlib.sha256(periods_bytes(periods)).hexdigest()
+
+
+def series_bytes(name: str, rows: list[Mapping[str, Any]]) -> bytes:
+    """The canonical bytes of a named per-period evidence series:
+    ``{"name": ..., "rows": [{"period": str, "value": float}, ...]}`` with sorted keys, compact
+    separators and ASCII escapes. The name is inside the bytes, so one file cannot serve two
+    criteria. Only ``period`` and ``value`` of each row are written."""
+    if not isinstance(name, str) or not name:
+        raise ValueError("a series needs a non-empty name")
+    body = {
+        "name": name,
+        "rows": [{"period": str(item["period"]), "value": float(item["value"])} for item in rows],
+    }
+    return _canonical(body)
+
+
+def series_digest(name: str, rows: list[Mapping[str, Any]]) -> str:
+    """sha256 of ``series_bytes``: the digest an evidence series output must carry."""
+    return hashlib.sha256(series_bytes(name, rows)).hexdigest()
+
+
+DECLARATION_VERSION = "tessera-stage-declaration-v1"
+_DECLARATION_STRINGS = ("version", "kind", "name", "rule_id", "stage_key")
+_DECLARATION_COUNTS = ("candidate_rows", "excluded_rows")
+_DECLARATION_DIGESTS = ("excluded_digest",)
+_DECLARATION_OPTIONAL_DIGESTS = ("basis_digest",)
+_DECLARATION_KEYS = frozenset(
+    _DECLARATION_STRINGS
+    + _DECLARATION_COUNTS
+    + _DECLARATION_DIGESTS
+    + _DECLARATION_OPTIONAL_DIGESTS
+)
+_HEX = frozenset("0123456789abcdef")
+
+
+def _is_digest(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and set(value) <= _HEX
+
+
+def declaration_bytes(declaration: Mapping[str, Any]) -> bytes:
+    """The canonical bytes of a stage declaration (a gate stage's output file): exactly the keys
+    ``version``, ``kind``, ``name``, ``rule_id``, ``stage_key``, ``candidate_rows``,
+    ``excluded_rows``, ``excluded_digest`` and the optional ``basis_digest`` (omitted when
+    absent or ``None``), as JSON with sorted keys, compact separators and ASCII escapes. Counts
+    stay integers. ``stage_key`` is inside the bytes, so one stage's file cannot stand for
+    another. An unknown or missing key, another version, a non-string text field, a count that
+    is not a non-negative integer, or a malformed digest is refused with ``ValueError``."""
+    if not isinstance(declaration, Mapping):
+        raise ValueError("a declaration must be an object")
+    unknown = sorted(str(key) for key in declaration if key not in _DECLARATION_KEYS)
+    if unknown:
+        raise ValueError(f"a declaration has unknown keys: {unknown}")
+    body: dict[str, Any] = {}
+    for key in _DECLARATION_STRINGS:
+        value = declaration.get(key)
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"declaration {key} must be a non-empty string")
+        body[key] = value
+    if body["version"] != DECLARATION_VERSION:
+        raise ValueError(f"declaration version must be {DECLARATION_VERSION}")
+    for key in _DECLARATION_COUNTS:
+        value = declaration.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"declaration {key} must be a non-negative integer")
+        body[key] = value
+    for key in _DECLARATION_DIGESTS:
+        value = declaration.get(key)
+        if not _is_digest(value):
+            raise ValueError(f"declaration {key} must be a 64-hex sha256")
+        body[key] = value
+    for key in _DECLARATION_OPTIONAL_DIGESTS:
+        value = declaration.get(key)
+        if value is None:
+            continue
+        if not _is_digest(value):
+            raise ValueError(f"declaration {key} must be a 64-hex sha256")
+        body[key] = value
+    return _canonical(body)
+
+
+def declaration_digest(declaration: Mapping[str, Any]) -> str:
+    """sha256 of ``declaration_bytes``: the digest a stage's declaration output must carry."""
+    return hashlib.sha256(declaration_bytes(declaration)).hexdigest()
+
+
+def _output_digests(attempt: Mapping[str, Any]) -> set[str]:
+    found: set[str] = set()
+    for item in attempt.get("io") or ():
+        if isinstance(item, Mapping) and item.get("direction") == "output":
+            digest = item.get("sha256")
+            if isinstance(digest, str):
+                found.add(digest)
+    return found
+
+
+def check_evidence_series(
+    plan: PlanScoringTerms,
+    periods: list[Mapping[str, Any]],
+    evidence: Mapping[str, Any] | None,
+    producer: Mapping[str, Any],
+) -> dict[str, str]:
+    """Bind each plan criterion's evidence series to the attempt that produced the returns.
+
+    Returns ``{criterion name: series digest}``, in the plan's criterion order. Every plan
+    criterion needs a series (``score_evidence_missing``); a series the plan does not declare,
+    including any series under a plan with no criteria, is refused
+    (``score_evidence_unplanned``); each series' periods must be exactly the returns' periods,
+    in order (``score_evidence_misaligned``); and its ``series_digest`` must be an output of
+    ``producer``, the attempt whose output is the returns (``score_evidence_unbound``). The name
+    is inside the digested bytes, so one file cannot serve two criteria. A value that is not a
+    finite number is ``score_input_invalid``."""
+    submitted = dict(evidence or {})
+    planned = [criterion.name for criterion in plan.criteria]
+    unplanned = sorted(str(name) for name in submitted if name not in planned)
+    if unplanned:
+        raise ScoreTermsRefused(
+            SCORE_EVIDENCE_UNPLANNED,
+            f"the locked plan declares no criterion for the series {unplanned}",
+        )
+    missing = [name for name in planned if name not in submitted]
+    if missing:
+        raise ScoreTermsRefused(
+            SCORE_EVIDENCE_MISSING,
+            f"the locked plan's criteria {missing} have no evidence series",
+        )
+    expected = [str(row["period"]) for row in periods]
+    outputs = _output_digests(producer)
+    found: dict[str, str] = {}
+    for name in planned:
+        rows = submitted[name]
+        if not isinstance(rows, list) or not all(isinstance(row, Mapping) for row in rows):
+            raise ScoreTermsRefused("score_input_invalid", f"evidence series {name!r} is malformed")
+        for row in rows:
+            value = row.get("value")
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int | float)
+                or not math.isfinite(value)
+            ):
+                raise ScoreTermsRefused(
+                    "score_input_invalid",
+                    f"evidence series {name!r} has a value that is not a finite number",
+                )
+        if [str(row.get("period")) for row in rows] != expected:
+            raise ScoreTermsRefused(
+                SCORE_EVIDENCE_MISALIGNED,
+                f"evidence series {name!r} does not have exactly the returns' periods, in order",
+            )
+        digest = series_digest(name, rows)
+        if digest not in outputs:
+            raise ScoreTermsRefused(
+                SCORE_EVIDENCE_UNBOUND,
+                f"evidence series {name!r} is not an output of the attempt that produced the "
+                "returns",
+            )
+        found[name] = digest
+    return found
+
+
+def _final_succeeded_outputs(
+    receipt: Mapping[str, Any], stage_key: str
+) -> tuple[set[str] | None, str]:
+    """The output digests of ``stage_key``'s final attempt, or ``(None, reason)`` when the
+    receipt records no attempt for the stage or its final attempt did not succeed."""
+    for stage in receipt.get("stages") or ():
+        if not isinstance(stage, Mapping) or stage.get("stage_key") != stage_key:
+            continue
+        attempts = [item for item in stage.get("attempts") or () if isinstance(item, Mapping)]
+        if not attempts:
+            break
+        final = attempts[-1]
+        if final.get("status") != "succeeded":
+            return None, f"its final attempt has status {final.get('status')!r}"
+        return _output_digests(final), ""
+    return None, "the receipt records no attempt for it"
+
+
+def check_declarations(
+    plan: PlanScoringTerms,
+    receipt: Mapping[str, Any],
+    gate_stage_keys: frozenset[str] | set[str],
+    submitted: list[Mapping[str, Any]] | None,
+    pinned: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    """Bind the plan's ``scoring.declarations`` to every gate stage's output (section 4).
+
+    Every plan declaration needs one submitted declaration per gate stage of the stored spec,
+    not only the producing one (``score_declaration_missing``); its ``declaration_digest`` must
+    be an output of that stage's final succeeded attempt (``score_declaration_unbound``; the
+    ``stage_key`` is inside the bytes, so one stage's file cannot stand for another); its
+    ``kind`` and ``rule_id`` must be the plan's (``score_declaration_rule_mismatch``); and when
+    the plan names a ``basis`` its ``basis_digest`` must be the module's pinned digest of that
+    name (``score_declaration_basis_mismatch``, also when the module pins no such input). A
+    malformed declaration, ``excluded_rows > candidate_rows``, a duplicate, a declaration the
+    plan does not ask for or one for a stage that is not a gate stage is
+    ``score_input_invalid``.
+
+    The scoring route passes ``feeding_stage_keys``: the gate stages and every stage feeding
+    one through stage inputs, so "gate stage" here covers those upstream stages too.
+
+    Returns ``[{name, stage_key, digest, rule_id, candidate_rows, excluded_rows}]`` in plan
+    order, then stage key order; empty when the plan declares nothing. This proves the files
+    were output and are consistent with the plan, not that the rows were in fact left out."""
+    items = list(submitted or ())
+    planned = {item.name: item for item in plan.declarations}
+    if items and not planned:
+        raise ScoreTermsRefused(
+            SCORE_INPUT_INVALID, "the locked plan declares no stage declarations"
+        )
+    by_key: dict[tuple[str, str], tuple[Mapping[str, Any], str]] = {}
+    for item in items:
+        try:
+            digest = declaration_digest(item)
+        except ValueError as error:
+            raise ScoreTermsRefused(SCORE_INPUT_INVALID, str(error)) from None
+        name, stage_key = item["name"], item["stage_key"]
+        if item["excluded_rows"] > item["candidate_rows"]:
+            raise ScoreTermsRefused(
+                SCORE_INPUT_INVALID,
+                f"declaration {name!r} of stage {stage_key!r} excludes more rows than it had "
+                "candidates",
+            )
+        if name not in planned:
+            raise ScoreTermsRefused(
+                SCORE_INPUT_INVALID, f"the locked plan declares no declaration {name!r}"
+            )
+        if stage_key not in gate_stage_keys:
+            raise ScoreTermsRefused(
+                SCORE_INPUT_INVALID,
+                f"declaration {name!r} names stage {stage_key!r}, which is not a gate stage",
+            )
+        if (name, stage_key) in by_key:
+            raise ScoreTermsRefused(
+                SCORE_INPUT_INVALID,
+                f"declaration {name!r} of stage {stage_key!r} is submitted twice",
+            )
+        by_key[(name, stage_key)] = (item, digest)
+    found: list[dict[str, Any]] = []
+    for declared in plan.declarations:
+        for stage_key in sorted(gate_stage_keys):
+            entry = by_key.get((declared.name, stage_key))
+            if entry is None:
+                raise ScoreTermsRefused(
+                    SCORE_DECLARATION_MISSING,
+                    f"gate stage {stage_key!r} has no declaration {declared.name!r}",
+                )
+            item, digest = entry
+            outputs, reason = _final_succeeded_outputs(receipt, stage_key)
+            if outputs is None or digest not in outputs:
+                raise ScoreTermsRefused(
+                    SCORE_DECLARATION_UNBOUND,
+                    f"declaration {declared.name!r} is not an output of gate stage "
+                    f"{stage_key!r}'s final succeeded attempt" + (f" ({reason})" if reason else ""),
+                )
+            if item["kind"] != declared.kind or item["rule_id"] != declared.rule_id:
+                raise ScoreTermsRefused(
+                    SCORE_DECLARATION_RULE_MISMATCH,
+                    f"declaration {declared.name!r} of stage {stage_key!r} names another kind "
+                    "or rule than the locked plan",
+                )
+            if declared.basis is not None:
+                expected = pinned.get(declared.basis)
+                if expected is None or item.get("basis_digest") != expected:
+                    raise ScoreTermsRefused(
+                        SCORE_DECLARATION_BASIS_MISMATCH,
+                        f"declaration {declared.name!r} of stage {stage_key!r} was not read "
+                        f"from the plan's pinned input {declared.basis!r}",
+                    )
+            found.append(
+                {
+                    "name": declared.name,
+                    "stage_key": stage_key,
+                    "digest": digest,
+                    "rule_id": declared.rule_id,
+                    "candidate_rows": item["candidate_rows"],
+                    "excluded_rows": item["excluded_rows"],
+                }
+            )
+    return found
+
+
+def gate_stage_keys(spec: Any) -> frozenset[str]:
+    """The keys of a parsed campaign spec's gate stages (``experimental_inputs.is_gate_stage``)."""
+    from .experimental_inputs import is_gate_stage
+
+    return frozenset(
+        stage.key for stage in getattr(spec, "stages", None) or () if is_gate_stage(spec, stage)
+    )
+
+
+def feeding_stage_keys(spec: Any, keys: frozenset[str] | set[str]) -> frozenset[str]:
+    """``keys`` and every stage of ``spec`` that feeds one of them through any chain of stage
+    inputs (the upstream walk ``availability._fold_bounds`` makes; review F2-M2).
+
+    Used only for the pinned-input (C4) and stage-declaration (C5) checks, so a stage that does
+    the fitting cannot escape them by carrying no ``gate_evidence``. A stage input naming a
+    stage the spec lacks adds nothing."""
+    by_key = {stage.key: stage for stage in getattr(spec, "stages", None) or ()}
+    found: set[str] = set()
+    stack = list(keys)
+    while stack:
+        key = stack.pop()
+        if key in found:
+            continue
+        found.add(key)
+        for item in getattr(by_key.get(key), "inputs", None) or ():
+            upstream = getattr(item, "stage", None)
+            if getattr(item, "kind", None) == "stage" and upstream in by_key:
+                stack.append(upstream)
+    return frozenset(found)
+
+
+def producing_attempt(
+    receipt: Mapping[str, Any], digest: str, gate_stage_keys: frozenset[str] | set[str]
+) -> tuple[str, Mapping[str, Any]]:
+    """The (stage key, attempt) whose output is ``digest``, for a gate score (R-2).
+
+    Accepted only when the receipt succeeded, the output belongs to the stage's final attempt,
+    that attempt succeeded, and the stage is a gate stage of the campaign spec. Otherwise
+    ``score_output_unbound``, naming the first condition that failed."""
+    if receipt.get("status") != "succeeded":
+        raise ScoreTermsRefused(
+            SCORE_OUTPUT_UNBOUND,
+            f"the campaign's receipt has status {receipt.get('status')!r}, not 'succeeded'",
+        )
+    reasons: list[str] = []
+    for stage in receipt.get("stages") or ():
+        if not isinstance(stage, Mapping):
+            continue
+        attempts = [item for item in stage.get("attempts") or () if isinstance(item, Mapping)]
+        key = stage.get("stage_key")
+        for index, attempt in enumerate(attempts):
+            if digest not in _output_digests(attempt):
+                continue
+            if index != len(attempts) - 1:
+                reasons.append(f"stage {key!r}: the output is from a superseded attempt")
+            elif attempt.get("status") != "succeeded":
+                reasons.append(
+                    f"stage {key!r}: the producing attempt has status {attempt.get('status')!r}"
+                )
+            elif key not in gate_stage_keys:
+                reasons.append(f"stage {key!r} is not a gate stage of the campaign")
+            else:
+                return key, attempt
+    raise ScoreTermsRefused(
+        SCORE_OUTPUT_UNBOUND,
+        "; ".join(reasons)
+        if reasons
+        else "the returns are not an output of the campaign's verified receipt",
+    )
+
+
+def check_scored_stage(stage_key: Any, plan: PlanScoringTerms) -> None:
+    """When the locked plan names its scored stage (``scoring.gate_stage``), the returns must
+    come from that stage; any other gate stage is ``score_stage_not_planned`` (R2). A plan
+    that names no stage leaves any gate stage scoreable, as before."""
+    if plan.gate_stage is None:
+        return
+    if stage_key != plan.gate_stage:
+        raise ScoreTermsRefused(
+            SCORE_STAGE_NOT_PLANNED,
+            f"the returns are an output of stage {stage_key!r}, but the locked plan scores "
+            f"stage {plan.gate_stage!r}",
+        )
+
+
+def check_scored_output(
+    stage_key: Any, attempt: Mapping[str, Any], digest: str, plan: PlanScoringTerms
+) -> None:
+    """When the locked plan names its returns output (``scoring.gate_output``), the returns
+    must be the scored attempt's output recorded at that path; another output of the same
+    stage, or a stage with no output there, is ``score_output_unbound`` (review H6). A plan
+    that names no output leaves any output of the scored stage scoreable, as before."""
+    if plan.gate_output is None:
+        return
+    at_path = [
+        item
+        for item in attempt.get("io") or ()
+        if isinstance(item, Mapping)
+        and item.get("direction") == "output"
+        and item.get("path") == plan.gate_output
+    ]
+    if not at_path:
+        raise ScoreTermsRefused(
+            SCORE_OUTPUT_UNBOUND,
+            f"stage {stage_key!r} has no output at the locked plan's gate_output "
+            f"{plan.gate_output!r}",
+        )
+    if all(item.get("sha256") != digest for item in at_path):
+        raise ScoreTermsRefused(
+            SCORE_OUTPUT_UNBOUND,
+            f"the returns are an output of stage {stage_key!r}, but not its output at the "
+            f"locked plan's gate_output {plan.gate_output!r}",
+        )
+
+
+def check_scored_stage_folds(
+    connection, module_id: str | None, spec: Any, stage_key: Any
+) -> list[dict[str, str]] | None:
+    """When the campaign's module declares a split policy, the scored stage's fold locks must
+    test exactly the plan's declared test years (R2 rule 2): a single fold's stage in a
+    multi-year plan, a stage without ``gate_evidence``, a policy that cannot be read or a lock
+    that cannot be verified is ``score_stage_partial``. A module without a ``split_policy``
+    hook is not checked.
+
+    Returns ``[{"lock_id", "membership_digest"}]`` in listed order for a stage that names a
+    lock set (``split_lock_ids``), else ``None``."""
+    from .research_modules import get_module
+    from .research_split_checks import declared_split_policy, fold_years
+
+    try:
+        target = get_module(module_id).target
+    except Exception:  # noqa: BLE001 - an unregistered module cannot be checked: fail closed
+        raise ScoreTermsRefused(
+            SCORE_STAGE_PARTIAL, f"module {module_id!r} is not registered"
+        ) from None
+    if not callable(getattr(target, "split_policy", None)):
+        return None
+    stage = next(
+        (item for item in getattr(spec, "stages", None) or () if item.key == stage_key), None
+    )
+    gate = getattr(stage, "gate_evidence", None)
+    if gate is None:
+        raise ScoreTermsRefused(
+            SCORE_STAGE_PARTIAL,
+            f"stage {stage_key!r} names no fold locks (no gate_evidence), so it covers no "
+            "declared test year",
+        )
+    try:
+        lock_ids = tuple(gate.lock_ids)
+        policy = declared_split_policy(connection, module_id)
+        declared = sorted({int(year) for year in policy["test_years"]})
+        covered = sorted(fold_years(connection, lock_ids))
+    except sqlite3.OperationalError:
+        # A locked or broken database is an operational failure, not a partial stage.
+        raise
+    except Exception as error:  # noqa: BLE001 - an unreadable policy or lock fails closed
+        raise ScoreTermsRefused(
+            SCORE_STAGE_PARTIAL,
+            f"the fold years of stage {stage_key!r} cannot be verified: {str(error)[:200]}",
+        ) from None
+    if covered != declared:
+        raise ScoreTermsRefused(
+            SCORE_STAGE_PARTIAL,
+            f"stage {stage_key!r} covers test years {covered}, but the plan declares {declared}",
+        )
+    if getattr(gate, "split_lock_ids", None) is None:
+        return None
+    locks: list[dict[str, str]] = []
+    for lock_id in lock_ids:
+        row = connection.execute(
+            "SELECT membership_digest FROM gate_split_locks WHERE id=?", (lock_id,)
+        ).fetchone()
+        if row is None:  # pragma: no cover - fold_years verified every lock above
+            raise ScoreTermsRefused(SCORE_STAGE_PARTIAL, f"split lock {lock_id} is missing")
+        locks.append({"lock_id": lock_id, "membership_digest": row[0]})
+    return locks
+
+
+def bound_anywhere(receipt: Mapping[str, Any], digest: str) -> bool:
+    """Whether ``digest`` is an output of the final, succeeded attempt of any stage of a
+    succeeded receipt. Information for a diagnostic score (``source_bound``), never a gate:
+    anything malformed or unfinished is ``False``."""
+    if not isinstance(receipt, Mapping) or receipt.get("status") != "succeeded":
+        return False
+    for stage in receipt.get("stages") or ():
+        if not isinstance(stage, Mapping):
+            continue
+        attempts = [item for item in stage.get("attempts") or () if isinstance(item, Mapping)]
+        if not attempts:
+            continue
+        final = attempts[-1]
+        if final.get("status") == "succeeded" and digest in _output_digests(final):
+            return True
+    return False
+
+
+def _input_digests(attempt: Mapping[str, Any]) -> set[str]:
+    found: set[str] = set()
+    for item in attempt.get("io") or ():
+        if isinstance(item, Mapping) and item.get("direction") == "input":
+            digest = item.get("sha256")
+            if isinstance(digest, str):
+                found.add(digest)
+    return found
+
+
+def plan_pinned_inputs(connection, module_id: str) -> dict[str, str]:
+    """The input digests the module's locked plan pins for its gate stage (D-7).
+
+    Read through the module's optional ``gate_pinned_inputs(config, *, resolve)`` hook, over
+    the locked plan its config names (like ``split_policy``). A module without the hook pins
+    nothing. A hook that fails, or returns anything but name -> sha256 pairs, fails closed."""
+    from .research_experiments import locked_experiment_extension
+    from .research_module_state import get_state
+    from .research_modules import get_module
+
+    try:
+        target = get_module(module_id).target
+    except Exception:  # noqa: BLE001 - an unregistered module cannot vouch for its pins
+        raise ScoreTermsRefused(
+            SCORE_PINNED_INPUT_MISSING, f"module {module_id} is not registered"
+        ) from None
+    hook = getattr(target, "gate_pinned_inputs", None)
+    if not callable(hook):
+        return {}
+    config = (get_state(connection, module_id) or {}).get("config") or {}
+
+    def resolve(experiment_id: str, content_digest: str, namespace: str) -> dict[str, Any]:
+        return locked_experiment_extension(connection, experiment_id, content_digest, namespace)
+
+    try:
+        pinned = hook(config, resolve=resolve)
+    except Exception as error:  # noqa: BLE001 - any failure to read the plan fails closed
+        raise ScoreTermsRefused(
+            SCORE_PINNED_INPUT_MISSING,
+            f"the module's pinned inputs cannot be read: {str(error)[:200]}",
+        ) from None
+    if not isinstance(pinned, Mapping) or not all(
+        isinstance(name, str)
+        and isinstance(digest, str)
+        and len(digest) == 64
+        and all(char in "0123456789abcdef" for char in digest)
+        for name, digest in pinned.items()
+    ):
+        raise ScoreTermsRefused(
+            SCORE_PINNED_INPUT_MISSING, "the module's pinned inputs are not name -> sha256 pairs"
+        )
+    return dict(pinned)
+
+
+def check_pinned_inputs(attempt: Mapping[str, Any], pinned: Mapping[str, str]) -> None:
+    """Refuse a gate score unless the producing attempt received every pinned digest as an
+    input (D-7). This proves the pinned file was delivered to the attempt, not that the
+    stage's code applied it."""
+    received = _input_digests(attempt)
+    missing = sorted(name for name, digest in pinned.items() if digest not in received)
+    if missing:
+        raise ScoreTermsRefused(
+            SCORE_PINNED_INPUT_MISSING,
+            "the producing gate attempt did not receive the plan's pinned input(s): "
+            + ", ".join(missing),
+        )
+
+
+def check_pinned_inputs_all(
+    receipt: Mapping[str, Any],
+    gate_stage_keys: frozenset[str] | set[str],
+    pinned: Mapping[str, str],
+    *,
+    producer_exempt_outside: frozenset[str] | set[str] | None = None,
+) -> None:
+    """Refuse a gate score unless every gate stage's final attempt succeeded and received
+    every pinned digest as an input (spec 24.5).
+
+    When ``producer_exempt_outside`` is given (the true gate stages), a stage outside it whose
+    final succeeded attempt output a pinned digest produced that pin, so it owes no delivery of
+    that pin (review F2-fix1: the upstream stage writing the pinned policy). It still owes every
+    other pin; a gate stage is never exempt.
+
+    A gate stage the receipt does not record, a final attempt that did not succeed, or a
+    missing pin fails closed with ``score_pinned_input_missing`` naming the stage and pins.
+    Like ``check_pinned_inputs``, this proves delivery, not that the stage applied the file.
+    The scoring route passes ``feeding_stage_keys``, so stages feeding a gate stage are bound
+    too."""
+    if not pinned:
+        return
+    stages: dict[Any, Mapping[str, Any]] = {}
+    for stage in receipt.get("stages") or ():
+        if isinstance(stage, Mapping):
+            stages[stage.get("stage_key")] = stage
+    for key in sorted(gate_stage_keys):
+        stage = stages.get(key)
+        attempts = [
+            item for item in ((stage or {}).get("attempts") or ()) if isinstance(item, Mapping)
+        ]
+        if not attempts:
+            raise ScoreTermsRefused(
+                SCORE_PINNED_INPUT_MISSING,
+                f"gate stage {key!r} has no attempt in the receipt, so it did not receive the "
+                "plan's pinned input(s): " + ", ".join(sorted(pinned)),
+            )
+        final = attempts[-1]
+        if final.get("status") != "succeeded":
+            raise ScoreTermsRefused(
+                SCORE_PINNED_INPUT_MISSING,
+                f"gate stage {key!r}'s final attempt has status {final.get('status')!r}, so "
+                "its receipt of the plan's pinned input(s) does not count: "
+                + ", ".join(sorted(pinned)),
+            )
+        received = _input_digests(final)
+        if producer_exempt_outside is not None and key not in producer_exempt_outside:
+            received |= _output_digests(final)
+        missing = sorted(name for name, digest in pinned.items() if digest not in received)
+        if missing:
+            raise ScoreTermsRefused(
+                SCORE_PINNED_INPUT_MISSING,
+                f"gate stage {key!r}'s final attempt did not receive the plan's pinned "
+                "input(s): " + ", ".join(missing),
+            )
+
+
+def check_receipt_plan(connection, module_id: str, receipt: Mapping[str, Any], plan) -> None:
+    """Refuse a gate score unless the receipt ran under the plan it is scored against (R-1).
+
+    The receipt's ``config_digest`` must equal the module's current config digest (the config
+    whose ``experiment_ref`` named ``plan``); a receipt without one is refused, never treated as
+    matching. The receipt must also carry its ``experiments`` bindings, one of which must be the
+    plan's own plan binding (``role == "plan"``, same experiment id and content digest: admission
+    requires a binding's role to equal the experiment's kind, so a plan is never bound as
+    ``gate``), and none may name another version of that plan. A receipt without the section is
+    refused, never treated as binding the plan (review m-3)."""
+    from .research_module_state import get_state
+
+    current = (get_state(connection, module_id) or {}).get("config_digest")
+    recorded = receipt.get("config_digest")
+    if not isinstance(recorded, str) or not recorded:
+        raise ScoreTermsRefused(
+            SCORE_PLAN_MISMATCH, "the campaign's receipt names no module config digest"
+        )
+    if not isinstance(current, str) or recorded != current:
+        raise ScoreTermsRefused(
+            SCORE_PLAN_MISMATCH,
+            "the campaign ran under a module config other than the one that binds the plan",
+        )
+    if "experiments" not in receipt:
+        raise ScoreTermsRefused(
+            SCORE_PLAN_MISMATCH, "the campaign's receipt carries no experiment bindings"
+        )
+    bindings = receipt.get("experiments")
+    if not isinstance(bindings, list) or not any(
+        isinstance(item, Mapping)
+        and item.get("role") == "plan"
+        and item.get("experiment_id") == plan.experiment_id
+        and item.get("content_digest") == plan.plan_digest
+        for item in bindings
+    ):
+        raise ScoreTermsRefused(
+            SCORE_PLAN_MISMATCH, "the campaign's receipt does not bind the plan"
+        )
+    # The spec may not also bind another version of the same plan (GB-M1).
+    if any(
+        isinstance(item, Mapping)
+        and item.get("experiment_id") == plan.experiment_id
+        and item.get("content_digest") != plan.plan_digest
+        for item in bindings
+    ):
+        raise ScoreTermsRefused(
+            SCORE_PLAN_MISMATCH,
+            "the campaign's spec also bound a version of the plan other than the locked one",
+        )
+
+
+def _integer(value: Any, name: str, minimum: int, maximum: int | None) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < minimum
+        or (maximum is not None and value > maximum)
+    ):
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING, f"the plan's scoring.{name} is missing or invalid"
+        )
+    return value
+
+
+def _number(value: Any, name: str, *, minimum: float | None = None) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        raise ScoreTermsRefused(SCORING_TERMS_MISSING, f"the plan's scoring.{name} is not a number")
+    if minimum is not None and value < minimum:
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING, f"the plan's scoring.{name} is below {minimum}"
+        )
+    return float(value)
+
+
+def _invalid(key: str) -> ScoreTermsRefused:
+    return ScoreTermsRefused(SCORING_TERMS_MISSING, f"the plan's scoring.{key} is invalid")
+
+
+def _entries(
+    terms: Mapping[str, Any], key: str, cap: int, allowed: frozenset[str], required: frozenset[str]
+) -> list[Mapping[str, Any]] | None:
+    """The plan's optional list ``key``: absent gives ``None``; otherwise a list of 1 to ``cap``
+    objects with only ``allowed`` keys and every ``required`` key, else refused."""
+    if key not in terms:
+        return None
+    value = terms[key]
+    if not isinstance(value, list) or not 1 <= len(value) <= cap:
+        raise _invalid(key)
+    for item in value:
+        if not isinstance(item, Mapping) or not required <= set(item) <= allowed:
+            raise _invalid(key)
+    return value
+
+
+def _identifier(value: Any, key: str) -> str:
+    if not isinstance(value, str) or not _IDENTIFIER.fullmatch(value):
+        raise _invalid(key)
+    return value
+
+
+def _finite(value: Any, key: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        raise _invalid(key)
+    return float(value)
+
+
+def _distinct(names: list[str], key: str) -> None:
+    if len(set(names)) != len(names):
+        raise _invalid(key)
+
+
+def _plan_series(terms: Mapping[str, Any]) -> str:
+    if "series" not in terms:
+        return "absolute"
+    value = terms["series"]
+    if (
+        not isinstance(value, Mapping)
+        or set(value) != {"kind"}
+        or value["kind"] not in SERIES_KINDS
+    ):
+        raise _invalid("series")
+    return value["kind"]
+
+
+def _plan_gate_stage(terms: Mapping[str, Any]) -> str | None:
+    """The optional ``scoring.gate_stage``: absent means any gate stage; present, it must be a
+    campaign stage key (the campaign ``Key`` pattern), else the plan's terms are invalid."""
+    from .campaign_models import KEY_PATTERN
+
+    if "gate_stage" not in terms:
+        return None
+    value = terms["gate_stage"]
+    if not isinstance(value, str) or re.fullmatch(KEY_PATTERN, value) is None:
+        raise _invalid("gate_stage")
+    return value
+
+
+def scoring_marks_unscored(terms: Any) -> bool:
+    """Whether a raw ``scoring`` object marks its plan unscored (exactly JSON ``true``). Reads
+    nothing else, so a refusal keyed on it does not depend on the other terms parsing."""
+    return isinstance(terms, Mapping) and terms.get("unscored") is True
+
+
+def receipt_binds_unscored_plan(connection, receipt: Mapping[str, Any]) -> bool:
+    """Whether any ``role: plan`` binding on ``receipt`` names a stored plan version (any
+    status, superseded included) whose extension's ``scoring`` marks it unscored. The marker is
+    digested content, so a run under that digest never scores, whatever the module's plan is
+    now. Unreadable stored content is skipped; the current-plan rule still stands."""
+    bindings = receipt.get("experiments")
+    if not isinstance(bindings, list):
+        return False
+    for item in bindings:
+        if not isinstance(item, Mapping) or item.get("role") != "plan":
+            continue
+        rows = connection.execute(
+            "SELECT content_json FROM experiment_definition_versions "
+            "WHERE experiment_id=? AND content_digest=?",
+            (item.get("experiment_id"), item.get("content_digest")),
+        ).fetchall()
+        for row in rows:
+            try:
+                extensions = json.loads(row["content_json"]).get("extensions") or {}
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if isinstance(extensions, Mapping) and any(
+                isinstance(extension, Mapping)
+                and scoring_marks_unscored(extension.get(SCORING_KEY))
+                for extension in extensions.values()
+            ):
+                return True
+    return False
+
+
+def _plan_unscored(terms: Mapping[str, Any]) -> bool:
+    """The optional ``scoring.unscored``: absent means a scored plan; present, it must be
+    ``true`` and stand beside none of the keys that describe a score, else the plan's terms
+    are invalid (one plan, one encoding, one digest)."""
+    if "unscored" not in terms:
+        return False
+    if terms["unscored"] is not True or any(key in terms for key in UNSCORED_EXCLUDES):
+        raise _invalid("unscored")
+    return True
+
+
+def _plan_gate_output(terms: Mapping[str, Any]) -> str | None:
+    """The optional ``scoring.gate_output``: absent means any output of the scored stage;
+    present, it must be a relative POSIX path with no empty, ``.`` or ``..`` segment and no
+    leading or trailing whitespace. ``check_scored_output`` compares it exactly with the
+    recorded (declared) output path, which may in principle carry edge whitespace; a plan path
+    with it would refuse every score or bind a path that only looks like another, so it is
+    invalid. ``plan_scoring_terms`` also requires ``gate_stage`` beside it."""
+    from .campaign_models import folder_path_problem
+
+    if "gate_output" not in terms:
+        return None
+    value = terms["gate_output"]
+    if (
+        not isinstance(value, str)
+        or len(value) > 4000
+        or value != value.strip()
+        or folder_path_problem(value) is not None
+    ):
+        raise _invalid("gate_output")
+    return value
+
+
+def _plan_criteria(terms: Mapping[str, Any]) -> tuple[StatisticCriterion, ...]:
+    key = "criteria"
+    entries = _entries(
+        terms,
+        key,
+        MAX_CRITERIA,
+        frozenset({"name", "statistic", "level", "block_size", "kill_when", "threshold"}),
+        frozenset({"name", "statistic", "level", "kill_when", "threshold"}),
+    )
+    if entries is None:
+        return ()
+    criteria = []
+    for item in entries:
+        # ``StatisticCriterion`` refuses an unknown statistic or kill rule, a level outside
+        # (0.5, 1), a block size below 1 and a non-finite threshold; each fails closed here.
+        try:
+            criteria.append(
+                StatisticCriterion(
+                    name=_identifier(item["name"], key),
+                    statistic=item["statistic"],
+                    level=_finite(item["level"], key),
+                    block_size=item.get("block_size"),
+                    kill_when=item["kill_when"],
+                    threshold=_finite(item["threshold"], key),
+                )
+            )
+        except ValueError:
+            raise _invalid(key) from None
+    _distinct([item.name for item in criteria], key)
+    return tuple(criteria)
+
+
+def _plan_declarations(terms: Mapping[str, Any]) -> tuple[PlanDeclaration, ...]:
+    key = "declarations"
+    entries = _entries(
+        terms,
+        key,
+        MAX_DECLARATIONS,
+        frozenset({"name", "kind", "rule_id", "basis"}),
+        frozenset({"name", "kind", "rule_id"}),
+    )
+    if entries is None:
+        return ()
+    declarations = []
+    for item in entries:
+        rule_id = item["rule_id"]
+        basis = item.get("basis")
+        if (
+            item["kind"] not in DECLARATION_KINDS
+            or not isinstance(rule_id, str)
+            or not 1 <= len(rule_id) <= 200
+        ):
+            raise _invalid(key)
+        declarations.append(
+            PlanDeclaration(
+                name=_identifier(item["name"], key),
+                kind=item["kind"],
+                rule_id=rule_id,
+                basis=None if basis is None else _identifier(basis, key),
+            )
+        )
+    _distinct([item.name for item in declarations], key)
+    return tuple(declarations)
+
+
+def _plan_diagnostics(terms: Mapping[str, Any]) -> tuple[PlanDiagnostic, ...]:
+    key = "diagnostics"
+    entries = _entries(
+        terms,
+        key,
+        MAX_DIAGNOSTICS,
+        frozenset({"label", "bps_per_turn", "series"}),
+        frozenset({"label", "bps_per_turn"}),
+    )
+    if entries is None:
+        return ()
+    diagnostics = []
+    for item in entries:
+        label = _identifier(item["label"], key)
+        bps = _finite(item["bps_per_turn"], key)
+        series = item.get("series")
+        # ``gate`` would make a diagnostic read like the gate score (section 5).
+        if label == "gate" or bps < 0 or (series is not None and series not in SERIES_KINDS):
+            raise _invalid(key)
+        diagnostics.append(PlanDiagnostic(label=label, bps_per_turn=bps, series=series))
+    _distinct([item.label for item in diagnostics], key)
+    return tuple(diagnostics)
+
+
+def plan_scoring_object(connection, module_id: str | None) -> tuple[str, str, Mapping[str, Any]]:
+    """The experiment id, digest and raw ``scoring`` object of ``module_id``'s current locked
+    plan; refused as ``plan_scoring_terms`` documents."""
+    from .research_experiments import check_experiment_binding
+    from .research_module_state import get_state
+    from .research_modules import module_namespace
+    from .store import Conflict
+
+    if not module_id:
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING,
+            "a gate score needs a campaign pinned to a research module whose locked plan "
+            "declares scoring terms",
+        )
+    config = (get_state(connection, module_id) or {}).get("config") or {}
+    ref = config.get("experiment_ref") if isinstance(config, Mapping) else None
+    if not isinstance(ref, str) or "@" not in ref:
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING, f"module {module_id} has no locked plan in its config"
+        )
+    experiment_id, digest = ref.split("@", 1)
+    try:
+        version = check_experiment_binding(connection, experiment_id, digest)
+        extensions = json.loads(version["content_json"]).get("extensions") or {}
+    except (Conflict, ValueError, TypeError) as error:
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING, f"the module's locked plan cannot be read: {error}"
+        ) from None
+    extension = extensions.get(module_namespace(module_id))
+    terms = extension.get(SCORING_KEY) if isinstance(extension, Mapping) else None
+    if not isinstance(terms, Mapping):
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING, f"the locked plan of {module_id} declares no scoring terms"
+        )
+    return experiment_id, digest, terms
+
+
+def plan_unscored(connection, module_id: str | None) -> bool:
+    """Whether ``module_id``'s current locked plan marks ``scoring.unscored``. Any failure to
+    read the plan means "not unscored", so the ordinary rules (which demand a gate stage) apply."""
+    try:
+        _, _, terms = plan_scoring_object(connection, module_id)
+    except ScoreTermsRefused:
+        return False
+    return scoring_marks_unscored(terms)
+
+
+def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
+    """The locked plan's scoring terms for a campaign pinned to ``module_id``; refuses when the
+    campaign names no module, the module's config binds no locked plan, the plan was superseded
+    since, or its extension carries no ``scoring`` terms."""
+    experiment_id, digest, terms = plan_scoring_object(connection, module_id)
+    evidence = terms.get("evidence_class")
+    if evidence not in PLAN_EVIDENCE_CLASSES:
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING, "the plan's scoring.evidence_class is invalid"
+        )
+    per_year = terms.get("periods_per_year")
+    if isinstance(per_year, bool) or not isinstance(per_year, int) or per_year < 1:
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING, "the plan's scoring.periods_per_year is invalid"
+        )
+    read = PlanScoringTerms(
+        bps_per_turn=_number(terms.get("bps_per_turn"), "bps_per_turn", minimum=0.0),
+        kill_threshold=_number(terms.get("kill_threshold"), "kill_threshold"),
+        evidence_class=evidence,
+        periods_per_year=per_year,
+        # The bootstrap is pre-registered too, so a caller cannot search seeds (R-4).
+        n_resamples=_integer(terms.get("n_resamples"), "n_resamples", 20, 5000),
+        seed=_integer(terms.get("seed"), "seed", 0, None),
+        experiment_id=experiment_id,
+        plan_digest=digest,
+        series=_plan_series(terms),
+        criteria=_plan_criteria(terms),
+        declarations=_plan_declarations(terms),
+        diagnostics=_plan_diagnostics(terms),
+        gate_stage=_plan_gate_stage(terms),
+        gate_output=_plan_gate_output(terms),
+        unscored=_plan_unscored(terms),
+    )
+    if read.gate_output is not None and read.gate_stage is None:
+        # The plan model refuses this pairing; a stored plan carrying it fails closed, since
+        # the path would otherwise bind on whichever gate stage matched first.
+        raise ScoreTermsRefused(
+            SCORING_TERMS_MISSING,
+            "the plan's scoring.gate_output requires scoring.gate_stage, the stage whose "
+            "output it names",
+        )
+    return read
+
+
+def resolve_terms(requested: Mapping[str, Any], plan: PlanScoringTerms) -> dict[str, Any]:
+    """The plan's terms, after refusing any requested value that differs from them."""
+    chosen = {
+        "bps_per_turn": plan.bps_per_turn,
+        "kill_threshold": plan.kill_threshold,
+        "evidence_class": plan.evidence_class,
+        "periods_per_year": plan.periods_per_year,
+        "n_resamples": plan.n_resamples,
+        "seed": plan.seed,
+    }
+    for key, value in chosen.items():
+        asked = requested.get(key)
+        if asked is not None and asked != value:
+            raise ScoreTermsRefused(
+                SCORE_TERMS_DIFFER,
+                f"{key} {asked!r} differs from the locked plan's {value!r}; a gate score "
+                "uses the pre-registered terms",
+            )
+    return chosen
+
+
+def planned_diagnostic_terms(
+    requested: Mapping[str, Any],
+    requested_series: str | None,
+    plan: PlanScoringTerms,
+    diagnostic: PlanDiagnostic,
+) -> tuple[dict[str, Any], str]:
+    """A plan-declared diagnostic's terms and series: ``bps_per_turn`` and ``series`` from the
+    diagnostic (``absolute`` when it sets none), every other term from the plan. A requested
+    value that differs is refused (``score_terms_differ_from_plan``), so a caller cannot
+    search a planned diagnostic's cost or seed."""
+    chosen = {
+        "bps_per_turn": diagnostic.bps_per_turn,
+        "kill_threshold": plan.kill_threshold,
+        "evidence_class": plan.evidence_class,
+        "periods_per_year": plan.periods_per_year,
+        "n_resamples": plan.n_resamples,
+        "seed": plan.seed,
+    }
+    series = diagnostic.series or "absolute"
+    for key, value in (*chosen.items(), ("series", series)):
+        asked = requested_series if key == "series" else requested.get(key)
+        if asked is not None and asked != value:
+            raise ScoreTermsRefused(
+                SCORE_TERMS_DIFFER,
+                f"{key} {asked!r} differs from the locked plan's {value!r} for diagnostic "
+                f"{diagnostic.label!r}; a planned diagnostic uses the pre-registered terms",
+            )
+    return chosen, series

@@ -3,6 +3,7 @@
 Synthetic fixtures test bookkeeping, not scientific performance.
 """
 
+import json
 import sqlite3
 from copy import deepcopy
 
@@ -504,3 +505,61 @@ def test_legacy_bindings_are_labelled(tmp_path):
     assert rows[evaluation["id"]]["evaluation_report"]["evidence_binding"] == (
         "unbound_caller_reported_legacy"
     )
+
+
+def test_a_bound_gate_naming_the_anchor_locks_own_digest_does_not_match_a_set_record(
+    tmp_path, monkeypatch, capsys
+):
+    """A lock-set record carries the set digest under its anchor lock (gate-v2 H8).
+
+    A bound gate is evaluated on a replicate group, not on a record. The evaluator
+    refuses a set digest against the anchor's own (``split_mismatch``), and the real
+    path never gets there: a series holding a lock-set binding is refused outright.
+    """
+    from tessera_control.gate_evidence_splits import lock_set_digest
+
+    set_digest = lock_set_digest([(LOCK, DIGEST), (REF, "2" * 64)])
+    p = protocol()
+    g = only(run(p, record(p), {GROUP: facts(membership_digest=set_digest)}))
+    assert g["status"] == "inconclusive" and g["reason"] == "split_mismatch"
+
+    j = linked_journey(tmp_path, monkeypatch, capsys)
+    j.assess()
+    exp_variant = seed(j)
+    connection = sqlite3.connect(j.state / "tessera.sqlite3")
+    attempt_id = connection.execute(
+        "SELECT id FROM research_experiment_admitted_attempts WHERE variant_id=?",
+        (exp_variant,),
+    ).fetchone()[0]
+    connection.close()
+    locks = [
+        {"lock_id": LOCK, "membership_digest": DIGEST, "member_count": 1},
+        {"lock_id": REF, "membership_digest": "2" * 64, "member_count": 1},
+    ]
+    metrics = json.dumps(
+        [{"locks": locks, "name": "ece", "partition": "test", "unit": "fraction"}],
+        sort_keys=True,
+    )
+    sql(
+        j,
+        [
+            (
+                "INSERT INTO gate_attempt_split_bindings (attempt_id,project_id,lock_id,"
+                "membership_digest,attempt_state_at_binding,bound_at,bound_by_principal_id,"
+                "seed,metrics_json) VALUES (?,?,?,?,'admitted',?,?,?,?)",
+                (
+                    attempt_id,
+                    j.project["id"],
+                    LOCK,
+                    set_digest,
+                    "2026-01-01T00:00:00Z",
+                    "p",
+                    0,
+                    metrics,
+                ),
+            )
+        ],
+    )
+    _, r = bound_plan(j, exp_variant)
+    detail = j.propose(j.scope("evaluation", evaluation=r), status=409)["detail"]
+    assert "split_lock_set_unsupported" in detail

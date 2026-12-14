@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Any
 
 CAMPAIGN_SUBMISSIONS_SCHEMA_VERSION = 76
-# Literal: must equal the highest registered constant (SALAD_CLAIM_NONCE_INDEX_SCHEMA_VERSION,
+# Literal: must equal the highest registered constant (PLATFORM_STORAGE_SCHEMA_VERSION,
 # below).
-LATEST_SCHEMA_VERSION = 98
+LATEST_SCHEMA_VERSION = 100
 LOCAL_ORG_ID = "org_local"
 
 
@@ -2354,3 +2354,73 @@ def migrate_salad_claim_nonce_index(connection: sqlite3.Connection) -> None:
 
 
 MIGRATIONS.setdefault(SALAD_CLAIM_NONCE_INDEX_SCHEMA_VERSION - 1, migrate_salad_claim_nonce_index)
+
+# Research-module instance state (ADR 0192, schema 99: renumbered at merge from 94, and again
+# from 97, which main's Salad true-up owns, so the chain stays contiguous after the Salad
+# claim nonce index at 98): enabled/disabled rows, validated config and config digest, governed change
+# proposals (kept once decided), and the append-only delegated module-decision ledger. Additive
+# and idempotent. If another change owns 99 when branches merge, raise
+# RESEARCH_MODULES_SCHEMA_VERSION, LATEST_SCHEMA_VERSION (the literal near the top) and the
+# fresh-database INSERT in store.py.
+RESEARCH_MODULES_SCHEMA_VERSION = 99
+
+
+def migrate_research_modules_schema(connection: sqlite3.Connection) -> None:
+    from .research_module_state import create_research_module_state_schema
+
+    create_research_module_state_schema(connection)
+    connection.execute(
+        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
+        WHERE singleton=1 AND EXISTS (
+            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
+        )"""
+    )
+    connection.execute(
+        "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
+        (RESEARCH_MODULES_SCHEMA_VERSION,),
+    )
+
+
+def claim_schema_version(key: int, migration) -> None:
+    """Register a migration from ``key`` to ``key + 1``, refusing a key already claimed.
+
+    Not ``setdefault``: a silent no-op on a merge collision would stamp the version without
+    the second change's tables. Two changes claiming the same version fail loudly at import.
+    """
+    if key in MIGRATIONS:
+        raise RuntimeError(
+            f"schema version {key + 1} is already claimed; renumber the later migration"
+        )
+    MIGRATIONS[key] = migration
+
+
+claim_schema_version(RESEARCH_MODULES_SCHEMA_VERSION - 1, migrate_research_modules_schema)
+
+# Platform storage references (backup by reference, upload records, licence policies;
+# platform storage ADR 0245; schema 100: renumbered at merge from 95, and again
+# from 98, which main's Salad claim nonce index owns, so the chain stays contiguous after
+# research modules at 99).
+# Additive and idempotent: three new tables (tenant and project scoped) and their indexes, no
+# existing CHECK rebuilt. Renumber if another change owns 100: raise
+# PLATFORM_STORAGE_SCHEMA_VERSION, LATEST_SCHEMA_VERSION and the fresh-database INSERT in
+# store.py, and append (never edit) the fingerprint in tests/test_schema_fingerprint.py.
+PLATFORM_STORAGE_SCHEMA_VERSION = 100
+
+
+def migrate_platform_storage_schema(connection: sqlite3.Connection) -> None:
+    from .storage_refs import create_platform_storage_schema
+
+    create_platform_storage_schema(connection)
+    connection.execute(
+        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
+        WHERE singleton=1 AND EXISTS (
+            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
+        )"""
+    )
+    connection.execute(
+        "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
+        (PLATFORM_STORAGE_SCHEMA_VERSION,),
+    )
+
+
+claim_schema_version(PLATFORM_STORAGE_SCHEMA_VERSION - 1, migrate_platform_storage_schema)

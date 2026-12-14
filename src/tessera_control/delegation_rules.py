@@ -84,10 +84,21 @@ def committed_cents(connection: sqlite3.Connection, delegation_id: str) -> int:
 
 
 def approval_count(connection: sqlite3.Connection, delegation_id: str) -> int:
-    """Campaigns approved under this delegation, cancelled ones included (what ``max_approvals``
-    limits and what the owner is shown)."""
+    """Campaigns approved under this delegation, cancelled ones included, plus research-module
+    changes and experiment versions approved under it (ADR 0192, 0194): what
+    ``max_approvals`` limits and what the owner is shown."""
     row = connection.execute(f"SELECT COUNT(*) {_APPROVED_UNDER}", (delegation_id,)).fetchone()
-    return int(row[0])
+    modules = connection.execute(
+        """SELECT COUNT(*) FROM research_module_delegated_decisions
+        WHERE delegation_id=? AND outcome='approved'""",
+        (delegation_id,),
+    ).fetchone()
+    experiments = connection.execute(
+        """SELECT COUNT(*) FROM experiment_definition_delegated_decisions
+        WHERE delegation_id=? AND outcome='approved'""",
+        (delegation_id,),
+    ).fetchone()
+    return int(row[0]) + int(modules[0]) + int(experiments[0])
 
 
 def digest_approval_count(
@@ -461,3 +472,55 @@ def _evaluate_gate(connection, delegation, campaign, rule_name, now) -> GateEval
             False, None, (f"outcome_{basis['outcome']}_unmapped",), rule_name, basis
         )
     return GateEvaluation(True, decision, (), rule_name, basis)
+
+
+def evaluate_module_rule(
+    terms: DelegationTerms | None,
+    action: str,
+    module_id: str,
+    config_digest: str | None = None,
+) -> list[str]:
+    """Reasons a module change is outside a delegation; empty when the written rule covers it."""
+    if terms is None or terms.module_rule is None:
+        return ["no_module_rule"]
+    rule = terms.module_rule
+    reasons: list[str] = []
+    if action not in rule.actions:
+        reasons.append("action_not_allowed")
+    if module_id not in rule.module_ids:
+        reasons.append("module_not_allowed")
+    if (
+        rule.config_digests is not None
+        and action in {"enable", "configure"}
+        and config_digest not in rule.config_digests
+    ):
+        reasons.append("config_not_allowed")
+    return reasons
+
+
+def evaluate_experiment_rule(
+    terms: DelegationTerms | None,
+    kind: str,
+    amendment: bool,
+    *,
+    experiment_id: str | None = None,
+    namespaces: tuple[str, ...] = (),
+) -> list[str]:
+    """Reasons an experiment lock or reject is outside a delegation.
+
+    Empty when the rule covers it. ``namespaces`` are the module extension namespaces the version
+    carries; with a ``namespaces`` scope each must be listed (review 2, M-10).
+    """
+    if terms is None or terms.experiment_rule is None:
+        return ["no_experiment_rule"]
+    rule = terms.experiment_rule
+    reasons: list[str] = []
+    if kind not in rule.kinds:
+        reasons.append("experiment_kind_not_allowed")
+    if amendment and not rule.amendments:
+        reasons.append("experiment_amendment_not_allowed")
+    if rule.experiment_ids is not None and experiment_id not in rule.experiment_ids:
+        reasons.append("experiment_not_allowed")
+    if rule.namespaces is not None and any(name not in rule.namespaces for name in namespaces):
+        reasons.append("experiment_namespace_not_allowed")
+    return reasons

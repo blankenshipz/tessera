@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "profiles": {
+    "private-primary": {
+      "backend_kind": "s3-compatible-v1",
+      "provider_label": "s3-other",
+      "cloud": "example-cloud",
+      "region": "region-1",
+      "endpoint_host": "s3.region-1.storage.example",
+      "bucket": "example-private-bucket",
+      "prefix": "tessera",
+      "audience": "private",
+      "lock": {"mode": "governance", "retain_days": 365},
+      "credentials": {
+        "access_key_id": "credential-ref:example-uploader-key-id",
+        "secret_access_key": "credential-ref:example-uploader-secret"
+      }
+    }
+  },
+  "placement": {
+    "dated_record": "private-primary",
+    "dated_licensed": "private-primary",
+    "dated_cut": "private-primary"
+  }
+}

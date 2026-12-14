@@ -213,8 +213,10 @@ from .experiment_budgets import budget_status
 from .external_operations import current_operation_reconciliation
 from .grant_release import campaign_actor, release_expired_terminal_grants
 from .image_provenance import IMAGE_PROVENANCE_EVENT, image_provenance
+from .plan_seals import PlanSealRefused
 from .provider_fetch_record import OUTPUT_NAME as PROVIDER_FETCH_OUTPUT
 from .remote_execution_models import TargetPolicy
+from .research_modules import ModulePinRefused, check_spec_module
 from .snapshot_composition import composed_inventory
 from .sqlite_diagnostics import log_sqlite_error, loop_error_label
 from .store import Conflict, Forbidden, NotFound, _parse_utc, _utc_string, canonical_digest
@@ -868,6 +870,14 @@ class CampaignRunner:
             assert verdict.reason is not None
             self._block_stored_spec(campaign["id"], verdict.reason, verdict.detail)
             return None
+        if getattr(verdict.spec, "module_id", None) is not None:
+            # ADR 0192: a pinned module must still be live and unchanged while the campaign
+            # runs; a disabled or upgraded module fails it with the module code.
+            try:
+                check_spec_module(verdict.spec)
+            except ModulePinRefused as error:
+                self._finish(campaign, "failed", reason=error.code)
+                return None
         return _Ctx(
             campaign, verdict.spec, None if approval is None else dict(approval), max(count - 1, 0)
         )
@@ -5205,11 +5215,28 @@ class CampaignRunner:
         """ADR 0068: re-check sealed partitions when the release is about to be created.
 
         A campaign approved before another campaign opened its claim (or before a holdout
-        stage's outputs existed) is refused here, before anything is released."""
+        stage's outputs existed) is refused here, before anything is released. Unreadable plan
+        seals fail the attempt too: nothing is released on a guess. So does a
+        holdout stage on a plan-sealed snapshot that is not (or no longer) the plan's claim."""
         with self.store.runner_connection() as connection:
-            reason = holdout.sealed_input_refusal(
-                connection, ctx.campaign["project_id"], spec_stage
-            )
+            try:
+                reason = holdout.sealed_input_refusal(
+                    connection, ctx.campaign["project_id"], spec_stage
+                )
+                # The plan check runs only when no input is refused, so an input refusal is
+                # reported even if the plan check would raise (rule 5's order).
+                if reason is None:
+                    planned = holdout.plan_holdout_refusal(
+                        connection,
+                        ctx.spec,
+                        spec_stage,
+                        ctx.campaign["id"],
+                        project_id=ctx.campaign["project_id"],
+                    )
+                    if planned is not None:
+                        reason = f"{planned[0]}: {planned[1]}"
+            except PlanSealRefused as error:
+                reason = str(error)
         if reason is None:
             return False
         self._attempt_failed(ctx, spec_stage.key, attempt, holdout.SEALED_PARTITION, reason)
@@ -5231,6 +5258,7 @@ class CampaignRunner:
         the (partition, scope) claim the attempt fails permanently and nothing is released."""
         assert ctx.approval is not None
         stamp = _iso(self.now())
+        refused: str | None = None
         with self.store.runner_connection() as connection:
             self._hold_lease(connection)
             existed = connection.execute(
@@ -5248,15 +5276,22 @@ class CampaignRunner:
             if reused:
                 # Defense in depth: an earlier attempt already released the partition.
                 held = False
-                claim = next(
-                    c
-                    for c in holdout.campaign_claims(connection, ctx.campaign["id"])
-                    if c["stage_key"] == spec_stage.key
-                )
+                claim = {
+                    **next(
+                        c
+                        for c in holdout.campaign_claims(connection, ctx.campaign["id"])
+                        if c["stage_key"] == spec_stage.key
+                    ),
+                    "project_id": ctx.campaign["project_id"],  # its own claim, for the reason
+                }
             else:
-                held, claim = holdout.open_claim(
-                    connection, ctx.campaign, ctx.approval, spec_stage, stamp
-                )
+                try:
+                    held, claim = holdout.open_claim(
+                        connection, ctx.campaign, ctx.approval, spec_stage, stamp, spec=ctx.spec
+                    )
+                except PlanSealRefused as error:
+                    refused = str(error)
+                    held = False
             if held and existed is None:
                 self.store.record_runner_event(
                     connection,
@@ -5272,13 +5307,15 @@ class CampaignRunner:
                 )
         if held:
             return True
+        if refused is not None:
+            self._attempt_failed(ctx, spec_stage.key, attempt, holdout.SEALED_PARTITION, refused)
+            return False
         self._attempt_failed(
             ctx,
             spec_stage.key,
             attempt,
             holdout.HOLDOUT_ALREADY_CLAIMED,
-            f"claimed by campaign {claim['campaign_id']} stage {claim['stage_key']} "
-            f"({claim['status']})",
+            holdout.claim_holder_reason(claim, ctx.campaign["project_id"]),
         )
         return False
 
@@ -6001,19 +6038,28 @@ class CampaignRunner:
                 "bind_split",
                 0,
                 lambda: (
-                    {"attempt_id": admitted, "split_lock_id": gate.split_lock_id},
-                    {
-                        "expected_revision": self._admitted_revision(admitted),
-                        "split_lock_id": gate.split_lock_id,
-                        "seed": gate.seed,
-                        "metrics": [m.model_dump(mode="json") for m in gate.metrics],
-                    },
+                    {"attempt_id": admitted, "split_lock_id": gate.anchor_lock_id},
+                    self._bind_split_body(admitted, gate),
                 ),
             )
         self._set_attempt(attempt["id"], admitted_attempt_id=admitted, status="admitted")
         self._provider(spec_stage).after_admit(self, ctx, self._attempt(attempt["id"]))
         self._set_stage(ctx, key, status="running")
         return True
+
+    def _bind_split_body(self, admitted: str, gate: Any) -> dict[str, Any]:
+        """The ``bind_split`` body: one lock keeps today's bytes; a lock set names every lock."""
+        locks: dict[str, Any] = (
+            {"split_lock_ids": list(gate.split_lock_ids)}
+            if gate.split_lock_ids is not None
+            else {"split_lock_id": gate.split_lock_id}
+        )
+        return {
+            "expected_revision": self._admitted_revision(admitted),
+            **locks,
+            "seed": gate.seed,
+            "metrics": [m.model_dump(mode="json") for m in gate.metrics],
+        }
 
     # -- attempt lifecycle: observation ---------------------------------------------
 
@@ -8480,7 +8526,37 @@ class CampaignRunner:
                 "campaign.completed",
                 {"status": status, "receipt_digest": digest},
             )
+            self._record_run_attempts(connection, dict(current), stamp)
         self._actions.append(f"completed:{campaign['id']}:{status}")
+
+    def _record_run_attempts(
+        self, connection: sqlite3.Connection, campaign: dict[str, Any], stamp: str
+    ) -> None:
+        """Platform patch 3: count the run on the attempt ledger once its receipt verifies.
+
+        Runs in a savepoint inside the completion transaction. A ledger refusal (no verified
+        receipt, a broken hash chain) rolls back only the ledger writes and is recorded as a
+        ``campaign.attempt_ledger_refused`` event, so the terminal status and receipt stand.
+        That event keeps the ``attempt_ledger_refused`` health alert raised until the owner
+        repairs or acknowledges it (``attempt_ledger_alerts``).
+        """
+        from .attempt_ledger import record_campaign_run_attempts
+        from .attempt_ledger_alerts import REFUSED_EVENT
+
+        connection.execute("SAVEPOINT run_attempts")
+        try:
+            record_campaign_run_attempts(connection, campaign["id"], now=stamp)
+        except Exception as error:  # noqa: BLE001 - completion must not be wedged by the ledger
+            connection.execute("ROLLBACK TO run_attempts")
+            connection.execute("RELEASE run_attempts")
+            self.store.record_runner_event(
+                connection,
+                campaign,
+                REFUSED_EVENT,
+                {"code": getattr(error, "code", type(error).__name__)},
+            )
+            return
+        connection.execute("RELEASE run_attempts")
 
 
 _FAILURE_CLASSES = frozenset(FAILURE_CLASSES) | {"deadline_too_short"}

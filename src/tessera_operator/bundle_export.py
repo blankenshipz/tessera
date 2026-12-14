@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 from tessera_control.recovery import _validate_entry
+from tessera_control.storage_refs import validate_aggregate_declaration
 
 from . import upgrade_support as target
 from .maintenance_witness import read_json
@@ -160,7 +161,7 @@ def inventory(plan, phase, receipt):
         # Parsed equality and the producing phase's exact-byte digest both bind it.
         files[name] = {"size": None, "sha256": digest, "json": value}
     if (
-        manifest["format_version"] not in {1, 2}
+        manifest["format_version"] not in {1, 2, 3}
         or manifest["schema_version"] != remote["db"]["schema"]
         or type(manifest["size"]) is not int
         or not 0 < manifest["size"] <= 1 << 30
@@ -168,8 +169,13 @@ def inventory(plan, phase, receipt):
         raise SupervisedDenied("unsupported backup format")
     files[prefix + "/snapshot.sqlite3"] = {"size": manifest["size"], "sha256": manifest["sha256"]}
     entries = manifest.get("objects", [])
-    if len(entries) > 1024 or (entries and manifest["format_version"] != 2):
+    if len(entries) > 1024 or (entries and manifest["format_version"] not in {2, 3}):
         raise SupervisedDenied("unsupported object inventory")
+    # format 3 records remote objects by reference only (no bundle files for them).
+    if manifest["format_version"] == 3 and not validate_aggregate_declaration(
+        manifest.get("remote_refs")
+    ):
+        raise SupervisedDenied("unsupported reference inventory")
     for entry in entries:
         if not _validate_entry(entry):
             raise SupervisedDenied("unsafe object declaration")

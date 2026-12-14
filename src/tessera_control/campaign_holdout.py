@@ -27,10 +27,33 @@ from typing import Any
 
 from .campaign_models import NormalSpec, normalize
 from .campaign_read_scope import own_clause
+from .plan_seals import (
+    PLAN_SEAL_UNREADABLE,
+    PlanSealRefused,
+    plan_sealed_digests,
+    plan_seals,
+)
 
 CLAIM_STATUSES = ("opened", "scored", "spent")
 HOLDOUT_ALREADY_CLAIMED = "holdout_already_claimed"
 SEALED_PARTITION = "sealed_partition"
+PLAN_SEALED_INPUT_REFUSED = "plan_sealed_input_refused"
+HOLDOUT_CLAIM_NOT_PLANNED = "holdout_claim_not_planned"
+HOLDOUT_STAGE_IS_FOLD_STAGE = "holdout_stage_is_fold_stage"
+_REASON_CODES = (
+    PLAN_SEALED_INPUT_REFUSED,
+    HOLDOUT_CLAIM_NOT_PLANNED,
+    HOLDOUT_STAGE_IS_FOLD_STAGE,
+    HOLDOUT_ALREADY_CLAIMED,
+)
+
+
+class SealedInputRefused(ValueError):
+    """A submit or approval refusal of this module, with a machine-readable ``code``."""
+
+    def __init__(self, message: str, code: str = SEALED_PARTITION) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def create_holdout_schema(connection: sqlite3.Connection) -> None:
@@ -103,6 +126,253 @@ def existing_claim(
     return None if row is None else _claim(row)
 
 
+def existing_claim_any_scope(
+    connection: sqlite3.Connection, partition_digest: str, exclude_campaign_id: str | None
+) -> dict[str, Any] | None:
+    """Any claim on ``partition_digest``, in any scope and any project, by a campaign other than
+    ``exclude_campaign_id`` (a plan-sealed snapshot opens once, ever). The result also carries
+    the claim's ``project_id``, for the reason builders only (``_undescribed_holder``)."""
+    row = connection.execute(
+        """SELECT * FROM campaign_holdout_claims WHERE partition_digest=? AND campaign_id IS NOT ?
+        ORDER BY opened_at, id LIMIT 1""",
+        (partition_digest, exclude_campaign_id),
+    ).fetchone()
+    return None if row is None else {**_claim(row), "project_id": row["project_id"]}
+
+
+def _undescribed_holder(found: Mapping[str, Any], project_id: str | None) -> str | None:
+    """``None`` when the claim ``found`` may be described to a caller in ``project_id``: it is
+    known to be in that project. Otherwise the phrase a reason uses instead of the claim's
+    campaign, scope, status and partition: "in another project" when the caller's project is
+    known and differs, and "by another campaign (not described)" when no project was given
+    (the claim may be anywhere; fail closed), or when the claim does not carry its project."""
+    if project_id is None or "project_id" not in found:
+        return "by another campaign (not described)"
+    if found["project_id"] != project_id:
+        return "in another project"
+    return None
+
+
+def claim_holder_reason(claim: Mapping[str, Any], project_id: str | None) -> str:
+    """The runner's ``holdout_already_claimed`` detail for ``claim`` (from ``open_claim``),
+    told to a caller in ``project_id``. It names the claim's campaign, stage and status only
+    when the claim carries a ``project_id`` equal to ``project_id``: ``open_claim`` tags its
+    same-project lookups with the campaign's project and the any-scope lookup with the
+    claim's own, so a claim of unknown project is never described (fail closed)."""
+    holder = _undescribed_holder(claim, project_id)
+    if holder is not None:
+        return f"claimed {holder}"
+    return (
+        f"claimed by campaign {claim['campaign_id']} stage {claim['stage_key']} "
+        f"({claim['status']})"
+    )
+
+
+def _in_project(claim: dict[str, Any] | None, project_id: str) -> dict[str, Any] | None:
+    """``claim`` (from a lookup scoped to ``project_id``) tagged with that project, for
+    ``claim_holder_reason`` only."""
+    return None if claim is None else {**claim, "project_id": project_id}
+
+
+def _holdout_item(stage: Any) -> Any:
+    holdout = stage.holdout
+    return next((item for item in stage.inputs if item.name == holdout.input), None)
+
+
+def _plan_sealed_holdout(seals: list[Any], stage: Any) -> bool:
+    """Whether the stage's holdout reads a plan-sealed snapshot: its partition digest is
+    plan-sealed, or its holdout input is a snapshot at a plan-sealed id."""
+    if stage.holdout is None:
+        return False
+    if any(seal.digest == stage.holdout.partition_digest for seal in seals):
+        return True
+    item = _holdout_item(stage)
+    return (
+        item is not None
+        and item.kind == "snapshot"
+        and any(seal.snapshot_id == item.snapshot_id for seal in seals)
+    )
+
+
+def plan_claim_problem(
+    connection: sqlite3.Connection, spec: Any, stage: Any
+) -> tuple[str, str] | None:
+    """Why ``stage`` is not the holdout stage its module's current locked plan authorises to
+    open the plan-sealed snapshot it names, or ``None``.
+
+    The stage must not be a walk-forward (gate evidence) stage; the campaign must be pinned to
+    the module whose current plan pins exactly this ``(snapshot_id, digest)``; and that plan
+    must declare ``sealed_holdout.claim_scope`` equal to the stage's. A plan marking
+    ``scoring.unscored`` authorises no claim, whatever its module's model lets stand beside the
+    marker and whether or not admission checks ran. Anything unreadable refuses (fail closed).
+    Only called for a stage whose holdout is plan-sealed."""
+    from . import research_split_checks
+    from .score_terms import plan_unscored
+
+    holdout = stage.holdout
+    if getattr(stage, "gate_evidence", None) is not None:
+        return (
+            HOLDOUT_STAGE_IS_FOLD_STAGE,
+            f"Stage {stage.key}: a holdout stage for a plan-sealed snapshot must not carry "
+            "gate_evidence; a walk-forward stage never reads the sealed holdout",
+        )
+
+    def not_planned(why: str) -> tuple[str, str]:
+        return (
+            HOLDOUT_CLAIM_NOT_PLANNED,
+            f"Stage {stage.key}: holdout input {holdout.input!r} is a plan-sealed snapshot and "
+            f"{why}; only the claim the pinned module's current locked plan declares may open it",
+        )
+
+    module_id = getattr(spec, "module_id", None)
+    if not module_id:
+        return not_planned("the campaign is pinned to no module")
+    if plan_unscored(connection, module_id):
+        return not_planned(f"module {module_id}'s current plan is unscored")
+    try:
+        declared = research_split_checks.declared_split_policy(connection, module_id)
+    except Exception:  # noqa: BLE001 - a plan that cannot be read authorises nobody
+        return not_planned(f"module {module_id}'s plan cannot be read")
+    item = _holdout_item(stage)
+    if item is None or item.kind != "snapshot":
+        return not_planned("the holdout input is not a snapshot")
+    if declared.get("holdout_snapshot") != (item.snapshot_id, item.digest):
+        return not_planned(f"module {module_id}'s current plan does not pin it")
+    scope = declared.get("holdout_claim_scope")
+    if scope is None:
+        return not_planned(f"module {module_id}'s current plan declares no claim scope")
+    if scope != holdout.claim_scope:
+        return not_planned(f"the plan's claim scope is not {holdout.claim_scope!r}")
+    return None
+
+
+def plan_holdout_refusal(
+    connection: sqlite3.Connection,
+    spec: Any,
+    stage: Any,
+    campaign_id: str | None,
+    *,
+    project_id: str | None = None,
+) -> tuple[str, str] | None:
+    """For a holdout stage reading a plan-sealed snapshot: ``plan_claim_problem``, then any
+    claim on it by another campaign in any scope (``holdout_already_claimed``), and any such
+    claim on another partition sharing one of its non-empty files (``_claimed_copy``: a
+    relock pinning a byte copy of a claimed snapshot opens nothing). ``None`` for every other
+    stage. Raises ``PlanSealRefused`` when the plan seals cannot be read.
+
+    ``project_id`` is the caller's project: a claim (on the digest or a copy) in another
+    project, or any claim when ``None``, is reported without its campaign, scope, status or
+    partition (``_undescribed_holder``)."""
+    if stage.holdout is None:
+        return None
+    seals = plan_seals(connection)
+    if not _plan_sealed_holdout(seals, stage):
+        item = _holdout_item(stage)
+        if item is not None and _plan_sealed_copy(connection, seals, item):
+            # A copy of a plan-sealed snapshot (its files under a new id and digest) is
+            # plan-sealed too, and never the plan's claim.
+            return (PLAN_SEALED_INPUT_REFUSED, _copy_reason(stage, item))
+        return None
+    problem = plan_claim_problem(connection, spec, stage)
+    if problem is not None:
+        return problem
+    found = existing_claim_any_scope(connection, stage.holdout.partition_digest, campaign_id)
+    if found is not None:
+        holder = _undescribed_holder(found, project_id)
+        if holder is not None:
+            return (
+                HOLDOUT_ALREADY_CLAIMED,
+                f"Stage {stage.key}: its plan-sealed partition was already claimed {holder}; "
+                "a plan-sealed holdout opens once in any scope",
+            )
+        return (
+            HOLDOUT_ALREADY_CLAIMED,
+            f"Stage {stage.key}: plan-sealed partition {stage.holdout.partition_digest[:12]} "
+            f"was already claimed (scope {found['claim_scope']!r}) by campaign "
+            f"{found['campaign_id']} ({found['status']}); a plan-sealed holdout opens once in "
+            "any scope",
+        )
+    return _claimed_copy_refusal(connection, stage, campaign_id, project_id)
+
+
+def _claimed_copy_refusal(
+    connection: sqlite3.Connection,
+    stage: Any,
+    campaign_id: str | None,
+    project_id: str | None,
+) -> tuple[str, str] | None:
+    """``holdout_already_claimed`` when another campaign claimed a partition sharing a
+    non-empty file with the stage's holdout input under another digest (``_claimed_copy``).
+    The reason names the claim only when it is in ``project_id``; a claim in another project
+    (or any claim when ``project_id`` is ``None``) is not described (``_undescribed_holder``)."""
+    item = _holdout_item(stage)
+    found = _claimed_copy(connection, item, campaign_id) if item is not None else None
+    if found is None:
+        return None
+    holder = _undescribed_holder(found, project_id)
+    if holder is not None:
+        return (
+            HOLDOUT_ALREADY_CLAIMED,
+            f"Stage {stage.key}: holdout input {item.name!r} shares non-empty files with a "
+            f"partition already claimed {holder} under another digest; the bytes of a "
+            "plan-sealed holdout open once, whichever snapshot pins them",
+        )
+    return (
+        HOLDOUT_ALREADY_CLAIMED,
+        f"Stage {stage.key}: holdout input {item.name!r} shares non-empty files with "
+        f"partition {found['partition_digest'][:12]}, already claimed (scope "
+        f"{found['claim_scope']!r}) by campaign {found['campaign_id']} ({found['status']}) "
+        "under another digest; the bytes of a plan-sealed holdout open once, whichever "
+        "snapshot pins them",
+    )
+
+
+def _claimed_copy(
+    connection: sqlite3.Connection, item: Any, campaign_id: str | None
+) -> dict[str, Any] | None:
+    """A claim by another campaign (any scope, any project) on a partition other than the
+    snapshot ``item`` itself that shares one of its non-empty files: a claimed artifact with
+    one of its file sha256s, or a stored snapshot (a copy, or an earlier pin) whose inventory
+    lists one. ``None`` when there is none. Read from stored inventory rows; an unreadable
+    inventory raises ``PlanSealRefused(plan_seal_unreadable)`` (fail closed). The result also
+    carries the claim's ``project_id``, for the reason builder only."""
+    if item.kind != "snapshot":
+        return None
+    unreadable = PlanSealRefused(PLAN_SEAL_UNREADABLE, "a snapshot inventory is unreadable")
+    try:
+        row = connection.execute(
+            "SELECT manifest_json FROM source_snapshots WHERE id=?", (item.snapshot_id,)
+        ).fetchone()
+        if row is None:
+            return None  # not stored: admission refuses an unknown snapshot elsewhere
+        entries = _inventory_entries(row[0])
+        if entries is None:
+            raise unreadable
+        files = {sha for sha, size in entries if size > 0}
+        if not files:
+            return None
+        claims = connection.execute(
+            """SELECT * FROM campaign_holdout_claims WHERE partition_digest<>?
+            AND campaign_id IS NOT ? ORDER BY opened_at, id""",
+            (item.digest, campaign_id),
+        ).fetchall()
+        for claim in claims:
+            if claim["partition_digest"] in files:
+                return {**_claim(claim), "project_id": claim["project_id"]}
+            for other in connection.execute(
+                "SELECT manifest_json FROM source_snapshots WHERE digest=?",
+                (claim["partition_digest"],),
+            ):
+                other_entries = _inventory_entries(other[0])
+                if other_entries is None:
+                    raise unreadable
+                if any(size > 0 and sha in files for sha, size in other_entries):
+                    return {**_claim(claim), "project_id": claim["project_id"]}
+    except sqlite3.Error as error:
+        raise unreadable from error
+    return None
+
+
 def sealed_input_refusal(connection: sqlite3.Connection, project_id: str, stage: Any) -> str | None:
     """Why this stage may not receive one of its inputs, or ``None`` (ADR 0068).
 
@@ -111,17 +381,42 @@ def sealed_input_refusal(connection: sqlite3.Connection, project_id: str, stage:
     * An ``artifact`` input may not come from another campaign's holdout stage: a scorer's
       outputs (per-example predictions, for example) must not feed back into selection.
 
+    * A plan-sealed input (a snapshot any locked plan version pins as a sealed
+      input, in any project) is refused, by content digest or by snapshot id, to every stage but
+      a holdout stage naming it; the reason starts with ``plan_sealed_input_refused:``. So is
+      any input holding one of its non-empty files (``_sealed_file_shas``): a snapshot whose
+      stored inventory lists that file sha256 (a composed or re-registered copy), or an
+      artifact or artifact-folder file with it. A holdout stage may name such an input only
+      when it is exactly a pinned ``(snapshot_id, digest)``; a copy named as the holdout
+      input is refused the same way.
+
     Used at submit and approval, and again by the runner before each input release, so a
-    campaign approved before the partition was sealed is still refused once it is."""
-    claimed = sealed_digests(connection, project_id)
+    campaign approved before the partition was sealed is still refused once it is. Raises
+    ``PlanSealRefused`` when the plan seals cannot be read (fail closed)."""
+    seals = plan_seals(connection)
+    plan_digests = frozenset(seal.digest for seal in seals)
+    plan_ids = frozenset(seal.snapshot_id for seal in seals)
+    sealed_files = _sealed_file_shas(connection, seals)
+    claimed = _project_sealed(connection, project_id) | plan_digests
     holdout = stage.holdout
     for item in stage.inputs:
         if item.kind == "public_artifact":
             continue  # public data fetched on the provider (ADR 0097) is never a sealed partition
-        if item.kind == "artifact_folder":
-            digests: tuple[str | None, ...] = tuple(sha for _out, _path, sha in item.files)
-        else:
-            digests = (item.digest if item.kind == "snapshot" else item.sha256,)
+        digests = _item_digests(item)
+        named = holdout is not None and holdout.input == item.name
+        by_id = item.kind == "snapshot" and item.snapshot_id in plan_ids
+        by_file = bool(sealed_files) and _holds_sealed_file(
+            connection, item, digests, sealed_files
+        )
+        if not named and (by_id or by_file or any(d in plan_digests for d in digests)):
+            return (
+                f"{PLAN_SEALED_INPUT_REFUSED}: Stage {stage.key}: input {item.name!r} is a "
+                "snapshot a locked plan pins as a sealed input; only a holdout stage naming it "
+                "may read it"
+            )
+        if named and (by_id or by_file or any(d in plan_digests for d in digests)):
+            if not _is_pinned_pair(seals, item):
+                return f"{PLAN_SEALED_INPUT_REFUSED}: {_copy_reason(stage, item)}"
         if any(d in claimed for d in digests) and (holdout is None or holdout.input != item.name):
             return (
                 f"Stage {stage.key}: input {item.name!r} is a sealed partition (claimed, or "
@@ -139,12 +434,110 @@ def sealed_input_refusal(connection: sqlite3.Connection, project_id: str, stage:
     return None
 
 
+def _item_digests(item: Any) -> tuple[str | None, ...]:
+    if item.kind == "artifact_folder":
+        return tuple(sha for _out, _path, sha in item.files)
+    return (item.digest if item.kind == "snapshot" else item.sha256,)
+
+
+def _is_pinned_pair(seals: list[Any], item: Any) -> bool:
+    """Whether ``item`` is a snapshot at exactly a plan-pinned ``(snapshot_id, digest)``."""
+    return item.kind == "snapshot" and any(
+        (seal.snapshot_id, seal.digest) == (item.snapshot_id, item.digest) for seal in seals
+    )
+
+
+def _plan_sealed_copy(connection: sqlite3.Connection, seals: list[Any], item: Any) -> bool:
+    """Whether ``item`` holds a plan-sealed file without being the pinned snapshot itself."""
+    if item.kind == "public_artifact" or _is_pinned_pair(seals, item):
+        return False
+    sealed_files = _sealed_file_shas(connection, seals)
+    return bool(sealed_files) and _holds_sealed_file(
+        connection, item, _item_digests(item), sealed_files
+    )
+
+
+def _copy_reason(stage: Any, item: Any) -> str:
+    return (
+        f"Stage {stage.key}: holdout input {item.name!r} holds files of a snapshot a locked "
+        "plan pins as a sealed input but is not that pinned (snapshot_id, digest); a copy of "
+        "a plan-sealed snapshot is never a holdout input"
+    )
+
+
+def _sealed_file_shas(connection: sqlite3.Connection, seals: list[Any]) -> frozenset[str]:
+    """The sha256 of every non-empty file in every stored snapshot a plan seals (by pinned id
+    or pinned digest, in any project), read from the stored inventory rows, not file bytes.
+    A pin naming no stored snapshot adds nothing; a stored inventory that cannot be read
+    raises ``PlanSealRefused(plan_seal_unreadable)`` (fail closed)."""
+    shas: set[str] = set()
+    for seal in seals:
+        try:
+            rows = connection.execute(
+                "SELECT id, manifest_json FROM source_snapshots WHERE id=? OR digest=?",
+                (seal.snapshot_id, seal.digest),
+            ).fetchall()
+        except sqlite3.Error as error:
+            raise PlanSealRefused(
+                PLAN_SEAL_UNREADABLE, "the sealed snapshot inventories are unreadable"
+            ) from error
+        for row in rows:
+            entries = _inventory_entries(row[1])
+            if entries is None:
+                raise PlanSealRefused(
+                    PLAN_SEAL_UNREADABLE, f"sealed snapshot {row[0]}'s inventory is unreadable"
+                )
+            shas.update(sha for sha, size in entries if size > 0)
+    return frozenset(shas)
+
+
+def _inventory_entries(manifest_json: Any) -> list[tuple[str, int]] | None:
+    """``(sha256, size)`` of each inventory entry, or ``None`` when it cannot be read."""
+    try:
+        entries = json.loads(manifest_json)["entries"]
+        out = [(entry["sha256"], entry["size"]) for entry in entries]
+    except (TypeError, ValueError, KeyError):
+        return None
+    if not all(isinstance(sha, str) and isinstance(size, int) for sha, size in out):
+        return None
+    return out
+
+
+def _holds_sealed_file(
+    connection: sqlite3.Connection,
+    item: Any,
+    digests: tuple[str | None, ...],
+    sealed_files: frozenset[str],
+) -> bool:
+    """Whether the input holds a plan-sealed file: an artifact (or folder file) whose sha256
+    is one, or a snapshot whose stored inventory lists one. A snapshot input whose stored
+    inventory cannot be read counts as holding one (fail closed)."""
+    if item.kind in ("artifact", "artifact_folder"):
+        return any(d in sealed_files for d in digests)
+    if item.kind != "snapshot":
+        return False
+    row = connection.execute(
+        "SELECT manifest_json FROM source_snapshots WHERE id=?", (item.snapshot_id,)
+    ).fetchone()
+    if row is None:
+        return False  # not stored: admission refuses an unknown snapshot elsewhere
+    entries = _inventory_entries(row[0])
+    return entries is None or any(sha in sealed_files for sha, _size in entries)
+
+
 def sealed_digests(connection: sqlite3.Connection, project_id: str) -> set[str]:
     """Partitions sealed in the project: every claimed digest, and every holdout digest an
     approved campaign declares (ADR 0068). A partition is sealed from the first human approval
     of a spec that names it as a holdout, before any claim exists, so a selection stage in
     another campaign cannot read it in that window. Specs never approved seal nothing, so an
-    unapproved submission cannot block anyone's data."""
+    unapproved submission cannot block anyone's data.
+
+    Also every digest a locked plan seals (``plan_seals``, instance-wide). Raises
+    ``PlanSealRefused`` when those cannot be read."""
+    return _project_sealed(connection, project_id) | plan_sealed_digests(connection)
+
+
+def _project_sealed(connection: sqlite3.Connection, project_id: str) -> set[str]:
     sealed = {
         row["partition_digest"]
         for row in connection.execute(
@@ -199,7 +592,17 @@ def route_data_class_sealed(
 
     The guardian is told so at reserve and then never reads or stores the run's container log
     (its tail is recorded as the closed ``data_class_sealed`` token instead). Fail closed: a
-    campaign spec that no longer parses, or no longer names the stage, counts as sealed."""
+    campaign spec that no longer parses, or no longer names the stage, counts as sealed, and so
+    does any route while the plan seals cannot be read."""
+    try:
+        return _route_sealed(connection, project_id, route_id, data_digest)
+    except PlanSealRefused:
+        return True
+
+
+def _route_sealed(
+    connection: sqlite3.Connection, project_id: str, route_id: str, data_digest: str | None
+) -> bool:
     from .campaign_models import input_digests, parse_spec_json
 
     sealed = sealed_digests(connection, project_id)
@@ -262,23 +665,34 @@ def check_unclaimed(
 ) -> None:
     """Submit and approval: refuse a spec whose holdout is already claimed in the project,
     and any stage ``sealed_input_refusal`` refuses. ``campaign_id`` is the campaign being
-    re-approved: its own claim never counts against it. Raises ValueError."""
+    re-approved: its own claim never counts against it. Raises ``SealedInputRefused`` (a
+    ValueError with a ``code``), or ``PlanSealRefused`` when the plan seals are unreadable.
+
+    A holdout stage reading a plan-sealed snapshot must also be the plan's own claim
+    (``plan_holdout_refusal``)."""
     normal: NormalSpec = normalize(spec)
     for stage in normal.stages:
         holdout = stage.holdout
         if holdout is not None:
+            planned = plan_holdout_refusal(
+                connection, normal, stage, campaign_id, project_id=project_id
+            )
+            if planned is not None:
+                raise SealedInputRefused(f"{planned[0]}: {planned[1]}", planned[0])
             found = existing_claim(
                 connection, project_id, holdout.partition_digest, holdout.claim_scope
             )
             if found is not None and found["campaign_id"] != campaign_id:
-                raise ValueError(
+                raise SealedInputRefused(
                     f"Stage {stage.key}: sealed partition {holdout.partition_digest[:12]} was "
                     f"already claimed for scope {holdout.claim_scope!r} by campaign "
-                    f"{found['campaign_id']} ({found['status']}); a holdout opens once"
+                    f"{found['campaign_id']} ({found['status']}); a holdout opens once",
+                    HOLDOUT_ALREADY_CLAIMED,
                 )
         reason = sealed_input_refusal(connection, project_id, stage)
         if reason is not None:
-            raise ValueError(reason)
+            code = next((c for c in _REASON_CODES if reason.startswith(c + ":")), None)
+            raise SealedInputRefused(reason, code or SEALED_PARTITION)
 
 
 def open_claim(
@@ -287,12 +701,35 @@ def open_claim(
     approval: Mapping[str, Any],
     stage: Any,
     now: str,
+    *,
+    spec: Any = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Open (or find this stage's own) claim inside the caller's transaction.
 
     Returns ``(True, claim)`` when the stage holds the claim, ``(False, other)`` when another
-    stage or campaign already holds it. Every stage the claiming stage depends on must have
-    succeeded (the runner only gets here then; this re-checks it in the same transaction)."""
+    stage or campaign already holds it. ``other`` always carries a ``project_id`` key, used only
+    by the reason builders (``claim_holder_reason``): a claim from the same-project lookup is
+    tagged with the campaign's project, one from the any-scope lookup of a plan-sealed
+    partition with the claim's own project. The runner fails the attempt on either occupied
+    return with failure class ``holdout_already_claimed`` and an unprefixed "claimed ..."
+    detail; for the shared-file copy refusal raised below it uses ``sealed_partition`` with a
+    reason prefixed ``holdout_already_claimed:``, as for every ``PlanSealRefused``. Every
+    stage the claiming stage depends on must have succeeded (the runner only gets here then;
+    this re-checks it in the same transaction).
+    Raises ``PlanSealRefused`` for a copy of a plan-sealed snapshot (``_plan_sealed_copy``)
+    or when its inventories cannot be read; and, for a plan-sealed holdout, when the plan
+    seals cannot be read, when the stage is not the claim the plan of ``spec``'s module
+    authorises (``plan_claim_problem``; no ``spec`` authorises nothing), or when its bytes
+    were already claimed under another digest (``_claimed_copy``). The stage's own claim is
+    returned only after the same plan checks (not the claimed-copy one) pass again.
+
+    After the own-claim and upstream steps the order is: read the plan seals
+    (``plan_seal_unreadable``); then, for a plan-sealed stage, authority, then a claim on the
+    digest in any scope; for any other stage, a copy of a plan-sealed snapshot
+    (``plan_sealed_input_refused``); then, for every stage, a claim on the same partition and
+    scope in its own project; and last, for a plan-sealed stage, a claim on a shared-file copy.
+    This differs from ``plan_holdout_refusal``'s order by the same-project lookup before the
+    claimed-copy check. When two refusals apply, the earlier one is reported."""
     holdout = stage.holdout
     assert holdout is not None
     own = connection.execute(
@@ -300,6 +737,9 @@ def open_claim(
         (campaign["id"], stage.key),
     ).fetchone()
     if own is not None:
+        # A later tick returns the stage its own claim only if it is still authorised: a plan
+        # lock pinning the snapshot may have committed since the claim opened (fail closed).
+        _refuse_unplanned_own_claim(connection, spec, stage)
         return True, _claim(own)
     upstream = sorted({item.stage for item in stage.inputs if item.kind == "stage"})
     for key in upstream:
@@ -309,26 +749,68 @@ def open_claim(
         ).fetchone()
         if row is None or row["status"] != "succeeded":
             raise RuntimeError(f"holdout stage {stage.key} opened before {key} succeeded")
-    found = existing_claim(
-        connection, campaign["project_id"], holdout.partition_digest, holdout.claim_scope
+    # Seal state, then authority, then occupancy (any scope, then same project, then a
+    # claimed copy), as the docstring states. Same transaction as the insert below (the
+    # runner holds BEGIN IMMEDIATE), so a plan locked after the runner's release re-check
+    # still refuses here.
+    seals = _seals_or_none(connection)
+    if seals is None:
+        # Unreadable seals refuse before anything is said about who holds a claim.
+        raise PlanSealRefused(PLAN_SEAL_UNREADABLE, "the plan seals cannot be read")
+    sealed = _plan_sealed_holdout(seals, stage)
+    if sealed:
+        # Not the plan's claim: refused before any claim lookup (no hint that another scope
+        # or project holds it).
+        problem = plan_claim_problem(connection, spec, stage)
+        if problem is not None:
+            raise PlanSealRefused(*problem)
+        # A plan-sealed partition opens once in any scope and any project.
+        found = existing_claim_any_scope(connection, holdout.partition_digest, campaign["id"])
+        if found is not None:
+            return False, found
+    else:
+        # A copy of a plan-sealed snapshot is never a holdout input; an unreadable inventory
+        # raises plan_seal_unreadable (fail closed).
+        item = _holdout_item(stage)
+        if item is not None and _plan_sealed_copy(connection, seals, item):
+            raise PlanSealRefused(PLAN_SEALED_INPUT_REFUSED, _copy_reason(stage, item))
+    # The ordinary same-project, same-scope claim (for a plan-sealed stage it also catches
+    # another stage of this campaign, which the any-scope lookup excludes).
+    found = _in_project(
+        existing_claim(
+            connection, campaign["project_id"], holdout.partition_digest, holdout.claim_scope
+        ),
+        campaign["project_id"],
     )
     if found is not None:
         return False, found
+    if sealed:
+        # Bytes already claimed under another digest.
+        problem = _claimed_copy_refusal(connection, stage, campaign["id"], campaign["project_id"])
+        if problem is not None:
+            raise PlanSealRefused(*problem)
     claim_id = "holdout_claim_" + uuid.uuid4().hex
     try:
         _insert_claim(connection, claim_id, campaign, approval, stage, now)
     except sqlite3.IntegrityError:
-        # The unique keys are the final arbiter: if another writer got there between the
-        # lookup and the insert (only possible if the caller's transaction were weakened), the
-        # statement is rolled back and the caller gets the same clean refusal as above.
+        # The unique keys only cover (project_id, partition_digest, claim_scope) and the
+        # (campaign_id, stage_key) pair; they do not enforce the any-scope rule for a
+        # plan-sealed partition or the cross-digest copy rule, which rely on the caller's
+        # BEGIN IMMEDIATE transaction serialising writers. If a same-key writer got there
+        # between the lookup and the insert (only possible if that transaction were
+        # weakened), the statement is rolled back and the caller gets the same clean
+        # refusal as above.
         own = connection.execute(
             "SELECT * FROM campaign_holdout_claims WHERE campaign_id=? AND stage_key=?",
             (campaign["id"], stage.key),
         ).fetchone()
         if own is not None:
             return True, _claim(own)
-        found = existing_claim(
-            connection, campaign["project_id"], holdout.partition_digest, holdout.claim_scope
+        found = _in_project(
+            existing_claim(
+                connection, campaign["project_id"], holdout.partition_digest, holdout.claim_scope
+            ),
+            campaign["project_id"],
         )
         if found is None:
             raise
@@ -337,6 +819,30 @@ def open_claim(
         "SELECT * FROM campaign_holdout_claims WHERE id=?", (claim_id,)
     ).fetchone()
     return True, _claim(row)
+
+
+def _refuse_unplanned_own_claim(connection: sqlite3.Connection, spec: Any, stage: Any) -> None:
+    """Raise ``PlanSealRefused`` when a stage holding its own claim is no longer authorised:
+    its holdout is plan-sealed and not the plan's claim, the seals cannot be read, or its
+    input is a copy of a plan-sealed snapshot."""
+    seals = _seals_or_none(connection)
+    if seals is None:
+        raise PlanSealRefused(PLAN_SEAL_UNREADABLE, "the plan seals cannot be read")
+    if _plan_sealed_holdout(seals, stage):
+        problem = plan_claim_problem(connection, spec, stage)
+        if problem is not None:
+            raise PlanSealRefused(*problem)
+        return
+    item = _holdout_item(stage)
+    if item is not None and _plan_sealed_copy(connection, seals, item):
+        raise PlanSealRefused(PLAN_SEALED_INPUT_REFUSED, _copy_reason(stage, item))
+
+
+def _seals_or_none(connection: sqlite3.Connection) -> list[Any] | None:
+    try:
+        return plan_seals(connection)
+    except PlanSealRefused:
+        return None
 
 
 def _insert_claim(

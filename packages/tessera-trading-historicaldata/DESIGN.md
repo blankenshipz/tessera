@@ -1,0 +1,163 @@
+# Trading-scoped HistoricalData.net wrappers
+
+Status: part of the Trading module v1 (research and backtest only; no order placement).
+Rides on ADR 0199 (connector kit). No core file changed.
+
+The vendor is **HistoricalData.net** (`.net`). An earlier pass looked at `historicaldata.com`,
+which does not resolve to a working site, and parsed HistData.com formats as a stand-in.
+Those HistData.com parsers have been removed.
+
+## 1. Sources checked (Nov 27, 2026)
+
+| Source | What it gave |
+|---|---|
+| `https://historicaldata.net/api/docs/stocks/README.md` | Product README sections 1-9: layout, columns, manifest, `symbols.csv`, invariants I1-I15 |
+| `https://historicaldata.net/api/docs/LICENSE.txt` (updated 2026-09-14) | Licence: no redistribution, links and credentials only for covered users, attribution for published research |
+| `https://historicaldata.net/file/stocks_sample_2022H2.zip` (free sample) | Real bytes: CRLF ASCII, exact headers, root `manifest.json` with path names, TWTR delisted lifecycle |
+| `/openapi.json`, `api.html`, `faq.html`, `terms.html` | Public `/api/symbol`, `/api/status`, `/api/catalog` are metadata only, no key. Paid files come through the purchase's **download link**; `update.py` ships with a purchase |
+| `update.py`, `minute_by_symbol` docs | `update.py` is not published separately (404 under `/api/docs/`). The minute layout is in README §2 |
+
+## 2. Verified layout implemented (`hdnet.py`)
+
+**Files and names** (§1): `day_by_symbol/{SYMBOL}_day.csv` (listed lifecycle),
+`day_by_symbol/{SYMBOL}_day_delisted_{YYYY-MM-DD}.csv` (one per delisted lifecycle),
+`day_by_date/{YYYY-MM-DD}_day.csv` (rolling ~25 days), `minute_by_symbol/{SYMBOL}_minute[_delisted_{date}].csv`,
+`minute_by_date/{date}_minute.csv`, `*/manifest.json`,
+`day_by_date/last-21-days_manifest.json`, `symbols.csv`. The name rule: strip the trailing
+`.csv`, split on `_`; a symbol never contains `_` and may contain dots (`AACT.WS`).
+
+**Daily columns (17, fixed order):** `date, open, high, low, close, volume, vwap,
+transactions, adj_open, adj_high, adj_low, adj_close, adj_volume, adj_vwap, dividend,
+dividend_type, split`. `day_by_date` inserts `symbol` as column 2. The header must match
+exactly.
+
+**Minute columns (18):** `timestamp` (`YYYY-MM-DD HH:MM:SS`, New York wall clock, minute
+start) + the 16 above + `session` (`pre`/`reg`/`post`/`event`; `event` = a 00:00:00
+corporate-action marker with blank prices and quantities).
+
+**Manifest** (§6): `product`, `files_count`, `bytes_total`, `trading_days_missing`,
+`corrections[{symbol,date,dividend,dividend_type,split}]`, `files[{name,bytes,sha256,
+delisted?}]`; also `event_only_days` (§5) and, in the sample, `first_day`/`last_day`.
+Names are relative to the manifest's directory (bare names in collection manifests, paths
+in the sample's root manifest).
+
+**`symbols.csv`** (§6): `symbol, symbol_history, name, type, exchange, status
+(active|delisted|renamed), delisted_at, cik, figi`. One row per lifecycle. Read by header
+name because the README gives no column order and the sample has no `symbols.csv`.
+
+**Row checks (§9):** I2 ascending with no repeats; I3 low ≤ open,close ≤ high; I4 day
+prices > 0; I5 volume ≥ 0; I6 priced rows carry volume; I7 adjusted prices all present or
+all blank; I10 `from:to[+from:to]` splits; I11 dividend and type both present or both blank
+(`ADJ:UNKNOWN` alone is an availability tag; `+CUR:XXX` accepted); I12 dividend > 0; I13
+session values and event markers. A blank cell means "not available" (§3), so it produces
+no row and is never stored as zero.
+
+## 3. Point-in-time (`known_at`) rules
+
+| Data | `event_time` | `known_at` | Why |
+|---|---|---|---|
+| Daily `open/high/low/close` | `{date}T00:00:00Z` (date label) | 20:00 New York on that date | Daily volume counts extended-hours trades, so the day isn't complete at 16:00 |
+| `volume`, `vwap`, `transactions` (day and minute) | same | min(download, day end + 28 days) | The feed revises these for about two trading weeks; 15 trading days are refetched nightly (§1) |
+| `dividend`, `dividend_type`, `split` | same | min(download, day end + 90 days) | Corrections run for 90 days (§6) |
+| `adj_*` (per-security files) | same | download time | Each row is adjusted for every **later** action (§4); a backtest must not see them early |
+| `adj_*` in `day_by_date` | not stored | n/a | Equal to the raw columns by design (§1) |
+| Minute OHLC | minute start (UTC) | minute start + 60 s | Bar close |
+| Minute `event` marker | 00:00 New York | rule for event columns | Not a priced observation |
+| Manifest metadata, `symbols.csv` | day / 2003-10-01 anchor | download time | Only known once the file is fetched |
+
+A bar not finished at download time is never stored early: the archive refuses the ingest,
+and HTTP sync drops it by default (`unfinished_bars: refuse` is available).
+
+## 4. Lifecycles: reused tickers are never merged
+
+* Per-security files map to one entity per lifecycle: `historicaldata.net:TWTR` (listed)
+  and `historicaldata.net:TWTR@delisted:2022-10-31`. A `renamed` row in `symbols.csv` gets
+  `…@renamed:{figi|cik|name-hash}`. Two `symbols.csv` rows for the same lifecycle halt the
+  ingest.
+* Cross-section rows (`day_by_date`) name the symbol *as of that day*. They go to
+  `historicaldata.net:xs:{SYMBOL}` and are not joined to a lifecycle automatically. README
+  §7.5 makes that join the user's decision (CIK, FIGI, `symbol_history`).
+* Known gap: when a listed file is later sealed as `_delisted_{date}`, its rows arrive under
+  the new lifecycle entity. The Trading platform should link the two using `symbols.csv`
+  identifiers rather than by symbol.
+* Manifest metadata is kept: `trading_day_missing` and `event_only_day` rows on
+  `historicaldata.net:manifest:{product}`, `delisted_as_of` on the cross-section entity, and
+  `correction.{dividend,dividend_type,split}` (text, `""` = withdrawn). The manifest bytes
+  stay in raw custody.
+
+## 5. Wrappers
+
+**Archive** (`trading.historicaldata.archive`, v2). Request:
+`{paths: [relative paths], format: historicaldata_net | configured_csv, window?}`.
+`local_root` is operator-only and stays out of provenance.
+
+* For each data file, the nearest manifest that lists it is used: the file's own
+  directory (`manifest.json`, and `last-21-days_manifest.json` for `day_by_date`), then
+  parent directories.
+* The file is verified by size and SHA-256 before parsing. An unlisted file or any
+  mismatch halts the ingest with no rows.
+* `symbols.csv` is checked when a manifest lists it; otherwise it is marked
+  `symbols-unlisted` in its reference.
+* Path safety: no `..`, no absolute paths, no symlinks anywhere under `local_root`, and a
+  1 GiB per-file cap.
+
+**HTTP sync** (`trading.historicaldata.http`, v2). Request:
+`{collection: day_by_date | day_by_symbol | minute_by_symbol, symbols, include_symbols_csv, window}`.
+
+* It fetches the manifest (`day_by_date/last-21-days_manifest.json` or
+  `{collection}/manifest.json`), selects files (dated files inside the window, or every
+  lifecycle file of each requested symbol, max 500), downloads each one and verifies it
+  before yielding.
+* **Download link.** The link is a bearer capability, so it is a `credential-ref:` secret
+  (`download_link`). It is never written into references (which use the logical
+  `historicaldata.net:<path>`), the journal, reports, errors, `repr` or `public_config`. A
+  response that echoes it is refused. Links without a capability path or query, `http://`
+  links and links with userinfo are refused.
+* **URL join (unverified).** How a collection path joins onto the link is not published.
+  `file_url_template` defaults to `{link}/{path}`; `{link_path}` and `{link_query}` are there
+  for signed links. Set it from the `update.py` that ships with the purchase.
+* An optional header secret (`api_key` + `auth_header`) is supported, but the vendor
+  doesn't document one.
+* **Rate and retries.** Requests are spaced by `min_interval_seconds` (floor 0.25 s,
+  default 1 s). 429/5xx responses and transport errors are retried with exponential
+  backoff; a numeric `Retry-After` is honoured, capped at 60 s, with `max_retries` ≤ 5.
+  401/403/404/410 is a fixed "expired link or not entitled" error.
+* **Cost.** The wrapper declares `cost_cents_per_run=1`, so core's default
+  `daily_cost_cents_max=0` refuses runs until the owner sets the real cost and budget.
+
+## 6. Scope, licence, data class
+
+* Entry points are only in `tessera.trading.connectors`. `discover_trading_connectors()`
+  returns nothing, and `from_operator` refuses, unless the `trading` module is enabled.
+  Core never imports the package.
+* `data_class` is always `private_derived`. `public` and public-sounding licence labels
+  are refused. The default label is `historicaldata-net-license`.
+* The licence forbids redistribution, including derived outputs that reconstruct the data,
+  and requires attribution in published research. Keep the data in the private deployment
+  only.
+* Public (tessera repo): this package and synthetic tests. Private
+  (the private deployment and the instance state directory): the `research-data.json`
+  entry, the `credential-ref:historicaldata-net-link` secret file, `local_root` and the
+  purchased files.
+
+```json
+{"connectors": {
+  "trading.historicaldata.http": {
+    "secrets": {"download_link": "credential-ref:historicaldata-net-link"},
+    "settings": {"file_url_template": "{link}/{path}"}},
+  "trading.historicaldata.archive": {"settings": {"local_root": "/srv/historicaldata"}}}}
+```
+
+## 7. Tests and checks
+
+* `tests/test_trading_historicaldata.py`: 53 tests, all mocked (`httpx.MockTransport`,
+  synthetic fixtures in the exact published layout, CRLF), with no network.
+* Fixtures cover the TWTR listed and delisted lifecycles, SHA-256, size and count
+  mismatches, `day_by_symbol`, `day_by_date` and minute parsing, `known_at` rules, the
+  download-link redaction, and core isolation.
+* Real-data smoke run (not committed) against the free 2022H2 sample:
+  * the four daily files verify against the sample manifest and ingest 6,041 rows;
+  * the TWTR minute file verifies and ingests (one day: 9,328 rows in 23 s; ten days:
+    67,474 rows in 166 s).
+* The minute timing shows the core `DatedRowLog` append does not scale to full minute
+  histories. That is a platform storage item, not fixed here.

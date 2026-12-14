@@ -582,3 +582,131 @@ def test_seed_cancelled_before_dispatch_can_never_be_packaged(world):
             {"project_id": world.project["id"]},
             idle,
         )
+
+
+# ---- lock sets (gate-v2 H8) ----
+
+
+def _api_lock(world, name, test_keys):
+    partitions = {"train": {"keys": [name + "-a"]}, "test": {"keys": test_keys}}
+    body = {"name": name, "partitions": partitions}
+    return world.post(f"/projects/{world.project['id']}/split-locks", body)
+
+
+def _set_bound(world, seed, locks, number=0.5):
+    """An attempt bound through the API to a lock set, with one measurement."""
+    attempt = world.admitted_attempt()
+    world.post(
+        f"/experiment-attempts/{attempt}/split-binding",
+        {
+            "expected_revision": world.revision(attempt),
+            "split_lock_ids": [lock["id"] for lock in locks],
+            "seed": seed,
+            "metrics": DECLARED,
+        },
+    )
+    measurement = world.human_measurement(attempt, number)
+    world.set_outcome(attempt, "succeeded")
+    return attempt, measurement
+
+
+def _two_api_locks(world):
+    first = _api_lock(world, "fold-one", ["t1", "t2"])
+    second = _api_lock(world, "fold-two", ["t3"])
+    return sorted((first, second), key=lambda lock: lock["id"])
+
+
+def test_a_lock_set_record_counts_every_locks_members_and_names_them(world):
+    locks = _two_api_locks(world)
+    ids = [lock["id"] for lock in locks]
+    attempt, measurement = _set_bound(world, 0, locks)
+    path = f"/experiment-attempts/{attempt}/metric-records"
+    rec = world.post(path, metric_body(measurement["id"], 0))
+    assert rec["sample_count"] == 3  # two test keys in one lock, one in the other
+    assert rec["split_lock_ids"] == ids
+    assert rec["lock_id"] == ids[0]
+    binding = world.get(f"/experiment-attempts/{attempt}/split-binding")
+    assert rec["membership_digest"] == binding["membership_digest"]
+    listed = world.get(f"/experiment-attempts/{attempt}/metric-records")["metric_records"]
+    assert listed == [rec]
+    with world.db() as c:
+        payload = json.loads(
+            c.execute(
+                "SELECT payload_json FROM events WHERE event_type='gate.metric_recorded'"
+            ).fetchone()[0]
+        )
+    assert payload["lock_ids"] == ids
+
+
+def test_a_single_lock_record_view_is_unchanged(world):
+    lock = make_lock(world)
+    attempt, m, _ = seeded(world, lock, 0.25, 7, record=False)
+    rec = world.post(f"/experiment-attempts/{attempt}/metric-records", metric_body(m["id"], 7))
+    assert set(rec) == {
+        "id",
+        "project_id",
+        "experiment_id",
+        "variant_id",
+        "attempt_id",
+        "measurement_id",
+        "measurement_source",
+        "metric",
+        "unit",
+        "lock_id",
+        "partition",
+        "membership_digest",
+        "sample_count",
+        "seed",
+        "checkpoint_sha",
+        "value",
+        "created_at",
+        "created_by_principal_id",
+        "scientific_validity",
+    }
+    listed = world.get(f"/experiment-attempts/{attempt}/metric-records")["metric_records"]
+    assert listed == [rec]
+    with world.db() as c:
+        payload = json.loads(
+            c.execute(
+                "SELECT payload_json FROM events WHERE event_type='gate.metric_recorded'"
+            ).fetchone()[0]
+        )
+    assert "lock_ids" not in payload
+
+
+def test_a_replicate_group_over_a_lock_set_series_is_refused(world):
+    locks = _two_api_locks(world)
+    for seed, number in ((0, 0.5), (1, 0.75)):
+        attempt, measurement = _set_bound(world, seed, locks, number)
+        world.post(
+            f"/experiment-attempts/{attempt}/metric-records",
+            metric_body(measurement["id"], seed),
+        )
+    refused = world.post(
+        group_path(world),
+        group_body(locks[0]["id"], variant_id=world.baseline["id"], ci_method="t_interval_95"),
+        status=409,
+    )
+    assert "split_lock_set_unsupported" in refused["detail"]
+    with world.db() as c:
+        assert c.execute("SELECT count(*) FROM gate_replicate_groups").fetchone()[0] == 0
+
+
+def test_a_paired_delta_over_a_lock_set_series_is_refused_with_a_code(world):
+    from tessera_control.gate_evidence_paired import PairedRefused, compute_paired_delta
+
+    locks = _two_api_locks(world)
+    attempt, measurement = _set_bound(world, 0, locks)
+    world.post(f"/experiment-attempts/{attempt}/metric-records", metric_body(measurement["id"], 0))
+    with world.db() as c, pytest.raises(PairedRefused) as refused:
+        compute_paired_delta(
+            c,
+            world.project["id"],
+            arm_a_variant_id=world.baseline["id"],
+            arm_b_variant_id=world.intervention["id"],
+            lock_id=locks[0]["id"],
+            metric="rmse",
+            partition="test",
+            ci_method="t_interval_95",
+        )
+    assert refused.value.code == "split_lock_set_unsupported"

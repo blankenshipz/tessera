@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tessera-storage-cloudflare-r2"
+version = "0.1.0"
+description = "Tessera research-data storage provider for Cloudflare R2 (S3-compatible, SigV4). Optional; not part of tessera-control."
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Zach Blankenship"}]
+# The control plane is a peer install; this package never pins or vendors it. No boto3:
+# SigV4 is a small pure-Python signer over httpx.
+dependencies = ["tessera-control", "httpx>=0.27,<1"]
+
+# ADR 0199: installing this distribution makes the provider discoverable.
+# Nothing uses it until research-data.json names it under "storage"; it ships no account,
+# bucket or key (the operator config names credential refs).
+[project.entry-points."tessera.storage_providers"]
+"cloudflare.r2" = "tessera_storage_cloudflare_r2:CloudflareR2StorageProvider"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tessera_storage_cloudflare_r2"]
+namespaces = false

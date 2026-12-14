@@ -6,7 +6,7 @@ bytes, grants a lease, dispatches a job, or certifies scientific validity.
 
 import json
 
-from .evaluation_models import evaluate_bound_record, evaluate_record
+from .evaluation_models import evaluate_bound_record, evaluate_record, stored_metric_categories
 from .gate_evidence_metrics import series_accounting
 from .gate_evidence_splits import lock_audit_status
 from .program_models import ProgramReview
@@ -14,6 +14,13 @@ from .research import ResearchStore
 from .store import Conflict, NotFound, canonical_digest
 
 REVIEW_LIMIT = 1000
+
+
+def _stored_review(scope):
+    """A stored review re-read structurally (ADR 0192): a namespaced metric category that
+    was registered when the review was written stays readable if its module is disabled."""
+    with stored_metric_categories():
+        return ProgramReview.model_validate(scope)
 
 
 def _rows(conn, sql, parameters):
@@ -215,7 +222,7 @@ def _evaluation_report(review, history, *, current=True, ctx=None):
         raise Conflict("Evaluation must reference the current plan proposal head.")
     if plan_row["scope_digest"] != record.plan_scope_digest:
         raise Conflict("Evaluation plan scope digest does not match its immutable plan.")
-    protocol = ProgramReview.model_validate(plan_row["scope"]).evaluation_protocol
+    protocol = _stored_review(plan_row["scope"]).evaluation_protocol
     if protocol is None:
         raise Conflict("Evaluation requires a declared plan protocol.")
     if protocol.version != record.version:
@@ -243,7 +250,7 @@ def _gate_direction(review, plan, history, ctx=None):
         raise Conflict("Go requires the current human-reviewed evaluation record.")
     if row["scope"]["basis_digest"] != review.basis_digest:
         raise Conflict("Go requires an evaluation of the current evidence basis.")
-    report = _evaluation_report(ProgramReview.model_validate(row["scope"]), history, ctx=ctx)
+    report = _evaluation_report(_stored_review(row["scope"]), history, ctx=ctx)
     if report["status"] != "pass":
         raise Conflict(
             "Go requires passing declared gates; failed or inconclusive results block go."
@@ -359,7 +366,7 @@ def validate_program_review(
         plans = [row for row in approvals if row["scope"]["action"] == "plan"]
         if not plans:
             raise Conflict("Go requires a human-reviewed program plan.")
-        plan = ProgramReview.model_validate(plans[-1]["scope"])
+        plan = _stored_review(plans[-1]["scope"])
         _gate_direction(review, plan, outcome_history, ctx)
         if plan.brief.missing_prerequisites:
             raise Conflict("Go requires resolving the reviewed plan's missing prerequisites.")
@@ -424,7 +431,7 @@ def program_context(conn, actor, study_id):
         key = f"{row['scope']['outcome']}:{row['scope']['action']}"
         row["is_proposal_head"] = heads[key] == row["id"]
         row["is_effective_review"] = effective.get(key) == row["id"] and row["basis_current"]
-        review = ProgramReview.model_validate(row["scope"])
+        review = _stored_review(row["scope"])
         outcome_history = [r for r in history if r["scope"]["outcome"] == review.outcome]
         if review.evaluation:
             plans = [r for r in outcome_history if r["scope"]["action"] == "plan"]
@@ -442,7 +449,7 @@ def program_context(conn, actor, study_id):
                 if r["scope"]["action"] == "plan" and r["status"] == "approved"
             ]
             if plans:
-                protocol = ProgramReview.model_validate(plans[-1]["scope"]).evaluation_protocol
+                protocol = _stored_review(plans[-1]["scope"]).evaluation_protocol
                 row["gate_evidence_binding"] = (
                     "none_prose_only_legacy"
                     if protocol is None
@@ -453,7 +460,7 @@ def program_context(conn, actor, study_id):
                 try:
                     _gate_direction(
                         review,
-                        ProgramReview.model_validate(plans[-1]["scope"]),
+                        _stored_review(plans[-1]["scope"]),
                         outcome_history,
                         (conn, basis["study"]["project_id"], basis),
                     )

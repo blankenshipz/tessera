@@ -522,6 +522,13 @@ class OperatorObservabilityStore(Store):
 
             guardian = guardian_health.guardian_status(self.database_path.parent)
             alerts.extend(guardian_health.alerts(guardian))
+            from . import attempt_ledger_alerts
+
+            # Platform patch 3: a completion the attempt ledger refused stays an alert until
+            # the owner repairs or acknowledges it.
+            attempt_ledger = attempt_ledger_alerts.health_section(connection, actor["org_id"])
+            if attempt_ledger["open_refusal_count"]:
+                alerts.append({"code": attempt_ledger_alerts.HEALTH_ALERT, "severity": "warning"})
             return {
                 "projection_at": utc_now(),
                 "alerts": alerts,
@@ -531,6 +538,7 @@ class OperatorObservabilityStore(Store):
                 "worker_enrollments": worker_enrollments,
                 "database": database,
                 "disk_state": disk_state,
+                "attempt_ledger": attempt_ledger,
                 "workers": {
                     "stale_count": stale,
                     "unknown_freshness_count": unknown_worker_freshness,

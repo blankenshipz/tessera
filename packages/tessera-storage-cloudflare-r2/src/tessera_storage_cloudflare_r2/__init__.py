@@ -1,0 +1,118 @@
+"""Cloudflare R2 storage provider for Tessera research data (optional plugin).
+
+Registered under the ``tessera.storage_providers`` entry point as ``cloudflare.r2``. The
+operator turns it on in ``research-data.json``::
+
+    "storage": {
+      "provider": "cloudflare.r2",
+      "settings": {"bucket": "tessera-dated", "prefix": "garage", "jurisdiction": "default"},
+      "secrets": {"account_id": "credential-ref:r2-account-id",
+                  "access_key_id": "credential-ref:r2-access-key-id",
+                  "secret_access_key": "credential-ref:r2-secret-access-key"}
+    }
+
+All three credentials are secret refs (``research-data-secrets/<name>``, 0600); settings
+refuse anything secret-looking, and nothing here returns, logs or echoes a credential, the
+account id or the endpoint.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Annotated, ClassVar, Literal
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from tessera_control.storage_providers import StorageProviderManifest, StorageUnavailable
+
+from .client import R2Client, R2Credentials, R2StorageError
+from .storage import R2DatedDataStorage
+
+__all__ = [
+    "CloudflareR2StorageProvider",
+    "R2Client",
+    "R2Credentials",
+    "R2DatedDataStorage",
+    "R2Settings",
+    "R2StorageError",
+]
+
+PROVIDER_VERSION = "0.1.0"
+SECRET_NAMES = ("account_id", "access_key_id", "secret_access_key")
+
+# Test seam: a transport (``httpx.MockTransport``) every client opened by the provider uses.
+TRANSPORT: httpx.BaseTransport | None = None
+
+
+class R2Settings(BaseModel):
+    """Non-secret R2 settings. Credentials (and the account id) are secret refs only."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    bucket: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")]
+    prefix: Annotated[
+        str,
+        StringConstraints(pattern=r"^([a-z0-9][a-z0-9_-]{0,62}(/[a-z0-9][a-z0-9_-]{0,62}){0,7})?$"),
+    ] = ""
+    cache_dir: Annotated[str, StringConstraints(min_length=1, max_length=4096)] | None = None
+    jurisdiction: Literal["default", "eu", "fedramp"] = "default"
+    timeout_seconds: Annotated[int, Field(ge=1, le=300)] = 60
+
+
+class CloudflareR2StorageProvider:
+    manifest: ClassVar[StorageProviderManifest] = StorageProviderManifest(
+        provider_id="cloudflare.r2",
+        provider_version=PROVIDER_VERSION,
+        summary=(
+            "Local working copy replicated to a private Cloudflare R2 bucket (S3 API, SigV4): "
+            "write-once blobs and cuts, append-only logs, hashed reads, read-through cache."
+        ),
+        settings_model=R2Settings,
+        secret_names=SECRET_NAMES,
+        # Bucket locks are an R2 bucket setting this plugin neither configures nor verifies,
+        # and logs/journals are replaced (prefix-checked) as they grow: claim neither.
+        supports_object_lock=False,
+        immutable_custody=False,
+        capabilities=frozenset(
+            {
+                "local_working_copy",
+                "remote_replica",
+                "read_through_cache",
+                "write_once_objects",
+                "append_only_logs",
+                "hashed_verify",
+            }
+        ),
+    )
+
+    @staticmethod
+    def working_root(*, data_root: Path, settings: R2Settings | None) -> Path:
+        if settings is not None and settings.cache_dir is not None:
+            return Path(settings.cache_dir)
+        return Path(data_root)
+
+    @classmethod
+    def open(
+        cls, *, data_root: Path, settings: R2Settings | None, secrets: Mapping[str, str]
+    ) -> R2DatedDataStorage:
+        if not isinstance(settings, R2Settings):
+            raise StorageUnavailable("cloudflare.r2 needs settings with a bucket")
+        missing = [name for name in SECRET_NAMES if not secrets.get(name)]
+        if missing:
+            raise StorageUnavailable("cloudflare.r2 is missing secrets: " + ", ".join(missing))
+        root = cls.working_root(data_root=data_root, settings=settings)
+        if not root.is_absolute():
+            raise StorageUnavailable("cloudflare.r2 cache_dir must be an absolute path")
+        credentials = R2Credentials(
+            secrets["account_id"], secrets["access_key_id"], secrets["secret_access_key"]
+        )
+        client = R2Client(
+            credentials,
+            settings.bucket,
+            jurisdiction=settings.jurisdiction,
+            timeout=float(settings.timeout_seconds),
+            transport=TRANSPORT,
+        )
+        return R2DatedDataStorage(root, client, settings.prefix)

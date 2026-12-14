@@ -510,6 +510,49 @@ def test_a_receipt_that_does_not_prove_the_build_is_refused(chained, setup, matc
         submit_world(world, consumer(world.env, campaign_id=first["id"]))
 
 
+def _restage_source(world, campaign, change):
+    """Rewrite the finished campaign's stored stage ``s1`` with ``change`` (the shape a stored
+    spec could hold only if it predates or bypassed validation)."""
+    with sqlite3.connect(world.env.state / "tessera.sqlite3") as db:
+        spec = json.loads(
+            db.execute("SELECT spec_json FROM campaigns WHERE id=?", (campaign["id"],)).fetchone()[
+                0
+            ]
+        )
+        (stage,) = [s for s in spec["stages"] if s["key"] == "s1"]
+        change(stage)
+        db.execute(
+            "UPDATE campaigns SET spec_json=? WHERE id=?", (json.dumps(spec), campaign["id"])
+        )
+
+
+HOLDOUT_EVALUATION = {
+    "final": True,
+    "holdout": {"input": "code", "partition_digest": "0" * 64, "claim_scope": "x"},
+}
+
+
+def test_a_build_stage_cannot_carry_an_evaluation_or_holdout(env):
+    invalid(env, "no gate_evidence or evaluation", evaluation=HOLDOUT_EVALUATION)
+
+
+def test_image_from_a_holdout_stage_is_refused_and_an_ordinary_build_still_resolves(chained):
+    """m7: an ``image_from`` source that is a holdout stage never yields an image, whether the
+    stage is a plain holdout evaluation or a stored build stage that also carries a holdout."""
+    world, first = chained
+    mark_built(world, first)
+    ordinary = submit_world(world, consumer(world.env, campaign_id=first["id"]), key="ok")
+    assert ordinary["spec"]["stages"][0]["image"] == REPORTED
+
+    _restage_source(world, first, lambda s: s.update(evaluation=HOLDOUT_EVALUATION))
+    with pytest.raises(Conflict, match="holdout stage"):
+        submit_world(world, consumer(world.env, campaign_id=first["id"]), key="both")
+
+    _restage_source(world, first, lambda s: s.pop("build"))
+    with pytest.raises(Conflict, match="not an image-build stage"):
+        submit_world(world, consumer(world.env, campaign_id=first["id"]), key="plain")
+
+
 def test_a_predecessor_that_has_not_succeeded_is_refused(chained):
     world, first = chained
     mark_built(world, first)

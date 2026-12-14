@@ -14,7 +14,146 @@ let adminPending = null;
 let adminRead = 0;
 let adminBusy = false;
 let adminEditing = null;
+let moduleState = null;
+let experimentState = null;
+let experimentSelected = null;
+let moduleSelected = null;
 const $ = id => document.getElementById(id);
+
+// Identical copies of desktop/modules.mjs (the unit-tested module). Renderer tests
+// evaluate this file as a script, so it cannot import; test/modules.test.mjs fails on drift.
+function fieldsFromSchema(schema) {
+  const properties = schema?.properties && typeof schema.properties === 'object'
+    ? schema.properties : {};
+  const defs = schema?.$defs && typeof schema.$defs === 'object' ? schema.$defs : {};
+  const required = new Set(Array.isArray(schema?.required) ? schema.required : []);
+  const resolve = field => {
+    const ref = typeof field?.$ref === 'string' ? field.$ref.split('/').pop() : null;
+    return ref && defs[ref] ? { ...defs[ref], ...field, $ref: undefined } : field;
+  };
+  return Object.entries(properties).map(([name, raw]) => {
+    const field = resolve(raw);
+    const members = Array.isArray(field?.anyOf) ? field.anyOf.map(resolve) : [];
+    const options = Array.isArray(field?.enum) ? field.enum
+      : members.find(member => Array.isArray(member?.enum))?.enum ?? null;
+    const kind = field?.type ?? members.find(member => member?.type && member.type !== 'null')?.type;
+    const type = options ? 'select'
+      : kind === 'boolean' ? 'checkbox'
+        : kind === 'number' || kind === 'integer' ? 'number'
+          : kind === 'object' || kind === 'array' || field?.properties ? 'json'
+            : 'text';
+    return {
+      name,
+      type,
+      options: options ?? [],
+      default: field?.default ?? (type === 'checkbox' ? false : type === 'json' ? null : ''),
+      required: required.has(name),
+      description: typeof field?.description === 'string' ? field.description : '',
+      secretRef: Boolean(
+        field?.format === 'secret-ref'
+        || /secret|token|password|passwd|passphrase|api_?key|credential|private_?key/i.test(name),
+      ),
+    };
+  });
+}
+
+function valuesFromForm(fields, form) {
+  const config = {};
+  for (const field of fields) {
+    const raw = form.get(field.name);
+    if (field.type === 'checkbox') {
+      config[field.name] = raw === 'on' || raw === 'true' || raw === true;
+    } else if (field.type === 'number') {
+      if (raw === '' || raw == null) continue;
+      const value = Number(raw);
+      if (!Number.isFinite(value)) throw new Error(`Invalid number for ${field.name}.`);
+      config[field.name] = value;
+    } else if (field.type === 'json') {
+      if (raw === '' || raw == null) continue;
+      try { config[field.name] = JSON.parse(String(raw)); } catch {
+        throw new Error(`Invalid JSON for ${field.name}.`);
+      }
+    } else if (field.type === 'select') {
+      if (raw === '' || raw == null) continue;
+      const match = field.options.find(option => String(option) === String(raw));
+      if (match === undefined) throw new Error(`Invalid choice for ${field.name}.`);
+      config[field.name] = match;
+    } else if (raw != null && raw !== '') {
+      config[field.name] = String(raw);
+    }
+  }
+  return config;
+}
+
+function moduleStatusLabel(item) {
+  if (!item?.installed) return item?.enabled ? 'not installed (still enabled)' : 'not installed';
+  if (item.enabled && item.active) return 'enabled';
+  if (item.enabled && !item.active) {
+    return item.activation_problem ? `enabled, not active (${item.activation_problem})` : 'enabled, not active';
+  }
+  return 'installed, disabled';
+}
+
+function proposalPreview(proposal, item, viewerPrincipalId) {
+  const current = item?.state ?? null;
+  const currentRevision = current?.revision ?? 0;
+  const stale = proposal.expected_revision !== currentRevision;
+  const ownProposal = Boolean(viewerPrincipalId) && proposal.created_by === viewerPrincipalId;
+  const lines = [
+    `Action: ${proposal.action} ${proposal.module_id}`,
+    `Proposed by: ${proposal.created_by}${ownProposal ? ' (you)' : ''}`,
+    `Revision: proposal expects ${proposal.expected_revision}, current is ${currentRevision}`,
+    `Current config: ${current ? JSON.stringify(current.config) : 'none (never enabled)'}`,
+    `Proposed config: ${JSON.stringify(proposal.config ?? {})}`,
+    `Module digest: ${proposal.module_digest}`,
+  ];
+  if (stale) lines.push('This proposal is stale: the module changed since it was made.');
+  if (ownProposal) lines.push('You proposed this change; approving it is your own decision as instance owner.');
+  lines.push(...impactLines(proposal.impact));
+  const stopsCampaigns = Number(proposal.impact?.stops_campaigns ?? 0) + Number(proposal.impact?.stops_standing_approvals ?? 0);
+  return { lines, canApprove: !stale, stale, ownProposal, stopsCampaigns };
+}
+
+function impactLines(impact) {
+  if (!impact) return [];
+  const campaigns = Number(impact.stops_campaigns ?? 0);
+  const standing = Number(impact.stops_standing_approvals ?? 0);
+  if (!campaigns && !standing) return ['Impact: stops no running campaigns or standing approvals.'];
+  const lines = [`Impact: stops ${campaigns} running campaign(s) and ${standing} standing approval(s).`];
+  const ids = Array.isArray(impact.campaigns)
+    ? impact.campaigns.filter(entry => entry.stops).map(entry => `${entry.campaign_id} (${entry.status})`) : [];
+  if (ids.length) lines.push(`Campaigns stopped: ${ids.join(', ')}`);
+  return lines;
+}
+
+function experimentVersionPreview(experiment, version) {
+  const refs = Array.isArray(experiment?.module_refs) ? experiment.module_refs : [];
+  const lines = [
+    `${experiment.type} ${experiment.id} · state ${experiment.state} · current version ${experiment.current_version ?? 'none'}`,
+    `Version ${version.version} proposed by ${version.created_by} · status ${version.status}`,
+    `Content digest: ${version.content_digest}`,
+  ];
+  let stopsCampaigns = 0;
+  for (const ref of refs) {
+    const stale = version.status === 'proposed' && ref.content_digest === experiment.current_content_digest
+      && ref.content_digest !== version.content_digest;
+    lines.push(`Module ${ref.module_id} runs on version digest ${ref.content_digest}${ref.enabled ? '' : ' (disabled)'}`);
+    if (stale && ref.enabled) {
+      stopsCampaigns += Number(ref.impact?.stops_campaigns ?? 0) + Number(ref.impact?.stops_standing_approvals ?? 0);
+      lines.push(...impactLines(ref.impact).map(line => `  Locking supersedes its plan. ${line}`));
+    }
+  }
+  if (!refs.length) lines.push('No enabled module names this experiment.');
+  return { lines, stopsCampaigns, canDecide: version.status === 'proposed' };
+}
+
+function categoryLabels(item) {
+  const categories = Array.isArray(item?.metric_categories) ? item.metric_categories : [];
+  return categories.map(entry => (entry.unit
+    ? `${entry.display_name} (${entry.name}, ${entry.unit})`
+    : `${entry.display_name} (${entry.name})`));
+}
+
 // Keep the trusted application URL exact; skip navigation moves focus only.
 document.querySelector('.skip-link').addEventListener('click', event => {
   event.preventDefault(); $('main-content').focus();
@@ -168,7 +307,12 @@ function renderAdmin() {
   $('admin-configuration-editor').hidden = !['setup', 'targets'].includes(adminView);
   $('admin-secret-editor').hidden = adminView !== 'secrets' || connectionState?.role !== 'human';
   $('admin-delegation-editor').hidden = adminView !== 'delegations';
-  for (const view of ['setup', 'targets', 'secrets', 'delegations', 'readiness', 'audit']) {
+  const modulesView = adminView === 'modules';
+  const experimentsView = adminView === 'experiments';
+  $('admin-modules-panel').hidden = !modulesView;
+  $('admin-experiments-panel').hidden = !experimentsView;
+  $('admin-records').hidden = modulesView || experimentsView;
+  for (const view of ['setup', 'targets', 'secrets', 'delegations', 'modules', 'experiments', 'readiness', 'audit']) {
     $(`admin-${view}`).setAttribute('aria-pressed', String(view === adminView));
   }
   const explanations = {
@@ -177,14 +321,18 @@ function renderAdmin() {
     secrets: 'Protected enrollment: propose exact provider/purpose/project scope, obtain independent root-human approval, then enter once in the native hidden prompt. macOS Keychain and same-host native control database only; remote, Windows and Linux enrollment unavailable. No renderer token field or secret-read grant. Provider live activation stays disabled.',
     delegations: 'Exact project / target / provider / action scope. Independent root-human review required; no self-approval. Existing credentials are not proof of independent organization members. Worker, proxy and monitor identity enrollment is unavailable.',
     readiness: 'Configure → human review → local verification → BLOCKED. Verification makes no network calls. Live enablement needs deployed secret custody, independent monitor/termination, cost accounting, artifact custody and separately authorized conformance. No enable switch is available.',
+    experiments: 'Governed plan and gate experiments (ADR 0194). Agents propose versions; only the instance owner locks or rejects one. Locking a new version supersedes the plan an enabled module runs on, which stops its pinned campaigns; the page shows that impact first and asks you to confirm it. Experiments that carry a module extension are visible only to you and their creator.',
+    modules: 'Installed research modules are discoverable only. Enabling, disabling, or reconfiguring one is a proposal that needs owner approval, or coverage under an owner-signed delegation with a module_rule. Agents can propose; this page records the proposal and pending approvals.',
     audit: 'Attributed metadata command history. Denials remain in the existing owner-only /operator/audit ledger; no request bodies or secret values in command summaries.',
   };
   $('admin-explanation').textContent = explanations[adminView];
   if (!state) return;
   $('admin-status').textContent = `Principal ${connectionState?.principalId ?? 'unknown'} · project ${activeProject?.id ?? 'unknown'} · control database: ${state.control_status ?? 'unknown'} · observed ${state.observed_at ?? 'unknown'} · ${state.held ? 'held/read-only' : 'metadata workspace'} · provider DISABLED · native custody requires explicit same-host setup. Refresh to observe changes.`;
   $('admin-records').replaceChildren();
-  $('admin-more').hidden = state.next_offset === null || adminView === 'audit';
+  $('admin-more').hidden = state.next_offset === null || adminView === 'audit' || adminView === 'modules' || adminView === 'experiments';
   if (adminView === 'audit') return;
+  if (adminView === 'modules') { renderModules(); return; }
+  if (adminView === 'experiments') { renderExperimentDefinitions(); return; }
   const records = state.records.filter(record => {
     if (adminView === 'secrets') return record.spec.kind === 'secret';
     if (adminView === 'delegations') return record.spec.kind === 'delegation';
@@ -271,6 +419,40 @@ async function loadAdmin(append = false) {
   if (offset === null) return;
   $('admin-status').textContent = 'Refreshing; previous observations may be stale.';
   try {
+    if (adminView === 'experiments') {
+      const result = await api.listExperimentDefinitions(connectionId, null);
+      const detail = experimentSelected
+        ? await api.experimentDefinition(connectionId, experimentSelected).catch(() => null) : null;
+      if (!adminCurrent(context) || request !== adminRead) return;
+      experimentState = { ...result, detail };
+      if (!detail) experimentSelected = null;
+      adminState = {
+        ...(adminState ?? {}), records: adminState?.records ?? [], next_offset: null,
+        held: adminState?.held ?? false, control_status: adminState?.control_status,
+        observed_at: new Date().toISOString(),
+      };
+      adminEditing = null;
+      adminPending = null; $('admin-preview').hidden = true; $('admin-preview-body').textContent = '';
+      renderAdmin();
+      return;
+    }
+    if (adminView === 'modules') {
+      const result = await api.listModules(connectionId);
+      if (!adminCurrent(context) || request !== adminRead) return;
+      moduleState = result;
+      adminState = {
+        ...(adminState ?? {}),
+        records: adminState?.records ?? [],
+        next_offset: null,
+        held: adminState?.held ?? false,
+        control_status: adminState?.control_status,
+        observed_at: result.observed_at ?? new Date().toISOString(),
+      };
+      adminEditing = null;
+      adminPending = null; $('admin-preview').hidden = true; $('admin-preview-body').textContent = '';
+      renderAdmin();
+      return;
+    }
     const result = await api.adminWorkspace(connectionId, activeProject.id, { offset, limit: 100 });
     if (!adminCurrent(context) || request !== adminRead) return;
     adminState = { ...result, records: append ? [...adminState.records, ...result.records] : result.records };
@@ -2788,14 +2970,208 @@ for (const group of document.querySelectorAll('#experiment-form fieldset')) {
     details.append(reference.closest('label'), digest.closest('label')); group.append(details);
   }
 }
+
+function renderModules() {
+  const list = $('admin-modules-list');
+  const proposals = $('admin-module-proposals');
+  list.replaceChildren();
+  proposals.replaceChildren();
+  const items = moduleState?.modules ?? [];
+  if (!items.length) list.append(element('p', 'No research modules are installed on this instance.', 'muted'));
+  for (const item of items) {
+    const card = element('article', undefined, 'card');
+    card.append(
+      element('h3', item.module_id),
+      element('p', `${moduleStatusLabel(item)} · version ${item.module_version ?? 'unknown'} · digest ${item.module_digest ?? item.state?.module_digest ?? 'unknown'}`),
+    );
+    if (item.broken) card.append(element('p', `Cannot load: ${item.broken}`, 'muted'));
+    const checks = Object.entries(item.required_check_status ?? {});
+    if (checks.length) card.append(element('p', `Required checks: ${checks.map(([check, status]) => `${check} (${status})`).join(', ')}`, 'muted'));
+    if (item.repin_available) card.append(element('p', 'A different module version is installed than the one pinned; propose configure to re-pin it.', 'muted'));
+    const labels = categoryLabels(item);
+    if (labels.length) card.append(element('p', `Metric categories: ${labels.join('; ')}`, 'muted'));
+    const select = element('button', item.installed ? 'Configure…' : 'Disable…');
+    select.type = 'button';
+    select.addEventListener('click', () => { moduleSelected = item; fillModuleForm(item); });
+    card.append(select);
+    list.append(card);
+  }
+  const pending = moduleState?.pending_proposals ?? [];
+  if (!pending.length) proposals.append(element('p', 'No pending module proposals.', 'muted'));
+  for (const proposal of pending) {
+    const card = element('article', undefined, 'card');
+    const item = items.find(entry => entry.module_id === proposal.module_id);
+    const preview = proposalPreview(proposal, item, connectionState?.principalId);
+    card.append(element('h3', `${proposal.action} ${proposal.module_id}`));
+    for (const line of preview.lines) card.append(element('p', line));
+    if (canMutate()) {
+      const accept = document.createElement('input');
+      accept.type = 'checkbox';
+      if (preview.stopsCampaigns) {
+        const confirm = document.createElement('label');
+        confirm.append(accept, document.createTextNode(' I have read the impact above and accept it'));
+        card.append(confirm);
+      }
+      const approve = element('button', 'Approve this change');
+      approve.type = 'button';
+      approve.disabled = !preview.canApprove;
+      approve.addEventListener('click', () => guarded(() => decideModuleProposal('approve', proposal, accept.checked)));
+      const reject = element('button', 'Reject');
+      reject.type = 'button';
+      reject.addEventListener('click', () => guarded(() => decideModuleProposal('reject', proposal)));
+      card.append(approve, reject);
+    }
+    proposals.append(card);
+  }
+  if (moduleSelected) {
+    const current = items.find(item => item.module_id === moduleSelected.module_id);
+    if (current) fillModuleForm(current);
+  }
+}
+
+function fillModuleForm(item) {
+  const form = $('admin-module-config-form');
+  form.hidden = false;
+  $('admin-module-form-title').textContent = item.module_id;
+  $('admin-module-form-status').textContent = `${moduleStatusLabel(item)}${item.state ? ` · revision ${item.state.revision}` : ''}`;
+  const fields = fieldsFromSchema(item.config_schema);
+  const box = $('admin-module-form-fields');
+  box.replaceChildren();
+  form.dataset.moduleId = item.module_id;
+  form.dataset.revision = item.state?.revision ?? '';
+  const values = item.state?.config ?? {};
+  for (const field of fields) {
+    const label = document.createElement('label');
+    label.textContent = field.secretRef ? `${field.name} (secret ref only)` : field.name;
+    let input;
+    if (field.type === 'select') {
+      input = document.createElement('select');
+      if (!field.required) input.append(new Option('', ''));
+      for (const option of field.options) input.append(new Option(String(option), String(option)));
+      input.value = String(values[field.name] ?? field.default ?? '');
+    } else if (field.type === 'json') {
+      input = document.createElement('textarea');
+      const value = values[field.name] ?? field.default;
+      input.value = value == null ? '' : JSON.stringify(value, null, 2);
+    } else {
+      input = document.createElement('input');
+      input.type = field.type === 'checkbox' ? 'checkbox' : field.type;
+      if (field.type === 'checkbox') input.checked = Boolean(values[field.name] ?? field.default);
+      else input.value = values[field.name] ?? field.default ?? '';
+    }
+    input.name = field.name;
+    if (field.required) input.required = true;
+    label.append(input);
+    if (field.description) label.append(element('span', field.description, 'muted'));
+    box.append(label);
+  }
+  form.querySelector('[data-action="enable"]').disabled = !canMutate() || item.enabled || !item.installed;
+  form.querySelector('[data-action="configure"]').disabled = !canMutate() || !item.state || !item.installed;
+  form.querySelector('[data-action="disable"]').disabled = !canMutate() || !item.enabled;
+}
+
+function renderExperimentDefinitions() {
+  const list = $('admin-experiments-list');
+  list.replaceChildren();
+  const items = experimentState?.experiments ?? [];
+  if (!items.length) list.append(element('p', 'No plan or gate experiments are visible to you.', 'muted'));
+  for (const item of items) {
+    const card = element('article', undefined, 'card');
+    card.append(
+      element('h3', `${item.latest_title ?? item.title} (${item.type})`),
+      element('p', `${item.state} · locked version ${item.current_version ?? 'none'} · attempts ${item.attempts ?? 0}${item.pending_version ? ` · version ${item.pending_version.version} pending` : ''}`),
+    );
+    const view = element('button', 'View');
+    view.type = 'button';
+    view.addEventListener('click', () => guarded(async () => { experimentSelected = item.id; await loadAdmin(); }));
+    card.append(view);
+    list.append(card);
+  }
+  const detail = experimentState?.detail;
+  const box = $('admin-experiment-detail');
+  box.hidden = !detail;
+  if (!detail) return;
+  $('admin-experiment-title').textContent = `${detail.latest_title ?? detail.title} (${detail.id})`;
+  const summary = $('admin-experiment-summary');
+  const actions = $('admin-experiment-actions');
+  summary.replaceChildren(); actions.replaceChildren();
+  const versions = Array.isArray(detail.versions) ? detail.versions : [];
+  for (const version of versions) {
+    summary.append(element('p', `Version ${version.version} · ${version.status}${version.approval_class ? ` (${version.approval_class})` : ''} · ${version.content_digest}`, 'muted'));
+  }
+  const pending = detail.pending_version;
+  const shown = pending ?? versions.at(-1);
+  $('admin-experiment-content').textContent = shown ? JSON.stringify(shown.content, null, 2) : '';
+  if (!pending) { actions.append(element('p', 'No pending version to decide.', 'muted')); return; }
+  const preview = experimentVersionPreview(detail, pending);
+  for (const line of preview.lines) actions.append(element('p', line));
+  if (!canMutate() || connectionState?.role !== 'human') return;
+  const confirm = document.createElement('label');
+  const accept = document.createElement('input');
+  accept.type = 'checkbox';
+  confirm.append(accept, document.createTextNode(' I have read the impact above and accept it'));
+  if (preview.stopsCampaigns) actions.append(confirm);
+  const lock = element('button', `Lock version ${pending.version}`);
+  lock.type = 'button';
+  lock.disabled = !preview.canDecide;
+  lock.addEventListener('click', () => guarded(() => decideExperimentVersion('lock', pending, preview.stopsCampaigns ? accept.checked : false)));
+  const reject = element('button', 'Reject');
+  reject.type = 'button';
+  reject.disabled = !preview.canDecide;
+  reject.addEventListener('click', () => guarded(() => decideExperimentVersion('reject', pending, false)));
+  actions.append(lock, reject);
+}
+
+async function decideExperimentVersion(decision, version, acceptImpact) {
+  const key = await api.commandId();
+  const body = { expected_content_digest: version.content_digest };
+  if (decision === 'lock') {
+    if (acceptImpact) body.accept_impact = true;
+    await api.lockExperimentVersion(connectionId, version.id, body, key);
+  } else await api.rejectExperimentVersion(connectionId, version.id, body, key);
+  await loadAdmin();
+}
+
+async function decideModuleProposal(decision, proposal, acceptImpact = false) {
+  const key = await api.commandId();
+  const body = { expected_proposal_digest: proposal.proposal_digest };
+  if (decision === 'approve' && acceptImpact) body.accept_impact = true;
+  if (decision === 'approve') await api.approveModuleProposal(connectionId, proposal.id, body, key);
+  else await api.rejectModuleProposal(connectionId, proposal.id, body, key);
+  await loadAdmin();
+}
+
 $('admin-refresh').addEventListener('click', () => guarded(() => loadAdmin()));
 $('admin-more').addEventListener('click', () => guarded(() => loadAdmin(true)));
-for (const view of ['setup', 'targets', 'secrets', 'delegations', 'readiness', 'audit']) {
+for (const view of ['setup', 'targets', 'secrets', 'delegations', 'modules', 'experiments', 'readiness', 'audit']) {
   $(`admin-${view}`).addEventListener('click', () => guarded(async () => {
     adminView = view; adminPending = null; $('admin-preview').hidden = true;
     $('admin-preview-body').textContent = ''; renderAdmin(); await loadAdmin();
   }));
 }
+
+$('admin-module-config-form').addEventListener('click', event => {
+  const button = event.target.closest('button[data-action]');
+  if (!button) return;
+  event.preventDefault();
+  guarded(async () => {
+    const form = $('admin-module-config-form');
+    const moduleId = form.dataset.moduleId;
+    if (!moduleId) return;
+    const fields = fieldsFromSchema(
+      (moduleState?.modules ?? []).find(item => item.module_id === moduleId)?.config_schema
+    );
+    const config = valuesFromForm(fields, new FormData(form));
+    const revision = form.dataset.revision ? Number(form.dataset.revision) : null;
+    const key = await api.commandId();
+    const action = button.dataset.action;
+    const body = { config, expected_revision: Number.isFinite(revision) ? revision : null };
+    if (action === 'enable') await api.proposeModuleEnable(connectionId, moduleId, body, key);
+    else if (action === 'configure') await api.proposeModuleConfigure(connectionId, moduleId, body, key);
+    else if (action === 'disable') await api.proposeModuleDisable(connectionId, moduleId, { expected_revision: body.expected_revision }, key);
+    await loadAdmin();
+  });
+});
 $('admin-confirm').addEventListener('click', () => guarded(confirmAdmin));
 $('admin-cancel').addEventListener('click', () => {
   adminPending = null; $('admin-preview').hidden = true; $('admin-preview-body').textContent = '';

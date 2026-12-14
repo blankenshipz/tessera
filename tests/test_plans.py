@@ -599,7 +599,7 @@ def test_migration_rollback_and_future_version_rejection(
     assert "partial" not in columns
 
     with sqlite3.connect(state / "tessera.sqlite3") as connection:
-        connection.execute("UPDATE schema_meta SET schema_version = 99")
+        connection.execute("UPDATE schema_meta SET schema_version = 101")
         connection.commit()
     with pytest.raises(ValueError, match="newer"):
         migrate_state(state)

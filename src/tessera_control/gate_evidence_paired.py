@@ -71,7 +71,13 @@ def compute_paired_delta(
         raise PairedRefused("partition_not_in_lock", "The partition is not part of the split lock.")
     arms: dict[str, dict[str, Any]] = {}
     for label, variant in (("a", arm_a_variant_id), ("b", arm_b_variant_id)):
-        series = series_accounting(connection, project_id, variant, lock_id, metric, partition)
+        try:
+            series = series_accounting(connection, project_id, variant, lock_id, metric, partition)
+        except Conflict as error:
+            # A lock-set series is refused with a code, never counted as a pass.
+            if str(error).startswith("split_lock_set_unsupported"):
+                raise PairedRefused("split_lock_set_unsupported", str(error)) from error
+            raise
         if series["blocking"]:
             raise PairedRefused(
                 "attempt_unresolved",

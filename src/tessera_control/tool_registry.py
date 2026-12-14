@@ -604,7 +604,12 @@ def full_mcp_server() -> Any:
     import tempfile
     from types import SimpleNamespace
 
+    from tessera_mcp.attempt_tools import ATTEMPT_TOOL_SCOPES
     from tessera_mcp.client import ControlClient
+    from tessera_mcp.data_tools import DATA_TOOL_SCOPES
+    from tessera_mcp.experiment_tools import EXPERIMENT_TOOL_SCOPES
+    from tessera_mcp.gate_read_tools import GATE_READ_TOOL_SCOPES
+    from tessera_mcp.module_tools import MODULE_TOOL_SCOPES
     from tessera_mcp.review_tools import REVIEW_ACTIONS
     from tessera_mcp.server import RETENTION_TOOL_SCOPES, create_server
 
@@ -628,6 +633,17 @@ def full_mcp_server() -> Any:
         retention_actions=frozenset(RETENTION_TOOL_SCOPES.values()),
         reasoning_grant_tool=True,
         agent_talk_tools=True,
+        module_actions=frozenset(MODULE_TOOL_SCOPES.values()),
+        experiment_actions=frozenset(
+            {
+                *EXPERIMENT_TOOL_SCOPES.values(),
+                *ATTEMPT_TOOL_SCOPES.values(),
+                *GATE_READ_TOOL_SCOPES.values(),
+            }
+        ),
+        # Also registers installed trading tool sets while the trading module is enabled.
+        data_actions=frozenset(DATA_TOOL_SCOPES.values()),
+        licence_policy_revoke_tool=True,
     )
 
 
@@ -728,7 +744,10 @@ def build_platform_manifest(app: Any, mcp_server: Any = None) -> dict[str, Any]:
         if mcp_server is not None
         else {name: {"input_schema": None} for name in MCP_TOOLS}
     )
-    undeclared = sorted(set(listing) - set(MCP_TOOLS))
+    from .trading_plugins import plugin_mcp_declarations
+
+    declarations = {**plugin_mcp_declarations(mcp_server), **MCP_TOOLS}
+    undeclared = sorted(set(listing) - set(declarations))
     if undeclared:
         raise ValueError(f"MCP tools without a registry declaration: {', '.join(undeclared)}")
 
@@ -737,12 +756,17 @@ def build_platform_manifest(app: Any, mcp_server: Any = None) -> dict[str, Any]:
 
     entries: list[dict[str, Any]] = []
     covered: set[tuple[str, str]] = set()
+    # A served alias of a route an MCP tool declares (the same handler under a second path, such
+    # as ``/experiment-definitions`` for ``/experiments``) has that tool's permission.
+    by_handler: dict[tuple[str, Any], str] = {}
     for name in sorted(listing):
-        decl = MCP_TOOLS[name]
+        decl = declarations[name]
         route = by_key.get((decl.method, decl.path))
         if decl.method != "LOCAL" and route is None:
             raise ValueError(f"{name} declares a route that is not served: {decl.path}")
         covered.add((decl.method, decl.path))
+        if route is not None:
+            by_handler[(decl.method, route.endpoint)] = decl.permission
         entries.append(
             _entry(
                 name=name,
@@ -767,7 +791,8 @@ def build_platform_manifest(app: Any, mcp_server: Any = None) -> dict[str, Any]:
                 name=name,
                 method=method,
                 path=path,
-                permission=route_permission(method, path),
+                permission=by_handler.get((method, route.endpoint))
+                or route_permission(method, path),
                 operation=operation(method, path),
                 has_key=_uses_idempotency_key(route),
             )

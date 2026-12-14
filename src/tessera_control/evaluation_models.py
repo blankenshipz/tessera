@@ -1,14 +1,22 @@
 """Caller-reported measurements and deterministic gates, never computed science."""
 
 import operator
-from typing import Annotated, Literal
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Annotated, Literal, get_args
 
-from pydantic import Field, model_validator
+from pydantic import AfterValidator, Field, WithJsonSchema, model_validator
 
 from .research_models import Digest, NonBlank200, NonBlank4000, StrictResearchRequest
 from .store import canonical_digest
 
-MetricCategory = Literal[
+# Wire names that stay valid forever, in their v0.80.0 declaration order. The
+# chemistry-flavored three (scaffold_ood, ingredient_holdout, family_holdout) are not a
+# pack; they keep these strings and have generic display labels below. Kept as a
+# Literal so ``get_args(CoreMetricCategory)`` still lists them.
+CoreMetricCategory = Literal[
     "teacher_imitation",
     "experimental_ground_truth",
     "scaffold_ood",
@@ -20,6 +28,89 @@ MetricCategory = Literal[
     "family_holdout",
     "domain_holdout",
     "leakage_check",
+]
+CORE_METRIC_CATEGORY_ORDER: tuple[str, ...] = get_args(CoreMetricCategory)
+CORE_METRIC_CATEGORIES = frozenset(CORE_METRIC_CATEGORY_ORDER)
+METRIC_CATEGORY_DISPLAY_NAMES = {
+    "teacher_imitation": "Teacher imitation",
+    "experimental_ground_truth": "Experimental ground truth",
+    "scaffold_ood": "Group / structure out-of-distribution",
+    "counterfactual_direction": "Counterfactual direction",
+    "calibration": "Calibration",
+    "capability_retention": "Capability retention",
+    "few_shot_curve": "Few-shot curve",
+    "ingredient_holdout": "Constituent holdout",
+    "family_holdout": "Family holdout",
+    "domain_holdout": "Domain holdout",
+    "leakage_check": "Leakage check",
+}
+_NAMESPACED_CATEGORY = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+_REGISTERED_METRIC_CATEGORIES: dict[str, str] = {}
+
+
+def register_metric_category(name: str, *, display_name: str | None = None) -> None:
+    """Add a namespaced category. Core names cannot be replaced or renamed."""
+    if name in CORE_METRIC_CATEGORIES:
+        raise ValueError("cannot replace a core metric category")
+    if not _NAMESPACED_CATEGORY.fullmatch(name):
+        raise ValueError("registered categories must be namespaced (contain a dot)")
+    if name in _REGISTERED_METRIC_CATEGORIES:
+        raise ValueError(f"metric category already registered: {name}")
+    _REGISTERED_METRIC_CATEGORIES[name] = display_name or name
+
+
+def reset_metric_categories() -> None:
+    """Tests only: drop every registered (non-core) metric category."""
+    _REGISTERED_METRIC_CATEGORIES.clear()
+
+
+def unregister_metric_category(name: str) -> None:
+    """Drop one registered (non-core) metric category, if present."""
+    _REGISTERED_METRIC_CATEGORIES.pop(name, None)
+
+
+def registered_metric_categories() -> dict[str, str]:
+    """Registered namespaced categories and their display names."""
+    return dict(_REGISTERED_METRIC_CATEGORIES)
+
+
+def metric_category_display_name(name: str) -> str:
+    if name in METRIC_CATEGORY_DISPLAY_NAMES:
+        return METRIC_CATEGORY_DISPLAY_NAMES[name]
+    return _REGISTERED_METRIC_CATEGORIES.get(name, name)
+
+
+# "strict" (the default) is for anything new: a registered or core name only.
+# "stored" re-reads a record that was valid when written: any core or syntactically
+# namespaced name, with no registry lookup, so disabling a module or restarting before
+# modules load never makes stored reviews, specs, or receipts unreadable.
+_CATEGORY_MODE: ContextVar[str] = ContextVar("metric_category_mode", default="strict")
+
+
+@contextmanager
+def stored_metric_categories() -> Iterator[None]:
+    """Validate stored records structurally: namespaced categories need not be registered."""
+    token = _CATEGORY_MODE.set("stored")
+    try:
+        yield
+    finally:
+        _CATEGORY_MODE.reset(token)
+
+
+def _validate_metric_category(value: str) -> str:
+    if value in CORE_METRIC_CATEGORIES or value in _REGISTERED_METRIC_CATEGORIES:
+        return value
+    if _CATEGORY_MODE.get() == "stored" and _NAMESPACED_CATEGORY.fullmatch(value):
+        return value
+    raise ValueError("unknown or unregistered metric category")
+
+
+# The published JSON Schema stays the v0.80.0 Literal enum (core names only), so default
+# OpenAPI and tool schemas are unchanged; registered namespaced names validate server-side.
+MetricCategory = Annotated[
+    str,
+    AfterValidator(_validate_metric_category),
+    WithJsonSchema({"enum": list(CORE_METRIC_CATEGORY_ORDER), "type": "string"}),
 ]
 Finite = Annotated[float, Field(allow_inf_nan=False)]
 

@@ -28,6 +28,8 @@ from .campaign_read_scope import own_decision_clause, reads_every_campaign
 from .campaign_store import CampaignStore
 from .delegation_rules import approval_count, committed_cents, digest_approval_count
 from .delegation_terms import MAX_DELEGATION_DAYS, DelegationTerms, _Strict
+from .research_experiments import experiment_decision_rows
+from .research_module_state import module_decision_rows
 from .store import (
     Conflict,
     Forbidden,
@@ -45,6 +47,7 @@ READ_SCOPE = "campaign:read"
 STATUSES = ("active", "revoked")
 STATES = ("active", "expired", "revoked")
 LATEST_DECISIONS_LISTED = 20
+MAX_LISTED_MODULE_DECISIONS = 200
 MAX_PAGE = 200
 
 
@@ -497,10 +500,25 @@ class ApprovalDelegationCommands(CampaignStore):
             if self._external_scope(connection, actor):
                 summary = _agent_summary(summary)
                 decisions = [_agent_decision(d, actor["id"]) for d in decisions]
+            # Review 2, H-7: module decisions under this delegation (agents: their own only).
+            module_decisions = module_decision_rows(
+                connection,
+                delegation_id=row["id"],
+                actor_id=None if reads_every_campaign(actor) else actor["id"],
+                limit=LATEST_DECISIONS_LISTED,
+            )
+            experiment_decisions = experiment_decision_rows(
+                connection,
+                delegation_id=row["id"],
+                actor_id=None if reads_every_campaign(actor) else actor["id"],
+                limit=LATEST_DECISIONS_LISTED,
+            )
             return {
                 **summary,
                 "usage": usage,
                 "decisions": decisions,
+                "module_decisions": module_decisions,
+                "experiment_decisions": experiment_decisions,
             }
         finally:
             connection.close()
@@ -524,7 +542,23 @@ class ApprovalDelegationCommands(CampaignStore):
             decisions = [_decision(r) for r in rows]
             if self._external_scope(connection, actor):
                 decisions = [_agent_decision(d, actor["id"]) for d in decisions]
-            return {"decisions": decisions}
+            module_decisions = module_decision_rows(
+                connection,
+                delegation_id=row["id"],
+                actor_id=None if reads_every_campaign(actor) else actor["id"],
+                limit=MAX_LISTED_MODULE_DECISIONS,
+            )
+            experiment_decisions = experiment_decision_rows(
+                connection,
+                delegation_id=row["id"],
+                actor_id=None if reads_every_campaign(actor) else actor["id"],
+                limit=MAX_LISTED_MODULE_DECISIONS,
+            )
+            return {
+                "decisions": decisions,
+                "module_decisions": module_decisions,
+                "experiment_decisions": experiment_decisions,
+            }
         finally:
             connection.close()
 

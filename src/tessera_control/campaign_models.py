@@ -27,19 +27,24 @@ from pydantic import (
 )
 
 from .artifact_limits import ABSOLUTE_MAX_ARTIFACT_BYTES
+from .availability import AvailableAt, parse_available_at
 from .campaign_providers import TrustClass
 from .campaign_seals import validate_seals
 from .data_class import OUTPUT_DATA_CLASS, PRIVATE_DERIVED, PUBLIC, DataClass
 from .egress_models import EgressPolicy
-from .evaluation_models import MetricCategory
+from .evaluation_models import MetricCategory, stored_metric_categories
 from .gate_evidence_models import OutcomeId
 from .models import RawString4000, Sha256Digest, StrictDuration
 from .public_fetch_models import canonical_public_host, public_fetch_host
+from .research_experiments import MAX_EXPERIMENT_BINDINGS, ExperimentBinding
 from .research_models import NonBlank200, NonBlank4000
+from .research_modules import ModuleId, check_spec_module
 from .salad_workload_contract import WorkloadContractV1
 from .store import canonical_digest
 
-Key = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,31}$")]
+# The campaign stage/output key pattern; a plan that names a stage reuses it.
+KEY_PATTERN = r"^[a-z][a-z0-9_-]{0,31}$"
+Key = Annotated[str, StringConstraints(pattern=KEY_PATTERN)]
 MetricName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_.]{0,63}$")]
 Identifier = Annotated[str, StringConstraints(min_length=1, max_length=200)]
 PinnedImage = Annotated[
@@ -888,11 +893,59 @@ class GateEvidenceSpec(_Strict):
 
     The human approves these with the spec digest, so a seed, partition or unit can never be
     relabelled after results are seen. The split lock must already exist in the project.
+
+    Exactly one of ``split_lock_id`` (one fold) or ``split_lock_ids`` (a stage that measures
+    every fold: 2 to 64 ids, unique and ascending, so each set has one canonical form) is
+    set. The absent one is omitted from the dump, so a single-lock spec keeps its digest.
+    Readers use ``lock_ids``; ``anchor_lock_id`` is the first listed lock.
+
+    ``test_inputs`` (optional, single-lock stages only, 1 to 8 unique names) names the
+    stage's snapshot inputs that hold this fold's test-window rows, for evaluation. Each is
+    bounded by the fold's test end instead of its training end, and it is omitted from the
+    dump when absent, so a spec that does not use it keeps its digest.
     """
 
-    split_lock_id: Identifier
+    split_lock_id: Identifier | None = None
+    split_lock_ids: Annotated[list[Identifier], Field(min_length=2, max_length=64)] | None = None
     seed: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
     metrics: Annotated[list[GateMetricDeclaration], Field(min_length=1, max_length=16)]
+    test_inputs: Annotated[list[Key], Field(min_length=1, max_length=8)] | None = None
+
+    @model_validator(mode="after")
+    def _one_lock_form(self):
+        if (self.split_lock_id is None) == (self.split_lock_ids is None):
+            raise ValueError("gate_evidence needs exactly one of split_lock_id or split_lock_ids")
+        ids = self.split_lock_ids
+        if ids is not None and ids != sorted(set(ids)):
+            raise ValueError("gate_evidence split_lock_ids must be unique and ascending")
+        names = self.test_inputs
+        if names is not None:
+            if len(set(names)) != len(names):
+                raise ValueError("gate_evidence test_inputs must be unique")
+            if ids is not None:
+                raise ValueError("gate_evidence test_inputs need a single split_lock_id")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_lock_form(self, handler):
+        value = handler(self)
+        if self.split_lock_id is None:
+            value.pop("split_lock_id", None)
+        if self.split_lock_ids is None:
+            value.pop("split_lock_ids", None)
+        if self.test_inputs is None:
+            value.pop("test_inputs", None)
+        return value
+
+    @property
+    def lock_ids(self) -> tuple[str, ...]:
+        if self.split_lock_ids is not None:
+            return tuple(self.split_lock_ids)
+        return (self.split_lock_id,)  # type: ignore[return-value]
+
+    @property
+    def anchor_lock_id(self) -> str:
+        return self.lock_ids[0]
 
 
 # ADR 0068: the purpose a sealed partition is opened for; one claim per (digest, scope).
@@ -1387,6 +1440,25 @@ class CampaignSpecV2(_Strict):
     # See ``MaxParallelStages``; absent keeps every existing digest and today's behaviour.
     max_parallel_stages: MaxParallelStages | None = None
 
+    # ADR 0192: optional research-module pin. Omitted when absent, so existing digests stay.
+    # Approval binds the pin next to spec_digest: a change of either field changes the digest,
+    # and submit/approve (providers=True) also checks the live registry.
+    module_id: ModuleId | None = None
+    module_digest: Sha256Digest | None = None
+    # Optional instance config pin; omitted when absent so existing digests stay.
+    config_digest: Sha256Digest | None = None
+    # ADR 0192: the point in time this campaign reasons as of (``YYYY-MM-DDTHH:MM:SSZ``).
+    # Admission refuses a dataset snapshot input declared available after it. Omitted when
+    # absent so existing digests stay.
+    as_of: AvailableAt | None = None
+    # ADR 0194: locked experiments this campaign is bound to (plan and gate).
+    # Admission refuses a missing, unlocked or superseded experiment. Omitted when absent so
+    # existing digests stay.
+    experiments: (
+        Annotated[list[ExperimentBinding], Field(min_length=1, max_length=MAX_EXPERIMENT_BINDINGS)]
+        | None
+    ) = None
+
     @model_validator(mode="after")
     def _preflight_shape(self) -> CampaignSpecV2:
         if self.preflight_of is None:
@@ -1422,9 +1494,20 @@ class CampaignSpecV2(_Strict):
             ) from None
         return value
 
+    @field_validator("as_of")
+    @classmethod
+    def _real_as_of(cls, value: str | None) -> str | None:
+        try:
+            parse_available_at(value)
+        except ValueError:
+            raise ValueError("as_of must be a real UTC time like 2026-12-01T09:00:00Z") from None
+        return value
+
     @model_serializer(mode="wrap")
     def _omit_absent_not_before(self, handler):
         value = handler(self)
+        if self.as_of is None:
+            value.pop("as_of", None)
         if self.not_before is None:
             value.pop("not_before", None)
         if self.seals is None:
@@ -1437,10 +1520,34 @@ class CampaignSpecV2(_Strict):
             value.pop("preflight_of", None)
         if self.max_parallel_stages is None:
             value.pop("max_parallel_stages", None)
+        if self.module_id is None:
+            value.pop("module_id", None)
+        if self.module_digest is None:
+            value.pop("module_digest", None)
+        if self.config_digest is None:
+            value.pop("config_digest", None)
+        if self.experiments is None:
+            value.pop("experiments", None)
         return value
 
     @model_validator(mode="after")
     def _structure(self) -> CampaignSpecV2:
+        if (self.module_id is None) != (self.module_digest is None):
+            raise ValueError("module_id and module_digest must be set together")
+        if self.experiments is not None:
+            ids = [binding.experiment_id for binding in self.experiments]
+            if len(set(ids)) != len(ids):
+                raise ValueError("experiments must name each experiment once")
+            gated = {stage.key for stage in self.stages if stage.gate_evidence is not None}
+            for binding in self.experiments:
+                for key in binding.stage_keys or ():
+                    if key not in gated:
+                        raise ValueError(
+                            f"experiment {binding.experiment_id} names stage {key}, which has "
+                            "no gate_evidence"
+                        )
+        if self.config_digest is not None and self.module_id is None:
+            raise ValueError("config_digest requires module_id and module_digest")
         encoded = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
         if len(encoded.encode()) > MAX_SPEC_BYTES_V2:
             raise ValueError("Campaign spec exceeds 1 MiB of canonical JSON")
@@ -1478,7 +1585,13 @@ def parse_spec_json(text: str, *, providers: bool = False) -> CampaignSpec | Cam
     """Parse a stored spec. Structural only unless ``providers`` (submit and approve)."""
     token = _PROVIDER_CHECKS.set(providers)
     try:
-        spec = _SPEC_ADAPTER.validate_json(text)
+        if providers:
+            spec = _SPEC_ADAPTER.validate_json(text)
+        else:
+            # ADR 0192: a stored spec re-reads its namespaced metric categories
+            # structurally, so a disabled module never makes it unreadable.
+            with stored_metric_categories():
+                spec = _SPEC_ADAPTER.validate_json(text)
     finally:
         _PROVIDER_CHECKS.reset(token)
     if isinstance(spec, CampaignSpecV2) and any(
@@ -1489,6 +1602,8 @@ def parse_spec_json(text: str, *, providers: bool = False) -> CampaignSpec | Cam
         stage.image_from is not None or stage.image is None for stage in spec.stages
     ):
         raise ValueError("A stored spec cannot hold an unresolved image_from reference.")
+    if providers:
+        check_spec_module(spec)
     return spec
 
 
@@ -1717,6 +1832,10 @@ class NormalSpec:
     on_stage_failure: str = "continue"
     # ``MaxParallelStages``: 1 (the default, also when the spec omits it) is today's behaviour.
     max_parallel_stages: int = 1
+    # ADR 0192: optional research-module pin; None when the spec declares none.
+    module_id: str | None = None
+    module_digest: str | None = None
+    config_digest: str | None = None
 
     @property
     def parallel(self) -> bool:
@@ -1945,6 +2064,9 @@ def _normalize_v2(spec: CampaignSpecV2) -> NormalSpec:
         tuple(spec.seals or ()),
         spec.on_stage_failure or STAGE_FAILURE_CONTINUE,
         max_parallel_stages=spec.max_parallel_stages or 1,
+        module_id=spec.module_id,
+        module_digest=spec.module_digest,
+        config_digest=spec.config_digest,
     )
 
 
@@ -2248,6 +2370,15 @@ def validate_structure(spec: NormalSpec) -> None:
                 raise ValueError(
                     f"Stage {stage.key} gate_evidence metrics must be unique stage metrics"
                 )
+            # A test-window input is bound by its fold's test end (gate-v2 12.1), which only a
+            # pinned snapshot of this stage can carry; anything else fails closed.
+            snapshots = {item.name for item in stage.inputs if item.kind == "snapshot"}
+            for name in stage.gate_evidence.test_inputs or ():
+                if name not in snapshots:
+                    raise ValueError(
+                        f"Stage {stage.key} gate_evidence test_inputs must name snapshot "
+                        "inputs of the stage"
+                    )
         for rule in stage.stop_when:
             if rule.metric not in metric_names:
                 raise ValueError(f"Stage {stage.key} stop rule names unknown metric")

@@ -489,4 +489,264 @@ MCP_TOOLS: dict[str, McpToolDecl] = {
         "/projects/{project_id}/campaign-specs/validate",
         "read",
     ),  # dry run, stores nothing
+    # Research modules, experiments, the attempt ledger, gate reads and research data (ADRs
+    # 0192, 0194, 0199, 0201), declared at the merge from the research tool manifest
+    # (``tessera_mcp.tool_manifest``): each tool's scope is the one its registration already
+    # checks, and its permission is its route's in the route access table. Installed trading
+    # tool sets declare their own tools (``trading_plugins.plugin_mcp_declarations``). The
+    # licence revoke tool is an owner switch (``--licence-policy-revoke-tool``) run with the
+    # owner's credential.
+    "tessera_attempt_budget": McpToolDecl(
+        "experiment_tools",
+        "experiments:read",
+        "GET",
+        "/attempt-programs/{program_id}/budget",
+        "read",
+    ),
+    "tessera_attempt_enroll_propose": McpToolDecl(
+        "experiment_tools",
+        "experiments:propose",
+        "POST",
+        "/attempt-programs/{program_id}/enrollment-proposals",
+        "propose",
+    ),
+    "tessera_attempt_enrollment_proposal_get": McpToolDecl(
+        "experiment_tools",
+        "experiments:read",
+        "GET",
+        "/attempt-programs/{program_id}/enrollment-proposals/{proposal_id}",
+        "read",
+    ),
+    "tessera_attempt_enrollment_proposals_list": McpToolDecl(
+        "experiment_tools",
+        "experiments:read",
+        "GET",
+        "/attempt-programs/{program_id}/enrollment-proposals",
+        "read",
+    ),
+    "tessera_attempt_program_status": McpToolDecl(
+        "experiment_tools", "experiments:read", "GET", "/attempt-programs/{program_id}", "read"
+    ),
+    "tessera_attempt_programs_list": McpToolDecl(
+        "experiment_tools", "experiments:read", "GET", "/attempt-programs", "read"
+    ),
+    "tessera_attempt_score_compute": McpToolDecl(
+        "experiment_tools",
+        "experiments:read",
+        "POST",
+        "/attempt-programs/{program_id}/scores/compute",
+        "read",
+    ),
+    "tessera_attempt_score_propose": McpToolDecl(
+        "experiment_tools",
+        "experiments:propose",
+        "POST",
+        "/attempt-programs/{program_id}/scores",
+        "propose",
+    ),
+    "tessera_attempt_score_status": McpToolDecl(
+        "experiment_tools",
+        "experiments:read",
+        "GET",
+        "/attempt-programs/{program_id}/scores/{score_id}",
+        "read",
+    ),
+    "tessera_attempt_scores_list": McpToolDecl(
+        "experiment_tools",
+        "experiments:read",
+        "GET",
+        "/attempt-programs/{program_id}/scores",
+        "read",
+    ),
+    "tessera_attempt_split_binding": McpToolDecl(
+        "experiment_tools",
+        "experiments:read",
+        "GET",
+        "/gate-evidence/experiment-attempts/{attempt_id}/split-binding",
+        "read",
+    ),
+    "tessera_attempt_status": McpToolDecl(
+        "experiment_tools",
+        "experiments:read",
+        "GET",
+        "/attempt-programs/{program_id}/attempts/{entry_id}",
+        "read",
+    ),
+    "tessera_attempts_list": McpToolDecl(
+        "experiment_tools",
+        "experiments:read",
+        "GET",
+        "/attempt-programs/{program_id}/attempts",
+        "read",
+    ),
+    "tessera_data_availability_check": McpToolDecl(
+        "data_tools", "data:read", "POST", "/data/availability-check", "read"
+    ),
+    "tessera_data_connectors": McpToolDecl(
+        "data_tools", "data:read", "GET", "/data/connectors", "read"
+    ),
+    "tessera_data_cut_availability": McpToolDecl(
+        "data_tools", "data:read", "GET", "/data/cuts/{request_id}/availability", "read"
+    ),
+    "tessera_data_cut_export": McpToolDecl(
+        "data_tools", "data:read", "GET", "/data/cuts/{request_id}/export", "read"
+    ),
+    "tessera_data_journal": McpToolDecl(
+        "data_tools", "data:read", "GET", "/data/journal/{connector_id}", "read"
+    ),
+    "tessera_data_licence_policies": McpToolDecl(
+        "data_tools", "data:read", "GET", "/data/licence-policies", "read"
+    ),
+    "tessera_data_licence_policy": McpToolDecl(
+        "data_tools", "data:read", "GET", "/data/licence-policies/{policy_id}", "read"
+    ),
+    "tessera_data_propose_cut": McpToolDecl(
+        "data_tools", "data:propose", "POST", "/data/cuts", "propose"
+    ),
+    "tessera_data_propose_ingest": McpToolDecl(
+        "data_tools", "data:propose", "POST", "/data/ingests", "propose"
+    ),
+    "tessera_data_propose_licence_policy": McpToolDecl(
+        "data_tools", "data:propose", "POST", "/data/licence-policies", "propose"
+    ),
+    "tessera_data_request": McpToolDecl(
+        "data_tools", "data:read", "GET", "/data/requests/{request_id}", "read"
+    ),
+    "tessera_data_requests": McpToolDecl(
+        "data_tools", "data:read", "GET", "/data/requests", "read"
+    ),
+    "tessera_data_snapshot_availability": McpToolDecl(
+        "data_tools", "data:read", "GET", "/data/snapshots/{snapshot_id}/availability", "read"
+    ),
+    "tessera_data_storage": McpToolDecl("data_tools", "data:read", "GET", "/data/storage", "read"),
+    "tessera_data_verify_log": McpToolDecl(
+        "data_tools", "data:read", "GET", "/data/logs/{connector_id}/verify", "read"
+    ),
+    "tessera_data_withdraw": McpToolDecl(
+        "data_tools", "data:propose", "POST", "/data/requests/{request_id}/withdraw", "propose"
+    ),
+    "tessera_data_withdraw_licence_policy": McpToolDecl(
+        "data_tools",
+        "data:propose",
+        "POST",
+        "/data/licence-policies/{policy_id}/withdraw",
+        "propose",
+    ),
+    "tessera_experiment_binding_check": McpToolDecl(
+        "experiment_tools",
+        "experiments:read",
+        "POST",
+        "/experiment-definitions/bindings/check",
+        "read",
+    ),
+    "tessera_experiment_delegated_decision": McpToolDecl(
+        "experiment_tools",
+        "experiments:decide_delegated",
+        "POST",
+        "/experiments/versions/{version_id}/delegated-decision",
+        "decide_delegated",
+    ),
+    "tessera_experiment_judge": McpToolDecl(
+        "experiment_tools",
+        "experiments:read",
+        "POST",
+        "/experiments/{experiment_id}/judge",
+        "read",
+    ),
+    "tessera_experiment_lock_commit": McpToolDecl(
+        "experiment_tools",
+        "experiments:propose",
+        "POST",
+        "/experiments/versions/{version_id}/lock-commit",
+        "propose",
+    ),
+    "tessera_experiment_lock_preview": McpToolDecl(
+        "experiment_tools",
+        "experiments:read",
+        "GET",
+        "/experiments/versions/{version_id}/lock-preview",
+        "read",
+    ),
+    "tessera_experiment_propose": McpToolDecl(
+        "experiment_tools", "experiments:propose", "POST", "/experiments", "propose"
+    ),
+    "tessera_experiment_propose_version": McpToolDecl(
+        "experiment_tools",
+        "experiments:propose",
+        "POST",
+        "/experiments/{experiment_id}/versions",
+        "propose",
+    ),
+    "tessera_experiment_schema": McpToolDecl(
+        "experiment_tools", "experiments:read", "GET", "/experiment-schema", "read"
+    ),
+    "tessera_experiment_status": McpToolDecl(
+        "experiment_tools", "experiments:read", "GET", "/experiments/{experiment_id}", "read"
+    ),
+    "tessera_experiment_validate": McpToolDecl(
+        "experiment_tools", "experiments:read", "POST", "/experiments/validate", "read"
+    ),
+    "tessera_experiment_version_get": McpToolDecl(
+        "experiment_tools", "experiments:read", "GET", "/experiments/versions/{version_id}", "read"
+    ),
+    "tessera_experiment_version_withdraw": McpToolDecl(
+        "experiment_tools",
+        "experiments:propose",
+        "POST",
+        "/experiments/versions/{version_id}/withdraw",
+        "propose",
+    ),
+    "tessera_experiments_list": McpToolDecl(
+        "experiment_tools", "experiments:read", "GET", "/experiments", "read"
+    ),
+    "tessera_module_delegated_decision": McpToolDecl(
+        "module_tools",
+        "modules:decide_delegated",
+        "POST",
+        "/modules/proposals/{proposal_id}/delegated-decision",
+        "decide_delegated",
+    ),
+    "tessera_module_proposal_get": McpToolDecl(
+        "module_tools", "modules:read", "GET", "/modules/proposals/{proposal_id}", "read"
+    ),
+    "tessera_module_proposal_withdraw": McpToolDecl(
+        "module_tools",
+        "modules:propose",
+        "POST",
+        "/modules/proposals/{proposal_id}/withdraw",
+        "propose",
+    ),
+    "tessera_module_proposals_list": McpToolDecl(
+        "module_tools", "modules:read", "GET", "/modules/proposals", "read"
+    ),
+    "tessera_module_propose_configure": McpToolDecl(
+        "module_tools", "modules:propose", "POST", "/modules/{module_id}/configure", "propose"
+    ),
+    "tessera_module_propose_disable": McpToolDecl(
+        "module_tools", "modules:propose", "POST", "/modules/{module_id}/disable", "propose"
+    ),
+    "tessera_module_propose_enable": McpToolDecl(
+        "module_tools", "modules:propose", "POST", "/modules/{module_id}/enable", "propose"
+    ),
+    "tessera_module_status": McpToolDecl(
+        "module_tools", "modules:read", "GET", "/modules/{module_id}", "read"
+    ),
+    "tessera_modules_list": McpToolDecl("module_tools", "modules:read", "GET", "/modules", "read"),
+    "tessera_plan_seals": McpToolDecl(
+        "experiment_tools", "experiments:read", "GET", "/projects/{project_id}/plan-seals", "read"
+    ),
+    "tessera_revoke_licence_policy": McpToolDecl(
+        "licence_policy_revoke_tool",
+        None,
+        "POST",
+        "/data/licence-policies/{policy_id}/revoke",
+        "owner",
+    ),
+    "tessera_split_lock": McpToolDecl(
+        "experiment_tools",
+        "experiments:read",
+        "GET",
+        "/gate-evidence/split-locks/{lock_id}",
+        "read",
+    ),
 }

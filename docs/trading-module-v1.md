@@ -1,0 +1,666 @@
+# Trading module v1 (research and backtest only)
+
+The Trading module is an optional research module (ADR 0192). v1 is **research and
+backtest only: it places no orders, has no paper-trading engine and ships no broker
+connector.** It adds no money-moving path.
+
+## What ships
+
+| Piece | Where |
+|---|---|
+| Research modules, manifest v2 | core (ADR 0192) |
+| Experiments, attempt ledger, `tessera_stats` | core and `packages/` (ADR 0194, 0201) |
+| Connector kit, dated rows, data API | core (ADR 0199) |
+| Plan experiment format and split policy (the module) | `packages/tessera-trading` |
+| Purged walk-forward, as-of and leakage checks, score binding, sealed-holdout checks | core (`research_split_checks`, `availability`, `score_terms`) |
+| HistoricalData.net wrappers and archive layout | `packages/tessera-trading-historicaldata` |
+| Security master (**experimental**, gated; see below) | `packages/tessera-trading-securitymaster` |
+| Pluggable research-data storage, R2 provider | core, `packages/tessera-storage-cloudflare-r2` |
+| Platform storage, licensed-data guards | core (ADR 0245) |
+
+## Optional: install, enable, disable
+
+Trading is optional at three levels. Core never imports a Trading package, has no dependency
+on one, and installs, migrates, starts and passes its tests without them.
+
+1. **Not installed (the default).** A plain `tessera-control` install has no Trading route,
+   tool, command or connector, and nothing Trading is imported. The Trading code is separate
+   distributions under `packages/`.
+2. **Installed, not enabled.** Install next to `tessera-control`, then restart the control
+   plane and the MCP server (entry points are read at start):
+
+   ```
+   pip install ./packages/tessera-trading                    # the module: format, split policy, checks
+   pip install ./packages/tessera-trading-historicaldata     # optional: vendor-file wrappers
+   pip install ./packages/tessera-trading-securitymaster     # optional, EXPERIMENTAL
+   ```
+
+   Installing only makes the module discoverable. Its connectors are not listed, every Trading
+   route and `tessera trading ...` command refuses with `trading_module_disabled`, and its tool
+   sets register nothing.
+3. **Enabled on an instance.** The state is the instance's own config, in its database. Lock
+   a plan experiment first (ADR 0194), then propose the enable with that experiment as the
+   module config, and the owner approves it:
+
+   ```
+   POST /modules/tessera.trading/enable      {"config": {"experiment_ref": "rexp_<id>@<digest>"}}
+   tessera modules approve <proposal_id> --expected-proposal-digest <digest> ...
+   ```
+
+   The plan's sealed holdout must be sealed before the lock the enable names: propose,
+   approval and every activation refuse a LOCKED plan whose `sealed_holdout.snapshot` is null
+   (`config_refused:plan_holdout_not_sealed`), unless the plan states
+   `sealed_holdout.seal_waiver` (a reason; it excludes `snapshot` and seals nothing). The plan
+   itself still validates without either, so stored plans parse; a plan without the waiver
+   keeps its digest. Test: `tests/test_trading_lock_requires_seal.py`.
+
+   Disable it the same way (`POST /modules/tessera.trading/disable`, then approve), or remove
+   the distribution. Restart so the tool sets and routes follow.
+
+For a separate instance that runs core and Trading only, with no Salad provider, see
+[A standalone Trading instance](trading-standalone-instance.md).
+
+**Off switch for a deployment.** `TESSERA_TRADING_PLUGINS=off` (also `0`, `false`, `no`,
+`disabled`) stops core loading any Trading plugin at all, even when installed and enabled:
+no route, tool, command or connector. It is read at start; unset it and restart to undo it.
+
+Tests: `tests/test_trading_optional_absent.py` (a fresh interpreter that refuses every
+optional distribution creates and migrates the database and builds the app, MCP server and CLI,
+with no Trading surface and no import of one) and `tests/test_trading_optional_disabled.py`
+(installed but not enabled, the off switch, and a module registered under its real id). The rest
+of the suite can be run with the optional distributions blocked:
+`TESSERA_TEST_ABSENT_PACKAGES=tessera_trading,tessera_connector_edgar,tessera_connector_fred,tessera_storage_cloudflare_r2`
+(tests that need one are skipped, not failed).
+
+Core's research-module governance, experiment, pin, split-check and attempt-ledger tests do not
+need Trading at all: they run on a small synthetic module that lives only in the test fixtures
+(`tests/synthetic_research_module`, with `tests/synthetic_module_fixture.py`; module id
+`tessera.synthetic`). It has the same interface as a domain module and is never shipped
+(`test_the_synthetic_module_is_a_test_fixture_and_never_shipped`). The assertions that are about
+Trading itself (its vocabulary, experiment ref, split policy, required checks, and a check that
+the stand-in keeps Trading's shape) are in `tests/test_trading_module_contract.py`, which skips
+when Trading is absent.
+
+## Core hooks for Trading plugins
+
+Core mounts Trading plugins through four entry-point groups, read by
+`tessera_control.trading_plugins`:
+
+* `tessera.trading.connectors`: connector classes, listed only while the `trading` module is
+  enabled (so a disabled module's connectors are neither runnable nor placeable);
+* `tessera.trading.routers`: FastAPI routers, mounted by `create_app`;
+* `tessera.trading.mcp_tools`: `register(server, client, actions)`, called when data actions
+  are exposed;
+* `tessera.trading.cli`: `add_parser(subcommands)`, mounted as `tessera trading ...`.
+
+Plugins use only public interfaces: `ResearchDataStore.authorize(actor, level)` and
+`.data_config()`, and `ControlClient.research_get` / `.research_post`. A plugin that fails to
+load is skipped and reported by name and error class only. Each plugin refuses with
+`trading_module_disabled` until the module is enabled.
+
+## Delisting policy pin (gate path)
+
+A LOCKED plan's `delisting_policy_ref.policy_digest` names one policy file by the sha256 of
+its bytes. The file is canonical JSON (sorted keys, compact separators, ASCII, no trailing
+newline), so the digest is deterministic.
+
+A gate policy may use **no security-master output**. `tessera_trading.delisting.
+PriceOnlyDelistingPolicy` is that format: one `disappearance_return` (between -1 and 0)
+applied, from price data alone, to every security whose prices stop at least
+`missing_sessions` sessions before the window ends. No reason, deal term or filing is read.
+To get the digest to paste into the plan:
+
+```bash
+python -m tessera_trading.policy_digest --example > example-policy.json   # EXAMPLE values only
+python -m tessera_trading.policy_digest my-policy.json                    # prints the sha256
+```
+
+The helper refuses a file that is not canonical (a reformatted file would deliver a different
+digest), the all-zero placeholder, the resolver default and the example policy. The
+`example-policy` file has placeholder values and must not be pinned; an owner writes their
+own policy, which is not part of this repository.
+
+What the gate path refuses:
+
+* a LOCKED plan pinning the all-zero placeholder (`delisting_policy_placeholder`) or the
+  security master's built-in `textbook-default` digest
+  (`delisting_policy_is_resolver_default`), at propose, approve and every activation;
+* a LOCKED plan pinning the digest of the `example-policy` file that `--example` prints
+  (`delisting_policy_is_example`), at the same points;
+* in the security master, a pin that no owner-approved policy digests to (`policy_unpinned`),
+  the built-in default even if approved (`policy_is_resolver_default`; use another
+  `policy_id`), and an approval whose stored content no longer digests to its pin
+  (`policy_digest_mismatch`); `accept_assumed` comes from the plan only;
+* in core, a gate score unless the final attempt of every gate stage succeeded and received
+  the pinned file as an input with that sha256 (`score_pinned_input_missing`). Stage code can also call
+  `require_pinned_policy(plan, content)`, which refuses bytes that differ from the pin
+  (`delisting_policy_digest_mismatch`); core does not run it for the stage.
+
+**Further pinned inputs.** A plan may also set `pinned_inputs`, a map of at most 32 names
+(`^[a-z][a-z0-9_]{0,63}$`) to sha256 digests: the feature code, parameters or image manifest
+the scored work must receive. The `gate_pinned_inputs` hook returns them beside
+`delisting_policy`, and core applies the same check: the final succeeded attempt of every gate
+stage, and of every stage feeding a gate stage through a chain of stage inputs, must list each
+digest as an input, or the score is refused with `score_pinned_input_missing` naming the stage
+and the missing pins. A feeding stage that output a pinned digest is its producer and owes only
+the other pins. A plan cannot pin a file for the scored stage alone: an upstream preparation
+stage must receive it too. A plan may not use the name `delisting_policy` there (the
+`delisting_policy_ref` pins it) or pin the all-zero placeholder. The field is left out of the
+dump when unset or empty, so a plan without it keeps its digest. As with the policy file,
+this proves delivery, not use.
+
+What it does **not** prove: that the stage's code read or applied the policy. It proves only
+that the plan names one owner-chosen policy by digest and that exactly that file was delivered
+to every gate stage. Whether the returns honour it rests on the stage code, which the platform
+does not inspect.
+
+v1 covers a fixed return after a gap; booking and late endings are plan text. The policy file
+says which terminal return applies after how many sessions without a price. Which period the
+terminal return is booked in, and how a series that ends inside the last `missing_sessions`
+sessions of the data is treated, are not in the file: the plan states them, and the plan
+digest covers that text. The caller of `final_return(sessions_missing)` counts the missing
+sessions from the last session of the data the stage holds (the plan names that end).
+
+## Sealed holdout snapshot
+
+A plan pins the snapshot cut for its sealed window as `sealed_holdout.snapshot` (snapshot id
+and sha256 digest). Core reads the pins through the optional module hook
+`plan_sealed_inputs(extension)`; Trading returns the one `sealed_holdout` pin, or nothing when
+the plan has none. The rules are in core and name no module:
+
+1. **Sealed from the lock, forever, instance-wide.** Every snapshot pinned by any LOCKED version
+   of a plan experiment, current or superseded, is sealed in every project from the moment that
+   version is locked. Re-locking the plan without the pin does not unseal it. Proposed and
+   rejected versions seal nothing.
+2. **Who may read it.** A stage input whose content digest (snapshot digest, artifact sha256)
+   equals a sealed digest, or a snapshot input whose id equals a pinned id, is refused unless the
+   stage is the authorised holdout stage. The same bytes under another snapshot id, and the
+   pinned id at another digest, are both refused. The seal also covers the pinned snapshot's
+   files: an input is refused when it is a snapshot whose stored inventory lists the sha256 of
+   any non-empty file of a stored sealed snapshot (a composed or re-registered copy, under any
+   id and digest), or an artifact or artifact-folder file with that sha256. This holds for a
+   holdout stage too: it may name only the exact pinned (snapshot id, digest) as its holdout
+   input, and a copy named there is refused with `plan_sealed_input_refused`. A sealed snapshot
+   whose stored inventory cannot be read refuses with `plan_seal_unreadable`.
+3. **The authorised holdout stage.** The stage declares `evaluation.holdout` naming that
+   snapshot; the campaign is pinned to the module whose current LOCKED plan pins it; that plan
+   sets `sealed_holdout.claim_scope` (optional, placeholder example `holdout-claim-0`), and the
+   stage's `claim_scope` equals it. A plan without `claim_scope` authorises no stage, so under it
+   no stage can ever receive the snapshot.
+4. **Never a fold stage.** A holdout stage for a sealed snapshot must not carry a split lock
+   (`gate_evidence`). A holdout stage is final and its outputs feed no stage and no other
+   campaign, so it is not upstream of a fold stage either. No fold stage is exempt from its
+   fold-end bound for the pinned snapshot.
+5. **Once, in any scope.** A claim on a sealed digest by any other campaign, in any claim scope
+   and any project, refuses a second one. A claim that ended without a score (`spent`) still
+   counts. This is checked at submit, at approval and inside the transaction that opens the
+   claim; a re-approval of the claiming campaign is not refused by its own claim. Inside that
+   transaction a stage that already holds its claim is handed it back only after the plan checks
+   pass again. When the claim on the sealed digest is in another project, the reason names no
+   campaign, scope, status or partition prefix, and neither does the runner's detail for a claim
+   it finds inside the claim transaction. The bytes, not the digest, open once: the authorised
+   holdout stage is also refused `holdout_already_claimed` at submit, at approval, before input
+   release and inside the transaction that opens the claim when another campaign holds a claim,
+   in any scope and any project, on a different partition that shares a non-empty file with the
+   pinned snapshot (a claimed artifact with that sha256, or a stored snapshot whose inventory
+   lists it). So re-locking a plan to pin a byte-identical copy of an already-claimed sealed
+   snapshot (composed or re-registered under a new id) opens nothing. The other claim need not
+   be on a sealed snapshot: an ordinary holdout claim, in any project, on a partition that
+   shares only a common file (a README, say) with the pinned snapshot blocks the pinned holdout
+   the same way. When that claim is in another project, the shared-file reason names no
+   campaign. When two refusals apply, the earlier check's is reported. The release re-check
+   first reads the plan seals (unreadable: `plan_seal_unreadable`) and refuses any input of the
+   stage as in rule 2 (`plan_sealed_input_refused`, or `sealed_partition` for an ordinary
+   sealed partition or a holdout stage's output); only when no input is refused does it consult
+   the plan check. That check, for a holdout stage on a pinned snapshot, is authority (rule 3,
+   `holdout_claim_not_planned`), then a claim on the digest in any scope, then a claim on a
+   shared-file copy (both `holdout_already_claimed`); for a holdout stage naming a copy of a
+   pinned snapshot it is `plan_sealed_input_refused`. The claim transaction, after handing a
+   stage its own still-authorised claim back and checking that its upstream stages succeeded,
+   reads the plan seals (`plan_seal_unreadable`); then, for a holdout stage on a pinned
+   snapshot, authority, then a claim on the digest in any scope; for any other holdout stage,
+   a copy of a pinned snapshot (`plan_sealed_input_refused`); then, for every holdout stage, a
+   claim on the same partition and scope in its own project; and last, for a holdout stage on a
+   pinned snapshot, a claim on a shared-file copy. When the claim transaction finds a claim on
+   the digest in any scope, or on the same partition and scope in its own project, the attempt
+   fails with failure class `holdout_already_claimed` and an unprefixed "claimed ..." detail;
+   the shared-file copy refusal in the same transaction fails it with `sealed_partition` and a
+   reason starting `holdout_already_claimed:`.
+6. **Fail closed.** A hook that raises or returns anything but a list of
+   `{name, snapshot_id, digest}` entries refuses submit, approval and input release, and the
+   data route is treated as sealed.
+
+**Limit today.** Under a strict Trading campaign the authorised holdout stage cannot yet be
+admitted: with a split policy, `as_of` stops at the sealed window's first day and a stage with no
+lock holds no input available after the first test day, so a holdout input honestly available
+after the sealed window is refused. Admitting it is deferred, not designed.
+
+Refusal codes. At submit and approval they are a 409 carrying the code; before an input
+release the attempt fails with `sealed_partition` and the reason starts with the code. One
+exception: when the claim transaction finds the digest already claimed (in any scope) or the
+same partition and scope claimed in the project, the attempt fails with failure class
+`holdout_already_claimed` itself and an unprefixed "claimed ..." detail:
+
+| Code | When |
+|---|---|
+| `plan_sealed_input_refused` | a sealed snapshot, its bytes or its id reach a stage that is not the authorised holdout stage |
+| `holdout_claim_not_planned` | a holdout stage on a sealed snapshot that the current LOCKED plan of the campaign's module does not authorise (no or another `claim_scope`, another module, no module) |
+| `holdout_stage_is_fold_stage` | that holdout stage carries a split lock |
+| `holdout_already_claimed` | another campaign already holds a claim on the sealed digest, or on another partition sharing a non-empty file with it, in any scope |
+| `plan_seal_unreadable` | a module's `plan_sealed_inputs` hook raised or returned a wrong shape, the installed module that owns a locked plan's namespace has no such hook, or a sealed snapshot's stored inventory cannot be read |
+
+**Residual: uninstalling the module drops its seals.** Core reads a plan's pins through the
+owning module's hook. A plan namespace whose module is no longer installed cannot be read and
+is skipped, so its pins seal nothing until the module is installed again. Only uninstalling
+drops seals: an installed module version without the hook (a downgrade) that owns a locked
+plan's namespace refuses with `plan_seal_unreadable` instead.
+
+**What the seal covers.** The seal is on the pinned bytes: the pinned snapshot's digest and id,
+and the sha256 of each of its non-empty files as its stored inventory lists them. Admission does
+not read the dates of a snapshot's rows, so a different snapshot cut from the same raw data,
+with different file bytes, is not caught. That no other snapshot holds rows from the
+sealed window is vouched for by the plan author, not checked. The file seal also over-refuses:
+any other snapshot that holds a non-empty file byte-identical to one in a sealed snapshot (a
+common schema or README file, say) is refused in every project, permanently, under any id. A
+locked plan version cannot be removed, so this cannot be undone.
+
+**Operator recovery: a snapshot refused for a shared file.** Nothing unseals a pinned snapshot,
+and re-pinning does not reopen claimed bytes: a holdout stage on a pinned snapshot that
+shares a non-empty file with an already-claimed partition is refused `holdout_already_claimed`
+(rule 5). Re-pinning a copy whose bytes were never claimed is not refused. Locking a new plan
+version is not refused for that reason; the holdout stage on it is.
+For a stage that is not the holdout stage, the fix is to the refused snapshot itself: register
+it again under a new id without the shared non-data file (drop it, or alter its bytes), so it
+shares no non-empty file with any sealed snapshot. A new window to evaluate on needs a new
+snapshot that shares no non-empty file with any sealed or claimed snapshot; pin its id and
+digest in a new plan version and lock it.
+
+## Gate series
+
+A gate score's returns are a list of periods. Its canonical bytes (`periods_bytes`, sha256
+`periods_digest`) must be an output of the producing attempt; `tessera_trading.scoring.
+write_periods_output` writes them. A row has one of two forms:
+
+* **Three keys** `{period, gross_return, turnover}`: the absolute series. These bytes are the
+  same as before this change, byte for byte.
+* **Five keys** `{period, gross_return, reference_return, reference_scale, turnover}`: the book's
+  own gross return, a reference return and a per-period scale. Every row carries both
+  reference keys or none; mixed rows are refused.
+
+The locked plan chooses the gate series with `scoring.series = {"kind": "reference_adjusted"}`;
+absent means `absolute`. For a reference-adjusted plan the scorer, not the stage, computes
+
+`net_t = gross_return_t - reference_scale_t * reference_return_t - turnover_t * bps_per_turn / 10000`
+
+with `bps_per_turn` from the plan. The reference leg is never costed. Turnover is the stage's
+own number, by convention the half-sum `0.5 * sum|w_t - w_(t-1)|` the plan's text defines; the
+scorer does not compute or check it. Gate refusals:
+
+| Code | When |
+|---|---|
+| `score_series_incomplete` | a reference-adjusted plan and a period without both reference fields, a non-finite reference value, or a reference leg that is zero on every period |
+| `score_series_unplanned` | an absolute plan and periods that carry a reference field, so a reference leg is never silently ignored |
+
+A gate request cannot name the series; only a diagnostic may (see "Diagnostics"). The stored
+result of a non-absolute score adds `series` and the book, reference and scale arrays.
+
+What it does **not** prove: that the three numbers per period are what the plan says. They are
+computed privately from data the control plane never sees; the binding proves only that the
+stage's output holds them and that the subtraction is framework code.
+
+## Statistic criteria
+
+A plan may declare statistic criteria under `scoring.criteria` (at most 8). Placeholder example:
+
+```json
+"criteria": [
+  {"name": "example_statistic", "statistic": "mean", "level": 0.9,
+   "block_size": null, "kill_when": "interval_low_le", "threshold": 0.0}
+]
+```
+
+`statistic` is `mean` only; `level` lies in (0.5, 1); `block_size` null uses the harness default
+block length; `kill_when` is `interval_low_le` or `estimate_le`. The moving-block bootstrap uses
+the plan's `scoring.n_resamples` and `scoring.seed`. A request cannot set any of these; a
+malformed criterion makes the plan's scoring terms invalid (`scoring_terms_missing`).
+
+A gate request sends `evidence_series: {name: [{period, value}, ...]}`. Each series is bound
+like the returns: the sha256 of `series_bytes(name, rows)` (canonical
+`{"name": ..., "rows": [{"period", "value"}]}`; `write_series_output` writes it) must be an output
+of the same attempt that produced the returns. The name is inside the bytes, so one file cannot
+serve two criteria. Refusals, each fail closed:
+
+| Code | When |
+|---|---|
+| `score_evidence_missing` | a plan criterion has no series |
+| `score_evidence_unplanned` | a series the plan does not declare, any series under a plan with no criteria, or a series on a diagnostic score |
+| `score_evidence_unbound` | the series digest is not an output of the attempt that produced the returns |
+| `score_evidence_misaligned` | the series' periods are not exactly the returns' periods, in order |
+| `score_input_invalid` | a value is not a finite number |
+
+**Either fires.** A criterion fires when its bootstrap interval's low bound (`interval_low_le`)
+or its estimate (`estimate_le`) is at or below its threshold; a non-finite estimate or bound
+fires. The result is `killed` when the net-Sharpe kill rule fires **or** any criterion fires,
+and `detects_edge` is false when killed. When only a criterion fires, `kill.fired` stays
+false while `killed` is true; `killed` carries the verdict, and consumers read `killed`. The stored result gains `criteria` and `killed`, and
+the binding gains `evidence: {name: digest}`, only when the plan declares criteria.
+
+What it does **not** prove: that each value is an honest statistic over the right names. The
+framework sees one number per period and computes the mean and interval itself.
+
+## Stage declarations
+
+A plan may ask every gate stage to write a declaration file under `scoring.declarations` (at
+most 8). Placeholder example:
+
+```json
+"declarations": [
+  {"name": "example_exclusion", "kind": "row_exclusion",
+   "rule_id": "example-rule", "basis": "delisting_policy"}
+]
+```
+
+`basis` is optional and names a key of the module's pinned gate inputs. Each gate stage writes
+one file per plan declaration (`write_declaration_output`; canonical bytes
+`declaration_bytes`):
+
+```json
+{"version": "tessera-stage-declaration-v1", "kind": "row_exclusion",
+ "name": "example_exclusion", "rule_id": "example-rule", "stage_key": "fold0",
+ "candidate_rows": 1000, "excluded_rows": 10,
+ "excluded_digest": "<sha256 of the excluded row keys>",
+ "basis_digest": "<sha256 of the pinned input the rule read>"}
+```
+
+Exactly these keys; `basis_digest` may be omitted; counts are non-negative integers. The gate
+request sends the files' contents as `declarations`. For every plan declaration and **every
+gate stage** of the stored spec, not only the producing one:
+
+| Code | When |
+|---|---|
+| `score_declaration_missing` | no submitted declaration with that name and stage key |
+| `score_declaration_unbound` | its digest is not an output of that stage's final succeeded attempt (`stage_key` is inside the bytes, so one stage's file cannot stand for another) |
+| `score_declaration_rule_mismatch` | its `kind` or `rule_id` differs from the plan's |
+| `score_declaration_basis_mismatch` | the plan names a `basis` and `basis_digest` is not the module's pinned digest of that name |
+| `score_input_invalid` | a malformed file, `excluded_rows > candidate_rows`, a duplicate, a declaration the plan does not ask for, one for a stage that is not a gate stage, any declaration under a plan with none, or declarations on a diagnostic score |
+
+Zero excluded rows is accepted and visible. The stored binding gains
+`declarations: [{name, stage_key, digest, rule_id, candidate_rows, excluded_rows}]`, so an auditor
+reads the counts from the score.
+
+What it does **not** prove: that the rows were in fact left out. Like the delisting pin, it
+proves presence, binding and consistency with the plan, not behaviour.
+
+## Diagnostics
+
+A `diagnostic` score is never gate evidence. It stores `binding: null`, and the store refuses a
+diagnostic result with a binding (`score_input_invalid`). Recording one does not change any gate
+score.
+
+* **Label.** A diagnostic may carry a `label` (never `"gate"`) and choose its `series`:
+  `absolute`, `reference_adjusted` or `reference_unit_scale` (scale 1), so the raw and unit-scale
+  series are recomputed from the same bound periods. A gate score carries no label and no series
+  (`score_input_invalid`).
+* **Planned.** A plan may declare `scoring.diagnostics` (at most 32), placeholder example
+  `[{"label": "zero_cost", "bps_per_turn": 0.0}]`, with an optional `series`. A diagnostic of a
+  campaign whose label the locked plan declares takes its cost and series from that entry and
+  every other term from the plan; a different requested value is `score_terms_differ_from_plan`.
+  A planned diagnostic is also refused (`score_plan_mismatch`) when the campaign's receipt does
+  not bind the module's current plan, the same binding the gate path requires, so a re-lock
+  cannot score an old campaign's output under the new plan's terms.
+  Any other label is ad hoc. The stored result records `diagnostic: {label, planned,
+  source_bound}`, where `source_bound` says whether the periods are an output of a final
+  succeeded attempt of any stage of the campaign's succeeded receipt. It is information, not a
+  gate.
+* **A fold's output.** A gate score takes its returns from the scored stage only; a single fold
+  stage's output may still be scored as a diagnostic (it is then `source_bound`, never bound).
+* **Counting is the owner's.** A diagnostic score adds no ledger entry and `n_trials` does not
+  count it. Every series a human looked at is recorded by the owner with `record_attempt`.
+
+## Walk-forward input bounds
+
+Admission (`check_spec_availability`, at submit, approval and every other admission path) caps
+each input's declared availability per stage. The bounds apply whenever the spec carries
+`as_of`, which is always under a strict module (a strict module refuses a spec without it,
+`as_of_required`).
+
+A stage with a single `split_lock_id` may declare `gate_evidence.test_inputs: [<input name>, ...]`:
+"this input holds this fold's test-window rows; it is for evaluation". The declaration is part of
+the approved spec, so it is in the spec digest, and it is omitted when absent.
+
+Each input has a *cap*; its `available_at` (snapshot declaration or dated rows; an `artifact`
+input's source `as_of`) must not be after the cap, and never after `as_of`.
+
+| Stage | Input | Cap | Code when later |
+|---|---|---|---|
+| Fold stage (one lock) | not in `test_inputs` | the fold's training end (as today) | `as_of_after_fold_train_end` (existing) |
+| Fold stage (one lock) | in `test_inputs` | the fold's **test end**: next midnight UTC after the lock's last `test` key (day keys), or the last `test` key (timestamp keys) | `as_of_after_fold_test_end` (new) |
+| Any stage feeding a fold stage through stage inputs | every input | the earliest training end of the folds it feeds (as today, `_fold_bounds`) | `as_of_after_fold_train_end` |
+| Aggregating stage (`split_lock_ids`, 12.3), and a stage with no lock that feeds it | every non-stage input | the **first test day**: the earlier of the plan's first test day (strict, when known) and the earliest `test` key of its locks. The aggregator reads fold outputs through stage inputs; it holds no raw test-period rows. A fold stage feeding it keeps its own training end | `as_of_after_fold_test_end` |
+| Any other stage, strict campaign whose module declares a split policy | every input | the plan's first test day (the instant `as_of` is bounded by today) | `input_after_plan_test_start` (new) |
+
+In this table, "as today" and "new" are relative to the change that introduced the per-stage
+bounds; "12.3" is the lock-set form of `gate_evidence` (`split_lock_ids`).
+
+Structural rules:
+
+1. `test_inputs` only on a single-lock stage, only names of that stage's `snapshot` inputs,
+   unique. Refused at parse (a 422 like every other spec shape error).
+2. A stage that declares `test_inputs` must not feed, through any chain of stage inputs, another
+   stage that carries a single split lock: `test_input_feeds_fold` (409). Its outputs may feed
+   the aggregating stage and stages with no lock. Without this, fold N's test rows could reach
+   fold N+1's training through an output (their dates overlap by the embargo).
+3. **`as_of` ceiling.** In a strict campaign whose module declares a split policy, `as_of` must
+   not be after the start of the sealed window: `as_of_after_sealed_window_start`. This replaces
+   `as_of_after_plan_test_start` for those campaigns only; a strict module with no split policy
+   keeps that rule and code. Since every input must be available by `as_of`, nothing declared
+   available inside the sealed window is admitted to any stage.
+4. Non-strict campaigns: the first four rows apply whenever the spec carries `as_of`; row five
+   and rule 3 are strict-only.
+5. The sealed snapshot itself is governed by the plan seal (see "Sealed holdout snapshot"), by
+   digest and id, not by dates. There is no date exemption for it.
+
+**What the framework enforces, and what is only declared.**
+
+| Claim | Status |
+|---|---|
+| An input not declared as a test input, on a fold stage or anything upstream of it, has a declared availability no later than the fold's training end | **Enforced** at submit, approval and every other admission path that calls `check_spec_availability` |
+| A test input's declared availability is no later than the end of *that fold's* locked `test` partition; the end is read from the stored lock rows, not from the spec (this read does not verify the lock's digest; the `purged_walk_forward` check does) | **Enforced** |
+| The test-input class cannot be used on a stage without a single fold lock, on a stage output, or on a prior campaign's output | **Enforced** (parse) |
+| A fold's test input cannot reach another fold's stage through outputs | **Enforced** (`test_input_feeds_fold`) |
+| In a strict campaign whose module declares a split policy, no input declared available after the first instant of the sealed window is admitted (an input available at that first instant is) | **Enforced** (`as_of` ceiling) |
+| The pinned sealed snapshot's bytes reach no fold stage | **Enforced** by section 1, by digest |
+| `available_at` is true | **Declared** by whoever built the snapshot (`dataset-manifest.json`), except dated-rows snapshots (ADR 0199), where it is derived from the rows |
+| The snapshot's rows lie inside the window its date implies (a "training cut" holds no test rows; a "test cut" holds nothing later than the test end; neither holds sealed-window rows) | **Declared.** Admission does not read rows. Row-date `coverage` (Q1, section 1.2) is the companion that would turn this into a check; still open |
+| The stage's code uses a test input only to evaluate and never to fit | **Not enforceable.** A stage is one container; it sees all of its inputs (`/inputs/<name>/...`). The record shows which input was declared for which side (the approved spec) and that it was delivered (the receipt lists it as an input of the attempt); it cannot show what the code did with it |
+
+In this table, "section 1" is the plan seal described under "Sealed holdout snapshot", and
+"Q1, section 1.2" is the open question of a row-date `coverage` check.
+
+**Test-input tail.** A plan may declare `test_input_tail` (`days`, `horizon_sessions`) so that an
+event-bounded dated-rows cut may be available after the fold's test end, by at most the declared
+days. [Trading fold inputs](trading-fold-inputs.md) explains the cut and the admission rule; the
+contract is in
+[the event-bounded cuts decision](decisions/event-bounded-cuts-and-test-input-tail.md). A plan
+without `test_input_tail` is admitted exactly as described above.
+
+A stronger arrangement costs nothing new: two stages on the same fold lock, a training stage with
+no `test_inputs` whose output (the fitted model) feeds an evaluating stage that declares them.
+Then "the training stage never received test-window bytes" is enforced. It still does not prove
+the evaluating stage did not refit. The framework permits both shapes and requires neither.
+
+For a pipeline author: one snapshot holding every year cannot be an honest input to any fold.
+Each fold needs a training cut (available by its training end, a few sessions before the test
+year because of the embargo) and a test cut (available by its test end).
+
+## Scored stage
+
+Two rules, both at gate-score time, both fail closed.
+
+1. **Named by the plan.** `scoring.gate_stage: "<stage key>"` (optional, omitted when absent).
+   When the locked plan sets it, the returns must be an output of that stage's final succeeded
+   attempt; any other stage is `score_stage_not_planned`. A gate binding's `stage_keys` keeps its
+   meaning (the stages that are gate evidence).
+2. **Covers every fold.** When the campaign's module declares a split policy, the scored stage's
+   locks must test exactly the plan's declared test years: a single fold's stage in a multi-year
+   plan is `score_stage_partial`. A split policy that cannot be read, or a lock that cannot be
+   verified, is the same refusal. This holds even for a plan that sets no `gate_stage`; admission
+   allows at most one stage to carry the full lock set, so for a walk-forward plan with two or
+   more test years there is exactly one scoreable stage either way. A plan with one test year
+   has no lock set; it is scored from a single-lock stage, and two such stages may share that
+   lock, so without `scoring.gate_stage` either may be scored.
+
+The stored binding gains `stage_key` when the plan names the scored stage, and
+`split_locks: [{lock_id, membership_digest}]` (in listed order) when the scored stage declares a
+lock set (`split_lock_ids`), so the score itself names every lock it rests on.
+
+**Named output.** `scoring.gate_output: "<output path>"` (optional, omitted when absent; a relative
+POSIX path with no empty, `.` or `..` segment and no leading or trailing whitespace). It requires
+`scoring.gate_stage`: without a named stage the path would bind on whichever gate stage matched
+first, so plan validation refuses `gate_output` alone (`plan_gate_output_without_stage`, carried
+in the validation message: the dry-run validate route answers 200 `valid: false` with the code in
+the field error on `extensions.trading.scoring`, and the create route answers 400 `invalid` with
+it in `detail`; neither has a per-error code field), and a stored plan that carries it alone fails closed with
+`scoring_terms_missing` when a score is proposed. When the locked plan sets it, the returns must
+be the scored attempt's output recorded at that path (the stage's declared output `path`),
+compared as an exact string. A declared output path may in principle carry edge whitespace, but a
+plan path that does would refuse every score or bind a path that only looks like another, so the
+plan refuses it. Another output of the same stage, or a scored stage with no output at that path,
+is `score_output_unbound`. The output path adds nothing to the binding. A plan without
+`gate_output` accepts any output of the scored stage, as before.
+
+**Score ordinal.** A stored gate score carries `plan_ordinal`, its position among gate scores
+recorded under the same plan digest in any program (1 for the first), and `plan_not_first`,
+true when an earlier gate score under that plan exists. It is counted from the stored rows in
+the same write transaction as the insert and kept beside the result, outside `result_digest`,
+so a rerun of unchanged inputs names the same digest and is still visible as a rerun. A
+diagnostic score has `plan_ordinal: null` and does not count. A score stored before the
+ordinal existed derives it from the append-only rows recorded before it.
+
+A module with no split policy and a plan with no `gate_stage` behaves as before: the returns may
+come from any gate stage. A diagnostic score is unaffected (see "Diagnostics"). The evidence
+series is bound to the same attempt as the returns, so it follows the scored stage.
+
+**Checked at admission.** When the campaign's module requires `purged_walk_forward` (a strict
+module with a split policy) and the locked plan sets `scoring.gate_stage`, submit and approval
+also refuse a campaign whose spec has no gate stage with that key, or whose named stage does not
+measure exactly the plan's fold locks (the full lock set; the single fold lock for a one-year
+plan). The refusal is `score_stage_not_planned` (HTTP 409), the code a gate score would get
+later, so such a campaign is refused before it runs. This binds every strict campaign under
+such a plan, including one meant only for diagnostics: a campaign of per-fold stages alone,
+which was admitted before and could take diagnostic scores, must now also carry the scored
+stage. A plan without `gate_stage`, or whose
+scoring terms cannot be read, is admitted as before; the gate score still applies both rules
+above. Test: `tests/test_planned_stage_admission.py`.
+
+## Unscored plan
+
+A study that only writes a summary (no returns, no evidence series, no gate stage) is locked
+as a plan that sets `scoring.unscored: true`. Its run is still a counted ledger entry; it can
+never take a score.
+
+**The field.** `scoring.unscored` is present only as JSON `true`; `false`, `1` and `"true"` do
+not validate. An explicit `null` is the unset default and is omitted from the dump, so one plan
+has one encoding. Absent means an ordinary plan,
+and the key is omitted from the dump when unset, so existing plan digests do not move. It
+excludes every scoring key that describes a score: `gate_stage`, `gate_output`, `series`,
+`criteria`, `declarations` and `diagnostics` (`scoring.unscored excludes scoring.<name>`). It
+also excludes `sealed_holdout.claim_scope` (an unscored plan authorises no sealed-holdout
+claim); `sealed_holdout.snapshot` or `seal_waiver` are still required to lock, as for any plan.
+The six base terms (`bps_per_turn`, `kill_threshold`, `evidence_class`, `periods_per_year`,
+`n_resamples`, `seed`) stay required by the format and are inert: nothing reads them under
+`unscored`. The marker is plan content, so it is part of the plan digest: a digest is unscored
+for ever or never, and removing the marker makes a new version with a new digest.
+
+**Admission.** When the pinned module's current locked plan marks `scoring.unscored`, both
+`purged_walk_forward` and `beat_baseline_and_null` (each on its own, so neither depends on the
+order) refuse a strict campaign with `score_plan_unscored` (HTTP 409) when:
+
+* any stage is a gate stage (`gate_evidence`, or named by a `role: gate` binding), or the spec
+  has any `role: gate` binding;
+* any stage declares `evaluation.holdout` (the one-time sealed-holdout claim);
+* the spec does not bind the module's plan with `role: plan` (same id and digest).
+
+Still checked: the module declares a readable split policy (`split_policy_unavailable`), the
+module pin and config digest, strict availability (every input capped at the plan's first test
+day), locked and current experiment bindings, `kill_rule`, lock-requires-seal, licensed-data and
+placement checks. Skipped, because each quantifies over the fold locks of gate stages and such a
+campaign has none: `split_evidence_missing`, the per-lock and plan reconciliation checks, the
+lock-set rules and the scored-stage admission above. A plan whose scoring terms cannot be read
+is treated as not unscored, so the ordinary rules (which demand a gate stage) apply. Submit and
+approval run the same checks. These admission rules ride on the module's required checks
+`purged_walk_forward` and `beat_baseline_and_null` (Trading requires both); a module requiring
+neither gets none of them. The score refusal below and the sealed-holdout claim check do not
+depend on them: at claim time (submit and release) a plan-sealed holdout stage is refused as
+`holdout_claim_not_planned` while the module's current plan is unscored. The admitted run is receipted and counted (`n_trials`) with no
+score.
+
+**No score.** Every score request that names a campaign whose receipt binds an unscored plan
+version (any status, superseded included), or whose module's current plan is unscored, is
+refused with `score_plan_unscored`: gate and diagnostic, labelled or not, the read-only compute
+and the recorded propose alike, so no statistic is returned. A diagnostic that names no campaign
+is refused while the program's module's current plan is unscored.
+
+**Supersession.** A later plan version without the marker is a new pre-registration with a new
+digest. The old run still never scores (its receipt names the unscored digest). A new run under
+the new digest may be scored; `n_trials` already includes the unscored run, and `plan_ordinal`
+counts under the new digest. A scored plan superseded by an unscored one stops all scoring while
+it is current; rows already recorded stay (append-only).
+
+**Limits.** Stage `metrics` and the summary file are receipt content, not ledger scores, and are
+never gate evidence. After the unscored plan is superseded, a diagnostic that names no campaign
+is caller-typed numbers bound to no run (`source_bound: false`); the same holds at any time in a
+program with no module, which nothing ties to any plan. Strict availability still caps
+every input at the plan's first test day; this change does not loosen it. Tests:
+`tests/test_unscored_plan_admission.py`, `tests/test_unscored_plan_contract.py`,
+`tests/test_trading_admission_e2e.py`.
+
+## Licensed data
+
+Trading data is **licensed** (labels `historicaldata-net-license`, `secmaster-experimental`).
+Three rules hold at every layer, and `tests/test_trading_licensed_guard.py` pins them:
+
+1. It is never placed as `public`: placement classes come from the connector's declared
+   label, and an unknown or unconfigured connector is refused.
+2. It is never computed on Salad or any provider that is not the operator's own capacity:
+   refused at submit, approve, reserve, dispatch, data tickets and workload routes, before
+   any lease.
+3. A licensed placement needs an owner-approved licence policy.
+
+## Security master: experimental
+
+The security master is **not fit for research use yet**: vendor ticker mixing, a single
+pattern for merger terms and company-level identity are open. It stays behind the module
+gate, and its README, docs, CLI help and API tags say it is experimental. Do not rely on its
+universe or final returns for any result.
+
+Enforced, not only said: every security-master API response, MCP result and CLI output
+carries `"experimental": true` and a note, and its data carries the licence label
+`secmaster-experimental`. Core refuses any label ending `-experimental` in a gate stage
+(`experimental_input_refused`, at submit, approve and reserve, through lineage; a lineage that
+cannot be read is refused too). Diagnostic stages may still use it. The identity, merger-terms
+and ticker-mixing defects themselves are not fixed here; they wait on the owner.
+
+## Migration numbers
+
+| Schema | Change |
+|---|---|
+| 93 | **Reserved** for the retry-budget change (ADR 0236). Not part of this change. |
+| 94 | Research modules, experiments, attempt ledger, data requests (one migration) |
+| 95 | Platform storage references, upload records, licence policies |
+
+These tables are core's generic research-module, experiment, ledger and data-request tables:
+none is named for Trading, and the Trading packages have no schema of their own (their data are
+dated-row files under the operator's data root). They are additive, create no rows, and stay
+empty until a module is enabled, so they are inert when Trading is absent. They cannot be made
+conditional: migrations are one linear, contiguous chain (`migrate_database` walks every
+version, a database is the same shape on every instance, and the modules, experiments and
+ledger are core features that other research modules use too). The cost of an unused instance is
+a handful of empty tables.
+
+A database must reach 93 (the retry-budget change deployed first) before it can migrate to 94
+and 95. On a main that already has 93, rebase these commits and re-record the schema
+fingerprints for 94 and 95 (`tests/test_schema_fingerprint.py`, append, never edit).
+
+ADR numbers: 0192 research modules, 0194 experiments, 0199 research connectors and dated
+rows, 0201 attempt ledger, 0245 platform storage.

@@ -225,9 +225,8 @@ def verify_dataset_snapshot_bytes(content, encoded, *, expected_manifest_digest)
         raise DatasetIntegrityError("Retained manifest is invalid") from error
     if encoded != manifest_bytes(manifest):
         raise DatasetIntegrityError("Retained manifest must be canonical JSON")
-    declaration = {
-        key: manifest.model_dump(mode="json")[key] for key in DatasetDeclaration.model_fields
-    }
+    dumped = manifest.model_dump(mode="json")
+    declaration = {key: dumped[key] for key in DatasetDeclaration.model_fields if key in dumped}
     observed = verify_dataset_bytes(
         content,
         declaration,

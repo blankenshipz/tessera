@@ -39,6 +39,10 @@ references, not claims of a supported production deployment.
 - [Operator setup](runtime-operator-setup.md): private state, upgrades and enrollment.
 - [Storage](project-artifact-storage.md), [quarantine](artifact-quarantine.md) and
   [backup/recovery](recovery.md): custody, retention and permanently held restores.
+- [Research data storage providers](storage-providers.md): where dated rows, raw custody
+  and cuts live (built-in local files, optional Cloudflare R2 plugin).
+- [Platform storage](platform-storage.md): remote objects by reference, S3-compatible bucket
+  profiles, backup by reference and licensed-input admission.
 - [Worker deployment](worker-deployment.md): run the development worker unattended
   under a supervisor, systemd or launchd.
 - [Runtime setup](runtime-setup.md) and [governed agents](remote-agent-platform-install.md):
@@ -61,6 +65,10 @@ references, not claims of a supported production deployment.
 - [Enablement runbook](operations/enablement-runbook.md): what to switch on after a deploy, with a check that each feature is in use.
 - [Campaign providers](campaign-providers.md): the provider file, the self-hosted provider,
   the Salad provider and the service loop contract.
+- [Trading module v1](trading-module-v1.md), [Trading fold inputs](trading-fold-inputs.md) and
+  [a standalone Trading instance](trading-standalone-instance.md): the optional research-and-backtest
+  module, event-bounded test inputs for its folds, and a core-plus-Trading instance with no Salad
+  provider.
 - [Image build stages](image-build.md): the builder image recipe, operator setup and lineage into later stages.
 - [Agent Sandbox](agent-sandbox.md): direct one-shot adapter and live prerequisites.
 - [Kubernetes deployment](../deploy/kubernetes/README.md),
@@ -72,6 +80,7 @@ references, not claims of a supported production deployment.
 
 - [Contributing](../CONTRIBUTING.md): setup, default checks and opt-in fixtures.
 - [Design](../DESIGN.md): authoritative product, authority and safety contracts.
+- [Research statistics](research-stats.md): planned tests, stop monitors, rollback detectors, proper scores, PIT and calibration, and deflated Sharpe, as a stdlib-only library with no campaign wiring.
 - [Compatibility](compatibility-matrix.md): runtime requirements and protocol pins.
 - [Records API](records-api.md), [agent authority](agent-authority-interface.md),
   [provenance](agent-provenance-interface.md), [MCP workflow](mcp-full-workflow.md),

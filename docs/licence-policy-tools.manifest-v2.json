@@ -1,0 +1,319 @@
+{
+  "manifest_version": 2,
+  "tools": [
+    {
+      "name": "tessera_data_licence_policies",
+      "method": "GET",
+      "path": "/data/licence-policies",
+      "aliases": [],
+      "permission": "read",
+      "loop_callable": true,
+      "mcp_tool": "tessera_data_licence_policies",
+      "mcp_scope": "data:read",
+      "mcp_input_schema": null,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "licence_label": {
+            "type": "string",
+            "maxLength": 32,
+            "title": "Licence Label"
+          }
+        }
+      },
+      "output_schema": {
+        "$ref": "#/$defs/LicencePolicyListOut"
+      },
+      "mutates": false,
+      "idempotent": true,
+      "idempotency_key_required": false,
+      "refusal_codes": [
+        "forbidden",
+        "invalid",
+        "invalid_request",
+        "not_found"
+      ],
+      "side_effects": null,
+      "preview_commit": false,
+      "as_of_cursor": "none",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": true
+    },
+    {
+      "name": "tessera_data_licence_policy",
+      "method": "GET",
+      "path": "/data/licence-policies/{policy_id}",
+      "aliases": [],
+      "permission": "read",
+      "loop_callable": true,
+      "mcp_tool": "tessera_data_licence_policy",
+      "mcp_scope": "data:read",
+      "mcp_input_schema": null,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "policy_id": {
+            "type": "string",
+            "pattern": "^lpol_[0-9a-f]{32}$",
+            "title": "Policy Id"
+          }
+        },
+        "required": [
+          "policy_id"
+        ]
+      },
+      "output_schema": {
+        "$ref": "#/$defs/LicencePolicyOut"
+      },
+      "mutates": false,
+      "idempotent": true,
+      "idempotency_key_required": false,
+      "refusal_codes": [
+        "forbidden",
+        "invalid",
+        "invalid_request",
+        "not_found"
+      ],
+      "side_effects": null,
+      "preview_commit": false,
+      "as_of_cursor": "none",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": true
+    },
+    {
+      "name": "tessera_data_propose_licence_policy",
+      "method": "POST",
+      "path": "/data/licence-policies",
+      "aliases": [],
+      "permission": "propose",
+      "loop_callable": true,
+      "mcp_tool": "tessera_data_propose_licence_policy",
+      "mcp_scope": "data:propose",
+      "mcp_input_schema": null,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "body": {
+            "$ref": "#/$defs/LicencePolicy"
+          }
+        },
+        "required": [
+          "body"
+        ]
+      },
+      "output_schema": {
+        "$ref": "#/$defs/LicencePolicyOut"
+      },
+      "mutates": true,
+      "idempotent": true,
+      "idempotency_key_required": true,
+      "refusal_codes": [
+        "forbidden",
+        "invalid",
+        "invalid_request",
+        "licence_policy_label_reserved",
+        "not_found"
+      ],
+      "side_effects": null,
+      "preview_commit": false,
+      "as_of_cursor": "none",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": true
+    },
+    {
+      "name": "tessera_data_withdraw_licence_policy",
+      "method": "POST",
+      "path": "/data/licence-policies/{policy_id}/withdraw",
+      "aliases": [],
+      "permission": "propose",
+      "loop_callable": true,
+      "mcp_tool": "tessera_data_withdraw_licence_policy",
+      "mcp_scope": "data:propose",
+      "mcp_input_schema": null,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "policy_id": {
+            "type": "string",
+            "pattern": "^lpol_[0-9a-f]{32}$",
+            "title": "Policy Id"
+          },
+          "body": {
+            "$ref": "#/$defs/DecideLicencePolicy"
+          }
+        },
+        "required": [
+          "policy_id",
+          "body"
+        ]
+      },
+      "output_schema": {
+        "$ref": "#/$defs/LicencePolicyOut"
+      },
+      "mutates": true,
+      "idempotent": true,
+      "idempotency_key_required": true,
+      "refusal_codes": [
+        "forbidden",
+        "invalid",
+        "invalid_request",
+        "licence_policy_digest_stale",
+        "licence_policy_not_pending",
+        "not_found"
+      ],
+      "side_effects": null,
+      "preview_commit": false,
+      "as_of_cursor": "none",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": true
+    },
+    {
+      "name": "api_approve_licence_policy",
+      "method": "POST",
+      "path": "/data/licence-policies/{policy_id}/approve",
+      "aliases": [],
+      "permission": "owner",
+      "loop_callable": false,
+      "mcp_tool": null,
+      "mcp_scope": null,
+      "mcp_input_schema": null,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "policy_id": {
+            "type": "string",
+            "pattern": "^lpol_[0-9a-f]{32}$",
+            "title": "Policy Id"
+          },
+          "body": {
+            "$ref": "#/$defs/DecideLicencePolicy"
+          }
+        },
+        "required": [
+          "policy_id",
+          "body"
+        ]
+      },
+      "output_schema": {
+        "$ref": "#/$defs/LicencePolicyOut"
+      },
+      "mutates": true,
+      "idempotent": true,
+      "idempotency_key_required": true,
+      "refusal_codes": [
+        "forbidden",
+        "invalid",
+        "invalid_request",
+        "licence_policy_digest_stale",
+        "licence_policy_not_pending",
+        "not_found"
+      ],
+      "side_effects": "admits dated_licensed placements under this policy",
+      "preview_commit": false,
+      "as_of_cursor": "none",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": false
+    },
+    {
+      "name": "api_reject_licence_policy",
+      "method": "POST",
+      "path": "/data/licence-policies/{policy_id}/reject",
+      "aliases": [],
+      "permission": "owner",
+      "loop_callable": false,
+      "mcp_tool": null,
+      "mcp_scope": null,
+      "mcp_input_schema": null,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "policy_id": {
+            "type": "string",
+            "pattern": "^lpol_[0-9a-f]{32}$",
+            "title": "Policy Id"
+          },
+          "body": {
+            "$ref": "#/$defs/DecideLicencePolicy"
+          }
+        },
+        "required": [
+          "policy_id",
+          "body"
+        ]
+      },
+      "output_schema": {
+        "$ref": "#/$defs/LicencePolicyOut"
+      },
+      "mutates": true,
+      "idempotent": true,
+      "idempotency_key_required": true,
+      "refusal_codes": [
+        "forbidden",
+        "invalid",
+        "invalid_request",
+        "licence_policy_digest_stale",
+        "licence_policy_not_pending",
+        "not_found"
+      ],
+      "side_effects": null,
+      "preview_commit": false,
+      "as_of_cursor": "none",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": false
+    },
+    {
+      "name": "api_revoke_licence_policy",
+      "method": "POST",
+      "path": "/data/licence-policies/{policy_id}/revoke",
+      "aliases": [],
+      "permission": "owner",
+      "loop_callable": false,
+      "mcp_tool": null,
+      "mcp_scope": null,
+      "mcp_input_schema": null,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "policy_id": {
+            "type": "string",
+            "pattern": "^lpol_[0-9a-f]{32}$",
+            "title": "Policy Id"
+          },
+          "body": {
+            "$ref": "#/$defs/DecideLicencePolicy"
+          }
+        },
+        "required": [
+          "policy_id",
+          "body"
+        ]
+      },
+      "output_schema": {
+        "$ref": "#/$defs/LicencePolicyOut"
+      },
+      "mutates": true,
+      "idempotent": true,
+      "idempotency_key_required": true,
+      "refusal_codes": [
+        "forbidden",
+        "invalid",
+        "invalid_request",
+        "licence_policy_digest_stale",
+        "licence_policy_not_active",
+        "not_found"
+      ],
+      "side_effects": "refuses every licensed placement under the label; on_cancel binds the reconcile job",
+      "preview_commit": false,
+      "as_of_cursor": "none",
+      "cost_class": "free",
+      "data_class_out": "private_derived",
+      "subtask_inheritable": false
+    }
+  ]
+}

@@ -354,6 +354,49 @@ def create_app(
     app.state.admin = AdminStore(state_dir)
     app.include_router(admin_router)
     app.include_router(provider_registration_router)
+    from .research_module_api import router as research_module_router
+    from .research_module_commands import ResearchModuleStore
+
+    app.state.research_modules = ResearchModuleStore(state_dir)
+    app.include_router(research_module_router)
+    from .research_experiment_api import router as experiment_router
+    from .research_experiment_commands import ResearchExperimentStore
+
+    app.state.experiment_definitions = ResearchExperimentStore(state_dir)
+    app.include_router(experiment_router)
+    from .plan_seals_api import PlanSealReadStore
+    from .plan_seals_api import router as plan_seals_router
+
+    # Read-only: the caller's project's plan seals; other projects' only as a count.
+    app.state.plan_seal_reads = PlanSealReadStore(state_dir)
+    app.include_router(plan_seals_router)
+    from .research_experiment_validate_api import ExperimentValidateStore
+    from .research_experiment_validate_api import router as experiment_validate_router
+
+    # Read-only: dry-run plan validation and the experiment/extension schemas; stores nothing.
+    app.state.experiment_validation = ExperimentValidateStore(state_dir)
+    app.include_router(experiment_validate_router)
+    from .gate_evidence_read_api import GateEvidenceReadStore
+    from .gate_evidence_read_api import router as gate_evidence_read_router
+
+    # Read-only: split locks and attempt split bindings for a person or an enrolled agent.
+    app.state.gate_evidence_reads = GateEvidenceReadStore(state_dir)
+    app.include_router(gate_evidence_read_router)
+    from .attempt_ledger_api import router as attempt_ledger_router
+    from .attempt_ledger_commands import AttemptLedgerStore
+
+    app.state.attempt_ledger = AttemptLedgerStore(state_dir)
+    app.include_router(attempt_ledger_router)
+    from .research_data_api import router as research_data_router
+    from .research_data_commands import ResearchDataStore
+
+    app.state.research_data = ResearchDataStore(state_dir)
+    app.include_router(research_data_router)
+    from .trading_plugins import mount_trading_routers
+
+    # Installed Trading plugin routers (tessera.trading.routers); each refuses with
+    # trading_module_disabled until the module is enabled.
+    mount_trading_routers(app)
     from .license_labels_api import router as license_labels_router
 
     app.include_router(license_labels_router)

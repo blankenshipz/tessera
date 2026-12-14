@@ -271,11 +271,13 @@ def test_schema_92_database_migrates_to_93_with_triggers(tmp_path):
     finally:
         db.close()
     assert _trigger_count(state) == 0
-    assert migrate_state(state) == 98
+    # Salad true-up (97), the Salad claim nonce index (98), research modules (99) and
+    # platform storage (100) follow; the chain runs to the end.
+    assert migrate_state(state) == 100
     assert _trigger_count(state) == cursor_module.EXPECTED_TRIGGERS
     with sqlite3.connect(state / "tessera.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM agent_state_clocks").fetchone() == (0,)
-        assert db.execute("SELECT schema_version FROM schema_meta").fetchone() == (98,)
+        assert db.execute("SELECT schema_version FROM schema_meta").fetchone() == (100,)
     # Fresh-versus-upgraded parity for every table, index and trigger schema 96 adds.
     from tessera_control.recovery import _table_shapes
     from tessera_control.store import _create_schema

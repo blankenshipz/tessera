@@ -272,7 +272,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
             schema_version INTEGER NOT NULL
         );
-        INSERT INTO schema_meta (singleton, schema_version) VALUES (1, 98);
+        INSERT INTO schema_meta (singleton, schema_version) VALUES (1, 100);
 
         CREATE TABLE organizations (
             id TEXT PRIMARY KEY,
@@ -551,8 +551,10 @@ def _create_schema(connection: sqlite3.Connection) -> None:
 
     create_grant_model_spend_schema(connection)
     from .license_labels import create_output_license_schema
+    from .research_module_state import create_research_module_state_schema
 
     create_output_license_schema(connection)
+    create_research_module_state_schema(connection)
     from .output_lookup_indexes import create_output_lookup_indexes
 
     create_output_lookup_indexes(connection)
@@ -570,6 +572,10 @@ def _create_schema(connection: sqlite3.Connection) -> None:
     from .salad_claim_lookup import create_salad_claim_nonce_indexes
 
     create_salad_claim_nonce_indexes(connection)
+
+    from .storage_refs import create_platform_storage_schema
+
+    create_platform_storage_schema(connection)
 
 
 def command_write_detail(

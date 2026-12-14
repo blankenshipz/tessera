@@ -45,6 +45,10 @@ FRESH_SCHEMA_FINGERPRINTS: dict[int, str] = {
     # databases converge). No release ever carried the earlier value e44b91d3...
     97: "ec2ef1cb101ffafbd757e3c41bed355ded5cc16c9dd182eeacd7b28e2089d41a",
     98: "8c1693ec980a2a28898ca88f5219d1f295ee831834dad6d33d21ab53e852e32a",
+    # 99 is the research-module state (ADR 0192) and 100 platform storage (ADR 0245), both
+    # renumbered at merge to follow main's released 97 and 98.
+    99: "a615711a8391e50ed51a37a23f8400baac0a68e1e17077d910acb4defc5e130c",
+    100: "cd206e2104b0a26ada90bb1b9cfb31ac7e0745fd7d55bd3241cca518c1b105f3",
 }
 
 

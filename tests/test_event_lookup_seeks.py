@@ -171,7 +171,7 @@ def test_the_nonce_lookup_returns_what_the_unindexed_lookup_returns():
 
 
 def test_schema_98_migration_adds_the_index_idempotently(tmp_path):
-    assert LATEST_SCHEMA_VERSION == SALAD_CLAIM_NONCE_INDEX_SCHEMA_VERSION == 98
+    assert SALAD_CLAIM_NONCE_INDEX_SCHEMA_VERSION == 98 <= LATEST_SCHEMA_VERSION
     state = tmp_path / "state"
     initialize_state(state)
     path = state / "tessera.sqlite3"
@@ -196,11 +196,12 @@ def test_schema_98_migration_adds_the_index_idempotently(tmp_path):
     finally:
         connection.close()
 
-    assert migrate_database(path, _connect) == 98
-    assert migrate_database(path, _connect) == 98  # a second run is a no-op
+    assert migrate_database(path, _connect) == LATEST_SCHEMA_VERSION
+    assert migrate_database(path, _connect) == LATEST_SCHEMA_VERSION  # a second run is a no-op
     connection = _connect(path)
     try:
-        assert connection.execute("SELECT schema_version FROM schema_meta").fetchone()[0] == 98
+        version = connection.execute("SELECT schema_version FROM schema_meta").fetchone()[0]
+        assert version == LATEST_SCHEMA_VERSION
         assert index_sql(connection) == fresh
         assert connection.execute("SELECT count(*) FROM events").fetchone()[0] == events_before
         create_salad_claim_nonce_indexes(connection)

@@ -45,6 +45,39 @@ A stage that declares `gate_evidence` must therefore have `retry.max_attempts` o
 is refused otherwise. Retry semantics for pre-registered evidence (for example one seed per
 attempt) would be an explicit contract change, not a loosening of the one-seed rule.
 
+**Lock sets (trading gate v2).** `gate_evidence` takes exactly one of `split_lock_id` (as
+above) or `split_lock_ids`: 2 to 64 unique lock ids in ascending order, for a stage that
+aggregates every fold of a walk-forward. The absent key is omitted from the dump, so every
+existing spec keeps its bytes and digest; a one-lock list is refused so each binding has one
+canonical form. Under a module's `purged_walk_forward` required check the fold locks are the
+union over all stages, and a stage with `split_lock_ids` must name exactly that full set
+(`fold_set_incomplete`), at most one stage may name it (`fold_set_duplicated`), and each of its
+declared metrics must be on partition `test` (`fold_set_partition`); these are reasons inside
+`required_check_failed: purged_walk_forward: <reason>`. Two single-lock stages may still share
+a lock.
+
+At bind every lock of the set must exist in the attempt's project and hold each declared
+partition, and that partition's member keys must be disjoint across the locks, else the bind is
+refused with a 409 whose message starts with `split_lock_set_overlap`. No table or column
+changes; a lock set is stored in the existing rows:
+
+| Field | Single lock (unchanged) | Lock set |
+|---|---|---|
+| binding and record `lock_id` | the lock | the first listed lock, an **anchor** only |
+| binding and record `membership_digest` | the lock's | the set digest: sha256 of the canonical JSON `[[lock_id, membership_digest], ...]` in listed order |
+| binding `metrics_json` entries | `{name, partition, unit}` | the same plus `locks: [{lock_id, membership_digest, member_count}]` for that metric's partition |
+| record `sample_count` | the partition's member count | the sum over the locks (a count of distinct members, by the overlap rule) |
+| binding and record views | unchanged | add `split_lock_ids` |
+| `gate.attempt_split_bound` and `gate.metric_recorded` events | unchanged | add `lock_ids` |
+
+Limits of the anchor. A lock-set record sits in the anchor lock's series but measured a
+different population. Its digest is the set digest, so a bound metric gate that names the
+anchor lock with that lock's own digest fails closed (`split_mismatch`). A replicate group or
+paired delta over a series that holds a lock-set binding is refused with
+`split_lock_set_unsupported` rather than mixing populations; supporting them is deferred. The
+one-binding-per-(variant, lock, seed) rule applies to the anchor, so two different sets with the
+same first lock, variant and seed collide: that over-refuses and is accepted.
+
 `bind_split` and `record_gate_metric` are delegable to worker-grant providers and are not
 delegated to Salad stages, which keep their own bound program gate.
 

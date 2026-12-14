@@ -1,0 +1,1245 @@
+{
+ "$defs": {
+  "Decide": {
+   "additionalProperties": false,
+   "description": "Name the exact proposal digest you decide (read it with GET /proposals/{id}).",
+   "properties": {
+    "expected_digest": {
+     "pattern": "^[a-f0-9]{64}$",
+     "title": "Expected Digest",
+     "type": "string"
+    },
+    "rationale": {
+     "anyOf": [
+      {
+       "maxLength": 500,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Rationale"
+    }
+   },
+   "required": [
+    "expected_digest"
+   ],
+   "title": "Decide",
+   "type": "object"
+  },
+  "OwnerResolve": {
+   "additionalProperties": false,
+   "properties": {
+    "rationale": {
+     "maxLength": 500,
+     "minLength": 1,
+     "title": "Rationale",
+     "type": "string"
+    },
+    "values": {
+     "$ref": "#/$defs/ResolutionValues"
+    }
+   },
+   "required": [
+    "values",
+    "rationale"
+   ],
+   "title": "OwnerResolve",
+   "type": "object"
+  },
+  "ProposeBuild": {
+   "additionalProperties": false,
+   "description": "Sources to (re)build from. ``vendor``: the lifecycle request (fixed paths under the\noperator's library). ``edgar``: CIKs and options. Nothing runs until the owner runs it.",
+   "properties": {
+    "edgar": {
+     "anyOf": [
+      {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Edgar"
+    },
+    "rationale": {
+     "anyOf": [
+      {
+       "maxLength": 500,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Rationale"
+    },
+    "vendor": {
+     "anyOf": [
+      {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Vendor"
+    }
+   },
+   "title": "ProposeBuild",
+   "type": "object"
+  },
+  "ProposePolicy": {
+   "additionalProperties": false,
+   "description": "A full final-return policy (GET /policies shows the built-in ones).",
+   "properties": {
+    "policy": {
+     "additionalProperties": true,
+     "title": "Policy",
+     "type": "object"
+    },
+    "rationale": {
+     "anyOf": [
+      {
+       "maxLength": 500,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Rationale"
+    }
+   },
+   "required": [
+    "policy"
+   ],
+   "title": "ProposePolicy",
+   "type": "object"
+  },
+  "ProposeResolution": {
+   "additionalProperties": false,
+   "properties": {
+    "rationale": {
+     "anyOf": [
+      {
+       "maxLength": 500,
+       "minLength": 1,
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Rationale"
+    },
+    "values": {
+     "$ref": "#/$defs/ResolutionValues"
+    }
+   },
+   "required": [
+    "values"
+   ],
+   "title": "ProposeResolution",
+   "type": "object"
+  }
+ },
+ "manifest_version": 2,
+ "meta": {
+  "sources": {
+   "generator": "tessera_trading_securitymaster.manifest"
+  }
+ },
+ "module": "trading.secmaster",
+ "module_version": "0.1.0",
+ "permissions": {
+  "owner": "owner only; not loop-callable",
+  "propose": "records a proposal or computed result; never decides",
+  "read": "changes nothing"
+ },
+ "refusal_shape": {
+  "code": "string",
+  "detail": "string"
+ },
+ "tools": [
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": false,
+   "input_schema": {
+    "properties": {
+     "body": {
+      "$ref": "#/$defs/Decide"
+     },
+     "proposal_id": {
+      "pattern": "^smp_[0-9a-f]{32}$",
+      "title": "Proposal Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "body",
+     "proposal_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": false,
+   "mcp_scope": null,
+   "mcp_tool": null,
+   "method": "POST",
+   "mutates": true,
+   "name": "tessera_trading_secmaster_approve_policy",
+   "path": "/trading/data/secmaster/policies/{proposal_id}/approve",
+   "permission": "owner",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "proposal_digest_stale",
+    "proposal_kind_mismatch",
+    "proposal_not_pending",
+    "proposal_unknown",
+    "review_not_recorded",
+    "trading_module_disabled"
+   ],
+   "side_effects": "owner decision: appends dated rows (review/master logs)",
+   "subtask_inheritable": false
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": false,
+   "input_schema": {
+    "properties": {
+     "body": {
+      "$ref": "#/$defs/Decide"
+     },
+     "proposal_id": {
+      "pattern": "^smp_[0-9a-f]{32}$",
+      "title": "Proposal Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "body",
+     "proposal_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": false,
+   "mcp_scope": null,
+   "mcp_tool": null,
+   "method": "POST",
+   "mutates": true,
+   "name": "tessera_trading_secmaster_approve_resolution",
+   "path": "/trading/data/secmaster/resolutions/{proposal_id}/approve",
+   "permission": "owner",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "proposal_digest_stale",
+    "proposal_kind_mismatch",
+    "proposal_not_pending",
+    "proposal_unknown",
+    "review_not_recorded",
+    "trading_module_disabled"
+   ],
+   "side_effects": "owner decision: appends dated rows (review/master logs)",
+   "subtask_inheritable": false
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "accepts_and_echoes",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "as_of": {
+      "anyOf": [
+       {
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "As Of"
+     },
+     "as_of_cursor": {
+      "anyOf": [
+       {
+        "pattern": "^rev_[0-9a-f]{32}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
+      "title": "As Of Cursor"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_audit",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_audit",
+   "path": "/trading/data/secmaster/audit",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "cursor_moved",
+    "cursor_unstable",
+    "data_config_invalid",
+    "data_not_configured",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "accepts_and_echoes",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "accept_assumed": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Accept Assumed"
+     },
+     "as_of": {
+      "anyOf": [
+       {
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "As Of"
+     },
+     "as_of_cursor": {
+      "anyOf": [
+       {
+        "pattern": "^rev_[0-9a-f]{32}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
+      "title": "As Of Cursor"
+     },
+     "plan_pin_digest": {
+      "anyOf": [
+       {
+        "pattern": "^[a-f0-9]{64}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Plan Pin Digest"
+     },
+     "policy_ref": {
+      "anyOf": [
+       {
+        "pattern": "^[a-z][a-z0-9_-]{0,63}@[a-f0-9]{64}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Policy Ref"
+     },
+     "security_id": {
+      "pattern": "^sm_[0-9a-f]{16}$",
+      "title": "Security Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "security_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_final_return",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_final_return",
+   "path": "/trading/data/secmaster/securities/{security_id}/final-return",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "accept_assumed_not_planned",
+    "cursor_moved",
+    "cursor_unstable",
+    "data_not_configured",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "plan_unreadable",
+    "policy_digest_mismatch",
+    "policy_is_resolver_default",
+    "policy_ref_required",
+    "policy_unknown",
+    "policy_unpinned",
+    "security_unknown",
+    "trading_module_disabled"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "accepts_and_echoes",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "as_of_cursor": {
+      "anyOf": [
+       {
+        "pattern": "^rev_[0-9a-f]{32}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
+      "title": "As Of Cursor"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_policies",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_policies",
+   "path": "/trading/data/secmaster/policies",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "cursor_moved",
+    "cursor_unstable",
+    "data_config_invalid",
+    "data_not_configured",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "accepts_and_echoes",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "as_of_cursor": {
+      "anyOf": [
+       {
+        "pattern": "^rev_[0-9a-f]{32}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
+      "title": "As Of Cursor"
+     },
+     "proposal_id": {
+      "pattern": "^smp_[0-9a-f]{32}$",
+      "title": "Proposal Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "proposal_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": null,
+   "mcp_tool": null,
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_proposal",
+   "path": "/trading/data/secmaster/proposals/{proposal_id}",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "cursor_moved",
+    "cursor_unstable",
+    "data_config_invalid",
+    "data_not_configured",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "proposal_unknown",
+    "trading_module_disabled"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "accepts_and_echoes",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "as_of_cursor": {
+      "anyOf": [
+       {
+        "pattern": "^rev_[0-9a-f]{32}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
+      "title": "As Of Cursor"
+     },
+     "kind": {
+      "anyOf": [
+       {
+        "enum": [
+         "build",
+         "resolution",
+         "policy"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Kind"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_proposals",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_proposals",
+   "path": "/trading/data/secmaster/proposals",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "cursor_moved",
+    "cursor_unstable",
+    "data_config_invalid",
+    "data_not_configured",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": false,
+   "input_schema": {
+    "properties": {
+     "body": {
+      "$ref": "#/$defs/ProposeBuild"
+     }
+    },
+    "required": [
+     "body"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:propose",
+   "mcp_tool": "tessera_trading_secmaster_propose_build",
+   "method": "POST",
+   "mutates": true,
+   "name": "tessera_trading_secmaster_propose_build",
+   "path": "/trading/data/secmaster/builds",
+   "permission": "propose",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "idempotency_key_reused",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "proposal_invalid",
+    "trading_module_disabled"
+   ],
+   "side_effects": "records a proposal",
+   "subtask_inheritable": false
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": false,
+   "input_schema": {
+    "properties": {
+     "body": {
+      "$ref": "#/$defs/ProposePolicy"
+     }
+    },
+    "required": [
+     "body"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:propose",
+   "mcp_tool": "tessera_trading_secmaster_propose_policy",
+   "method": "POST",
+   "mutates": true,
+   "name": "tessera_trading_secmaster_propose_policy",
+   "path": "/trading/data/secmaster/policies",
+   "permission": "propose",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "idempotency_key_reused",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "proposal_invalid",
+    "trading_module_disabled"
+   ],
+   "side_effects": "records a proposal",
+   "subtask_inheritable": false
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": false,
+   "input_schema": {
+    "properties": {
+     "body": {
+      "$ref": "#/$defs/ProposeResolution"
+     },
+     "item_id": {
+      "pattern": "^rv_[0-9a-f]{16}$",
+      "title": "Item Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "body",
+     "item_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:propose",
+   "mcp_tool": "tessera_trading_secmaster_propose_resolution",
+   "method": "POST",
+   "mutates": true,
+   "name": "tessera_trading_secmaster_propose_resolution",
+   "path": "/trading/data/secmaster/review/{item_id}/proposals",
+   "permission": "propose",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "idempotency_key_reused",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "proposal_invalid",
+    "review_item_unknown",
+    "trading_module_disabled"
+   ],
+   "side_effects": "records a proposal",
+   "subtask_inheritable": false
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": false,
+   "input_schema": {
+    "properties": {
+     "body": {
+      "$ref": "#/$defs/Decide"
+     },
+     "proposal_id": {
+      "pattern": "^smp_[0-9a-f]{32}$",
+      "title": "Proposal Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "body",
+     "proposal_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": false,
+   "mcp_scope": null,
+   "mcp_tool": null,
+   "method": "POST",
+   "mutates": true,
+   "name": "tessera_trading_secmaster_reject",
+   "path": "/trading/data/secmaster/proposals/{proposal_id}/reject",
+   "permission": "owner",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "proposal_digest_stale",
+    "proposal_kind_mismatch",
+    "proposal_not_pending",
+    "proposal_unknown",
+    "trading_module_disabled"
+   ],
+   "side_effects": "owner decision: appends dated rows (review/master logs)",
+   "subtask_inheritable": false
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "accepts_and_echoes",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "as_of": {
+      "anyOf": [
+       {
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "As Of"
+     },
+     "as_of_cursor": {
+      "anyOf": [
+       {
+        "pattern": "^rev_[0-9a-f]{32}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
+      "title": "As Of Cursor"
+     },
+     "on": {
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "title": "On",
+      "type": "string"
+     },
+     "ticker": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9.\\-]{0,31}$",
+      "title": "Ticker",
+      "type": "string"
+     }
+    },
+    "required": [
+     "on",
+     "ticker"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_resolve",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_resolve",
+   "path": "/trading/data/secmaster/resolve",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "cursor_moved",
+    "cursor_unstable",
+    "data_config_invalid",
+    "data_not_configured",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": false,
+   "input_schema": {
+    "properties": {
+     "body": {
+      "$ref": "#/$defs/OwnerResolve"
+     },
+     "item_id": {
+      "pattern": "^rv_[0-9a-f]{16}$",
+      "title": "Item Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "body",
+     "item_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": false,
+   "mcp_scope": null,
+   "mcp_tool": null,
+   "method": "POST",
+   "mutates": true,
+   "name": "tessera_trading_secmaster_resolve_item",
+   "path": "/trading/data/secmaster/review/{item_id}/resolve",
+   "permission": "owner",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "proposal_invalid",
+    "review_item_unknown",
+    "review_not_recorded",
+    "trading_module_disabled"
+   ],
+   "side_effects": "owner decision: appends dated rows (review/master logs)",
+   "subtask_inheritable": false
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "accepts_and_echoes",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "as_of": {
+      "anyOf": [
+       {
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "As Of"
+     },
+     "as_of_cursor": {
+      "anyOf": [
+       {
+        "pattern": "^rev_[0-9a-f]{32}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
+      "title": "As Of Cursor"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_review",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_review",
+   "path": "/trading/data/secmaster/review",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "cursor_moved",
+    "cursor_unstable",
+    "data_config_invalid",
+    "data_not_configured",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "cost_class": "network_public",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": false,
+   "input_schema": {
+    "properties": {
+     "body": {
+      "$ref": "#/$defs/Decide"
+     },
+     "proposal_id": {
+      "pattern": "^smp_[0-9a-f]{32}$",
+      "title": "Proposal Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "body",
+     "proposal_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": false,
+   "mcp_scope": null,
+   "mcp_tool": null,
+   "method": "POST",
+   "mutates": true,
+   "name": "tessera_trading_secmaster_run_build",
+   "path": "/trading/data/secmaster/builds/{proposal_id}/run",
+   "permission": "owner",
+   "preview_commit": false,
+   "refusal_codes": [
+    "connector_not_configured",
+    "data_not_configured",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "proposal_digest_stale",
+    "proposal_kind_mismatch",
+    "proposal_not_pending",
+    "proposal_unknown",
+    "trading_module_disabled"
+   ],
+   "side_effects": "owner decision: appends dated rows (review/master logs)",
+   "subtask_inheritable": false
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "accepts_and_echoes",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "as_of": {
+      "anyOf": [
+       {
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "As Of"
+     },
+     "as_of_cursor": {
+      "anyOf": [
+       {
+        "pattern": "^rev_[0-9a-f]{32}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
+      "title": "As Of Cursor"
+     },
+     "security_id": {
+      "pattern": "^sm_[0-9a-f]{16}$",
+      "title": "Security Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "security_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_security",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_security",
+   "path": "/trading/data/secmaster/securities/{security_id}",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "cursor_moved",
+    "cursor_unstable",
+    "data_config_invalid",
+    "data_not_configured",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "security_unknown",
+    "trading_module_disabled"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "accepts_and_echoes",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "as_of_cursor": {
+      "anyOf": [
+       {
+        "pattern": "^rev_[0-9a-f]{32}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
+      "title": "As Of Cursor"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_status",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_status",
+   "path": "/trading/data/secmaster/status",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "cursor_moved",
+    "cursor_unstable",
+    "data_config_invalid",
+    "data_not_configured",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "accepts_and_echoes",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "as_of": {
+      "anyOf": [
+       {
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "As Of"
+     },
+     "as_of_cursor": {
+      "anyOf": [
+       {
+        "pattern": "^rev_[0-9a-f]{32}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
+      "title": "As Of Cursor"
+     },
+     "on": {
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "title": "On",
+      "type": "string"
+     }
+    },
+    "required": [
+     "on"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_trading_secmaster_universe",
+   "method": "GET",
+   "mutates": false,
+   "name": "tessera_trading_secmaster_universe",
+   "path": "/trading/data/secmaster/universe",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "cursor_moved",
+    "cursor_unstable",
+    "data_config_invalid",
+    "data_not_configured",
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "trading_module_disabled"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": false,
+   "input_schema": {
+    "properties": {
+     "body": {
+      "$ref": "#/$defs/Decide"
+     },
+     "proposal_id": {
+      "pattern": "^smp_[0-9a-f]{32}$",
+      "title": "Proposal Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "body",
+     "proposal_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_scope": "data:propose",
+   "mcp_tool": "tessera_trading_secmaster_withdraw",
+   "method": "POST",
+   "mutates": true,
+   "name": "tessera_trading_secmaster_withdraw",
+   "path": "/trading/data/secmaster/proposals/{proposal_id}/withdraw",
+   "permission": "propose",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found",
+    "proposal_digest_stale",
+    "proposal_kind_mismatch",
+    "proposal_not_pending",
+    "proposal_not_yours",
+    "proposal_unknown",
+    "trading_module_disabled"
+   ],
+   "side_effects": "records a proposal",
+   "subtask_inheritable": false
+  }
+ ]
+}

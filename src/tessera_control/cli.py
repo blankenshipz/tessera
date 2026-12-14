@@ -901,6 +901,12 @@ def parser() -> argparse.ArgumentParser:
     from .status_cli import add_status_command
 
     add_status_command(subcommands)
+    from .research_owner_cli import add_research_owner_commands
+
+    add_research_owner_commands(subcommands)
+    from .trading_plugins import add_trading_cli
+
+    add_trading_cli(subcommands)
     from .authority_cli import add_authority_commands
 
     add_authority_commands(subcommands)
@@ -945,6 +951,9 @@ def parser() -> argparse.ArgumentParser:
     from .credential_reenroll import add_parser as add_credentials_command
 
     add_credentials_command(subcommands)
+    from .storage_cli import add_parser as add_storage_command
+
+    add_storage_command(subcommands)
     add_workspace_commands(subcommands)
     _add_minikube_provisioning_command(subcommands)
     _add_astra_setup_command(subcommands)
@@ -1805,6 +1814,10 @@ def _serve_startup(arguments: argparse.Namespace, *, check_only: bool) -> _Serve
             raise ValueError(refusal)
         from . import program_budget
         from .campaign_gates import configure_go_authority
+        from .research_modules import configure_modules
+        from .store import _database_path
+
+        configure_modules(database_path=_database_path(arguments.state_dir))
 
         configure_go_authority(accept_automation_labelled=bool(arguments.accept_automation_gate_go))
         program_budget.configure(
@@ -2002,6 +2015,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     else:
         arguments = parser().parse_args(argv)
+    if arguments.command == "storage":
+        from .storage_cli import run as run_storage
+
+        return run_storage(arguments)
     if arguments.command == "credentials":
         from .credential_reenroll import run as run_credentials
 
@@ -2032,6 +2049,14 @@ def main(argv: list[str] | None = None) -> int:
         from .status_cli import run_status
 
         return run_status(arguments)
+    if arguments.command == "trading":
+        from .trading_plugins import run_trading_cli
+
+        return run_trading_cli(arguments)
+    if arguments.command in {"modules", "experiments", "data", "ledger"}:
+        from .research_owner_cli import run_research_owner
+
+        return run_research_owner(arguments)
     if arguments.command == "authority":
         from .authority_cli import run_authority
 

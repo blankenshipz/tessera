@@ -15,13 +15,13 @@
   "meta": {},
   "tools": [
     {
-      "name": "tessera_attempt_programs_list",
+      "name": "example_attempt_programs_list",
       "method": "GET",
-      "path": "/attempt-programs",
+      "path": "/example-research/attempt-programs",
       "aliases": [],
       "permission": "read",
       "loop_callable": true,
-      "mcp_tool": "tessera_attempt_programs_list",
+      "mcp_tool": "example_attempt_programs_list",
       "mcp_scope": "experiments:read",
       "mcp_input_schema": {
         "properties": {
@@ -38,7 +38,7 @@
             "title": "As Of Cursor"
           }
         },
-        "title": "tessera_attempt_programs_listArguments",
+        "title": "example_attempt_programs_listArguments",
         "type": "object"
       },
       "input_schema": {
@@ -81,13 +81,13 @@
       "subtask_inheritable": true
     },
     {
-      "name": "tessera_attempt_program_status",
+      "name": "example_attempt_program_status",
       "method": "GET",
-      "path": "/attempt-programs/{program_id}",
+      "path": "/example-research/attempt-programs/{program_id}",
       "aliases": [],
       "permission": "read",
       "loop_callable": true,
-      "mcp_tool": "tessera_attempt_program_status",
+      "mcp_tool": "example_attempt_program_status",
       "mcp_scope": "experiments:read",
       "mcp_input_schema": {
         "properties": {
@@ -111,7 +111,7 @@
         "required": [
           "program_id"
         ],
-        "title": "tessera_attempt_program_statusArguments",
+        "title": "example_attempt_program_statusArguments",
         "type": "object"
       },
       "input_schema": {
@@ -162,15 +162,15 @@
       "subtask_inheritable": true
     },
     {
-      "name": "tessera_experiments_list",
+      "name": "example_experiments_list",
       "method": "GET",
-      "path": "/experiments",
+      "path": "/example-research/experiments",
       "aliases": [
-        "/experiment-definitions"
+        "/example-research/experiment-definitions"
       ],
       "permission": "read",
       "loop_callable": true,
-      "mcp_tool": "tessera_experiments_list",
+      "mcp_tool": "example_experiments_list",
       "mcp_scope": "experiments:read",
       "mcp_input_schema": {
         "properties": {
@@ -223,7 +223,7 @@
             "title": "As Of Cursor"
           }
         },
-        "title": "tessera_experiments_listArguments",
+        "title": "example_experiments_listArguments",
         "type": "object"
       },
       "input_schema": {
@@ -296,7 +296,7 @@
             "$ref": "#/$defs/RunListOut"
           },
           {
-            "$ref": "#/$defs/AllExperimentsOut"
+            "$ref": "#/$defs/ExampleAllExperimentsOut"
           }
         ],
         "title": "Response List Experiments Experiments Get"
@@ -319,13 +319,13 @@
       "subtask_inheritable": true
     },
     {
-      "name": "tessera_attempt_enroll_propose",
+      "name": "example_attempt_enroll_propose",
       "method": "POST",
-      "path": "/attempt-programs/{program_id}/enrollment-proposals",
+      "path": "/example-research/attempt-programs/{program_id}/enrollment-proposals",
       "aliases": [],
       "permission": "propose",
       "loop_callable": true,
-      "mcp_tool": "tessera_attempt_enroll_propose",
+      "mcp_tool": "example_attempt_enroll_propose",
       "mcp_scope": "experiments:propose",
       "mcp_input_schema": {
         "properties": {
@@ -359,7 +359,7 @@
           "experiment_id",
           "idempotency_key"
         ],
-        "title": "tessera_attempt_enroll_proposeArguments",
+        "title": "example_attempt_enroll_proposeArguments",
         "type": "object"
       },
       "input_schema": {
@@ -401,13 +401,13 @@
       "subtask_inheritable": true
     },
     {
-      "name": "tessera_attempt_score_propose",
+      "name": "example_attempt_score_propose",
       "method": "POST",
-      "path": "/attempt-programs/{program_id}/scores",
+      "path": "/example-research/attempt-programs/{program_id}/scores",
       "aliases": [],
       "permission": "propose",
       "loop_callable": true,
-      "mcp_tool": "tessera_attempt_score_propose",
+      "mcp_tool": "example_attempt_score_propose",
       "mcp_scope": "experiments:propose",
       "mcp_input_schema": {
         "properties": {
@@ -487,7 +487,7 @@
           "bps_per_turn",
           "idempotency_key"
         ],
-        "title": "tessera_attempt_score_proposeArguments",
+        "title": "example_attempt_score_proposeArguments",
         "type": "object"
       },
       "input_schema": {
@@ -499,7 +499,7 @@
             "title": "Program Id"
           },
           "body": {
-            "$ref": "#/$defs/ProposeScore"
+            "$ref": "#/$defs/ExampleProposeScore"
           }
         },
         "required": [
@@ -508,7 +508,7 @@
         ]
       },
       "output_schema": {
-        "$ref": "#/$defs/ScoreOut"
+        "$ref": "#/$defs/ExampleScoreOut"
       },
       "mutates": true,
       "idempotent": true,
@@ -530,13 +530,13 @@
       "subtask_inheritable": true
     },
     {
-      "name": "tessera_experiment_lock_commit",
+      "name": "example_experiment_lock_commit",
       "method": "POST",
-      "path": "/experiments/versions/{version_id}/lock-commit",
+      "path": "/example-research/experiments/versions/{version_id}/lock-commit",
       "aliases": [],
       "permission": "propose",
       "loop_callable": true,
-      "mcp_tool": "tessera_experiment_lock_commit",
+      "mcp_tool": "example_experiment_lock_commit",
       "mcp_scope": "experiments:propose",
       "mcp_input_schema": {
         "properties": {
@@ -587,7 +587,7 @@
           "expected_content_digest",
           "idempotency_key"
         ],
-        "title": "tessera_experiment_lock_commitArguments",
+        "title": "example_experiment_lock_commitArguments",
         "type": "object"
       },
       "input_schema": {
@@ -599,7 +599,7 @@
             "title": "Version Id"
           },
           "body": {
-            "$ref": "#/$defs/LockCommit"
+            "$ref": "#/$defs/ExampleLockCommit"
           }
         },
         "required": [
@@ -635,15 +635,15 @@
       "subtask_inheritable": true
     },
     {
-      "name": "tessera_experiment_delegated_decision",
+      "name": "example_experiment_delegated_decision",
       "method": "POST",
-      "path": "/experiments/versions/{version_id}/delegated-decision",
+      "path": "/example-research/experiments/versions/{version_id}/delegated-decision",
       "aliases": [
-        "/experiment-definitions/versions/{version_id}/delegated-decision"
+        "/example-research/experiment-definitions/versions/{version_id}/delegated-decision"
       ],
       "permission": "decide_delegated",
       "loop_callable": true,
-      "mcp_tool": "tessera_experiment_delegated_decision",
+      "mcp_tool": "example_experiment_delegated_decision",
       "mcp_scope": "experiments:decide_delegated",
       "mcp_input_schema": {
         "properties": {
@@ -687,7 +687,7 @@
           "expected_content_digest",
           "idempotency_key"
         ],
-        "title": "tessera_experiment_delegated_decisionArguments",
+        "title": "example_experiment_delegated_decisionArguments",
         "type": "object"
       },
       "input_schema": {
@@ -730,13 +730,13 @@
       "subtask_inheritable": false
     },
     {
-      "name": "tessera_module_delegated_decision",
+      "name": "example_module_delegated_decision",
       "method": "POST",
-      "path": "/modules/proposals/{proposal_id}/delegated-decision",
+      "path": "/example-research/modules/proposals/{proposal_id}/delegated-decision",
       "aliases": [],
       "permission": "decide_delegated",
       "loop_callable": true,
-      "mcp_tool": "tessera_module_delegated_decision",
+      "mcp_tool": "example_module_delegated_decision",
       "mcp_scope": "modules:decide_delegated",
       "mcp_input_schema": {
         "properties": {
@@ -780,7 +780,7 @@
           "expected_proposal_digest",
           "idempotency_key"
         ],
-        "title": "tessera_module_delegated_decisionArguments",
+        "title": "example_module_delegated_decisionArguments",
         "type": "object"
       },
       "input_schema": {
@@ -825,7 +825,7 @@
     {
       "name": "api_approve_proposal",
       "method": "POST",
-      "path": "/modules/proposals/{proposal_id}/approve",
+      "path": "/example-research/modules/proposals/{proposal_id}/approve",
       "aliases": [],
       "permission": "owner",
       "loop_callable": false,
@@ -883,7 +883,7 @@
     {
       "name": "api_run_ingest",
       "method": "POST",
-      "path": "/data/ingests/{request_id}/run",
+      "path": "/example-research/data/ingests/{request_id}/run",
       "aliases": [],
       "permission": "owner",
       "loop_callable": false,
@@ -941,9 +941,9 @@
     {
       "name": "api_lock_version",
       "method": "POST",
-      "path": "/experiments/versions/{version_id}/lock",
+      "path": "/example-research/experiments/versions/{version_id}/lock",
       "aliases": [
-        "/experiment-definitions/versions/{version_id}/lock"
+        "/example-research/experiment-definitions/versions/{version_id}/lock"
       ],
       "permission": "owner",
       "loop_callable": false,
@@ -994,7 +994,7 @@
     }
   ],
   "$defs": {
-    "AllExperimentsOut": {
+    "ExampleAllExperimentsOut": {
       "properties": {
         "experiments": {
           "items": {
@@ -1050,7 +1050,7 @@
         "runs_limit",
         "cursor"
       ],
-      "title": "AllExperimentsOut",
+      "title": "ExampleAllExperimentsOut",
       "description": "``type=all``: runs of ``project_id`` (paged by offset/limit) then every readable plan\nand gate, in one typed list (DEL-16: the client no longer merges three reads)."
     },
     "BudgetOut": {
@@ -2049,7 +2049,7 @@
       "title": "ImpactOut",
       "description": "What approving would stop. Agents see the counts only."
     },
-    "LockCommit": {
+    "ExampleLockCommit": {
       "properties": {
         "preview_digest": {
           "type": "string",
@@ -2094,7 +2094,7 @@
         "preview_digest",
         "expected_content_digest"
       ],
-      "title": "LockCommit",
+      "title": "ExampleLockCommit",
       "description": "Lock under a preview read from ``GET .../lock-preview`` (DEL-16)."
     },
     "ModuleProposalOut": {
@@ -2304,7 +2304,7 @@
       ],
       "title": "ModuleRecheckOut"
     },
-    "PeriodReturnBody": {
+    "ExamplePeriodReturnBody": {
       "properties": {
         "period": {
           "type": "string",
@@ -2329,7 +2329,7 @@
         "gross_return",
         "turnover"
       ],
-      "title": "PeriodReturnBody"
+      "title": "ExamplePeriodReturnBody"
     },
     "ProgramListOut": {
       "properties": {
@@ -2588,11 +2588,11 @@
       ],
       "title": "ProposeEnrollment"
     },
-    "ProposeScore": {
+    "ExampleProposeScore": {
       "properties": {
         "periods": {
           "items": {
-            "$ref": "#/$defs/PeriodReturnBody"
+            "$ref": "#/$defs/ExamplePeriodReturnBody"
           },
           "type": "array",
           "maxItems": 10000,
@@ -2673,7 +2673,7 @@
         "evidence_class",
         "bps_per_turn"
       ],
-      "title": "ProposeScore",
+      "title": "ExampleProposeScore",
       "description": "Record a score. ``expected_result_digest`` is a compute's ``result_digest``: the record\nrecomputes and refuses a different result (``score_result_changed``)."
     },
     "RunItemOut": {
@@ -2751,7 +2751,7 @@
       "title": "RunListOut",
       "description": "``type=run``: the existing run list items, unchanged (cursor in ``X-Tessera-Cursor``)."
     },
-    "ScoreOut": {
+    "ExampleScoreOut": {
       "properties": {
         "id": {
           "type": "string",
@@ -2838,7 +2838,7 @@
         "created_at",
         "created_by"
       ],
-      "title": "ScoreOut",
+      "title": "ExampleScoreOut",
       "description": "A recorded score. ``result`` is the scoring harness report (``scoring_harness``);\n``result_digest`` is what a compute of the same inputs at the same N names."
     }
   }

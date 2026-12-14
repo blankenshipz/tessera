@@ -374,7 +374,7 @@ def test_schema_95_migration_adds_receipt_revisions_idempotently(tmp_path):
     state = tmp_path / "state"
     initialize_state(state)
     path = state / "tessera.sqlite3"
-    assert LATEST_SCHEMA_VERSION == 98
+    assert LATEST_SCHEMA_VERSION == 100
     connection = _connect(path)
     try:
         assert connection.execute(

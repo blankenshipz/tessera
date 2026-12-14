@@ -56,7 +56,7 @@
       <button id="admin-return" type="button">← Return to research</button>
       <div class="section-title"><h2 id="admin-heading">Project administration</h2><button id="admin-refresh" type="button">Refresh administrative state</button></div>
       <p id="admin-status" role="status">Select an authenticated project. Configuration is not readiness.</p>
-      <nav aria-label="Administration"><button id="admin-setup" type="button">Setup</button><button id="admin-targets" type="button">Targets</button><button id="admin-secrets" type="button">Secrets</button><button id="admin-delegations" type="button">Delegations</button><button id="admin-readiness" type="button">Readiness</button><button id="admin-audit" type="button">Audit</button></nav>
+      <nav aria-label="Administration"><button id="admin-setup" type="button">Setup</button><button id="admin-targets" type="button">Targets</button><button id="admin-secrets" type="button">Secrets</button><button id="admin-delegations" type="button">Delegations</button><button id="admin-readiness" type="button">Readiness</button><button id="admin-modules" type="button">Modules</button><button id="admin-experiments" type="button">Experiments</button><button id="admin-audit" type="button">Audit</button></nav>
       <fieldset id="admin-issuance" hidden><legend>Human-only operator credential</legend>
         <p>A separate project-scoped CONTROL AGENT credential retains existing control-agent permissions. Delegation limits administration only. No proposal or approval is automatic.</p>
         <label>Credential lifetime in minutes (maximum 24 hours)<input id="admin-issuance-minutes" type="number" min="1" max="1440" value="60"></label>
@@ -65,6 +65,28 @@
         <p id="admin-issuance-status" role="status">Selected project and root identity will be confirmed natively. Save outside the repository.</p>
       </fieldset>
       <p id="admin-explanation" class="muted"></p>
+      <section id="admin-modules-panel" hidden>
+        <div id="admin-modules-list" class="cards"></div>
+        <form id="admin-module-config-form" hidden>
+          <h3 id="admin-module-form-title">Module configuration</h3>
+          <p id="admin-module-form-status" class="muted"></p>
+          <div id="admin-module-form-fields"></div>
+          <button type="submit" data-action="enable">Propose enable</button>
+          <button type="submit" data-action="configure">Propose configure</button>
+          <button type="submit" data-action="disable">Propose disable</button>
+        </form>
+        <h3>Pending module proposals</h3>
+        <div id="admin-module-proposals" class="cards"></div>
+      </section>
+      <section id="admin-experiments-panel" hidden>
+        <div id="admin-experiments-list" class="cards"></div>
+        <article id="admin-experiment-detail" class="card" hidden>
+          <h3 id="admin-experiment-title">Experiment</h3>
+          <div id="admin-experiment-summary"></div>
+          <pre id="admin-experiment-content"></pre>
+          <div id="admin-experiment-actions"></div>
+        </article>
+      </section>
       <div id="admin-records" class="cards"></div><button id="admin-more" type="button" hidden>More administrative records</button>
       <details id="admin-configuration-editor"><summary>Propose component configuration (metadata only)</summary>
         <form id="admin-configuration-form">

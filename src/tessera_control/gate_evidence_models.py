@@ -9,7 +9,13 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import Field, StringConstraints, field_validator, model_validator
+from pydantic import (
+    Field,
+    StringConstraints,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from .research_models import Digest, NonBlank200, NonBlank4000, StrictResearchRequest
 
@@ -82,10 +88,17 @@ class MetricDeclaration(StrictResearchRequest):
 
 
 class BindAttemptSplit(StrictResearchRequest):
-    """Pre-register the split an admitted attempt evaluates on, before dispatch."""
+    """Pre-register the split an admitted attempt evaluates on, before dispatch.
+
+    Exactly one of ``split_lock_id`` (one fold) or ``split_lock_ids`` (a stage that
+    measures every fold: 2 to 64 ids, unique and ascending, one canonical form) is set.
+    The absent one is omitted from the dump, so a single-lock request keeps its bytes
+    and therefore its idempotency digest.
+    """
 
     expected_revision: Annotated[int, Field(strict=True, ge=1)]
-    split_lock_id: NonBlank200
+    split_lock_id: NonBlank200 | None = None
+    split_lock_ids: Annotated[list[NonBlank200], Field(min_length=2, max_length=64)] | None = None
     # Pre-registered here so a seed, metric, partition or unit can never be
     # relabelled after results are seen.
     seed: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
@@ -97,6 +110,30 @@ class BindAttemptSplit(StrictResearchRequest):
         if len({m.name for m in metrics}) != len(metrics):
             raise ValueError("declared metric names must be unique")
         return metrics
+
+    @model_validator(mode="after")
+    def one_lock_form(self) -> BindAttemptSplit:
+        if (self.split_lock_id is None) == (self.split_lock_ids is None):
+            raise ValueError("a binding needs exactly one of split_lock_id or split_lock_ids")
+        ids = self.split_lock_ids
+        if ids is not None and ids != sorted(set(ids)):
+            raise ValueError("split_lock_ids must be unique and ascending")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_lock_form(self, handler):
+        value = handler(self)
+        if self.split_lock_id is None:
+            value.pop("split_lock_id", None)
+        if self.split_lock_ids is None:
+            value.pop("split_lock_ids", None)
+        return value
+
+    @property
+    def lock_ids(self) -> tuple[str, ...]:
+        if self.split_lock_ids is not None:
+            return tuple(self.split_lock_ids)
+        return (self.split_lock_id,)  # type: ignore[return-value]
 
 
 class RecordMetric(StrictResearchRequest):

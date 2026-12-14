@@ -15,15 +15,21 @@ from pydantic import TypeAdapter
 
 from tessera_control.campaign_models import TERMINAL_CAMPAIGN, AnyCampaignSpec
 from tessera_control.campaign_salad_retry_default import author_spec_json
+from tessera_control.evaluation_models import stored_metric_categories
 from tessera_control.models import ExecutionSpec
 from tessera_control.tool_registry_mcp_table import MCP_TOOLS
 from tessera_control.tool_registry_platform import mcp_scopes
 from tessera_mcp.agent_loop_tools import register_agent_loop_tools
+from tessera_mcp.attempt_tools import ATTEMPT_TOOL_SCOPES, register_attempt_tools
 from tessera_mcp.client import ControlClient, ControlError
 from tessera_mcp.config import Config
 from tessera_mcp.credential_reenroll import register_credential_reenroll_tool
+from tessera_mcp.data_tools import DATA_TOOL_SCOPES, register_data_tools
+from tessera_mcp.experiment_tools import EXPERIMENT_TOOL_SCOPES, register_experiment_tools
+from tessera_mcp.gate_read_tools import GATE_READ_TOOL_SCOPES, register_gate_read_tools
 from tessera_mcp.generated_outputs import register_generated_output_tools
 from tessera_mcp.mcp_workflow import register_workflow
+from tessera_mcp.module_tools import MODULE_TOOL_SCOPES, register_module_tools
 from tessera_mcp.people_tools import register_person_enrollment_tools
 from tessera_mcp.results import register_result_tools
 from tessera_mcp.review_tools import (
@@ -56,7 +62,10 @@ def _render_and_parse(template: str | dict[str, Any], values: dict[str, str]) ->
     except TemplateError as error:
         raise ValueError(str(error)) from None
     # ADR 0270: an explicit retry 0 stays in the request (the canonical dump drops it).
-    return author_spec_json(_SPEC_ADAPTER.validate_python(spec))
+    # ADR 0192: this process never loads research modules, so a namespaced metric category
+    # is checked structurally here; the control API still requires it registered at submit.
+    with stored_metric_categories():
+        return author_spec_json(_SPEC_ADAPTER.validate_python(spec))
 
 
 def register_approval_tool(server: FastMCP, client: ControlClient) -> None:
@@ -1242,6 +1251,10 @@ def create_server(
     retention_actions: frozenset[str] | None = None,
     reasoning_grant_tool: bool = False,
     agent_talk_tools: bool = False,
+    module_actions: frozenset[str] | None = None,
+    experiment_actions: frozenset[str] | None = None,
+    data_actions: frozenset[str] | None = None,
+    licence_policy_revoke_tool: bool = False,
 ) -> FastMCP:
     server = FastMCP(
         "Tessera research bench",
@@ -1359,6 +1372,11 @@ def create_server(
     if person_enrollment_tool:
         # Owner-only; run with the owner's own credential file.
         register_person_enrollment_tools(server, client)
+    if licence_policy_revoke_tool:
+        # Owner-only; run with the owner's own credential file (the API refuses others).
+        from tessera_mcp.data_tools import register_licence_policy_revoke_tool
+
+        register_licence_policy_revoke_tool(server, client)
     if model_spend_resolve_tool:
         # Operator-enabled; the control API accepts it only from a person's session credential.
         register_model_spend_resolve_tool(server, client)
@@ -1379,14 +1397,35 @@ def create_server(
     if model_spend_tools:
         # Registered only when the credential's live scopes include model_spend:read.
         register_model_spend_tools(server, client)
+    if module_actions:
+        # Registered only when the credential's live scopes include modules:read/propose.
+        register_module_tools(server, client, module_actions)
+    if experiment_actions:
+        # Registered only when the credential's live scopes include experiments:read/propose.
+        register_experiment_tools(server, client, experiment_actions)
+        # Attempt-ledger tools reuse those same scopes (no new scope in this slice).
+        register_attempt_tools(server, client, experiment_actions)
+        # Read-only gate state (plan seals) reuses experiments:read as well.
+        register_gate_read_tools(server, client, experiment_actions)
+    if data_actions:
+        # Registered only when the credential's live scopes include data:read/propose.
+        register_data_tools(server, client, data_actions)
+        from tessera_control.trading_plugins import register_trading_mcp_tools
+
+        # Installed Trading tool sets (tessera.trading.mcp_tools), same data scopes.
+        register_trading_mcp_tools(server, client, data_actions)
     _registry_view(server)
     return server
 
 
 def _registry_view(server: FastMCP) -> None:
-    """Fail closed: every registered tool must be declared in the tool registry's MCP table."""
+    """Fail closed: every registered tool must be declared in the tool registry's MCP table (or,
+    for an installed trading tool set, by that tool set)."""
+    from tessera_control.trading_plugins import plugin_mcp_declarations
+
+    declared = {**plugin_mcp_declarations(server), **MCP_TOOLS}
     undeclared = sorted(tool.name for tool in server._tool_manager.list_tools())
-    undeclared = [name for name in undeclared if name not in MCP_TOOLS]
+    undeclared = [name for name in undeclared if name not in declared]
     if undeclared:
         raise ValueError("MCP tool without a registry declaration: " + ", ".join(undeclared))
 
@@ -1527,6 +1566,15 @@ def main(argv=None):
         ),
     )
     parser.add_argument(
+        "--licence-policy-revoke-tool",
+        action="store_true",
+        help=(
+            "register tessera_revoke_licence_policy. The control API accepts it only from the "
+            "owner, so run this as a separate operator server with the owner's own credential "
+            "file; alone it exposes no other tools"
+        ),
+    )
+    parser.add_argument(
         "--storage-retention-tool",
         action="store_true",
         help=(
@@ -1582,6 +1630,7 @@ def main(argv=None):
         arguments.approval_tool
         or arguments.review_decision_tool
         or arguments.person_enrollment_tool
+        or arguments.licence_policy_revoke_tool
         or arguments.model_spend_resolve_tool
         or arguments.reasoning_grant_tool
         or arguments.agent_talk_tools
@@ -1596,6 +1645,7 @@ def main(argv=None):
     if live is None and not (
         arguments.review_decision_tool
         or arguments.person_enrollment_tool
+        or arguments.licence_policy_revoke_tool
         or arguments.model_spend_resolve_tool
         or arguments.reasoning_grant_tool
         or arguments.agent_talk_tools
@@ -1620,6 +1670,8 @@ def main(argv=None):
         extra["provider_registration_tools"] = True
     if arguments.person_enrollment_tool:
         extra["person_enrollment_tool"] = True
+    if arguments.licence_policy_revoke_tool:
+        extra["licence_policy_revoke_tool"] = True
     if arguments.review_decision_tool:
         extra["review_decision_tool"] = True
     elif live is not None and live & REVIEW_ACTIONS:
@@ -1643,6 +1695,7 @@ def main(argv=None):
         arguments.approval_tool
         or arguments.review_decision_tool
         or arguments.person_enrollment_tool
+        or arguments.licence_policy_revoke_tool
         or arguments.model_spend_resolve_tool
         or arguments.reasoning_grant_tool
         or arguments.agent_talk_tools
@@ -1658,6 +1711,21 @@ def main(argv=None):
     live_retention = held & frozenset(RETENTION_TOOL_SCOPES.values())
     if live_retention:
         extra["retention_actions"] = live_retention
+    live_modules = held & frozenset(MODULE_TOOL_SCOPES.values())
+    if live_modules:
+        extra["module_actions"] = live_modules
+    live_experiments = held & frozenset(
+        {
+            *EXPERIMENT_TOOL_SCOPES.values(),
+            *ATTEMPT_TOOL_SCOPES.values(),
+            *GATE_READ_TOOL_SCOPES.values(),
+        }
+    )
+    if live_experiments:
+        extra["experiment_actions"] = live_experiments
+    live_data = held & frozenset(DATA_TOOL_SCOPES.values())
+    if live_data:
+        extra["data_actions"] = live_data
     create_server(client, campaign_tools=campaign_tools, **extra).run(transport="stdio")
     return 0
 
