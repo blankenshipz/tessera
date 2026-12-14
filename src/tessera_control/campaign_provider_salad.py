@@ -23,6 +23,7 @@ from .campaign_delegation import STEP_TABLE
 from .campaign_image_pull import DEFAULT_INTERRUPTIBLE_MAX_IMAGE_PULL_BYTES
 from .campaign_infra_retry import (
     GUARDIAN_UNAVAILABLE_PRESTART_CLASSES,
+    INFRA_SALAD_CUSTODY_UNAVAILABLE,
     INFRA_SALAD_EXECUTOR_LOST,
     INFRA_SALAD_EXIT_BEFORE_CUSTODY,
     INFRA_SALAD_GUARDIAN_LATE,
@@ -41,6 +42,7 @@ from .campaign_infra_retry import (
     SALAD_INTERRUPTED,
     closed_stop_cause,
     cost_cap_before_first_call,
+    deadline_stop_before_first_call,
     guardian_nothing_after_claim,
     never_allocated_marked,
     provider_read_retryable,
@@ -337,6 +339,95 @@ def _exit_before_custody(final: Any, receipt: Any) -> str | None:
     )[:500]
 
 
+# ADR 0315: the runtime's closed identity-token failure before custody work. The token fetch is
+# the runtime's first step, before any custody call, so the stage's own code cannot have run.
+IDENTITY_TIMEOUT_DETAIL = "identity_timeout"
+# Every first stop cause the guardian may record for that exit, whichever lands first: the exit,
+# Salad's restart (a new instance id), or control's own lease fence (the ADR 0300 race).
+IDENTITY_TIMEOUT_STOP_CAUSES = (
+    EXIT_BEFORE_CUSTODY_STOP_CAUSES | EXIT_BEFORE_CUSTODY_ONE_MACHINE_CAUSES
+)
+
+
+def _identity_timeout_before_custody(final: Any, receipt: Any) -> str | None:
+    """``infra_salad_exit_before_custody`` detail (ADR 0315) for a start-up exit whose runtime
+    reported ``failed / custody / identity_timeout`` before any custody work, whichever stop
+    cause the guardian recorded first; else None (today's rules decide).
+
+    All of:
+
+    * the guardian's frame is closed (``stopped``/``reconciled``) and its first stop cause is
+      ``container_exited_nonzero``, ``allocation_changed`` or ``control_cancel``;
+    * custody never began: the receipt's ``custody_work_begun`` (the guardian's status) is
+      exactly False, and the final records no workload exit code, no output retained, no
+      ``retained_before_move`` and no start-failure loop; no receipt output, zero bytes;
+    * the guardian's own container-log read (made only after it saw a non-zero exit) holds a
+      runtime status line, the last failed one is ``custody`` with detail ``identity_timeout``,
+      and no line names ``entry``/``entry_timeout``;
+    * the guardian's final is not its own move record (``_move_evidence`` ``move_record``:
+      ``infra_salad_reallocated`` keeps it, whatever the events read says);
+    * the events record, when read, names at most one machine (two or more is a real move:
+      ``infra_salad_reallocated`` keeps it) and no non-zero exit code other than 1 or 143. An
+      events read that answered nothing or could not be made does not veto: the container-log
+      record already proves the exit, and the order of the three stop causes no longer decides
+      the class.
+
+    Unlike ADR 0300 the status line selects the class here, but only together with the
+    guardian's positive "no custody work": the identity fetch precedes every custody call, so no
+    stage code can have printed it after running. A workload that forges it gets only the
+    bounded startup-pool attempts and no output. Settlement is unchanged."""
+    from .salad_container_log import runtime_status_lines
+    from .salad_events import closed_record
+
+    if type(final) is not dict or type(receipt) is not dict:
+        return None
+    if final.get("status") not in ("stopped", "reconciled"):
+        return None
+    cause = final.get("stop_cause") or final.get("reason")
+    if cause not in IDENTITY_TIMEOUT_STOP_CAUSES:
+        return None
+    if receipt.get("custody_work_begun") is not False:
+        return None
+    if final.get("workload_exit_code") is not None or final.get("output_retained") is True:
+        return None
+    if final.get("retained_before_move") is not None or final.get("start_failure") is not None:
+        return None
+    if _receipt_kept_output(receipt) or receipt.get("output_bytes") not in (None, 0):
+        return None
+    if _move_evidence(final) == "move_record":
+        # The guardian's own move record is the strongest evidence: it stays a provider move
+        # (``infra_salad_reallocated``) even when the events read is missing.
+        return None
+    lines = runtime_status_lines(final.get("container_log"))
+    if not lines or any(line.get("reason") in RUNTIME_ENTRY_REASONS for line in lines):
+        return None
+    failed = [line for line in lines if line.get("status") == "failed"]
+    if (
+        not failed
+        or failed[-1].get("reason") != "custody"
+        or failed[-1].get("detail") != IDENTITY_TIMEOUT_DETAIL
+    ):
+        return None
+    machines = "unknown"
+    raw = final.get("start_events")
+    if raw is not None:
+        events = closed_record(raw)
+        if events is None:
+            return None  # a malformed record is never evidence
+        if events["outcome"] == "read":
+            if events["machines"] > 1:
+                return None
+            codes = [code for code in events["exit_codes"] if code != 0]
+            if any(code not in _EXIT_BEFORE_CUSTODY_LATER_CODES for code in codes):
+                return None
+            machines = str(events["machines"])
+    return (
+        f"{INFRA_SALAD_EXIT_BEFORE_CUSTODY}: signal=identity_timeout; the runtime could not get "
+        f"its identity token and exited before any custody work began (guardian stop {cause}, "
+        f"{machines} machine(s), no output kept); a startup failure, not the stage's own code"
+    )[:500]
+
+
 # Runtime reasons a refused input read or custody call ends with (ADR 0227 safety stops).
 RUNTIME_READ_REFUSAL_REASONS = frozenset({"input_fetch", "input_unavailable", "custody"})
 # Runtime reasons of the input read itself: the only calls whose read failures the guardian
@@ -350,13 +441,16 @@ def _runtime_exit_on_read_failures(final: Any) -> str | None:
     provider did not move, when the guardian refused the run's calls on its own failed provider
     reads; else None (the exit stays permanent).
 
-    Needs the guardian's own final to record at least one authenticated input read it refused
+    Needs the guardian's own final to record at least one authenticated input read (since
+    ADR 0315 also an output plan or chunk) it refused
     because its fresh provider read failed or timed out (``workload_read_failures``) and that the
     last call it refused was such a read (``last_refusal_read_failure``: no refusal for another
     reason since), and the runtime's last failed status line in the log tail to name the input
     read (``RUNTIME_INPUT_READ_REASONS``) with no status line naming ``entry``/``entry_timeout``.
     A ``custody`` exit (claim, output plan, upload, failure report, or a runtime-local deadline)
-    is never explained by it and stays permanent.
+    is never explained by it and stays permanent here. A REPORTED ``input``/``custody`` failure
+    (no exit) is a different case, decided by ``_reported_custody_failure`` (ADR 0315; since then
+    the guardian also counts output-plan and output-chunk refusals on a failed read).
     The tail is untrusted, so it only narrows the guardian's record. No status line (unavailable,
     unread, sealed or cut) is an unknown cause and stays permanent; exit codes are never read."""
     from .salad_container_log import runtime_status_lines
@@ -443,6 +537,102 @@ def _runtime_exit_on_late_guardian(final: Any, receipt: Any) -> str | None:
         f"non-zero at a custody call{step} after the guardian recorded answering {late} "
         f"custody call(s) late, the last {lead} s before its first recorded stop; no output "
         "was kept; the stage's own code did not fail"
+    )[:500]
+
+
+# ADR 0315: the reported failures (POST /v1/workload/failed) of the custody channel itself. A
+# reported failure carries the runtime's closed reason in the guardian's first stop cause; only
+# these two can come from the channel rather than the stage's code (``entry``, ``entry_timeout``,
+# ``output``, ``manifest``, ``install`` never can).
+REPORTED_CUSTODY_STOP_CAUSES = frozenset({"workload_failed:input", "workload_failed:custody"})
+CUSTODY_UNAVAILABLE_SIGNAL = "custody_channel_failed"
+
+
+def _reported_custody_failure(final: Any, receipt: Any) -> str | None:
+    """ADR 0315: ``infra_salad_custody_unavailable`` detail for a REPORTED ``input``/``custody``
+    failure the guardian's own record explains; else None (the attempt keeps its class).
+
+    A runtime whose failure report was accepted does not exit (it waits for the guardian's
+    stop), so the exit rules above never see it. Needs the guardian's first stop cause to be
+    ``workload_failed:input`` or ``workload_failed:custody``, no workload exit code recorded, no
+    output kept (final or receipt), no status line naming ``entry``/``entry_timeout`` in any log
+    tail, and one guardian-side record of trouble on the custody channel:
+
+    - ``read``: it refused at least one of the run's authenticated calls on a failed provider
+      read (``workload_read_failures``) and its last refusal was such a read
+      (``last_refusal_read_failure``);
+    - ``provider_unknown``: its last recorded refusal is ``provider_unknown`` and it recorded a
+      provider read failure of its own shortly before it (the executor's projection keeps
+      ``last_refusal_provider_unknown`` only for a failure at most 300 s before the refusal; an
+      older guardian counted only input reads; the advisory refusal code alone, or with a read
+      failure from long before, is never enough);
+    - ``late``: it answered this frame's custody call late within GUARDIAN_LATE_WINDOW_SECONDS of
+      its first stop (ADR 0293);
+    - ``input_cut_off`` (``input`` only): it served at least one input range but fewer than the
+      verified manifest plans, AND it cut off at least one reply to an input call mid-write
+      (``workload_connections.input_cut_off``; cut-offs on other paths, e.g. an output chunk
+      earlier in the run, are not counted, and an older guardian without the count gives no
+      evidence): a stall on its side of the pull.
+
+    An incomplete pull alone is never evidence: the runtime folds ``input_chunk``,
+    ``input_file`` and ``input_size`` (integrity checks made during the pull, e.g. a corrupt
+    middle chunk) into the same ``input`` report, and those fail the same way on every retry.
+    """
+    from .salad_container_log import runtime_status_lines
+
+    if type(final) is not dict:
+        return None
+    cause = final.get("stop_cause")
+    if cause not in REPORTED_CUSTODY_STOP_CAUSES:
+        return None
+    if final.get("workload_exit_code") is not None or final.get("output_retained") is True:
+        return None
+    if final.get("retained_before_move") is not None or _receipt_kept_output(receipt):
+        return None
+    if type(receipt) is dict and receipt.get("output_bytes") not in (None, 0):
+        return None
+    lines = runtime_status_lines(final.get("container_log"))
+    if any(line.get("reason") in RUNTIME_ENTRY_REASONS for line in lines):
+        return None
+    reason = cause.split(":", 1)[1]
+    evidence = None
+    count = final.get("workload_read_failures")
+    late = final.get("workload_late")
+    lead = final.get("workload_late_lead_seconds")
+    pull = final.get("input_pull")
+    served = pull.get("served") if type(pull) is dict else None
+    planned = pull.get("planned") if type(pull) is dict else None
+    connections = final.get("workload_connections")
+    cut_off = connections.get("input_cut_off") if type(connections) is dict else None
+    if type(count) is int and count >= 1 and final.get("last_refusal_read_failure") is True:
+        evidence = f"read ({count} call(s) refused on failed provider reads)"
+    elif final.get("last_refusal_provider_unknown") is True:
+        evidence = "provider_unknown (its last refusal, after its own failed provider read)"
+    elif (
+        type(late) is int
+        and late >= 1
+        and type(lead) is int
+        and 0 <= lead <= GUARDIAN_LATE_WINDOW_SECONDS
+    ):
+        evidence = f"late ({late} custody call(s) answered late, {lead} s before its stop)"
+    elif (
+        reason == "input"
+        and type(served) is int
+        and type(planned) is int
+        and 1 <= served < planned
+        and type(cut_off) is int
+        and cut_off >= 1
+    ):
+        evidence = (
+            f"input_cut_off ({served} of {planned} input ranges served, {cut_off} input "
+            "repl(ies) cut off mid-write)"
+        )
+    if evidence is None:
+        return None
+    return (
+        f"{INFRA_SALAD_CUSTODY_UNAVAILABLE}: signal={CUSTODY_UNAVAILABLE_SIGNAL}; the runtime "
+        f"reported {reason} and the guardian's own record shows {evidence}; no exit code, no "
+        "output kept; the stage's own code did not fail"
     )[:500]
 
 
@@ -1367,8 +1557,33 @@ class SaladRouteProvider:
                 manifest_id=attempt.get("manifest_id"),
             )
         exited = exit_failure_detail(self._guardian_record(rt, attempt, "start_events"))
-        # One read of the recorded final and receipt serves every exit rule below.
-        final, receipt = (None, None) if exited is None else self._final_and_receipt(rt, attempt)
+        # One read of the recorded final and receipt serves every rule below (the exit rules,
+        # the identity rule and the silent/no-work rules).
+        recorded_final, recorded_receipt = self._final_and_receipt(rt, attempt)
+        final, receipt = (None, None) if exited is None else (recorded_final, recorded_receipt)
+        # ADR 0315: an identity-token failure before custody is a startup failure whichever
+        # stop cause reached the guardian first, and whether or not its events read named the
+        # exit. The guardian-side rules (ADR 0227, ADR 0293) still decide first when they apply.
+        identity = (
+            None
+            if exited is not None
+            and (
+                _runtime_exit_on_read_failures(final) is not None
+                or _runtime_exit_after_safety_stop(final) is not None
+                or _runtime_exit_on_late_guardian(final, receipt) is not None
+            )
+            else _identity_timeout_before_custody(recorded_final, recorded_receipt)
+        )
+        if identity is not None:
+            # Same class, pool, backoff and settlement as ADR 0300's exit before custody.
+            return Observation(
+                "failed_transient",
+                failure_class=INFRA_SALAD_EXIT_BEFORE_CUSTODY,
+                detail=identity,
+                evidence_kind="salad_live_receipt",
+                evidence_digest=evidence,
+                manifest_id=attempt.get("manifest_id"),
+            )
         read_failed = None if exited is None else _runtime_exit_on_read_failures(final)
         stopped_first = None if exited is None else _runtime_exit_after_safety_stop(final)
         late = None if exited is None else _runtime_exit_on_late_guardian(final, receipt)
@@ -1466,7 +1681,7 @@ class SaladRouteProvider:
                 evidence_digest=evidence,
                 manifest_id=attempt.get("manifest_id"),
             )
-        silent_final, silent_receipt = self._final_and_receipt(rt, attempt)
+        silent_final, silent_receipt = recorded_final, recorded_receipt
         silent = start_silent_record(silent_final)
         if silent is not None and receipt_nothing_ran(silent_receipt):
             # ADR 0299: the guardian stopped an assigned container that made no custody call
@@ -1525,7 +1740,10 @@ class SaladRouteProvider:
             and silent_final.get("stop_cause") in (None, "deadline")
             and silent_final.get("container_log") is None
             and receipt_nothing_ran(silent_receipt)
-        ):
+        ) or (not no_work and deadline_stop_before_first_call(silent_final, silent_receipt)):
+            # ADR 0315: the guardian's status word in the receipt also counts when its
+            # route-limit record lacks it (``deadline_stop_before_first_call``). An answered
+            # events read with no exit (``no_work``) keeps ADR 0303's startup-pool class.
             # ADR 0299: the route or run limit stopped a placed machine whose workload never
             # made its first custody call (guardian and receipt both say so positively, no
             # output, no exit): the same placement failure, from an old guardian or a limit
@@ -1716,6 +1934,19 @@ class SaladRouteProvider:
             )
         if no_work:
             return self._startup_no_work(attempt, evidence)
+        reported = _reported_custody_failure(silent_final, silent_receipt)
+        if reported is not None:
+            # ADR 0315: the runtime reported an input/custody failure (no exit, no output) and
+            # the guardian's own final shows its side of the custody channel failed. Retried
+            # within ``retry.infra_retries``; settlement is unchanged.
+            return Observation(
+                "failed_transient",
+                failure_class=INFRA_SALAD_CUSTODY_UNAVAILABLE,
+                detail=reported,
+                evidence_kind="salad_live_receipt",
+                evidence_digest=evidence,
+                manifest_id=attempt.get("manifest_id"),
+            )
         detail = f"salad:{failure_detail or 'not_passed'}"[:500]
         return Observation(
             "failed_permanent",

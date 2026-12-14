@@ -69,6 +69,9 @@ _FAILURES = {
     "own code failed",
     "infra_salad_guardian_late": "the cloud safety service answered the run's storage call too "
     "late, so the run stopped before its own code failed and before any output was kept",
+    "infra_salad_custody_unavailable": "the cloud safety service could not serve the run's "
+    "input or storage calls, so the run reported a failure before its own code failed and "
+    "before any output was kept",
     "infra_salad_never_allocated": "the cloud provider never gave it a machine before the "
     "route ended (nothing ran)",
     "infra_salad_exit_before_custody": "the container exited as it started, before any of its "
@@ -115,6 +118,7 @@ _RETRY_ENDED = frozenset(
         "infra_salad_executor_lost",
         "infra_salad_provider_read_failed",
         "infra_salad_guardian_late",
+        "infra_salad_custody_unavailable",
         "infra_salad_never_allocated",
         "infra_salad_exit_before_custody",
         "infra_salad_startup_no_work",

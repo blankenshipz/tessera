@@ -42,3 +42,15 @@ while a stop spreads; after that nothing changes.
 - The exit needs the live check's own record of the fence. A fence it never saw (its renewal
   never refused) still polls to the route window as before.
 - Executor-only change; ships with the next executor deploy. No guardian or control restart.
+
+## Note (ADR 0315, 2026-12-14)
+
+The third exit did not end the 2026-12-14 start-up failures' tails: once the lease is fenced every
+heartbeat is refused, so the pass ends at the heartbeat before the stopped-group read, and the
+loop leaves through control's cancel before it can count two stopped reads; the stop tail then
+waited for the route window. [ADR 0315](0315-salad-start-up-and-custody-channel-failures-retryable.md)
+decision 2 adds a fourth exit, in both the poll loop and the stop tail: a run whose runtime
+failed before custody (guardian `custody_work_begun: false`, no output, a failed runtime status
+line without an entry line or the guardian's non-zero-exit stop) on a group read stopped with all
+four counts zero twice in a row ends with `runtime_failed_before_custody_provider_stopped`,
+fenced or not. Every fail-closed rule above is kept.

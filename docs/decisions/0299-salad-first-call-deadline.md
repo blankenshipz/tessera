@@ -97,3 +97,13 @@ garage's key to 900, or remove it to get the default.
 - A startup backoff specific to this class: retries use the existing placement-retry path.
 - The submit tool's excused-loss lists (sealed experiment tooling) are not changed; whether
   today's losses count is a separate decision.
+
+## Amendment (ADR 0315, 2026-12-14)
+
+The first-call deadline is unchanged: the guardian uses the configured
+`first_call_deadline_seconds` (a per-frame clamp to the run limit, briefly in v0.148.0, was
+withdrawn because the deadline counts from assignment and the run limit from first running).
+A `deadline` stop with no custody call ever is also classed as the retryable
+`infra_salad_provisioning_overrun` when the guardian's route-limit record lacks `custody_work_begun` but the live
+receipt's guardian status says `false` and every other fact is positive. See
+[ADR 0315](0315-salad-start-up-and-custody-channel-failures-retryable.md) decision 3.

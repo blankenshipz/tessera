@@ -307,10 +307,25 @@ def test_todays_deadline_shape_without_a_first_call_is_a_provisioning_overrun(tm
         assert first["settled_cents"] == HOLD
 
 
-def test_todays_shape_with_custody_unknown_in_the_guardian_keeps_todays_class(tmp_path):
+def test_todays_shape_with_custody_unknown_everywhere_keeps_todays_class(tmp_path):
     control = _control(tmp_path, infra_retries=1)
     final = dict(CLEAN, stop_cause="deadline",
                  route_deadline={"running_seconds": 1890, "limit": "route_deadline"})  # fmt: skip
-    _run(control, final, NOTHING_RAN)
+    _run(control, final, {"outputs": []})  # neither the route record nor the receipt says
     control.tick_until(lambda: control.status() == "failed")
     assert control.attempt()["failure_class"] != INFRA_SALAD_PROVISIONING_OVERRUN
+
+
+def test_the_guardians_status_word_counts_when_its_route_record_lacks_it(tmp_path):
+    # ADR 0315 (rehearsal 4b): the running cap stopped a container that never called in; the
+    # route record lacked the word, the receipt (the guardian's status) said False.
+    control = _control(tmp_path, infra_retries=1)
+    final = dict(CLEAN, stop_cause="deadline",
+                 route_deadline={"running_seconds": 1200, "limit": "running_cap"})  # fmt: skip
+    _run(control, final, NOTHING_RAN)
+    first = _first(control)
+    assert (first["status"], first["failure_class"]) == (
+        "failed_transient",
+        INFRA_SALAD_PROVISIONING_OVERRUN,
+    )
+    assert first["settled_cents"] == HOLD  # settlement keeps the narrow record: the hold

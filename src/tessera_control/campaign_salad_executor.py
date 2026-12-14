@@ -3375,6 +3375,58 @@ def _cents_text(value: Any) -> str | None:
     return format(number, "f")
 
 
+# ADR 0315: a ``provider_unknown`` refusal counts as custody-channel evidence only when the
+# guardian's own provider read failure fell at most this long before it. Both times are the
+# guardian's, and each is deduplicated (the first of its code per 60 s), so the failure may be
+# recorded up to that much after the refusal's record.
+PROVIDER_UNKNOWN_READ_FAILURE_WINDOW_SECONDS = 300
+PROVIDER_UNKNOWN_RECORD_SLACK_SECONDS = 60
+
+
+def _read_failure_before_refusal(failure_at: Any, refusal_at: Any) -> bool:
+    """True when both guardian times are finite numbers and the read failure fell within the
+    window before the refusal (allowing the records' dedup slack); missing times never count."""
+    if type(failure_at) not in (int, float) or type(refusal_at) not in (int, float):
+        return False
+    if not (math.isfinite(failure_at) and math.isfinite(refusal_at)):
+        return False
+    gap = refusal_at - failure_at
+    return (
+        -PROVIDER_UNKNOWN_RECORD_SLACK_SECONDS
+        <= gap
+        <= PROVIDER_UNKNOWN_READ_FAILURE_WINDOW_SECONDS
+    )
+
+
+def _workload_connections(value: Any) -> dict[str, int] | None:
+    """ADR 0315 (B4): the guardian's per-frame workload connection counters, or None when it
+    counted nothing for the frame or the shape is not the expected one (never a guess)."""
+    if type(value) is not dict:
+        return None
+    keys = ("bound", "served", "cut_off")
+    if any(type(value.get(key)) is not int or not 0 <= value[key] <= 1_000_000 for key in keys):
+        return None
+    counts = {key: value[key] for key in keys}
+    input_cut_off = value.get("input_cut_off")
+    if type(input_cut_off) is int and 0 <= input_cut_off <= counts["cut_off"]:
+        counts["input_cut_off"] = input_cut_off
+    elif input_cut_off is not None:
+        return None
+    drops = value.get("header_drops_since_bind")
+    if type(drops) is int and 0 <= drops <= 1_000_000_000:
+        counts["header_drops_since_bind"] = drops
+    elif drops is not None:
+        return None
+    lead = value.get("first_bound_after_running_seconds")
+    if type(lead) is int and 0 <= lead <= 1_000_000:
+        counts["first_bound_after_running_seconds"] = lead
+    elif lead is not None:
+        return None
+    if not counts["bound"] and not counts.get("header_drops_since_bind"):
+        return None
+    return counts
+
+
 def _project_rebinds(value: Any) -> dict[str, Any] | None:
     """The guardian's pre-start re-binds (count and the last three), or None when it has none
     or the shape is not the expected one (then nothing is recorded, never a guess)."""
@@ -3521,10 +3573,42 @@ def project_guardian_final(
             # Additive (ADR 0293): seconds from the latest late custody call, still the
             # frame's last authenticated call, to the guardian's first recorded stop.
             projected["workload_late_lead_seconds"] = lead
+    if (
+        status.get("last_workload_refusal") == "provider_unknown"
+        and status.get("last_provider_read_failure") is not None
+        and _read_failure_before_refusal(
+            status.get("last_provider_read_failure_at"), status.get("last_workload_refusal_at")
+        )
+    ):
+        # Additive (ADR 0315): the guardian's last refusal of a workload call was
+        # ``provider_unknown`` and it recorded a failed provider read of its own shortly before.
+        projected["last_refusal_provider_unknown"] = True
+    delivery = status.get("input_delivery")
+    served = delivery.get("chunks_served") if type(delivery) is dict else None
+    planned = delivery.get("planned_ranges") if type(delivery) is dict else None
+    if (
+        type(served) is int
+        and type(planned) is int
+        and 0 <= served <= 1_000_000
+        and 1 <= planned <= 1_000_000
+    ):
+        # Additive (ADR 0315): input ranges the guardian served against a complete pull's plan.
+        projected["input_pull"] = {"served": served, "planned": planned}
+    connections = _workload_connections(status.get("workload_connections"))
+    if connections is not None:
+        # Additive (ADR 0315): the guardian's own per-frame workload connection counters.
+        projected["workload_connections"] = connections
+    exit_code = status.get("workload_exit_code")
+    if type(exit_code) is int and -1_000_000 <= exit_code <= 1_000_000:
+        # Additive (ADR 0315): the exit code the workload's own failure report carried.
+        projected["workload_exit_code"] = exit_code
     try:
         _GuardianFinal.model_validate(projected)
     except ValidationError:
         return None  # an unrecordable status must not lose the outcome
+    if "workload_connections" in projected and len(json.dumps(projected)) > _FINAL_STORE_LIMIT:
+        # Diagnostic counters are the first thing a bounded record gives up.
+        projected.pop("workload_connections")
     if "stop_cause" in projected and len(json.dumps(projected)) > _FINAL_STORE_LIMIT:
         # The stored final is bounded; the additive cause never costs the record itself.
         projected.pop("stop_cause")

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Amends [ADR 0224](0224-reallocated-runtime-exit-retryable.md) and ADR 0207 (safety
+Accepted; amended by [ADR 0315](0315-salad-start-up-and-custody-channel-failures-retryable.md) (below). Amends [ADR 0224](0224-reallocated-runtime-exit-retryable.md) and ADR 0207 (safety
 stops). No control schema change and no migration. The guardian (safety service) gains two
 reservation columns, `workload_read_failures` and `last_refusal_read_failure`, added in place by
 its own startup column check.
@@ -41,7 +41,8 @@ stage's permanent failure.
    or `chunk`), and with no status line naming `entry` or `entry_timeout`, is `failed_transient` /
    `infra_salad_provider_read_failed`. A `custody` exit (claim, output plan, upload, failure report,
    or a runtime-local deadline or incomplete upload) is never explained by a read failure and stays
-   permanent. It counts against `retry.infra_retries`;
+   permanent. (An *exit* still does; a *reported* `custody` or `input` failure no longer always
+   does, see the ADR 0315 amendment below.) It counts against `retry.infra_retries`;
    with none left the stage fails under the same class. Each retry is a fresh attempt with its own
    hold. Settlement is unchanged: the whole bounded hold on a clean final, or a recorded charge.
 3. **Safety stop first.** A recorded non-zero exit whose recorded final carries a safety-plane
@@ -85,3 +86,20 @@ Revisit if retries spent on intermittent read failures turn out to be frequent.
   a frame where the guardian's last refusal really was an input read on a failed provider read, or
   where it really stopped for its own health. A caller with the frame's binding but no valid token
   can only clear the last-refusal flag (a refusal for another reason), never set it.
+
+## Amendment (ADR 0315, 2026-12-14)
+
+- **Output calls are counted too.** Decision 1's record now also counts output-plan and
+  output-chunk calls refused on the guardian's own failed or timed-out provider read
+  (`workload_read_failures`, `last_refusal_read_failure`). Their tokens are verified for the bound
+  machine before the read, as the input read's is. The claim and the failure report are still not
+  counted. Such a refusal (input, output plan or output chunk) is answered 503 instead of 401 over
+  HTTPS, so the deployed runtime retries it as transient; identity and scope refusals keep 401.
+- **"A `custody` exit stays permanent" is narrowed.** It still holds for a recorded non-zero
+  *exit* (decision 2 is unchanged: only an input-read status line selects
+  `infra_salad_provider_read_failed`). A runtime that *reports* its failure
+  (`workload_failed:input` or `workload_failed:custody`) does not exit, so decision 2 never saw
+  it. That case is now `infra_salad_custody_unavailable` when no exit code and no output were
+  recorded and the guardian's own final shows a provider-read refusal, a `provider_unknown` last
+  refusal after its own failed read, a late answer, or (input only) a partly served pull
+  ([ADR 0315](0315-salad-start-up-and-custody-channel-failures-retryable.md) decision 4).

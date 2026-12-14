@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (amended by review rounds 1 and 2, below). Guardian `reservations.workload_late`,
+Accepted (amended by review rounds 1 and 2 and by ADR 0315, below). Guardian `reservations.workload_late`,
 `workload_late_at`, `workload_late_last`, `begun_key` and `retain_attempted` columns added in place (additive,
 defaults keep every existing row's meaning; no control schema change, no control migration, no
 spec, plan or contract digest change). New failure class
@@ -150,3 +150,18 @@ round 3's loss rule adopts this class is a separate, disclosed decision, not mad
   of about 0.2 s that needs a genuinely slow pass). And `workload_late_last` is "the frame's last
   authenticated call" only approximately, since a later call of unknown wait clears nothing; the
   360 s lead bound limits it. Item 3 says both.
+
+## Amendment (ADR 0315, 2026-12-14)
+
+- The late record itself is unchanged: still begin-once and the first retain only, within the
+  360 s lead. Extending it to input and output-chunk calls is a listed follow-up of ADR 0315.
+- A late record now also excuses a *reported* `input` or `custody` failure (no exit code, no
+  output kept) as `infra_salad_custody_unavailable`, within the same 360 s window and the same
+  `retry.infra_retries` bound
+  ([ADR 0315](0315-salad-start-up-and-custody-channel-failures-retryable.md) decision 4).
+- To make silent call loss visible next to lateness, the guardian now counts per frame the
+  workload calls authenticated and bound to it, the replies fully written and those cut off
+  mid-write, and reports the guardian-wide header-alarm drops since the frame was first bound
+  (`workload_connections` on the recorded final; with `input_pull`, input ranges served against
+  planned). These are diagnostics: no class reads the connection counters. Like the late record
+  they are coarse, a count and not a measured per-request wait.

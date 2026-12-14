@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted (control part). No schema change, no migration, no spec, plan or contract digest
+Accepted (control part); amended by
+[ADR 0315](0315-salad-start-up-and-custody-channel-failures-retryable.md) (below). No schema change, no migration, no spec, plan or contract digest
 change. Extends [ADR 0179](0179-precustody-reallocation-retry.md) and
 [ADR 0270](0270-startup-failures-share-a-bounded-pool-with-backoff.md) (one
 startup pool). The guardian read-failure mark and the runtime identity-token retry from the same
@@ -91,3 +92,21 @@ Every record showed one machine, so the "move" was a restart. The label came fro
 ## Deploy
 
 Control restart only. No guardian or executor change, no migration, no image.
+
+## Amendment (ADR 0315, 2026-12-14)
+
+- **The race is closed for `identity_timeout`.** A runtime that printed `failed / custody /
+  identity_timeout` before any custody work is `infra_salad_exit_before_custody` (same start-up
+  pool, backoff and settlement) whether its exit, Salad's restart (`allocation_changed`) or
+  control's lease fence (`control_cancel`) reached the guardian first, and whether or not the
+  events read answered. It still needs the guardian's `custody_work_begun: false`, no output and
+  no entry line; two or more machines stay `infra_salad_reallocated`, and the ADR 0227 and
+  ADR 0293 rules still win.
+- This is the one place where the untrusted status line selects a class rather than only
+  narrowing, and only next to the guardian's positive "no custody work" (the identity fetch comes
+  before every custody call). Decision 1's other conditions are unchanged for every other exit.
+- Deferred item 1 (count every bound workload path) is done for output-plan and output-chunk
+  calls (ADR 0315 decision 5); the claim, the failure report and a rate read inside begin-once
+  are still not counted. Deferred item 2 was done by ADR 0306 in the runtime source and waits for
+  an image; ADR 0315 found no server-side cause for the identity timeout and added guardian-side
+  timing of the first authenticated call.

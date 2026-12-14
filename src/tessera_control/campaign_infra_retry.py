@@ -224,6 +224,13 @@ INFRA_SALAD_PROVIDER_READ_FAILED = "infra_salad_provider_read_failed"
 # (``workload_late_lead_seconds``). The stage's code did not fail; a fresh attempt may retry
 # within ``retry.infra_retries``. Settlement is unchanged (the whole bounded hold on a clean final).
 INFRA_SALAD_GUARDIAN_LATE = "infra_salad_guardian_late"
+# ADR 0315: the GPU runtime REPORTED (POST /v1/workload/failed, so no process exit is recorded) an
+# ``input`` or ``custody`` failure, no output was kept, and the guardian's own final shows trouble
+# on its side of the custody channel: provider-read refusals of the run's calls, its late answer,
+# or an input pull it served only part of. The stage's code did not fail; a fresh attempt may
+# retry within ``retry.infra_retries``. Settlement is unchanged (the whole bounded hold on a clean
+# final, or a recorded charge), as every other retryable Salad infrastructure class.
+INFRA_SALAD_CUSTODY_UNAVAILABLE = "infra_salad_custody_unavailable"
 # ADR 0278: a not-passed Salad run whose exact group the provider confirmed stopped, which kept no
 # output and whose stop was not the stage's own, in a stage that opted in
 # (``retry.retry_salad_stopped_no_output``). Infrastructure: a fresh attempt retries it within
@@ -247,6 +254,7 @@ PLACEMENT_RETRY_CLASSES = frozenset(
         INFRA_SALAD_EXECUTOR_LOST,
         INFRA_SALAD_PROVIDER_READ_FAILED,
         INFRA_SALAD_GUARDIAN_LATE,
+        INFRA_SALAD_CUSTODY_UNAVAILABLE,
         INFRA_SALAD_NEVER_ALLOCATED,
         INFRA_SALAD_STOPPED_NO_OUTPUT,
         INFRA_SALAD_START_SILENT,
@@ -394,6 +402,55 @@ def stalled_before_first_call(route_deadline: object) -> bool:
         and type(route_deadline.get("running_seconds")) is int
         and route_deadline["running_seconds"] >= 0
         and route_deadline.get("custody_work_begun") is False
+    )
+
+
+def deadline_stop_before_first_call(final: object, receipt: object) -> bool:
+    """ADR 0315: a ``deadline`` stop (route limit or running cap) of a placed machine that never
+    made its first custody call, read from the guardian's own records only.
+
+    ``stalled_before_first_call`` needs the "no custody work" word inside the guardian's
+    route-limit record; a final whose record lacks it (the guardian's custody adapter could not
+    answer at the instant it projected the final) fell through to the permanent
+    ``salad_not_passed`` even though the guardian's own status, copied into the live receipt,
+    said ``custody_work_begun: false``. Either word now counts, with every other fact still
+    positive: the first stop cause is ``deadline`` (or unrecorded), the route-limit record is
+    present (an instance was seen), ``receipt_nothing_ran`` holds, and the final records no
+    container log (read only after an exit), workload exit code, output retained, retained
+    output before a move or start-failure loop, and no events read showing an exit. A route
+    record that says custody work began (``custody_work_begun`` anything but False when
+    present) is a contradiction and keeps today's class."""
+    if type(final) is not dict or final.get("stop_cause") not in (None, "deadline"):
+        return False
+    cut = final.get("route_deadline")
+    if (
+        type(cut) is not dict
+        or cut.get("limit") not in ("route_deadline", "running_cap")
+        or type(cut.get("running_seconds")) is not int
+        or cut["running_seconds"] < 0
+    ):
+        return False
+    if "custody_work_begun" in cut and cut["custody_work_begun"] is not False:
+        return False
+    if not receipt_nothing_ran(receipt):
+        return False
+    if final.get("workload_exit_code") is not None or final.get("output_retained") is True:
+        return False
+    if any(
+        final.get(key) is not None
+        for key in ("container_log", "retained_before_move", "start_failure")
+    ):
+        return False
+    events = final.get("start_events")
+    if events is None:
+        return True
+    from .salad_events import closed_record
+
+    closed = closed_record(events)
+    return (
+        closed is not None
+        and not [code for code in closed["exit_codes"] if code != 0]
+        and "instance_exited" not in closed["events"]
     )
 
 

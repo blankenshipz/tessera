@@ -30,6 +30,7 @@ import threading
 import time
 from contextlib import contextmanager
 from decimal import Decimal
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -455,6 +456,16 @@ def reserve_rate_refusal(error):
     return error
 
 
+def custody_refusal_status(error, status):
+    """ADR 0315: the HTTPS status of a refused workload call. A call refused only because the
+    guardian's own fresh provider read failed or timed out, after its token was verified for the
+    bound machine (``custody_transient``, set by ``_bound_workload``), is 503: the runtime retries
+    it as transient. Every other refusal keeps ``status`` (401 for identity and scope)."""
+    if status == 401 and getattr(error, "custody_transient", False) is True:
+        return 503
+    return status
+
+
 def refusal_code(error):
     """Closed refusal code for the trusted unix admin socket.
 
@@ -660,9 +671,7 @@ IPC_PASS_CALL_LIMIT = 64
 HTTPS_PASS_DRAIN_SECONDS = IPC_PASS_DRAIN_SECONDS + ADMIN_ACCEPT_WINDOW_SECONDS
 assert ADMIN_ACCEPT_WINDOW_SECONDS < HTTPS_PASS_DRAIN_SECONDS
 assert (
-    HTTPS_PASS_DRAIN_SECONDS
-    + CHUNK_REQUEST_SECONDS
-    + LOOP_PASS_ALLOWANCE_SECONDS
+    HTTPS_PASS_DRAIN_SECONDS + CHUNK_REQUEST_SECONDS + LOOP_PASS_ALLOWANCE_SECONDS
     <= UNSEEN_RUN_GAP_SECONDS
 )
 # ADR 0238: the liveness clocks (the service's heartbeat silence and the guardian's control
@@ -770,6 +779,18 @@ OUTPUT_REQUEST_SLACK = 32
 INPUT_REQUEST_SLACK = 32
 OUTPUT_PLAN_PATH = "/v1/workload/outputs"
 FAILED_PATH = "/v1/workload/failed"
+# Bound-workload calls whose token the guardian verifies (and charges) before its fresh provider
+# read, so a refusal on a failed read is counted (``workload_read_failures``) and answered 503.
+PROVIDER_READ_COUNTED_PATHS = frozenset({INPUT_PATH, OUTPUT_PLAN_PATH, OUTPUT_CHUNK_PATH})
+# ADR 0315 (B4): the per-frame workload connection counters and their stored columns.
+# ``input_cut_off`` counts only the cut-off replies to input calls (manifest or range), the
+# only ones that are stall evidence for an incomplete input pull.
+CONNECTION_COLUMNS = dict(
+    bound="workload_conn_bound",
+    served="workload_conn_served",
+    cut_off="workload_conn_cut_off",
+    input_cut_off="workload_conn_input_cut_off",
+)
 WORKLOAD_PATHS = frozenset(
     {
         "/v1/workload/begin-once",
@@ -1284,6 +1305,21 @@ class SaladSafetyService(ContainerExitWatch):
         self.provider_read_failure_times = []
         # Diagnostic writes (read failures, workload refusals) that themselves failed.
         self.diagnostic_write_failures = 0
+        # ADR 0315 (B4): guardian-wide HTTPS connection counters for this process (never a
+        # token, address or body): accepted, failed in the TLS handshake, and dropped at the
+        # header alarm before dispatch (no frame can be known yet for either of the last two).
+        # B5: also workload calls refused at the token pre-check (the Salad identity token did
+        # not parse, verify or was expired), before any frame is known.
+        self.https_connections = dict(
+            accepted=0, handshake_failed=0, header_alarm_drops=0, identity_precheck_refused=0
+        )
+        # The frame the current workload call was bound to (served/cut-off attribution) and,
+        # per frame first bound in this process, the header-drop count at that moment.
+        self._reply_reservation = None
+        self._header_drops_at_bind = {}
+        # Per-frame connection counts (and the first bind time) not yet written; flushed once
+        # per loop pass (``flush_workload_connections``), merged into status until then.
+        self._conn_pending = {}
         # ADR 0293: when the loop last attended its HTTPS listener (the end of a drain, or a
         # drain point skipped because the pass's budget was spent; None before any), and the
         # contiguous unattended seconds before the drain now running (None outside a drain).
@@ -1428,6 +1464,18 @@ class SaladSafetyService(ContainerExitWatch):
             # was (0). A later call whose wait is unknown clears nothing, so 1 approximates
             # "the frame's last authenticated call"; the lead window (360 s) bounds it.
             "workload_late": "INTEGER DEFAULT 0",
+            # ADR 0315 (B4): workload calls authenticated and bound to this frame, of those the
+            # replies fully written, and the replies cut off mid-write; capped, only increase.
+            "workload_conn_bound": "INTEGER DEFAULT 0",
+            "workload_conn_served": "INTEGER DEFAULT 0",
+            "workload_conn_cut_off": "INTEGER DEFAULT 0",
+            # Of the cut-off replies, those to input calls only (stall evidence for a pull).
+            "workload_conn_input_cut_off": "INTEGER DEFAULT 0",
+            # ADR 0315 (B5): when the first workload call was authenticated and bound to this
+            # frame (set once); with ``seen_running_at`` it times the runtime's start-up
+            # identity fetch, which never touches the guardian (the token comes from Salad's
+            # instance metadata service inside the container).
+            "first_bound_at": "REAL",
             "workload_late_at": "REAL",
             "workload_late_last": "INTEGER DEFAULT 0",
             # ADR 0293: the idempotency key of the begin-once that began this frame (NULL for a
@@ -2552,8 +2600,15 @@ class SaladSafetyService(ContainerExitWatch):
                 else bool(row["last_refusal_read_failure"])
             ),
             last_workload_refusal=self._last_workload_refusal(row["reservation"]),
+            # ADR 0315: when it was recorded (deduplicated: the first of its code in its
+            # WORKLOAD_REFUSAL_DEDUP_SECONDS), so control can tie it to a provider read failure.
+            last_workload_refusal_at=self._last_event_at(row["reservation"], "workload_refused"),
             # ADR 0293: the platform's own record that it answered this frame's workload late.
             workload_late=row["workload_late"] or 0,
+            # ADR 0315 (B4): this frame's own workload connections, and the guardian-wide
+            # header-alarm drops since it was first bound in this process (absent after a
+            # restart: the in-memory baseline is gone).
+            workload_connections=self._workload_connections(row),
             workload_late_at=row["workload_late_at"],
             workload_late_last=bool(row["workload_late_last"]),
             workload_late_lead_seconds=self._workload_late_lead(row),
@@ -5098,6 +5153,7 @@ class SaladSafetyService(ContainerExitWatch):
         self._pass_ipc_calls, self._pass_ipc_seconds = 0, 0.0
         self._pass_unix_calls, self._pass_https_slot_seconds = 0, None
         self._note_pass_start(self._pass_started)
+        self.flush_workload_connections()
         self._drain_start_events()
         self._drain_container_logs()
         now = self.clock()
@@ -5442,8 +5498,95 @@ class SaladSafetyService(ContainerExitWatch):
         if type(operation) is str and result.get("schema") == "tessera.input-range.v1":
             self.inputs.refund(operation, result.get("length"))
 
+    def _workload_connections(self, row):
+        # The stored counts plus those still held in memory since the last pass's flush.
+        pending = self._conn_pending.get(row["reservation"], {})
+        counts = {
+            key: min(1_000_000, (row.get(column) or 0) + pending.get(column, 0))
+            for key, column in CONNECTION_COLUMNS.items()
+        }
+        first = row.get("first_bound_at")
+        if first is None:
+            first = pending.get("first_bound_at")
+        running = row.get("seen_running_at")
+        if type(first) in (int, float) and type(running) in (int, float):
+            # B5: whole seconds from the instance first seen running to the first call that
+            # authenticated (a start-up identity fetch slower than this shows up here).
+            counts["first_bound_after_running_seconds"] = min(
+                1_000_000, max(0, int(first - running))
+            )
+        base = self._header_drops_at_bind.get(row["reservation"])
+        if base is not None:
+            counts["header_drops_since_bind"] = max(
+                0, self.https_connections["header_alarm_drops"] - base
+            )
+        return counts
+
+    def note_connection(self, kind):
+        """Count one guardian-wide HTTPS connection event (closed ``kind``). Never raises."""
+        if kind in self.https_connections:
+            self.https_connections[kind] = min(10**9, self.https_connections[kind] + 1)
+
+    def _note_workload_bound(self, row):
+        """ADR 0315 (B4): one call authenticated and bound to this frame. Never raises; held
+        in memory until the pass's flush (no database write on the call)."""
+        reservation = row["reservation"]
+        self._reply_reservation = reservation
+        if reservation not in self._header_drops_at_bind:
+            if len(self._header_drops_at_bind) >= 4096:
+                self._header_drops_at_bind.pop(next(iter(self._header_drops_at_bind)))
+            self._header_drops_at_bind[reservation] = self.https_connections["header_alarm_drops"]
+        pending = self._bump_connection(reservation, "workload_conn_bound")
+        if row.get("first_bound_at") is None and "first_bound_at" not in pending:
+            pending["first_bound_at"] = float(self.clock())
+
+    def workload_reply_done(self, sent, path=None):
+        """ADR 0315 (B4): the handler sent (``sent``) or was cut off writing the reply to the
+        call last bound to a frame; a cut-off reply to an input call (``path`` INPUT_PATH) is
+        also counted as an input cut-off. Never raises; a call never bound counts nowhere."""
+        reservation, self._reply_reservation = self._reply_reservation, None
+        if reservation is not None:
+            self._bump_connection(
+                reservation, "workload_conn_served" if sent else "workload_conn_cut_off"
+            )
+            if not sent and path == INPUT_PATH:
+                self._bump_connection(reservation, "workload_conn_input_cut_off")
+
+    def _bump_connection(self, reservation, column):
+        pending = self._conn_pending.setdefault(reservation, {})
+        pending[column] = min(1_000_000, pending.get(column, 0) + 1)
+        return pending
+
+    def flush_workload_connections(self):
+        """ADR 0315 (B4): write the per-frame connection counts held in memory, once per loop
+        pass and in one transaction (never one commit per call). Never raises; on a failed
+        write the counts stay held for the next pass."""
+        if not self._conn_pending:
+            return
+        try:
+            with self.db:
+                for reservation, pending in self._conn_pending.items():
+                    for column in CONNECTION_COLUMNS.values():
+                        if pending.get(column):
+                            self.db.execute(
+                                f"UPDATE reservations SET {column}="
+                                f"MIN(COALESCE({column},0)+?,1000000) WHERE reservation=?",
+                                (pending[column], reservation),
+                            )
+                    if pending.get("first_bound_at") is not None:
+                        self.db.execute(
+                            "UPDATE reservations SET first_bound_at=? "
+                            "WHERE reservation=? AND first_bound_at IS NULL",
+                            (pending["first_bound_at"], reservation),
+                        )
+        except Exception:  # noqa: BLE001 - a diagnostic write never fails the pass
+            self.diagnostic_write_failures += 1
+            return
+        self._conn_pending = {}
+
     def workload(self, path, body, token, accepted_at=None):
         """Bound-workload request; a refusal's closed code is recorded for diagnosis."""
+        self._reply_reservation = None
         try:
             return self._workload(path, body, token, accepted_at)
         except Exception as error:
@@ -5702,13 +5845,16 @@ class SaladSafetyService(ContainerExitWatch):
         try:
             observation, group, allocation, machine = self._provider(row)
         except (ValueError, TimeoutError) as error:
-            if path == INPUT_PATH and is_transient_read_failure(error):
-                # An input read (its token already verified for the bound machine by the
-                # charge above) refused because the provider could not be read, not because
-                # anything about the frame changed: recorded so control can tell it from the
-                # workload's own failure. The refusal itself is unchanged.
+            if path in PROVIDER_READ_COUNTED_PATHS and is_transient_read_failure(error):
+                # An input read, output plan or output chunk (its token already verified for the
+                # bound machine by the charge above) refused because the provider could not be
+                # read, not because anything about the frame changed: recorded so control can
+                # tell it from the workload's own failure (ADR 0227; output calls since
+                # ADR 0315). The refusal's code is unchanged; over HTTPS it is answered 503
+                # (``custody_transient``, ADR 0315) so the runtime treats it as transient.
                 mark["read_failure"] = True
                 self._note_workload_read_failure(row)
+                error.custody_transient = True
             raise
         row = self._row(row["reservation"])
         instances = observation.get("instances") or []
@@ -5771,6 +5917,7 @@ class SaladSafetyService(ContainerExitWatch):
             or machine != row["machine"]
         ):
             raise ValueError("workload_rejected")
+        self._note_workload_bound(row)
         # ADR 0293: the call is authenticated and bound to this frame; record whether the
         # platform answered it late (served after an unattended listener stretch past the client
         # timeout, or a stale heartbeat it is about to be refused on). Never changes the answer.
@@ -6089,6 +6236,10 @@ class SafetyHTTPServer(HTTPServer):
             self.accept_vanished = True
             raise
         self.accepted_monotonic = time.monotonic()
+        self.dispatched = False
+        note = getattr(self.service, "note_connection", None)
+        if note is not None:
+            note("accepted")
         # Loop freshness is judged at acceptance, before the handshake and body.
         self.accepted_at = self.service.clock()
         request.settimeout(2)
@@ -6099,6 +6250,8 @@ class SafetyHTTPServer(HTTPServer):
             with alarm_budget(HEADER_READ_SECONDS):
                 request.do_handshake()
         except Exception:
+            if note is not None:
+                note("handshake_failed")
             request.close()
             raise
         return request, address
@@ -6141,7 +6294,37 @@ class SafetyHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # No URL, token, body, claims or raw exception logging.
 
+    def handle_one_request(self):
+        """The stdlib's ``handle_one_request`` with its ``TimeoutError`` handling kept, plus the
+        ADR 0315 (B4) count: the stdlib catches a timeout (the header alarm, or a read timeout)
+        itself and only closes the connection, so it never reaches ``finish_request``. A
+        timeout before ``do_POST`` dispatched the request is a header-phase drop."""
+        try:
+            self.raw_requestline = self.rfile.readline(65537)
+            if len(self.raw_requestline) > 65536:
+                self.requestline = self.request_version = self.command = ""
+                self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+                return
+            if not self.raw_requestline:
+                self.close_connection = True
+                return
+            if not self.parse_request():
+                return  # an error reply was sent
+            method = getattr(self, "do_" + self.command, None)
+            if method is None:
+                self.send_error(HTTPStatus.NOT_IMPLEMENTED)
+                return
+            method()
+            self.wfile.flush()
+        except TimeoutError:
+            # A read or write timed out: the connection is discarded, as the stdlib does.
+            self.close_connection = True
+            note = getattr(self.server.service, "note_connection", None)
+            if note is not None and not getattr(self.server, "dispatched", False):
+                note("header_alarm_drops")
+
     def do_POST(self):
+        self.server.dispatched = True
         status = 400
         try:
             if (
@@ -6171,7 +6354,13 @@ class SafetyHandler(BaseHTTPRequestHandler):
             else:
                 precheck = getattr(getattr(self.server.service, "jwt", None), "precheck", None)
                 if precheck is not None:
-                    precheck(auth[7:])
+                    try:
+                        precheck(auth[7:])
+                    except Exception:
+                        note = getattr(self.server.service, "note_connection", None)
+                        if note is not None:
+                            note("identity_precheck_refused")
+                        raise
             status = 400
             extend = getattr(self.server, "extend_deadline", None)
             if extend is not None:
@@ -6201,9 +6390,19 @@ class SafetyHandler(BaseHTTPRequestHandler):
                 )
             else:
                 raise ValueError("invalid_request")
+            done = (
+                getattr(self.server.service, "workload_reply_done", None)
+                if self.path in WORKLOAD_PATHS
+                else None
+            )
             try:
                 self._reply(200, result)
             except Exception:
+                if done is not None:
+                    if self.path == INPUT_PATH:
+                        done(False, path=INPUT_PATH)
+                    else:
+                        done(False)
                 if self.path == INPUT_PATH:
                     # Cut off on the wire (timeout, reset or the request alarm): the
                     # workload retries the range, so the bytes never count as served.
@@ -6211,9 +6410,11 @@ class SafetyHandler(BaseHTTPRequestHandler):
                 # Nothing more is written to a connection that failed mid-reply.
                 self.close_connection = True
                 return
+            if done is not None:
+                done(True)
         except Exception as error:
             log_unclosed_refusal(error, "https")
-            self._reply(status, {"error": "request_rejected"})
+            self._reply(custody_refusal_status(error, status), {"error": "request_rejected"})
 
     def _read_body(self, length):
         """Read exactly ``length`` bytes under one wall-clock deadline.

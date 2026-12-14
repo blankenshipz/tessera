@@ -35,7 +35,7 @@ from tessera_control.salad_container_log import (
     unavailable,
 )
 from tessera_control.salad_exit_watch import FAILURE_CLASS
-from tessera_control.salad_safety_service import OUTPUT_PLAN_PATH
+from tessera_control.salad_safety_service import FAILED_PATH
 
 DIGEST = "d" * 64
 EXIT_1 = dict(
@@ -223,14 +223,15 @@ def test_a_later_refusal_for_another_reason_clears_the_last_refusal_flag(long_ca
     )
 
 
-def test_only_input_reads_are_counted(long_case):  # noqa: F811
-    # A claim, output or failure-report call is refused on a failed read too, but its token is
-    # only checked after the read: it is not counted, and it clears the flag.
+def test_only_calls_verified_before_the_read_are_counted(long_case):  # noqa: F811
+    # A claim or failure-report call is refused on a failed read too, but its token is only
+    # checked after the read: it is not counted, and it clears the flag. (Output plan and chunk
+    # calls are verified first and are counted since ADR 0315.)
     s, b, request, token, clock, provider = long_case
     assert s.workload("/v1/workload/begin-once", dict(binding=request), token)["granted"]
     provider.read_failures = OUTAGE
     with pytest.raises((ValueError, TimeoutError)):
-        s.workload(OUTPUT_PLAN_PATH, dict(binding=request), token)
+        s.workload(FAILED_PATH, dict(binding=request, reason="custody", exit_code=None), token)
     provider.read_failures = 0
     status = _guardian_status(s, b)
     assert status["workload_read_failures"] == 0 and status["last_refusal_read_failure"] is False

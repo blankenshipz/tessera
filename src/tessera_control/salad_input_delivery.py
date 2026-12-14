@@ -266,6 +266,11 @@ class GuardianInputs:
             snapshot_digest=session.digest,
             chunks_served=session.chunks_served,
             bytes_served=session.bytes_served,
+            # ADR 0315: ranges a complete pull needs (None before the manifest is verified), so
+            # control can tell a pull the guardian served only part of.
+            planned_ranges=(
+                None if session.snapshot is None else self.planned_requests(operation) - 1
+            ),
         )
 
     # ---- workload side -----------------------------------------------------------------

@@ -2605,6 +2605,8 @@ FAILURE_CLASSES = (
     "infra_salad_executor_lost",
     "infra_salad_provider_read_failed",
     "infra_salad_guardian_late",
+    # ADR 0315: a reported input/custody failure with the guardian's own custody-side trouble.
+    "infra_salad_custody_unavailable",
     "infra_salad_never_allocated",
     # ADR 0300: an exit 1 before any custody work, on the guardian's own record.
     "infra_salad_exit_before_custody",

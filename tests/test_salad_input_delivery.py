@@ -259,6 +259,8 @@ def test_bound_workload_streams_a_verified_snapshot(case):
     status = case.service.admin(dict(operation="status", reservation=case.body["reservation"]))
     assert status["input_delivery"]["ticket_held"] is True
     assert status["input_delivery"]["chunks_served"] == len(case.snapshot.index)
+    # ADR 0315: a complete pull served every planned range.
+    assert status["input_delivery"]["planned_ranges"] == len(case.snapshot.index)
 
 
 def test_ticket_never_appears_in_profile_env_argv_status_database_or_replies(case):

@@ -152,6 +152,36 @@ ROUTE_ENDED_EXITED_NONZERO = "container_exited_nonzero"
 # all four instance counts zero on FENCED_STOP_CONFIRMATIONS consecutive passes.
 ROUTE_ENDED_FENCED_STOPPED = "lease_fenced_provider_stopped"
 FENCED_STOP_CONFIRMATIONS = 2
+# ADR 0315: the runtime failed before any custody work (its status line in the guardian's
+# container-log tail, or the guardian's own non-zero exit stop) and control's observe read the
+# exact group stopped with all four counts zero on FENCED_STOP_CONFIRMATIONS consecutive passes.
+ROUTE_ENDED_FAILED_BEFORE_CUSTODY = "runtime_failed_before_custody_provider_stopped"
+# Runtime status reasons that mean the stage argv ran (campaign_provider_salad's
+# RUNTIME_ENTRY_REASONS): such a tail is never "before custody".
+_RUNTIME_ENTRY_REASONS = frozenset({"entry", "entry_timeout"})
+
+
+def _runtime_failed_before_custody(evidence):
+    """True when one evidence read shows the run failed before any custody work (ADR 0315):
+    the guardian says positively that custody never began, no output is retained, and either
+    the guardian's container-log tail holds a failed runtime status line (none naming the
+    stage entry) or the guardian's own stop cause is the container's non-zero exit.
+
+    The tail is untrusted, so it only counts together with the guardian's "no custody work";
+    and it only shortens the wait for a group control's observe already reads stopped."""
+    from .salad_container_log import runtime_status_lines
+
+    if evidence.get("output_retained") is True or evidence.get("custody_work_begun") is not False:
+        return False
+    if evidence.get("stop_cause") == NONZERO_EXIT_CAUSE:
+        return True
+    try:
+        lines = runtime_status_lines(evidence.get("container_log"))
+    except Exception:
+        return False
+    if any(line.get("reason") in _RUNTIME_ENTRY_REASONS for line in lines):
+        return False
+    return any(line.get("status") == "failed" for line in lines)
 
 
 def _counts_zero_stop(state, evidence):
@@ -3070,6 +3100,14 @@ def _drive(
                     # ADR 0307: control fenced the lease and the provider confirmed the exact
                     # group stopped twice in a row: nothing can produce output any more.
                     ended_early = ROUTE_ENDED_FENCED_STOPPED
+                if (
+                    ended_early is None
+                    and stopped_reads >= FENCED_STOP_CONFIRMATIONS
+                    and _runtime_failed_before_custody(evidence)
+                ):
+                    # ADR 0315: the runtime failed before custody and the provider confirmed
+                    # the exact group stopped twice in a row, fenced or not.
+                    ended_early = ROUTE_ENDED_FAILED_BEFORE_CUSTODY
                 if ended_early is not None:
                     # ADR 0257: the provider moved or stopped the route and nothing can produce
                     # output any more: go to the exact stop tail now (it confirms the stop and
@@ -3229,6 +3267,9 @@ def _drive(
             # from the guardian's own record.
             exit_stop_deadline = clock() + STOP_CONFIRM_SECONDS
             seal_waits_left = math.ceil(CUSTODY_SEAL_SECONDS / interval)
+            # ADR 0315: consecutive tail passes on which the runtime had failed before custody
+            # and control's observe read the exact group stopped with all four counts zero.
+            precustody_stopped_reads = 0
             stop_polls = 0
             while stop_polls < max_polls:
                 stop_polls += 1
@@ -3240,6 +3281,7 @@ def _drive(
                     # of times in a row; anything else (or the last) leaves it unresolved.
                     note_tail_error("stop_confirm", error, stop_read_failures + 1)
                     stop_read_failures += 1
+                    precustody_stopped_reads = 0
                     transient = _is_read_stall(error) or (
                         execution_complete and _tail_transient(error)
                     )
@@ -3355,6 +3397,23 @@ def _drive(
                             if precustody
                             else "provider_stopped_custody_unsealed"
                         )
+                    break
+                # ADR 0315: a run whose runtime failed before any custody work, on a group
+                # control's own observe reads stopped with all four counts zero twice in a row,
+                # can never produce output: leave the tail now instead of at the route window
+                # (the rehearsal shape: control's fence refused this driver's stop, and the
+                # guardian's control_cancel stop never reported the provider's confirmation).
+                # The executor sees control's recorded termination and classifies at once.
+                if (
+                    not execution_complete
+                    and _counts_zero_stop(state, evidence)
+                    and _runtime_failed_before_custody(evidence)
+                ):
+                    precustody_stopped_reads += 1
+                else:
+                    precustody_stopped_reads = 0
+                if precustody_stopped_reads >= FENCED_STOP_CONFIRMATIONS:
+                    receipt["stop_tail_ended"] = ROUTE_ENDED_FAILED_BEFORE_CUSTODY
                     break
                 # The shorter bound needs the guardian's own stop of the exact group, not just
                 # the cause: a guardian whose stop is failing keeps the route-window bound.

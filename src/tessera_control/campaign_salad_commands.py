@@ -147,6 +147,31 @@ class _StartEvents(BaseModel):
     machines: Annotated[int, Field(ge=0, le=100)]
 
 
+class _WorkloadConnections(BaseModel):
+    """ADR 0315 (B4): the guardian's own count of this frame's workload connections: calls
+    authenticated and bound to the frame, replies fully written, replies cut off mid-write,
+    and (only while the guardian process that bound it still runs) the guardian-wide
+    connections dropped at the header alarm since the frame was first bound."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    bound: Annotated[int, Field(ge=0, le=1_000_000)]
+    served: Annotated[int, Field(ge=0, le=1_000_000)]
+    cut_off: Annotated[int, Field(ge=0, le=1_000_000)]
+    # Of the cut-off replies, those to input calls only (absent from an older guardian).
+    input_cut_off: Annotated[int, Field(ge=0, le=1_000_000)] | None = None
+    header_drops_since_bind: Annotated[int, Field(ge=0, le=1_000_000_000)] | None = None
+    # B5: whole seconds from the instance first seen running to the first authenticated call.
+    first_bound_after_running_seconds: Annotated[int, Field(ge=0, le=1_000_000)] | None = None
+
+
+class _InputPull(BaseModel):
+    """ADR 0315: input ranges the guardian served against a complete pull's plan."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    served: Annotated[int, Field(ge=0, le=1_000_000)]
+    planned: Annotated[int, Field(ge=1, le=1_000_000)]
+
+
 class _GuardianFinal(BaseModel):
     """The final guardian status projection the executor records (nothing else)."""
 
@@ -213,6 +238,19 @@ class _GuardianFinal(BaseModel):
     # the frame's last authenticated call: whole seconds from it to the guardian's first
     # recorded stop of the frame (non-zero exit seen, or stop requested).
     workload_late_lead_seconds: Annotated[int, Field(strict=True, ge=0, le=1_000_000)] | None = None
+    # ADR 0315: present (True) only when the guardian's last refusal of a workload call was
+    # ``provider_unknown`` and it recorded a failed provider read of its own.
+    last_refusal_provider_unknown: Literal[True] | None = None
+    # ADR 0315: present only when the guardian verified the input manifest: input ranges it
+    # served and the ranges a complete pull plans (``{"served", "planned"}``).
+    input_pull: _InputPull | None = None
+    # ADR 0315 (B4): present only when the guardian counted at least one bound call or
+    # header-alarm drop for the frame (``_WorkloadConnections``).
+    workload_connections: _WorkloadConnections | None = None
+    # ADR 0315: present only when the workload's own failure report carried an exit code.
+    workload_exit_code: Annotated[int, Field(strict=True, ge=-1_000_000, le=1_000_000)] | None = (
+        None
+    )
     # Present only when the guardian recorded a first stop cause for the frame: the cause of its
     # first stop decision (``status()['stop_cause']``), kept as one closed token. A live receipt
     # keeps only the last cause its run read, which may be from before the stop.
@@ -232,6 +270,15 @@ def _final_dump(final: _GuardianFinal) -> dict:
     """The final as stored: an unset ``route_deadline.custody_work_begun`` is left out, so a
     route-deadline record without it keeps its earlier stored shape (and digest)."""
     dumped = final.model_dump()
+    connections = dumped.get("workload_connections")
+    if type(connections) is dict:
+        for key in (
+            "input_cut_off",
+            "header_drops_since_bind",
+            "first_bound_after_running_seconds",
+        ):
+            if connections.get(key) is None:
+                connections.pop(key, None)
     cut = dumped.get("route_deadline")
     if type(cut) is dict and cut.get("custody_work_begun") is None:
         cut.pop("custody_work_begun", None)
@@ -263,6 +310,10 @@ def _stored_final(final: _GuardianFinal) -> str:
                 "workload_late",
                 "workload_late_lead_seconds",
                 "stop_cause",
+                "last_refusal_provider_unknown",
+                "input_pull",
+                "workload_exit_code",
+                "workload_connections",
             )
             or value is not None
         },

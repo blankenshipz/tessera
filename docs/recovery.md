@@ -204,6 +204,37 @@ re-materialize credentials. Any future reconciliation uses the explicitly record
 target identity and fresh human authorization; it must not use an ambient context
 or automatically destroy resources.
 
+## Salad attempts lost at start-up or on the custody channel
+
+Since ADR 0315 these are retried by the campaign itself; no operator action is needed and no
+attempt should be resubmitted by hand:
+
+- A runtime that failed `custody / identity_timeout` before any custody work is
+  `infra_salad_exit_before_custody` (start-up pool) whichever stop reached the guardian first,
+  including control's lease fence. Its live check ends once the group reads stopped with zero
+  instances twice (`stop_tail_ended: runtime_failed_before_custody_provider_stopped`) instead of
+  holding the route to the window.
+- A container that never makes a custody call is retried whether the guardian stops it as
+  `start_silent` (first-call deadline) or at its running cap (`deadline` stop with custody work
+  never begun, `infra_salad_provisioning_overrun`), so the configured
+  `first_call_deadline_seconds` need not be changed even when it equals the run limit.
+- A runtime that reported an `input` or `custody` failure, with no exit code, no output and the
+  guardian's own record of a provider-read refusal, a late answer, or an input reply it cut off
+  during a partly served input, is `infra_salad_custody_unavailable` (within `retry.infra_retries`). A
+  partly served input alone stays permanent (a corrupt chunk fails the same way every time).
+
+When reading an attempt's recorded guardian final, `workload_connections` (calls bound, replies
+served and cut off, header-alarm drops since the first call, seconds from running to the first
+authenticated call) and `input_pull` (ranges served against planned) show where a custody channel
+went silent. A start-up stuck fetching its identity token shows no bound call or a long lead; the
+token comes from the provider's metadata service, not from the guardian.
+
+Rollback hazard: do not roll control and the executor back to v0.147.1 once v0.148.0 has
+recorded guardian finals with its new fields (`input_pull`, `last_refusal_provider_unknown`,
+`workload_exit_code`, `workload_connections`). The older stored-final model forbids unknown
+fields, so it refuses to load those finals, and the attempts that carry them can no longer be
+read or settled.
+
 ## Post-migration verification
 
 Run this drill with the intended installed release and its supported schema.
