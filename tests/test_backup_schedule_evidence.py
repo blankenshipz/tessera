@@ -472,3 +472,103 @@ def test_a_busy_skip_inside_a_deferral_streak_keeps_its_start(tmp_path):
     again = scheduled_pass(state, now=T0 + timedelta(hours=8), deps=errors)
     assert again["repeat_count"] == 2 and again["deferred"]["since"] == T0.isoformat()
     assert len(receipts(state)) == 3
+
+
+def _room_setup(tmp_path: Path, backup=None):
+    """Four old verified backups, ``backup_keep_last: 2`` with a one-day age rule, and room for
+    the new backup only once at most two backups are left (the room check prunes, ADR 0285)."""
+    state, root = setup(
+        tmp_path, scheduled_backup_prune=True, backup_keep_last=2, backup_max_age_days=1
+    )
+    for n in range(4):
+        make_bundle(root, f"backup-{n}", n + 1, age_days=2 + n)
+
+    def usage(_path):
+        count = len([n for n in os.listdir(root) if n.startswith("backup-")])
+        free = 6 * GIB // 5 if count > 2 else 50 * GIB
+        return 100 * GIB, 100 * GIB - free, free
+
+    mark = backup_schedule.live_watermark(state)
+    extra = {} if backup is None else {"backup": backup}
+    return (
+        state,
+        root,
+        Deps(
+            usage=usage,
+            watermark=lambda _s: mark + 1,
+            estimate=lambda _s: 500 << 20,
+            **extra,
+        ),
+    )
+
+
+def _live_backups(root: Path) -> list[str]:
+    return sorted(n for n in names(root) if n.startswith("backup-"))
+
+
+def test_room_prune_then_backup_still_runs_the_post_backup_prune(tmp_path):
+    state, root, deps_ = _room_setup(tmp_path)
+    result = scheduled_pass(state, now=T0, deps=deps_)
+    assert result["status"] == "complete", result
+    assert result["room_prune"]["status"] == "complete"
+    assert result["room_prune"]["deleted"] == 2  # backup-3, backup-2 (the oldest)
+    assert result["retention"]["status"] == "complete"
+    assert result["retention"]["deleted"] == 1  # backup-1: the new one is kept
+    new = result["backup"]["name"]
+    assert _live_backups(root) == sorted(["backup-0", new])  # keep_last verified fulls
+    [saved] = receipts(state)
+    assert saved["room_prune"]["deleted"] == 2 and saved["retention"]["deleted"] == 1
+
+
+def test_room_prune_then_retried_backup_still_runs_the_post_backup_prune(tmp_path):
+    backup, calls = flaky(1)
+    state, root, deps_ = _room_setup(tmp_path, backup=backup)
+    result = scheduled_pass(state, now=T0, deps=deps_)
+    assert result["status"] == "complete", result
+    assert calls["n"] == 2 and result["backup"]["retried"] is True
+    assert result["backup"]["verified"] is True
+    assert result["room_prune"]["deleted"] == 2
+    assert result["retention"]["deleted"] == 1
+    assert _live_backups(root) == sorted(["backup-0", result["backup"]["name"]])
+
+
+def test_room_prune_then_failed_retry_prunes_nothing_after(tmp_path):
+    backup, calls = flaky(2)
+    state, root, deps_ = _room_setup(tmp_path, backup=backup)
+    result = scheduled_pass(state, now=T0, deps=deps_)
+    assert result["status"] == "failed", result
+    assert calls["n"] == 2
+    assert result["room_prune"]["deleted"] == 2
+    assert result["retention"] is None  # no prune after a failed pass
+    assert _live_backups(root) == ["backup-0", "backup-1"]
+
+
+def test_no_room_prune_keeps_the_single_post_backup_prune(tmp_path):
+    state, root = setup(
+        tmp_path, scheduled_backup_prune=True, backup_keep_last=2, backup_max_age_days=1
+    )
+    for n in range(2):
+        make_bundle(root, f"backup-{n}", n + 1, age_days=2 + n)
+    mark = backup_schedule.live_watermark(state)
+    result = scheduled_pass(state, now=T0, deps=deps(watermark=lambda _s: mark + 1))
+    assert result["status"] == "complete", result
+    assert result["room_prune"] is None
+    assert result["retention"]["deleted"] == 1  # backup-1
+    assert _live_backups(root) == sorted(["backup-0", result["backup"]["name"]])
+
+
+def test_timer_tick_counts_a_room_prune_as_its_one_prune(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(
+        backup_schedule,
+        "scheduled_pass",
+        lambda *_a, **_k: {"status": "refused", "room_prune": {"deleted": 1}, "retention": None},
+    )
+
+    def pressure(_state, _policy, *, stop=None, pruned_this_tick=False):
+        seen["pruned"] = pruned_this_tick
+
+    monkeypatch.setattr("tessera_control.storage_retention_pressure.pressure_pass", pressure)
+    state, _root = setup(tmp_path)
+    storage_retention.tick(state, None)
+    assert seen["pruned"] is True

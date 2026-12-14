@@ -81,6 +81,22 @@ below the policy's `disk_free_min_bytes` and rely on the disk-pressure prune aft
    new backup is written. If the floor stops it, the pass proceeds as before and the post-backup
    prune and pressure pass handle it. The result is `pre_prune` in the receipt.
 
+### Amendment (v0.146.1): the room prune no longer replaces the post-backup prune
+
+The room check's prune (ADR 0285: free space short of the backup's room requirement) used to be
+stored in `retention`, and the post-backup prune ran only while `retention` was empty. A pass that
+pruned for room and then wrote a backup therefore never applied the keep rules to the new one:
+live, at 18 GB free with a 17 GB backup and `backup_keep_last: 2`, the room prune removed two old
+backups, the backup completed on its retry, and three verified full backups stayed until a manual
+`tessera retention apply`. The room prune is now recorded as `room_prune`; `retention` is always
+the post-backup prune, which runs whenever the pass wrote a verified backup (`complete`, with or
+without a retry), even after a room prune, under the same `backup_min_restorable` floor (at least
+two verified current-schema backups, the newest among them). A pass that ends `failed` or
+`stopping` still prunes nothing afterwards, and a pass that pruned for room but wrote nothing
+(`refused`) does not prune again, as before. The retention timer counts either key as the tick's
+one prune before the disk-pressure pass. Tests: `tests/test_backup_schedule_evidence.py`
+(`test_room_prune_*`) and the updated `test_prune_for_room_then_backup`.
+
 ## Consequences
 
 Safety: the floor never drops below two verified current-schema backups that exist before the

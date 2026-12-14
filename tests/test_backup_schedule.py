@@ -227,8 +227,11 @@ def test_prune_for_room_then_backup(tmp_path):
         deps=Deps(usage=usage, watermark=lambda _s: mark + 1, estimate=lambda _s: 500 << 20),
     )
     assert result["status"] == "complete", result
+    assert result["room_prune"]["deleted"] == 1
+    # The post-backup prune still runs after the room prune and applies the age rule again,
+    # under the floor of two verified backups (the new one among them).
     assert result["retention"]["deleted"] == 1
-    assert len([n for n in names(root) if n.startswith("backup-")]) == 3  # 2 kept + new
+    assert len([n for n in names(root) if n.startswith("backup-")]) == 2  # 1 kept + new
 
 
 def test_over_cap_refused(tmp_path):

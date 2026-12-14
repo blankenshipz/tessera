@@ -20,7 +20,9 @@ from typing import Any
 from urllib.parse import quote
 
 TERMINAL = frozenset({"succeeded", "stopped", "failed", "cancelled"})
-LIST_LIMIT = 200
+LIST_LIMIT = 200  # the campaigns list route's largest page
+# Paging bound: 50 pages of 200 = 10,000 campaigns. Past it the view says the list was cut short.
+LIST_MAX_PAGES = 50
 
 _HOLDER_WORDS = {
     "live_route": "running",
@@ -176,6 +178,7 @@ def gather(transport: Callable[..., tuple[int, Any]], project_id: str) -> dict[s
     data: dict[str, Any] = {
         "project_id": project_id,
         "campaigns": None,
+        "campaign_list": {"complete": False, "pages": 0, "reason": None},
         "reports": {},
         "limits": {},
         "pending": {},
@@ -198,9 +201,7 @@ def gather(transport: Callable[..., tuple[int, Any]], project_id: str) -> dict[s
             return None
         return body
 
-    listing = read("campaigns", f"/projects/{project}/campaigns?offset=0&limit={LIST_LIMIT}")
-    campaigns = (listing or {}).get("campaigns")
-    data["campaigns"] = campaigns if isinstance(campaigns, list) else None
+    data["campaigns"], data["campaign_list"] = _read_all_campaigns(read, project)
     data["slots"] = read("cloud slots", f"/projects/{project}/salad-slots")
     known = {c.get("id"): c for c in data["campaigns"] or [] if isinstance(c, dict)}
     # A slot holder's campaign may be terminal and older than the listing window: read it.
@@ -233,6 +234,42 @@ def gather(transport: Callable[..., tuple[int, Any]], project_id: str) -> dict[s
     data["stuck"] = read("stuck findings", f"/projects/{project}/campaign-stuck?status=open")
     data["health"] = read("platform health", "/operator/health")
     return data
+
+
+def _read_all_campaigns(
+    read: Callable[[str, str], Any], project: str
+) -> tuple[list[Any] | None, dict[str, Any]]:
+    """Page through the whole campaigns list (``offset``/``limit``, oldest first).
+
+    A short page ends the list. A failed or malformed page, or reaching ``LIST_MAX_PAGES``,
+    leaves the list incomplete: the campaigns read so far are kept and ``reason`` says why
+    (``read_failed``, ``malformed`` or ``page_limit``), so the view never claims "no active
+    campaigns" from a partial list.
+
+    A project with exactly ``LIST_MAX_PAGES`` x ``LIST_LIMIT`` campaigns (50 x 200) ends on
+    a full last page, so it is reported as ``page_limit`` (incomplete) although nothing was
+    missed; the cap cannot tell, and reporting incomplete is the safe direction.
+    """
+    campaigns: list[Any] = []
+    pages = 0
+    reason: str | None = "page_limit"
+    while pages < LIST_MAX_PAGES:
+        path = f"/projects/{project}/campaigns?offset={pages * LIST_LIMIT}&limit={LIST_LIMIT}"
+        listing = read("campaigns", path)
+        if listing is None:
+            reason = "read_failed"  # read() already recorded the status or error
+            break
+        page = listing.get("campaigns")
+        if not isinstance(page, list):
+            reason = "malformed"
+            break
+        pages += 1
+        campaigns.extend(page)
+        if len(page) < LIST_LIMIT:
+            reason = None
+            break
+    listed = {"complete": reason is None, "pages": pages, "reason": reason}
+    return (campaigns if pages else None), listed
 
 
 def _open_holds(stages: Any) -> list[dict[str, Any]] | None:
@@ -572,7 +609,55 @@ def _health_entry(health: Any) -> dict[str, Any] | None:
     ]
     status = health.get("status")
     line = "Platform health: " + (", ".join(words) if words else str(status or "no alerts"))
+    config = health.get("operator_config")
+    if isinstance(config, dict) and config.get("status") == "stale":
+        names = [str(n) for n in config.get("stale_files") or [] if isinstance(n, str)]
+        broken = [str(n) for n in config.get("fix_first_files") or [] if isinstance(n, str)]
+        launch = [str(n) for n in config.get("launch_only_files") or [] if isinstance(n, str)]
+        restart = [n for n in broken if n not in launch]
+        line += f"; launches held on changed operator config ({', '.join(names) or 'unnamed'}):"
+        if broken:
+            # serve exits 2 on a removed, unreadable or invalid file it loads at start; the
+            # executor config is not loaded then, so only launches cannot proceed on it.
+            reasons = []
+            if restart:
+                reasons.append(f"a restart now would fail ({', '.join(restart)})")
+            if launch:
+                reasons.append(f"launches cannot proceed on it ({', '.join(launch)})")
+            line += (
+                f" fix or restore the named file(s) first; {'; '.join(reasons)}."
+                " Then restart control (tessera serve) or undo the change"
+            )
+        else:
+            line += " restart control (tessera serve) to apply it, or undo the change"
     return {"status": status, "alerts": alerts, "line": line}
+
+
+_LIST_GAP_WORDS = {
+    "read_failed": "a page could not be read",
+    "malformed": "a page had no campaign list",
+    "page_limit": "stopped after {pages} pages of {limit}",
+}
+
+
+def _campaign_list_entry(data: dict[str, Any]) -> dict[str, Any]:
+    """Whether every campaign was read; an incomplete list carries a plain-words line."""
+    listed = data.get("campaign_list")
+    if not isinstance(listed, dict):  # a caller that built ``data`` itself, without paging
+        listed = {"complete": data.get("campaigns") is not None, "pages": None, "reason": None}
+    entry = {
+        "complete": bool(listed.get("complete")),
+        "pages": listed.get("pages"),
+        "reason": listed.get("reason"),
+    }
+    if not entry["complete"]:
+        why = _LIST_GAP_WORDS.get(entry["reason"] or "", "it could not be read").format(
+            pages=entry["pages"], limit=LIST_LIMIT
+        )
+        entry["line"] = (
+            f"Campaign list incomplete ({why}): active campaigns may be missing from this view."
+        )
+    return entry
 
 
 def build_view(data: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
@@ -597,6 +682,7 @@ def build_view(data: dict[str, Any], now: datetime | None = None) -> dict[str, A
     spent = [a["spend"]["spent_cents"] for a in active]
     held = [a["spend"]["held_cents"] for a in active]
     caps = [a["spend"]["cap_cents"] for a in active]
+    campaign_list = _campaign_list_entry(data)
     notices = []
     for error in data.get("errors") or []:
         if error.get("read") == "platform health" and error.get("status") == 403:
@@ -609,6 +695,7 @@ def build_view(data: dict[str, Any], now: datetime | None = None) -> dict[str, A
         "project_id": data.get("project_id"),
         "as_of": now.isoformat(timespec="seconds"),
         "campaigns": active,
+        "campaign_list": campaign_list,
         "spend": {
             "spent_cents": sum(v for v in spent if isinstance(v, int)),
             "held_cents": sum(v for v in held if isinstance(v, int)),
@@ -625,7 +712,10 @@ def build_view(data: dict[str, Any], now: datetime | None = None) -> dict[str, A
 def render_text(view: dict[str, Any]) -> str:
     lines = [f"Status of project {view.get('project_id')} as of {view.get('as_of')}"]
     campaigns = view.get("campaigns") or []
-    if not campaigns:
+    campaign_list = view.get("campaign_list") or {"complete": True}
+    if not campaign_list.get("complete"):
+        lines.append(campaign_list.get("line") or "Campaign list incomplete.")
+    elif not campaigns:
         lines.append("No active campaigns.")
     for c in campaigns:
         lines.append("- " + c["line"])

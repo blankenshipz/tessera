@@ -355,3 +355,144 @@ def test_no_open_hold_keeps_the_old_wording():
     view, _ = _view()
     waiting = {c["name"]: c for c in view["campaigns"]}["xgboost rerun"]
     assert waiting["hold"] is None and not waiting["state"].startswith("waiting on")
+
+
+# --- v0.146.1: page through the whole campaign list --------------------------------------------
+
+PAGE = "/projects/p1/campaigns?offset={offset}&limit=200"
+
+
+def _paged_routes(pages, *, fail_at=None):
+    """``pages`` lists of campaigns, served 200 per page; ``fail_at`` page answers 500."""
+    routes = _routes()
+    del routes[PAGE.format(offset=0)]
+    for number, page in enumerate(pages):
+        status = 500 if number == fail_at else 200
+        routes[PAGE.format(offset=number * 200)] = (status, {"campaigns": page})
+    return routes
+
+
+def _done(count, start=0):
+    return [{"id": f"campaign_old{n}", "status": "succeeded"} for n in range(start, start + count)]
+
+
+def test_an_active_campaign_past_the_first_page_is_shown():
+    page_two = [*_done(30, start=200), {"id": LIVE, "status": "running"}]
+    transport = FakeTransport(_paged_routes([_done(200), page_two]))
+    view = status_cli.build_view(status_cli.gather(transport, "p1"), NOW)
+    listed = [path for _m, path, _b, _k in transport.calls if "/campaigns?" in path]
+    assert listed == [PAGE.format(offset=0), PAGE.format(offset=200)]
+    assert view["campaign_list"] == {"complete": True, "pages": 2, "reason": None}
+    assert [c["campaign_id"] for c in view["campaigns"]] == [LIVE]
+    text = status_cli.render_text(view)
+    assert "No active campaigns" not in text and "incomplete" not in text
+    assert "deep-sets s103" in text
+
+
+def test_a_failed_page_says_the_list_is_incomplete_never_no_active_campaigns():
+    transport = FakeTransport(
+        _paged_routes([_done(200), [{"id": LIVE, "status": "running"}]], fail_at=1)
+    )
+    view = status_cli.build_view(status_cli.gather(transport, "p1"), NOW)
+    assert view["campaign_list"]["complete"] is False
+    assert view["campaign_list"]["reason"] == "read_failed"
+    assert view["campaigns"] == []
+    text = status_cli.render_text(view)
+    assert "No active campaigns" not in text
+    assert "Campaign list incomplete (a page could not be read)" in text
+    assert "could not read campaigns (500)" in text
+
+
+def test_a_failed_first_page_is_incomplete_too():
+    routes = _routes()
+    routes[PAGE.format(offset=0)] = (503, None)
+    view = status_cli.build_view(status_cli.gather(FakeTransport(routes), "p1"), NOW)
+    assert view["campaign_list"]["complete"] is False
+    text = status_cli.render_text(view)
+    assert "No active campaigns" not in text and "Campaign list incomplete" in text
+
+
+def test_paging_stops_at_its_bound_and_says_so(monkeypatch):
+    monkeypatch.setattr(status_cli, "LIST_MAX_PAGES", 2)
+    transport = FakeTransport(_paged_routes([_done(200), _done(200, start=200), _done(5, 400)]))
+    view = status_cli.build_view(status_cli.gather(transport, "p1"), NOW)
+    listed = [path for _m, path, _b, _k in transport.calls if "/campaigns?" in path]
+    assert len(listed) == 2
+    assert view["campaign_list"] == {
+        "complete": False,
+        "pages": 2,
+        "reason": "page_limit",
+        "line": view["campaign_list"]["line"],
+    }
+    assert "stopped after 2 pages of 200" in status_cli.render_text(view)
+    assert "No active campaigns" not in status_cli.render_text(view)
+
+
+def test_a_small_project_reads_one_page_and_says_no_active_campaigns_when_none():
+    routes = _routes()
+    routes[PAGE.format(offset=0)] = (200, {"campaigns": [{"id": "c", "status": "succeeded"}]})
+    transport = FakeTransport(routes)
+    view = status_cli.build_view(status_cli.gather(transport, "p1"), NOW)
+    assert [p for _m, p, _b, _k in transport.calls if "/campaigns?" in p] == [PAGE.format(offset=0)]
+    assert view["campaign_list"] == {"complete": True, "pages": 1, "reason": None}
+    assert "No active campaigns." in status_cli.render_text(view)
+
+
+def test_health_line_names_stale_operator_config_and_the_restart():
+    routes = _routes()
+    routes["/operator/health"] = (
+        200,
+        {
+            "alerts": [{"code": "operator_config_stale", "severity": "warning"}],
+            "operator_config": {"status": "stale", "stale_files": ["profiles.json"]},
+        },
+    )
+    view = status_cli.build_view(status_cli.gather(FakeTransport(routes), "p1"), NOW)
+    line = view["health"]["line"]
+    assert "operator config stale (warning)" in line
+    assert "profiles.json" in line and "restart control" in line
+    assert "a restart now would fail" not in line
+
+
+def test_health_line_says_fix_first_when_a_restart_would_fail():
+    routes = _routes()
+    routes["/operator/health"] = (
+        200,
+        {
+            "alerts": [{"code": "operator_config_stale", "severity": "warning"}],
+            "operator_config": {
+                "status": "stale",
+                "stale_files": ["profiles.json", "providers.json"],
+                "fix_first_files": ["providers.json"],
+            },
+        },
+    )
+    view = status_cli.build_view(status_cli.gather(FakeTransport(routes), "p1"), NOW)
+    line = view["health"]["line"]
+    assert "profiles.json, providers.json" in line
+    assert (
+        "fix or restore the named file(s) first; a restart now would fail (providers.json)" in line
+    )
+    assert "launches cannot proceed" not in line
+    assert "restart control (tessera serve) to apply it" not in line
+
+
+def test_health_line_says_launches_cannot_proceed_for_the_executor_config():
+    routes = _routes()
+    routes["/operator/health"] = (
+        200,
+        {
+            "alerts": [{"code": "operator_config_stale", "severity": "warning"}],
+            "operator_config": {
+                "status": "stale",
+                "stale_files": ["executor.json"],
+                "fix_first_files": ["executor.json"],
+                "launch_only_files": ["executor.json"],
+            },
+        },
+    )
+    view = status_cli.build_view(status_cli.gather(FakeTransport(routes), "p1"), NOW)
+    line = view["health"]["line"]
+    assert "fix or restore the named file(s) first" in line
+    assert "launches cannot proceed on it (executor.json)" in line
+    assert "a restart now would fail" not in line

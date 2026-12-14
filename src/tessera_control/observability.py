@@ -507,6 +507,13 @@ class OperatorObservabilityStore(Store):
             if HOST_ALARM.active() is not None:
                 # The campaign runner paused on a host fault (disk full, read-only, I/O).
                 alerts.append({"code": "runner_host_fault", "severity": "critical"})
+            from . import operator_config_freshness
+
+            operator_config = operator_config_freshness.health()
+            if operator_config["status"] == "stale":
+                # ADR 0312: Salad launches are held (fail closed, nothing consumed) until
+                # control restarts on the changed file(s) or the change is undone.
+                alerts.append({"code": "operator_config_stale", "severity": "warning"})
             from . import guardian_health
 
             guardian = guardian_health.guardian_status(self.database_path.parent)
@@ -515,6 +522,7 @@ class OperatorObservabilityStore(Store):
                 "projection_at": utc_now(),
                 "alerts": alerts,
                 "guardian": guardian,
+                "operator_config": operator_config,
                 "credentials": credentials,
                 "worker_enrollments": worker_enrollments,
                 "database": database,

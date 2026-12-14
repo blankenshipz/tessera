@@ -470,7 +470,9 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
   campaign running or waiting (why, and what unblocks it), stages, spend against caps, each held
   cloud slot with its holder (including an unconfirmed run of a finished campaign, with its age and
   next step), and stuck items. It only reads; `--json` gives the data, and `--watch SECONDS`
-  prints only on change.
+  prints only on change. It pages through the whole campaign list (200 per page, at most 50
+  pages; ADR 0312); if a page cannot be read or the bound is reached it says "Campaign list
+  incomplete" instead of "No active campaigns".
 - **Confirmed exits (ADR 0053).** An `admitted`, `running` or `unknown` attempt whose worker
   confirmed the exit, with no contradicting observation, is resolved by the runner on its next tick:
   the grant and its slot are released and the cost recorded (never above the hold), the attempt becomes

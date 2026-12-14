@@ -240,6 +240,7 @@ class _Pass:
             },
             "quarantined": [],
             "quarantine_purged": [],
+            "room_prune": None,
             "retention": None,
             "alerts": [],
         }
@@ -878,7 +879,9 @@ def _locked_pass(
                     run.receipt.setdefault("evidence_dropped", []).extend(dropped)
                     room = disk_guard.check_backup_room(root, estimate, thresholds, usage=usage)
             if not room.get("ok") and apply and prune_enabled(policy):
-                run.receipt["retention"] = _prune(state_dir, policy, run, apply=True)
+                # Recorded apart from ``retention`` (the post-backup prune), which still runs
+                # once a backup is written: this prune's floor counted only the old backups.
+                run.receipt["room_prune"] = _prune(state_dir, policy, run, apply=True)
                 room = disk_guard.check_backup_room(root, estimate, thresholds, usage=usage)
                 run.receipt["disk"]["required_bytes"] = room.get("required_bytes")
             if not room.get("ok"):
@@ -907,7 +910,10 @@ def _locked_pass(
         run.save()
 
     if status != "failed" and reason != "stopping":
-        if run.receipt["retention"] is None and prune_enabled(policy):
+        # A room prune before the backup does not replace the prune after it: once a new
+        # verified backup exists the keep-N policy applies to it too (ADR 0311 amendment).
+        wrote = status == "complete" and (run.receipt["backup"] or {}).get("verified") is True
+        if (run.receipt["room_prune"] is None or wrote) and prune_enabled(policy):
             run.receipt["retention"] = _prune(state_dir, policy, run, apply=apply)
         run.save()
         if apply and getattr(policy, "backup_quarantine_delete_after_days", None) is not None:

@@ -621,7 +621,9 @@ def tick(
             from . import backup_schedule
 
             scheduled = backup_schedule.scheduled_pass(state_dir, trigger="timer", stop=stop)
-            pruned = isinstance(scheduled, dict) and scheduled.get("retention") is not None
+            pruned = isinstance(scheduled, dict) and (
+                scheduled.get("retention") is not None or scheduled.get("room_prune") is not None
+            )
         except Exception as error:  # noqa: BLE001 - a failing backup must never block the plan
             log.error("scheduled backup pass failed: %s", type(error).__name__)
     # Every tick, not only backup passes: prune backups when free space is below the

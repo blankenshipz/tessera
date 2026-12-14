@@ -406,12 +406,16 @@ How a pass behaves:
   "estimate + 10% of the estimate + `disk_backup_margin_bytes`" and "estimate +
   `disk_warn_free_bytes`". Because the warn value is never below the floor, this also covers the
   floor, and a scheduled backup never takes the filesystem into the warn band. Otherwise the pass
-  prunes backups once to make room (when pruning is on) and, if still short, records `refused`
-  (`disk_insufficient`, or `disk_floor` when free space is already below the floor) and writes
-  nothing. A database larger than the byte cap is `refused` (`over_cap`). The pass uses
-  `disk_guard.check_backup_room`.
+  prunes backups once to make room (when pruning is on; the receipt records it as `room_prune`)
+  and, if still short, records `refused` (`disk_insufficient`, or `disk_floor` when free space is
+  already below the floor) and writes nothing. When the backup is then written (including after a
+  retry), the post-backup prune (`retention`) still runs, so the keep rules also count the new
+  backup; before v0.146.1 a room prune made the pass skip it and left one backup over the keep
+  count until the next prune. A database larger than the byte cap is `refused` (`over_cap`).
+  The pass uses `disk_guard.check_backup_room`.
 - Pruning and the quarantine purge still run after a pass that is `up_to_date` or `refused`
-  (when enabled). They do not run after a `failed` pass or one that is `stopping`.
+  (when enabled), except when that pass already pruned for room. They do not run after a
+  `failed` pass or one that is `stopping`.
 - Pruning by the timer or a scheduled pass never selects the newest `backup_min_restorable`
   current-schema backups; right before the first deletion it re-hashes the survivors and refuses
   the whole apply if fewer than the minimum would remain, or if any main-series backup it would
@@ -446,8 +450,16 @@ write none (a dry run prints the result it would have had). Health (`GET /operat
 `disk_state` block, with alerts `scheduled_backup_failed` (critical), `scheduled_backup_refused`,
 `scheduled_backup_deferred`,
 `backup_quarantined`, `backup_retention_unset` (backups accumulate with no rule) and
-`disk_space_low` / `disk_space_floor`. A quiet system whose newest pass was `up_to_date` keeps
-`backups.freshness: stale` but does not raise `backup_stale`; nothing is faked as fresh.
+`disk_space_low` / `disk_space_floor`. Health also raises `operator_config_stale` (warning,
+ADR 0312) while a provider, profile, trust or executor file changed after `tessera serve`
+started, so Salad launches are held (ADR 0304); its `operator_config` section names the files
+(names only) and the fix: restart control, or undo the change. A changed file that was removed,
+cannot be read or no longer validates is also listed in `fix_first_files`, and the fix is then
+to fix or restore the named file(s) first: a restart now would fail on a trust, provider or
+profile file (`tessera serve` loads those at start), while for the executor config (not loaded
+at start, listed also in `launch_only_files`) launches cannot proceed on it. A quiet system whose newest pass
+was `up_to_date` keeps `backups.freshness: stale` but does not raise `backup_stale`; nothing is
+faked as fresh.
 `tessera deploy-check` reports the same disk levels as `disk.state`.
 
 Limits: the disk guard refuses only the scheduled backup (manual backups, uploads and

@@ -153,6 +153,87 @@ def stale_files() -> list[str]:
     return sorted(Path(path).name for path, digest in _RECORDED.items() if _digest(path) != digest)
 
 
+RESTART_REMEDY = (
+    "restart control (tessera serve) to apply the changed file(s), or undo the change; "
+    "held stages then go on by themselves"
+)
+FIX_FIRST_REMEDY = (
+    "fix or restore the named file(s) first{reasons}. Then restart control "
+    "(tessera serve) or undo the change; held stages then go on by themselves"
+)
+
+
+def fix_first_reasons(restart_files: Iterable[str], launch_files: Iterable[str]) -> str:
+    """The "why" clauses of the fix-first remedy, from file names only. A file ``tessera serve``
+    loads at start (trust, provider, profile) would stop a restart; the executor config is read
+    by the executor, not at start, so only launches cannot proceed on it."""
+    parts = []
+    restart = ", ".join(restart_files)
+    launch = ", ".join(launch_files)
+    if restart:
+        parts.append(f"a restart now would fail ({restart})")
+    if launch:
+        parts.append(f"launches cannot proceed on it ({launch})")
+    return "; " + "; ".join(parts) if parts else ""
+
+
+def _fix_first_files() -> list[str]:
+    """Stale recorded files that cannot be used as they are: removed, unreadable, or refused by
+    their own loader (file names only). Runs only while stale, calls the validators directly (no
+    log line, unlike ``_stale_problem``) and keeps no error text, which could quote contents. A
+    readable file with no recorded validator counts as loadable."""
+    names: list[str] = []
+    for path, digest in sorted(_RECORDED.items()):
+        now = _digest(path)
+        if now == digest:
+            continue
+        if now == _UNREADABLE:
+            names.append(Path(path).name)
+            continue
+        validator = _VALIDATORS.get(path)
+        if validator is None:
+            continue
+        try:
+            validator(Path(path))
+        except Exception:  # noqa: BLE001 - refused by its loader: a restart would refuse it too
+            names.append(Path(path).name)
+    return sorted(names)
+
+
+def health() -> dict[str, object]:
+    """ADR 0312: the operator-health view of this process's config freshness.
+
+    ``not_recorded`` when this process recorded no operator files (not ``tessera serve``, or
+    no provider files); ``stale`` while any recorded file differs, so every Salad launch is
+    held (ADR 0304); otherwise ``fresh``. While stale, ``fix_first_files`` names the changed
+    files that were removed, are unreadable or invalid; when any is named the remedy is to fix
+    or restore them first, and only when none is named is it to restart control. For the files
+    ``tessera serve`` loads at start a restart would fail; ``launch_only_files`` (a subset: the
+    executor config, which serve does not load) only stops launches. File names only, never
+    paths or contents."""
+    if not _RECORDED:
+        return {"status": "not_recorded", "stale_files": []}
+    files = stale_files()
+    if not files:
+        return {"status": "fresh", "stale_files": []}
+    fix_first = _fix_first_files()
+    executor = _EXECUTOR.get("config")
+    launch_only = [n for n in fix_first if executor is not None and n == Path(executor).name]
+    restart = [n for n in fix_first if n not in launch_only]
+    remedy = (
+        FIX_FIRST_REMEDY.format(reasons=fix_first_reasons(restart, launch_only))
+        if fix_first
+        else RESTART_REMEDY
+    )
+    return {
+        "status": "stale",
+        "stale_files": files,
+        "fix_first_files": fix_first,
+        "launch_only_files": launch_only,
+        "remedy": remedy,
+    }
+
+
 def refuse_if_stale() -> None:
     """Raise ValueError(STALE_CODE) when the running config no longer matches its files."""
     if stale_files():
