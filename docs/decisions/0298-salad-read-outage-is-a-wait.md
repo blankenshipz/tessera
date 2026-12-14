@@ -5,6 +5,9 @@
 Accepted. No schema change, no migration, no spec, plan or contract digest change. Guardian,
 control and executor restart. Batch 1212 deploy order: restart the control service first, then the executor, then the guardian last. This is the batch 1212 order for ADRs 0298 and 0299 (startwatch-1212). It is safe for this ADR: (a) a new executor with an old control would file a `provider_unreadable` deferral lease lapse as not a queue wait, so control must restart before the executor; and (b) an old executor ignores the guardian's new `provider_reads` block, so the guardian may restart last. (This replaces the earlier guardian-first note, which was safe for the capacity answer alone but not once ADR 0299 is in the same batch.)
 
+Amended by [ADR 0309](0309-orphan-name-read-is-not-read-health.md): the reserved-name read of a
+never-bound recovering frame is tried once per pass and no longer moves the read record.
+
 ## Context
 
 On 2026-12-12 from about 15:20Z, and severely 16:00-17:08Z, Salad's management API stopped

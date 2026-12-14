@@ -1875,7 +1875,8 @@ class SaladStageDriver:
         false`` ignores the entry and restores the human stop."""
         if ctx.approval is None:
             return None
-        with self.runner.store.runner_connection() as connection:
+        # ADR 0310: a read snapshot, not the write lock; the delegation lookup scans events.
+        with self.runner.store.runner_read() as connection:
             found = campaign_preapproval.stage_preapproval(connection, ctx.approval["id"], key)
             # ADR 0150: the delegation the campaign was approved under, or the one the
             # approving owner bound to this approval's reviews (amendment 2026-11-25).
@@ -1896,7 +1897,7 @@ class SaladStageDriver:
         delegation records nothing and leaves the stop with a person, with the reasons on a
         ``campaign.preapproval_declined`` event."""
         assert ctx.approval is not None
-        with self.runner.store.runner_connection() as connection:
+        with self.runner.store.runner_read() as connection:
             delegation_id = campaign_preapproval._delegation_of(ctx.approval, connection)
         failure = None
         placed = self._placed_alternate(ctx, key)
@@ -1988,7 +1989,8 @@ class SaladStageDriver:
             return False
         source_id = row["source_id"]
         assert ctx.approval is not None
-        with self.runner.store.runner_connection() as connection:
+        # ADR 0310: the assess_source step re-checks expected_revision under its own write.
+        with self.runner.store.runner_read() as connection:
             verdict = campaign_preapproval.evaluate(
                 connection,
                 campaign_id=ctx.campaign["id"],
@@ -2046,7 +2048,8 @@ class SaladStageDriver:
             )
         ):
             decision_id = row[column]
-            with self.runner.store.runner_connection() as connection:
+            # ADR 0310: the resolve_decision step re-checks the revision under its own write.
+            with self.runner.store.runner_read() as connection:
                 current = connection.execute(
                     "SELECT status, revision FROM decision_requests WHERE id=?", (decision_id,)
                 ).fetchone()

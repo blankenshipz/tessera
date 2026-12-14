@@ -779,7 +779,9 @@ The answer also carries an additive `provider_reads` block, the guardian's servi
 of its own Salad reads ([ADR 0298](decisions/0298-salad-read-outage-is-a-wait.md)):
 `last_success_at` (wall-clock seconds of the last exact read, `null` until one), the
 `consecutive_failures` since it, `failures_in_window` over the last `window_seconds` (120) and
-`now`. Every read through the bounded read retry moves it. The executor defers the launch with
+`now`. Every read through the bounded read retry moves it, except the reserved-name read of a
+never-bound recovering frame, whose "not found" is the expected answer: that read is tried
+once per pass and moves neither side ([ADR 0309](decisions/0309-orphan-name-read-is-not-read-health.md)). The executor defers the launch with
 `provider_unreadable` (nothing marked) when a failure falls in the window and either two or more
 reads failed in a row or the last exact read is more than 30 s old; a malformed block defers and
 an answer without the block (an older guardian) checks nothing.

@@ -1907,6 +1907,42 @@ class CampaignStore(
                 detail=lambda: _runner_hold_detail(started, marks, changes),
             )
 
+    @contextlib.contextmanager
+    def runner_read(self) -> Iterator[sqlite3.Connection]:
+        """One read-only snapshot for a runner lookup, without the write lock (ADR 0310).
+
+        A deferred ``BEGIN`` takes no RESERVED lock, so a concurrent writer (an executor's
+        lease renewal, a command) is not refused while a slow lookup runs; ``query_only``
+        makes an accidental write fail instead of upgrading the lock. With the WAL the
+        snapshot never blocks a writer; in rollback-journal mode a writer's COMMIT waits for
+        it within ``busy_timeout``. Refuses while restore state is held, as
+        ``runner_connection()`` does. A value read here that decides a write is re-checked by
+        that write's own transaction."""
+        connection = _connect(self.database_path)
+        started = time.monotonic()
+        marks: dict[str, float] = {}
+        try:
+            connection.execute("PRAGMA query_only = ON")
+            connection.execute("BEGIN")
+            marks["locked"] = time.monotonic()
+            recovery = connection.execute(
+                "SELECT state FROM control_recovery WHERE singleton=1"
+            ).fetchone()
+            if recovery is None or recovery["state"] != "active":
+                raise Forbidden("Control state is held after restore; mutations are disabled.")
+            yield connection
+            marks["commit"] = time.monotonic()
+        finally:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            marks["done"] = time.monotonic()
+            connection.close()
+            log_if_slow(
+                "runner_read",
+                started,
+                detail=lambda: _runner_hold_detail(started, marks, 0),
+            )
+
     def runnable_campaigns(self, connection: sqlite3.Connection) -> list[dict]:
         marks = ",".join("?" for _ in RUNNABLE_STATUSES)
         return [

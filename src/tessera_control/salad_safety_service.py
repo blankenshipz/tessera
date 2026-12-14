@@ -1847,7 +1847,7 @@ class SaladSafetyService(ContainerExitWatch):
         """Sleep 50-100% of ``backoff`` so concurrent readers do not retry in lockstep."""
         time.sleep(backoff * (0.5 + 0.5 * random.random()))
 
-    def _retrying_read(self, row, column, read, *, give_up=None, failure_kind):
+    def _retrying_read(self, row, column, read, *, give_up=None, failure_kind, health=True):
         """Run ``read`` with a bounded retry of fast transient provider failures.
 
         Only provider_unknown (a failed or non-observed provider reply) and timeouts are
@@ -1858,8 +1858,15 @@ class SaladSafetyService(ContainerExitWatch):
         last failure, propagates (as ``give_up`` when given): fail-closed exactly as
         before. Retries are added to the reservation's cumulative ``column`` when a
         reservation exists, whether or not a later attempt succeeds.
+
+        ``health=False`` (ADR 0309) is for a read whose failure is an expected answer, the
+        reserved-name read of an unbound recovering frame: it is tried once per call and
+        moves neither side of the ADR 0298 service-level read record.
         """
         assert failure_kind in PROVIDER_READ_WINDOW_KIND_NAMES
+        attempts = PROVIDER_READ_ATTEMPTS if health else 1
+        # A health=False read still starts the pass's shared retry window via setdefault below;
+        # that is harmless and not a health effect.
         started = (
             self.retry_windows.setdefault(failure_kind, self.retry_monotonic())
             if self.retry_windows is not None
@@ -1867,11 +1874,12 @@ class SaladSafetyService(ContainerExitWatch):
         )
         retries = 0
         try:
-            for attempt in range(PROVIDER_READ_ATTEMPTS):
+            for attempt in range(attempts):
                 try:
                     value = read()
                 except (ValueError, TimeoutError) as error:
-                    self._note_provider_read(False)
+                    if health:
+                        self._note_provider_read(False)
                     transient = (
                         isinstance(error, TimeoutError) or str(error) == "provider_unknown"
                     ) and not is_deterministic_read_failure(error)
@@ -1884,6 +1892,7 @@ class SaladSafetyService(ContainerExitWatch):
                     if (
                         not transient
                         or backoff is None
+                        or attempt + 1 >= attempts
                         or PROVIDER_READ_BUDGET_SECONDS - elapsed < backoff + PROVIDER_READ_SECONDS
                     ):
                         self._record_read_failure(
@@ -1901,7 +1910,8 @@ class SaladSafetyService(ContainerExitWatch):
                     retries += 1
                     self.retry_sleep(backoff)
                     continue
-                self._note_provider_read(True)
+                if health:
+                    self._note_provider_read(True)
                 return value
             raise give_up or ValueError("provider_unknown")
         finally:
@@ -3686,10 +3696,10 @@ class SaladSafetyService(ContainerExitWatch):
             return True
         return bool(self.inputs is not None and self.inputs.served(operation))
 
-    def _provider(self, row):
+    def _provider(self, row, *, health=True):
         row = self._expire_allocation_pending(row)
         try:
-            result = self._provider_read(row)
+            result = self._provider_read(row, health=health)
         except Exception as error:
             if row.get("allocation_pending"):
                 # What the read returned while a change is pending (ADR 0226): its error class.
@@ -3891,7 +3901,7 @@ class SaladSafetyService(ContainerExitWatch):
             return
         self._flag_allocation_change(row, ALLOCATION_BASIS_WRITE)
 
-    def _provider_read(self, row):
+    def _provider_read(self, row, *, health=True):
         result = self._retrying_read(
             row,
             "provider_read_retries",
@@ -3899,6 +3909,7 @@ class SaladSafetyService(ContainerExitWatch):
                 row, "read_instance" if row["provider_id"] else "read_group", row["provider_id"]
             ),
             failure_kind=PROVIDER_READ_KIND,
+            health=health,
         )
         observation = result.observation
         if type(observation) is not dict or not observation.get("provider_id"):
@@ -5302,7 +5313,9 @@ class SaladSafetyService(ContainerExitWatch):
                         self.next_name_read[reservation] = now + self._needs_operator_backoff(
                             reservation
                         )
-                    self._provider(row)
+                    # ADR 0309: a 404 here is the expected answer for a group that was never
+                    # created, so this read is tried once and is not provider read-health.
+                    self._provider(row, health=False)
                     row = self._row(reservation)
                     self.guardian.arm(self._assignment(row), stop_only=True)
                 except Exception:
