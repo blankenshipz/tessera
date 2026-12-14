@@ -34,6 +34,7 @@ from . import (
     recovery,
     sqlite_diagnostics,
     storage_retention,
+    storage_retention_pacing,
 )
 from .storage_retention_backups import (
     _tree_bytes,
@@ -129,6 +130,9 @@ class Deps:
     health: Callable[..., None] = recovery.record_backup_health
     # Names of recent database errors in this process; any defers the backup (ADR 0311).
     recent_db_errors: Callable[[], list[str]] = _recent_db_errors
+    # Whether campaign work is live; None reads the control database (v0.149.0). A timer pass
+    # defers while it is, for at most ``scheduled_backup_defer_live_hours``.
+    live: Callable[[], bool] | None = None
 
 
 def _parse(value: Any) -> datetime | None:
@@ -655,6 +659,10 @@ def _pass(
         recent = deps.recent_db_errors()
         if recent:
             return _defer(state_dir, run, recent)
+    if apply and trigger == "timer" and not force:
+        deferred = _defer_live(state_dir, policy, run)
+        if deferred is not None:
+            return deferred
     stack = ExitStack()
     try:
         stack.enter_context(maintenance_lock.shared(state_dir))
@@ -679,19 +687,63 @@ def _defer(state_dir: Path, run: _Pass, recent: list[str]) -> dict[str, Any]:
         return _defer_locked(state_dir, run, recent)
 
 
-def _streak_start(state_dir: Path, mode: str) -> tuple[Path | None, dict[str, Any] | None, Any]:
+def _defer_live(state_dir: Path, policy: RetentionPolicy, run: _Pass) -> dict[str, Any] | None:
+    """Defer a timer backup while campaign work is live, for at most the policy's
+    ``scheduled_backup_defer_live_hours`` (0: never), counted from the first deferral of the
+    current streak; then the backup runs. Folds repeats into one receipt; ``None`` to run.
+    The copy holds a read transaction on the live database, which parks every writer in
+    rollback-journal mode, so it is kept off live work where it can be."""
+    hours = storage_retention_pacing.backup_defer_live_hours(policy)
+    if hours <= 0:
+        return None
+    try:
+        busy = bool((run.deps.live or (lambda: storage_retention_pacing.live_work(state_dir)))())
+    except Exception:  # noqa: BLE001 - unreadable counts as live
+        busy = True
+    if not busy:
+        return None
+    reason = storage_retention_pacing.REASON_DEFERRED_LIVE
+    with _DEFER_LOCK:
+        path, folded, carried = _streak_start(state_dir, run.receipt["mode"], reason)
+        since = carried or run.now
+        if run.now - since >= timedelta(hours=hours):
+            return None
+        deferred = {"since": since.isoformat(), "last_seen_at": run.now.isoformat()}
+        if folded is not None and path is not None:
+            count = folded.get("repeat_count")
+            folded["repeat_count"] = (count if isinstance(count, int) else 1) + 1
+            folded["deferred"] = deferred
+            folded["finished_at"] = run.clock().isoformat()
+            try:
+                storage_retention._write_receipt(receipt_dir(state_dir), path.name, folded)
+            except Exception as error:  # noqa: BLE001 - a receipt problem must not raise out
+                log.error("scheduled backup receipt not written: %s", type(error).__name__)
+            return folded
+        log.info("scheduled backup deferred: campaign work is live")
+        run.receipt["deferred"] = deferred
+        run.receipt["repeat_count"] = 1
+        return run.finish("skipped", reason)
+
+
+def _streak_start(
+    state_dir: Path, mode: str, reason: str = REASON_DEFERRED
+) -> tuple[Path | None, dict[str, Any] | None, Any]:
     """The receipt to fold into (the newest, when it is a deferral) and the streak's ``since``.
 
     ``maintenance_busy``/``pass_busy`` skips in the middle of a streak are passed over, so they
-    neither end the streak nor reset ``since``; any other receipt ends it."""
+    neither end the streak nor reset ``since``; any other receipt ends it. The two kinds of
+    deferral (database errors, live work) pass over each other, so alternating them restarts
+    neither streak."""
+    deferrals = {REASON_DEFERRED, storage_retention_pacing.REASON_DEFERRED_LIVE}
+    passed = _BUSY_REASONS | (deferrals - {reason})
     paths = _receipts(state_dir)
     for index, path in enumerate(paths[:_SCAN_LIMIT]):
         receipt = _read_receipt(path)
         if receipt is None or receipt.get("mode") != mode:
             continue
-        if receipt.get("status") == "skipped" and receipt.get("reason") in _BUSY_REASONS:
+        if receipt.get("status") == "skipped" and receipt.get("reason") in passed:
             continue
-        if receipt.get("status") == "skipped" and receipt.get("reason") == REASON_DEFERRED:
+        if receipt.get("status") == "skipped" and receipt.get("reason") == reason:
             since = _parse((receipt.get("deferred") or {}).get("since"))
             return (path, receipt, since) if index == 0 else (None, None, since)
         break

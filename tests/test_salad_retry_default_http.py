@@ -28,8 +28,8 @@ from salad_campaign_fixture import (  # noqa: F401
 from tessera_control.api import create_app
 from tessera_control.campaign_models import SALAD_RUNTIME, SubmitCampaign, parse_spec, spec_digest
 from tessera_control.campaign_salad_retry_default import (
-    SALAD_DEFAULT_INFRA_RETRIES,
     SALAD_DEFAULT_STARTUP_RETRIES,
+    SALAD_FALLBACK_INFRA_RETRIES,
     author_spec_json,
     request_payload,
 )
@@ -68,6 +68,8 @@ def _stored(world, campaign_id):
     return json.loads(row["spec_json"]), row["spec_digest"]
 
 
+# v0.149.0: the fixture's 50-cent campaign cap does not cover infra_retries 3, so the
+# v0.148.0 value (SALAD_FALLBACK_INFRA_RETRIES) is the one written here.
 @pytest.mark.parametrize(
     ("retry", "expect"),
     [
@@ -77,7 +79,7 @@ def _stored(world, campaign_id):
         (
             {"max_attempts": 1},
             {
-                "infra_retries": SALAD_DEFAULT_INFRA_RETRIES,
+                "infra_retries": SALAD_FALLBACK_INFRA_RETRIES,
                 "startup_retries": SALAD_DEFAULT_STARTUP_RETRIES,
             },
         ),
@@ -91,7 +93,7 @@ def _stored(world, campaign_id):
         # explicit startup 0 kept while infra is defaulted
         (
             {"max_attempts": 1, "startup_retries": 0},
-            {"infra_retries": SALAD_DEFAULT_INFRA_RETRIES},
+            {"infra_retries": SALAD_FALLBACK_INFRA_RETRIES},
         ),
     ],
 )

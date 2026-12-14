@@ -196,6 +196,23 @@ RESUME_EVENTS = ("campaign.unblocked", "campaign.approved")
 IMPORT_AWAITED_EVENT = "campaign.salad_import_awaited"
 PARTITION = "operational"
 CONDITION = "operational_run"
+# v0.149.0: the stage failure reason when the review delegation declines a pending plan or
+# source-use review for a durable money-cap reason (``money_cap_decline``).
+REVIEW_DECLINED_BY_DELEGATION = "review_declined_by_delegation"
+# Pure money-cap refusals of a recorded pre-approval: its per-attempt and total caps. Every
+# other code (digest_mismatch, expired, a transient evaluation error, an unknown code) keeps
+# the person wait. The review rule's stage-level ``review_cap_exceeded`` writes no
+# pre-approval, so no review verdict carries it; that stage still waits for a person.
+MONEY_CAP_DECLINES = frozenset({"total_cap", "attempt_cap"})
+_REVIEW_LABEL = {"plan": "plan", "source_use": "source-use"}
+
+
+def money_cap_decline(reason: str) -> bool:
+    """True when every code of a decline (a comma-joined rule refusal list) is a money cap."""
+    codes = [code.strip() for code in reason.split(",") if code.strip()]
+    return bool(codes) and all(code in MONEY_CAP_DECLINES for code in codes)
+
+
 REVIEW_REASON = (
     "remote_execution._reviews requires current human program and source-use reviews "
     "bound to this admitted attempt (ADR 0032, not delegated)"
@@ -1800,7 +1817,7 @@ class SaladStageDriver:
         return heads[-1] if heads else None
 
     def _context(self, ctx: _Ctx, study_id: str) -> dict[str, Any]:
-        with self.runner.store.runner_connection() as connection:
+        with self.runner.store.runner_read() as connection:
             return program_context(
                 connection, {"org_id": ctx.campaign["org_id"], "project_id": None}, study_id
             )
@@ -1855,7 +1872,7 @@ class SaladStageDriver:
             self._move(attempt["id"], source_decision_id=result.response["id"])
             return True
         self._move(attempt["id"], phase="awaiting_review")
-        with self.runner.store.runner_connection() as connection:
+        with self.runner.store.runner_read() as connection:
             carried = review_carryover.available(
                 connection, ctx.campaign["id"], key, attempt["attempt"]
             )
@@ -1915,37 +1932,60 @@ class SaladStageDriver:
             # transaction: _spec reads the fallback stage through its own runner_connection(),
             # and a second BEGIN IMMEDIATE inside this one deadlocks on the same thread.
             provider_id = placed or self._spec(ctx, key).provider
-            with self.runner.store.runner_connection() as connection:
-                row, reasons = campaign_preapproval.record_delegated_preapproval(
-                    connection,
-                    campaign_id=ctx.campaign["id"],
-                    approval_id=ctx.approval["id"],
-                    stage_key=key,
-                    digests=digests,
-                    alternate_profiles=alternates,
-                )
-                if row is not None and "covered_kinds" in row:
-                    self.runner.store.record_runner_event(
-                        connection,
-                        ctx.campaign,
-                        campaign_preapproval.DELEGATED_PREAPPROVAL_EVENT,
-                        {
-                            "campaign_id": ctx.campaign["id"],
-                            "stage_key": key,
-                            "provider_id": provider_id,
-                            "preapproval_id": row["id"],
-                            "delegation_id": row["delegation_id"],
-                            "terms_digest": row["terms_digest"],
-                            "kinds": row["covered_kinds"],
-                            **({"profiles": row["profiles"]} if "profiles" in row else {}),
-                            "max_attempt_cents": row["max_attempt_cents"],
-                            "max_total_cents": row["max_total_cents"],
-                            "expires_at": row["expires_at"],
-                        },
-                    )
-        if row is None:
+            # v0.149.0: every read (the event scans included) on a read snapshot, then a short
+            # write that re-reads the basis rows by primary key and inserts. A basis that moved
+            # in between writes nothing and is planned once more; still moving, the stop waits
+            # for the next pass with no decline recorded.
+            for _ in range(2):
+                row, reasons = self._record_delegated(ctx, key, digests, alternates, provider_id)
+                if reasons != [campaign_preapproval.BASIS_CHANGED]:
+                    break
+        if row is None and reasons != [campaign_preapproval.BASIS_CHANGED]:
             self._declined(ctx, key, None, "delegated_review", delegation_id, ",".join(reasons))
         return row
+
+    def _record_delegated(
+        self,
+        ctx: _Ctx,
+        key: str,
+        digests: dict[str, str],
+        alternates: list[dict[str, str]] | None,
+        provider_id: str,
+    ) -> tuple[dict[str, Any] | None, list[str]]:
+        assert ctx.approval is not None
+        with self.runner.store.runner_read() as connection:
+            plan = campaign_preapproval.plan_delegated_preapproval(
+                connection,
+                campaign_id=ctx.campaign["id"],
+                approval_id=ctx.approval["id"],
+                stage_key=key,
+                digests=digests,
+                alternate_profiles=alternates,
+            )
+        if plan.proposal is None:
+            return plan.existing, list(plan.reasons)
+        with self.runner.store.runner_connection() as connection:
+            row, reasons = campaign_preapproval.commit_delegated_preapproval(connection, plan)
+            if row is not None and "covered_kinds" in row:
+                self.runner.store.record_runner_event(
+                    connection,
+                    ctx.campaign,
+                    campaign_preapproval.DELEGATED_PREAPPROVAL_EVENT,
+                    {
+                        "campaign_id": ctx.campaign["id"],
+                        "stage_key": key,
+                        "provider_id": provider_id,
+                        "preapproval_id": row["id"],
+                        "delegation_id": row["delegation_id"],
+                        "terms_digest": row["terms_digest"],
+                        "kinds": row["covered_kinds"],
+                        **({"profiles": row["profiles"]} if "profiles" in row else {}),
+                        "max_attempt_cents": row["max_attempt_cents"],
+                        "max_total_cents": row["max_total_cents"],
+                        "expires_at": row["expires_at"],
+                    },
+                )
+        return row, reasons
 
     def _alternate_profile_digests(
         self, ctx: _Ctx, key: str, placed: str | None
@@ -2035,13 +2075,15 @@ class SaladStageDriver:
 
     def _delegate_reviews(
         self, ctx: _Ctx, key: str, attempt: dict[str, Any], row: dict[str, Any]
-    ) -> None:
+    ) -> list[tuple[str, str]]:
         """Approve this attempt's plan and source-use reviews under a pre-approval; any
-        decline leaves the review pending for a human."""
+        decline leaves the review pending for a human. Returns ``(kind, reason)`` for each
+        still-pending review declined for a durable money-cap reason (``money_cap_decline``)."""
         self._carry_reviews(ctx, key, attempt, row)
+        durable: list[tuple[str, str]] = []
         pre = self._preapproval(ctx, key)
         if pre is None:
-            return
+            return durable
         assert ctx.approval is not None
         for ordinal, (kind, column) in enumerate(
             (
@@ -2067,6 +2109,8 @@ class SaladStageDriver:
                 )
             if verdict.reason is not None:
                 self._declined(ctx, key, attempt["attempt"], kind, decision_id, verdict.reason)
+                if money_cap_decline(verdict.reason):
+                    durable.append((kind, verdict.reason))
                 continue
             try:
                 self.runner._step(
@@ -2083,6 +2127,7 @@ class SaladStageDriver:
                 self._declined(
                     ctx, key, attempt["attempt"], kind, decision_id, f"step_{error.error_class}"
                 )
+        return durable
 
     def _carry_reviews(
         self, ctx: _Ctx, key: str, attempt: dict[str, Any], row: dict[str, Any]
@@ -2095,7 +2140,9 @@ class SaladStageDriver:
             start=CARRYOVER_ORDINAL,
         ):
             decision_id = row[column]
-            with self.runner.store.runner_connection() as connection:
+            # A read snapshot (v0.149.0): the carry-over is re-checked and recorded by
+            # ``authorize`` inside the resolving command's own write transaction.
+            with self.runner.store.runner_read() as connection:
                 current = connection.execute(
                     "SELECT status, revision FROM decision_requests WHERE id=?", (decision_id,)
                 ).fetchone()
@@ -2159,7 +2206,9 @@ class SaladStageDriver:
         row: dict[str, Any],
     ) -> bool:
         salad_row = self._stage_row(ctx, stage["stage_key"])
-        self._delegate_reviews(ctx, stage["stage_key"], attempt, row)
+        durable = self._delegate_reviews(ctx, stage["stage_key"], attempt, row)
+        if durable and not spec_stage.retry.wait_for_person_on_declined_review:
+            return self._fail_declined_review(ctx, stage, attempt, durable)
         context = self._context(ctx, salad_row["study_id"])
         reviews = {r["id"]: r for r in context["reviews"]}
         now = self.runner.now()
@@ -2179,7 +2228,7 @@ class SaladStageDriver:
                 return self._abandon(ctx, stage, spec_stage, attempt, "review_basis_stale")
             states.append(decision["status"] == "approved" and review["is_effective_review"])
         if not all(states):
-            with self.runner.store.runner_connection() as connection:
+            with self.runner.store.runner_read() as connection:
                 carried = review_carryover.available(
                     connection, ctx.campaign["id"], stage["stage_key"], attempt["attempt"]
                 )
@@ -2195,6 +2244,89 @@ class SaladStageDriver:
                 )
             raise _waiting()()
         self._move(attempt["id"], phase="reviewed")
+        return True
+
+    def _pending_money_cap_declines(
+        self, ctx: _Ctx, key: str, attempt: dict[str, Any]
+    ) -> list[tuple[str, str]]:
+        """Re-read (no step, no event) the money-cap declines of this attempt's still-pending
+        plan and source-use reviews; empty without a pre-approval or a proposed review."""
+        row = self.row(attempt["id"])
+        if row is None or ctx.approval is None or self._preapproval(ctx, key) is None:
+            return []
+        durable: list[tuple[str, str]] = []
+        for kind, column in (
+            (campaign_preapproval.KIND_PLAN, "plan_decision_id"),
+            (campaign_preapproval.KIND_SOURCE_USE, "source_decision_id"),
+        ):
+            decision_id = row[column]
+            if decision_id is None:
+                continue
+            with self.runner.store.runner_read() as connection:
+                current = connection.execute(
+                    "SELECT status FROM decision_requests WHERE id=?", (decision_id,)
+                ).fetchone()
+                if current is None or current["status"] != "pending":
+                    continue
+                verdict = campaign_preapproval.evaluate(
+                    connection,
+                    campaign_id=ctx.campaign["id"],
+                    approval_id=ctx.approval["id"],
+                    stage_key=key,
+                    kind=kind,
+                    subject_id=decision_id,
+                )
+            if verdict.reason is not None and money_cap_decline(verdict.reason):
+                durable.append((kind, verdict.reason))
+        return durable
+
+    def _fail_declined_review(
+        self,
+        ctx: _Ctx,
+        stage: dict[str, Any],
+        attempt: dict[str, Any],
+        durable: list[tuple[str, str]],
+    ) -> bool:
+        """A pending review the delegation declined for a durable money-cap reason: release the
+        attempt at 0 through ``unwind`` (the no-claim proof ``_abandon`` uses) and fail the
+        stage; no scientific retry (a retry meets the same decline) and no person wait. When
+        the unwind cannot finish (no proof yet), nothing is failed and the next pass retries."""
+        key = stage["stage_key"]
+        if not self.unwind(ctx, key, attempt):
+            return False
+        grant = self.runner._observe(attempt)["grant"]
+        if grant["status"] != "reconciled" or int(grant["settlement_cents"] or 0) != 0:
+            # Anything but a release at 0 is not this path's to explain: the attempt ends
+            # through ``_abandon``'s ordinary handling (the unwind above is replay-safe).
+            return self._abandon(
+                ctx,
+                stage,
+                self._spec(ctx, key),
+                attempt,
+                REVIEW_DECLINED_BY_DELEGATION,
+                declined_checked=True,
+            )
+        kinds = sorted({_REVIEW_LABEL.get(kind, kind) for kind, _ in durable})
+        codes = sorted({code for _, reason in durable for code in reason.split(",")})
+        detail = (
+            f"{' and '.join(kinds)} review declined by the review delegation: "
+            f"{', '.join(codes)}. Nothing was sent and no money is held. A person can approve "
+            "a new run or raise the delegation cap, or set "
+            "retry.wait_for_person_on_declined_review to have a person decide."
+        )
+        self.runner._set_attempt(
+            attempt["id"],
+            status="failed_permanent",
+            failure_class=REVIEW_DECLINED_BY_DELEGATION,
+            failure_detail=detail,
+        )
+        self._emit_once(
+            ctx,
+            "campaign.stage_review_declined",
+            {"stage_key": key, "attempt": attempt["attempt"]},
+            {"reason": REVIEW_DECLINED_BY_DELEGATION, "detail": detail, "codes": codes},
+        )
+        self.runner._stage_failed(ctx, key, REVIEW_DECLINED_BY_DELEGATION)
         return True
 
     # capability and route -------------------------------------------------------------
@@ -3500,6 +3632,8 @@ class SaladStageDriver:
         spec_stage: StageSpec,
         attempt: dict[str, Any],
         reason: str,
+        *,
+        declined_checked: bool = False,
     ) -> bool:
         """A pre-route failure: cancel authority, prove no claim, retry within the budget.
 
@@ -3507,6 +3641,11 @@ class SaladStageDriver:
         spends that retry (``infra_salad_create_not_sent``), not a scientific one; every other
         reason, or none left, keeps ``t1_salad_unclaimed`` (ADR 0205 amendment)."""
         key = stage["stage_key"]
+        if not declined_checked and not spec_stage.retry.wait_for_person_on_declined_review:
+            # A money-cap review decline whose unwind took more than one pass ends the same way.
+            durable = self._pending_money_cap_declines(ctx, key, attempt)
+            if durable:
+                return self._fail_declined_review(ctx, stage, attempt, durable)
         done = self.unwind(ctx, key, attempt)
         if done:
             failure_class, detail = "t1_salad_unclaimed", reason

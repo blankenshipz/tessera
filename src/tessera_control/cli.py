@@ -598,7 +598,10 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
         LocalTransport,
         ReviewError,
         control_origin,
+        error_payload,
         read_owner_header,
+        transport_error,
+        transport_timeout,
     )
     from .campaign_models import (
         ApproveCampaign,
@@ -606,6 +609,7 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
         SubmitCampaign,
         approve_payload,
     )
+    from .campaign_salad_retry_default import request_payload
 
     if arguments.campaign_action == "rehearse":
         from .campaign_rehearse import run as run_rehearse
@@ -666,16 +670,19 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
             request = urllib.request.Request(
                 self.origin + path, data=data, headers=headers, method=method
             )
+            timeout = transport_timeout(method)
             try:
-                with self.opener.open(request, timeout=30) as response:
+                with self.opener.open(request, timeout=timeout) as response:
                     return response.status, json.loads(response.read(8 * 1024 * 1024))
             except urllib.error.HTTPError as error:
                 try:
                     return error.code, json.loads(error.read(65536))
                 except ValueError:
                     return error.code, None
-            except Exception:
-                raise ReviewError("Control service unreachable or refused") from None
+            except Exception as error:
+                raise transport_error(
+                    error, timeout=timeout, mutating=method != "GET", key=key
+                ) from None
 
         def fetch_bytes(self, path, limit=1 << 30):
             """GET raw bytes: (status, X-Tessera-Artifact-Sha256 or None, bytes or None)."""
@@ -685,8 +692,9 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
             request = urllib.request.Request(
                 self.origin + path, headers=self.request_headers(None), method="GET"
             )
+            timeout = 300
             try:
-                with self.opener.open(request, timeout=300) as response:
+                with self.opener.open(request, timeout=timeout) as response:
                     content = response.read(limit + 1)
                     if len(content) > limit:
                         return response.status, None, None
@@ -697,8 +705,8 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
                     )
             except urllib.error.HTTPError as error:
                 return error.code, None, None
-            except Exception:
-                raise ReviewError("Control service unreachable or refused") from None
+            except Exception as error:
+                raise transport_error(error, timeout=timeout, mutating=False) from None
 
     try:
         origin = control_origin(arguments.control_url)
@@ -745,7 +753,7 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
         elif action == "submit":
             try:
                 spec = json.loads(arguments.spec.read_text(encoding="utf-8"))
-                body = SubmitCampaign(spec=spec).model_dump(mode="json")
+                body = request_payload(SubmitCampaign(spec=spec))
             except (OSError, ValueError) as error:
                 raise ReviewError(f"Invalid campaign spec: {type(error).__name__}") from None
             call = ("POST", f"/projects/{project}/campaigns", body, key)
@@ -852,7 +860,7 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
         ):
             response = {**response, "cancelled": _cancel_running(transport, response, key)}
     except ReviewError as error:
-        print(json.dumps({"error": str(error)}, sort_keys=True), file=sys.stderr)
+        print(json.dumps(error_payload(error), sort_keys=True), file=sys.stderr)
         return 1
     except ValueError as error:
         print(json.dumps({"error": f"Invalid arguments: {type(error).__name__}"}), file=sys.stderr)

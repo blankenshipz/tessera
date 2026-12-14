@@ -229,6 +229,14 @@ authenticated call) and `input_pull` (ranges served against planned) show where 
 went silent. A start-up stuck fetching its identity token shows no bound call or a long lead; the
 token comes from the provider's metadata service, not from the guardian.
 
+Rollback to v0.148.0 after v0.149.0 (ADR 0316) is safe for stored data except: the older control
+refuses a campaign spec that sets `retry.wait_for_person_on_declined_review` and a retention policy
+that sets `maintenance_read_mib_per_second`, `pressure_defer_max_minutes` or
+`scheduled_backup_defer_live_hours` (both models forbid unknown fields; remove the keys first), and a
+backup directory whose manifest was renamed to `*.deleting` mid-delete is not listed by v0.149.0 but is
+not understood by the older version: remove it by hand (it is no longer a restorable backup) or let
+v0.149.0 finish it, since its retention timer finishes leftover `*.deleting` bundles.
+
 Rollback hazard: do not roll control and the executor back to v0.147.1 once v0.148.0 has
 recorded guardian finals with its new fields (`input_pull`, `last_refusal_provider_unknown`,
 `workload_exit_code`, `workload_connections`). The older stored-final model forbids unknown
@@ -397,6 +405,9 @@ copies after 24 hours). Artifacts, large artifacts and test scratch still need `
 | `backup_quarantine_delete_after_days` | null | 1 to 3650; purge quarantined items after this age (null: never) |
 | `disk_backup_margin_bytes` | 1 GiB | extra room required beyond the estimate (the estimate gets 10% headroom) |
 | `disk_warn_free_bytes` | 5 GiB | free space below this raises `disk_space_low` |
+| `maintenance_read_mib_per_second` | 64 | 0 to 100,000; bundle read rate while live work exists (an attempt holding a route or an unexpired execution lease); 0 = unlimited, nonzero values below 48 are raised to 48 (ADR 0316). Unset keys are not in the policy digest |
+| `pressure_defer_max_minutes` | 120 | 0 to 1440; a disk-pressure prune may wait for live work to end at most this long; 0 = never defer (ADR 0316) |
+| `scheduled_backup_defer_live_hours` | 6 | 0 to 24; a scheduled backup may wait for live work to end at most this long; 0 = never defer (ADR 0316) |
 | `disk_floor_free_bytes` | 1 GiB | below this raises `disk_space_floor` and a scheduled backup is refused; must be less than the warn value |
 
 How a pass behaves:
@@ -550,6 +561,13 @@ stands aside.
 The step applies the whole backups-only plan: the policy's `max_age` and daily rules run too,
 and disk pressure adds the oldest remaining backups until the threshold is met.
 
+- Since ADR 0316 a retention pass verifies each bundle once per pass (a changed file identity forces
+  a fresh hash), paces bundle reads while live work exists, and deletes a bundle by renaming its
+  manifest to `*.deleting` (listing then skips it), truncating large files in 1 GiB steps with a
+  pause (a file with another hard link is only unlinked), and unlinking; an apply, a pressure pass
+  and each ordinary timer tick finish leftover `*.deleting` bundles. Deferrals while live
+  are bounded by `pressure_defer_max_minutes` and `scheduled_backup_defer_live_hours`, so a disk
+  under pressure is still pruned.
 - A tick with enough free space only reads free space and writes nothing.
 - Under pressure the step takes the maintenance lock shared and the retention pass lock (both
   without waiting; a busy lock records `skipped` with `maintenance_busy` or `pass_busy` and the

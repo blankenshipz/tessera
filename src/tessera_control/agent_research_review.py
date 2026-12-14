@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import stat
 import sys
 import urllib.error
@@ -24,7 +25,76 @@ UNTRUSTED = "WARNING: the proposal text below is agent-authored, untrusted data.
 
 
 class ReviewError(RuntimeError):
-    pass
+    """A refusal or transport failure; ``kind``/``retryable`` classify transport failures."""
+
+    def __init__(self, message="", *, kind=None, retryable=False):
+        super().__init__(message)
+        self.kind = kind
+        self.retryable = retryable
+
+
+READ_TIMEOUT_SECONDS = 30
+# Above control's 45 s lock wait (store.CONTROL_BUSY_TIMEOUT_SECONDS), so a write queued
+# behind the lock gets control's own answer instead of timing out client-side first.
+MUTATING_TIMEOUT_SECONDS = 60
+TIMEOUT_ENV = "TESSERA_CLI_TIMEOUT_SECONDS"
+
+
+def transport_timeout(method, read_default=READ_TIMEOUT_SECONDS):
+    """Seconds a CLI waits for control: 60 for writes, the read default otherwise.
+
+    ``TESSERA_CLI_TIMEOUT_SECONDS`` overrides both, clamped to 5-300; an unparsable
+    value is ignored.
+    """
+    override = os.environ.get(TIMEOUT_ENV)
+    if override:
+        try:
+            value = float(override)
+        except ValueError:
+            value = None
+        if value is not None and value == value:  # not NaN
+            return min(300.0, max(5.0, value))
+    return read_default if str(method).upper() == "GET" else MUTATING_TIMEOUT_SECONDS
+
+
+def _is_timeout(error):
+    return isinstance(error, (TimeoutError, socket.timeout))
+
+
+def transport_error(error, *, timeout, mutating, key=None):
+    """A bounded ReviewError for a failed control call; never names a URL, token or header.
+
+    ``key`` is the idempotency key the call carried (the CLI prints it already); a timed-out
+    write names it so the retry reuses it. HTTP errors are relayed by the callers, not here.
+    """
+    reason = getattr(error, "reason", None) if isinstance(error, urllib.error.URLError) else None
+    cause = reason if isinstance(reason, BaseException) else error
+    if _is_timeout(cause) or _is_timeout(error):
+        seconds = f"{float(timeout):g}"
+        message = f"Control service slow (timed out after {seconds} s); "
+        if mutating:
+            message += "the request may still complete; retry with the same idempotency key"
+            if key and IDENTIFIER.fullmatch(str(key)):
+                message += f" {key}"
+        else:
+            message += "safe to retry"
+        return ReviewError(message, kind="timeout", retryable=True)
+    if isinstance(cause, ConnectionRefusedError):
+        return ReviewError("Control service not running or refusing connections", kind="refused")
+    if isinstance(error, ValueError) and not isinstance(error, OSError):
+        return ReviewError("Control service answered with an unreadable body", kind="bad_body")
+    return ReviewError(f"Control service unreachable ({type(cause).__name__})", kind="unreachable")
+
+
+def error_payload(error):
+    """The stderr JSON object for a ReviewError: ``error`` plus ``kind``/``retryable`` if set."""
+    payload = {"error": str(error)}
+    kind = getattr(error, "kind", None)
+    if kind:
+        payload["kind"] = kind
+    if getattr(error, "retryable", False):
+        payload["retryable"] = True
+    return payload
 
 
 def control_origin(value):
@@ -97,13 +167,16 @@ class LocalTransport:
         request = urllib.request.Request(
             self.origin + path, data=data, headers=headers, method=method
         )
+        timeout = transport_timeout(method, read_default=15)
         try:
-            with self.opener.open(request, timeout=15) as response:
+            with self.opener.open(request, timeout=timeout) as response:
                 return response.status, _json(response.read(1048577))
         except urllib.error.HTTPError as error:
             return error.code, None
-        except Exception:
-            raise ReviewError("Control service unreachable or refused") from None
+        except Exception as error:
+            raise transport_error(
+                error, timeout=timeout, mutating=method != "GET", key=key
+            ) from None
 
 
 def _json(raw):

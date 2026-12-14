@@ -26,6 +26,7 @@ from . import (
     campaign_hold,
     campaign_placement,
     campaign_preapproval,
+    control_stall,
     program_budget,
     provider_trust,
     smoke_credentials,
@@ -127,8 +128,12 @@ REAPPROVABLE_STATUSES = ("submitted", "paused_delegation_lapsed", "cancel_reques
 FORWARD_APPROVAL_STATUSES = ("submitted", "paused_delegation_lapsed")
 
 
-def _runner_hold_detail(started: float, marks: dict[str, float], changes: int) -> str:
-    """Timings, row count and code site of a slow runner transaction; never SQL or data."""
+def _runner_hold_detail(
+    started: float, marks: dict[str, float], changes: int, lock: str = "write"
+) -> str:
+    """Timings, row count, lock kind and code site of a slow runner transaction; never SQL or
+    data. ``lock`` is ``write`` for ``runner_connection()`` (BEGIN IMMEDIATE) and ``shared`` for
+    a ``runner_read()`` snapshot, which logs under the same ``slow_write_transaction`` prefix."""
 
     def ms(start: float | None, end: float | None) -> str:
         return "-" if start is None or end is None else f"{(end - start) * 1000:.0f}"
@@ -136,7 +141,7 @@ def _runner_hold_detail(started: float, marks: dict[str, float], changes: int) -
     locked, commit, done = marks.get("locked"), marks.get("commit"), marks.get("done")
     return (
         f"wait_ms={ms(started, locked)} body_ms={ms(locked, commit)} "
-        f"commit_ms={ms(commit, done)} changes={changes} "
+        f"commit_ms={ms(commit, done)} changes={changes} lock={lock} "
         f"site={caller_site(('campaign_store.py',))}"
     )
 
@@ -1901,10 +1906,11 @@ class CampaignStore(
             raise
         finally:
             connection.close()
+            control_stall.note_monotonic(started)
             log_if_slow(
                 "runner_connection",
                 started,
-                detail=lambda: _runner_hold_detail(started, marks, changes),
+                detail=lambda: _runner_hold_detail(started, marks, changes, "write"),
             )
 
     @contextlib.contextmanager
@@ -1937,10 +1943,11 @@ class CampaignStore(
                 connection.execute("ROLLBACK")
             marks["done"] = time.monotonic()
             connection.close()
+            control_stall.note_monotonic(started)
             log_if_slow(
                 "runner_read",
                 started,
-                detail=lambda: _runner_hold_detail(started, marks, 0),
+                detail=lambda: _runner_hold_detail(started, marks, 0, "shared"),
             )
 
     def runnable_campaigns(self, connection: sqlite3.Connection) -> list[dict]:

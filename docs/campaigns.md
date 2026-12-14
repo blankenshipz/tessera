@@ -165,7 +165,14 @@ approved spec, at the stage's own hold, expiring with the approval or the delega
 re-checked when it is resolved. Anything outside the delegation, a kind it does not cover, a revoked or
 expired delegation, or a signer no longer live leaves the review with a person, with the reason codes
 on `campaign.preapproval_declined` and on the campaign view's `salad_review` item
-(`delegation_declined`). Provider trust, data-class and licence-label checks still refuse what they
+(`delegation_declined`). Since ADR 0316 a still-pending review the delegation declines only for
+the recorded pre-approval's money caps (`total_cap`, `attempt_cap`) does not wait for a person: once the
+attempt's hold is reconciled at 0 the attempt ends `review_declined_by_delegation`,
+`campaign.stage_review_declined` says why in plain words, and the stage fails (no scientific retry is
+spent). Any other or mixed code, and the stage-level `review_cap_exceeded` (no pre-approval is
+written), still goes to a person, and a stage can keep the person path for money
+caps too with `retry.wait_for_person_on_declined_review: true` (optional, out of the dump while false).
+The delegated `total_cap` counts released attempts. Provider trust, data-class and licence-label checks still refuse what they
 refuse. The receipt's `preapprovals` entry names the delegation id and terms digest. A stage placed on
 a Salad alternate is not covered.
 
@@ -410,8 +417,9 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
 - **Infrastructure retries (ADR 0058).** A confirmed exit with a code the spec names as
   infrastructure (`retry.infra_exit_codes`, default 137: the container was killed) is
   retried by the runner itself, up to `retry.infra_retries` (0 to 3; off by default, except that a
-  stage that may run on Salad and leaves it unset gets 2 written into its spec at submit, before
-  the digest, ADR 0215) extra
+  stage that may run on Salad and leaves it unset gets 3 written into its spec at submit, before
+  the digest, when the campaign cap covers the stage's final worst case, else 2 under the
+  v0.148.0 rules; ADR 0215, ADR 0316) extra
   attempts that use no scientific retry; enabling it puts it in the approved digest and in the
   stage's worst-case exposure (and a Salad stage's per-task ceiling), the approval view
   (`infra_retry_policy` on submit and every read) states it per stage, together with

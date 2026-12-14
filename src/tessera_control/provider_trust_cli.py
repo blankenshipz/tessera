@@ -40,7 +40,10 @@ def run_provider_trust(arguments: argparse.Namespace, transport_factory=None) ->
         LocalTransport,
         ReviewError,
         control_origin,
+        error_payload,
         read_owner_header,
+        transport_error,
+        transport_timeout,
     )
     from .owner_identity import IdentityError, resolve_identity
 
@@ -69,16 +72,19 @@ def run_provider_trust(arguments: argparse.Namespace, transport_factory=None) ->
             request = urllib.request.Request(
                 self.origin + path, data=data, headers=headers, method=method
             )
+            timeout = transport_timeout(method)
             try:
-                with self.opener.open(request, timeout=30) as response:
+                with self.opener.open(request, timeout=timeout) as response:
                     return response.status, json.loads(response.read(1024 * 1024))
             except urllib.error.HTTPError as error:
                 try:
                     return error.code, json.loads(error.read(65536))
                 except ValueError:
                     return error.code, None
-            except Exception:
-                raise ReviewError("Control service unreachable or refused") from None
+            except Exception as error:
+                raise transport_error(
+                    error, timeout=timeout, mutating=method != "GET", key=key
+                ) from None
 
     try:
         origin = control_origin(arguments.control_url)
@@ -93,7 +99,7 @@ def run_provider_trust(arguments: argparse.Namespace, transport_factory=None) ->
             call = ("POST", "/admin/provider-trust/reload", {}, arguments.idempotency_key)
         status, response = transport(*call)
     except ReviewError as error:
-        print(json.dumps({"error": str(error)}, sort_keys=True), file=sys.stderr)
+        print(json.dumps(error_payload(error), sort_keys=True), file=sys.stderr)
         return 1
     ok = 200 <= status < 300
     print(json.dumps(response if ok else {"status": status, "body": response}, sort_keys=True))

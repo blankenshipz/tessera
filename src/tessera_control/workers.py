@@ -9,6 +9,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from . import control_stall
 from .store import (
     Conflict,
     Forbidden,
@@ -23,6 +24,19 @@ from .store import (
 from .worker_models import RegisterWorker, WorkerHeartbeat, WorkerLifecycle
 
 HEARTBEAT_MAX_AGE = timedelta(seconds=60)
+# Most a heartbeat may be older than HEARTBEAT_MAX_AGE when this process recorded a control
+# stall over that time (v0.149.0 item 2): a worker whose beats queued behind control's own
+# lock is not disconnected.
+HEARTBEAT_STALL_CREDIT_CAP_SECONDS = 300
+
+
+def heartbeat_stale(last_seen: datetime, now: datetime) -> bool:
+    """True when ``last_seen`` is older than ``HEARTBEAT_MAX_AGE`` plus the stall credit
+    (``min(HEARTBEAT_STALL_CREDIT_CAP_SECONDS, control_stall.stalled_seconds(last_seen, now))``)."""
+    if last_seen >= now - HEARTBEAT_MAX_AGE:
+        return False
+    credit = min(HEARTBEAT_STALL_CREDIT_CAP_SECONDS, control_stall.stalled_seconds(last_seen, now))
+    return last_seen < now - HEARTBEAT_MAX_AGE - timedelta(seconds=credit)
 
 
 def derive_credential_status(revoked_at: str | None, expires_at: str | None, now: datetime) -> str:
@@ -429,5 +443,5 @@ class WorkerRegistryStore(Store):
             last_seen = _parse_utc(row["last_seen_at"])
         except ValueError as error:
             raise Conflict("Worker liveness metadata is invalid.") from error
-        if last_seen < cls._now() - HEARTBEAT_MAX_AGE:
+        if heartbeat_stale(last_seen, cls._now()):
             raise Conflict("Worker is disconnected and cannot receive lease authority.")

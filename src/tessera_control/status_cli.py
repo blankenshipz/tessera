@@ -194,7 +194,10 @@ def gather(transport: Callable[..., tuple[int, Any]], project_id: str) -> dict[s
         try:
             status, body = transport("GET", path, None, None)
         except Exception as error:  # noqa: BLE001 - one unreachable read must not hide the rest
-            data["errors"].append({"read": what, "error": type(error).__name__})
+            entry = {"read": what, "error": type(error).__name__}
+            if getattr(error, "kind", None):  # timeout / refused / unreachable / bad_body
+                entry["kind"] = error.kind
+            data["errors"].append(entry)
             return None
         if not 200 <= status < 300 or not isinstance(body, dict):
             data["errors"].append({"read": what, "status": status})
@@ -847,6 +850,8 @@ def run_status(arguments: argparse.Namespace, transport_factory=None) -> int:
         ReviewError,
         control_origin,
         read_owner_header,
+        transport_error,
+        transport_timeout,
     )
 
     class StatusTransport(LocalTransport):
@@ -859,13 +864,16 @@ def run_status(arguments: argparse.Namespace, transport_factory=None) -> int:
             request = urllib.request.Request(
                 self.origin + path, headers=self.request_headers(None), method="GET"
             )
+            timeout = transport_timeout(method)
             try:
-                with self.opener.open(request, timeout=30) as response:
+                with self.opener.open(request, timeout=timeout) as response:
                     return response.status, json.loads(response.read(8 * 1024 * 1024))
             except urllib.error.HTTPError as error:
                 return error.code, None
-            except Exception:
-                raise ReviewError("Control service unreachable or refused") from None
+            except Exception as error:
+                raise transport_error(
+                    error, timeout=timeout, mutating=method != "GET", key=key
+                ) from None
 
     try:
         origin = control_origin(arguments.control_url)

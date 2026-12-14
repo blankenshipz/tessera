@@ -22,7 +22,7 @@ from tessera_control.campaign_infra_retry import (
 from tessera_control.campaign_models import EXPERIMENT_CEILING_CENTS, parse_spec, spec_digest
 from tessera_control.campaign_salad_executor import project_guardian_final
 from tessera_control.campaign_salad_retry_default import (
-    SALAD_DEFAULT_INFRA_RETRIES,
+    SALAD_FALLBACK_INFRA_RETRIES,
     may_run_on_salad,
     with_salad_infra_retry_default,
 )
@@ -114,7 +114,8 @@ def _stored_retry(world):
 def test_an_accounting_read_error_is_retried_under_the_salad_default(tmp_path):
     world = SaladWorld(tmp_path, stages=lambda env: [_unset_stage(env)])
     world.to_route_started()
-    assert _stored_retry(world)["infra_retries"] == SALAD_DEFAULT_INFRA_RETRIES
+    # v0.149.0: the fixture's 50-cent campaign cap does not cover 3, so the v0.148.0 value 2 holds.
+    assert _stored_retry(world)["infra_retries"] == SALAD_FALLBACK_INFRA_RETRIES
     world.run_to_outcome(
         passed=False,
         outputs=False,
@@ -256,4 +257,5 @@ def test_the_default_is_not_applied_where_an_operator_fallback_task_ceiling_refu
     assert with_salad_infra_retry_default(spec, with_chain) is spec
     without_chain = SimpleNamespace(get=ceilings.get, fallback_chain=lambda _name: ())
     defaulted = with_salad_infra_retry_default(spec, without_chain)
-    assert defaulted.stages[0].retry.infra_retries == SALAD_DEFAULT_INFRA_RETRIES
+    # The fixture campaign cap (50) does not cover 3 x 20, so the v0.148.0 value 2 is written.
+    assert defaulted.stages[0].retry.infra_retries == SALAD_FALLBACK_INFRA_RETRIES

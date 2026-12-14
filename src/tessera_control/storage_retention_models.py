@@ -31,6 +31,16 @@ def is_reserved_backup_name(name: str) -> bool:
     return name == QUARANTINE_DIR or STAGING_RE.fullmatch(name) is not None
 
 
+# Keys added after policies were written: left out of the policy digest while unset (None).
+OPTIONAL_DIGEST_KEYS = frozenset(
+    {
+        "maintenance_read_mib_per_second",
+        "pressure_defer_max_minutes",
+        "scheduled_backup_defer_live_hours",
+    }
+)
+
+
 class RetentionPolicy(BaseModel):
     """Operator policy. Every knob is optional; with none set nothing is ever selected."""
 
@@ -94,6 +104,15 @@ class RetentionPolicy(BaseModel):
     disk_backup_margin_bytes: int = Field(default=_GIB, ge=0)
     disk_warn_free_bytes: int = Field(default=5 * _GIB, ge=1)
     disk_floor_free_bytes: int = Field(default=_GIB, ge=1)
+    # v0.149.0 maintenance pacing (storage_retention_pacing). Unset keys keep their defaults and
+    # stay out of the policy digest (``OPTIONAL_DIGEST_KEYS``), so an existing file's digest holds.
+    # Byte-rate limit of bundle reads while work is live, MiB/s (unset: 64; 0: unlimited; a
+    # nonzero value below 48 is raised to 48 so a paced verification stays within its deadline).
+    maintenance_read_mib_per_second: int | None = Field(default=None, ge=0, le=100_000)
+    # How long a disk-pressure prune may be deferred while work is live (unset: 120; 0: never).
+    pressure_defer_max_minutes: int | None = Field(default=None, ge=0, le=1440)
+    # How long a timer scheduled backup may be deferred while work is live (unset: 6; 0: never).
+    scheduled_backup_defer_live_hours: int | None = Field(default=None, ge=0, le=24)
 
     @model_validator(mode="after")
     def _check_scheduling(self) -> RetentionPolicy:

@@ -186,6 +186,10 @@ class RetryPolicy(_Strict):
     # (``infra_salad_stopped_no_output``) within ``infra_retries`` instead of failing the stage.
     # Off unless the spec says so; it adds no attempts beyond ``worst_case_attempts``.
     retry_salad_stopped_no_output: StrictBool = False
+    # v0.149.0: a Salad plan or source-use review the review delegation declines for a durable
+    # money-cap reason fails the stage at 0 instead of waiting for a person; set this to keep
+    # today's person wait. Absent unless set, so no existing digest changes.
+    wait_for_person_on_declined_review: StrictBool = False
 
     @model_serializer(mode="wrap")
     def _omit_defaults(self, handler):
@@ -195,6 +199,8 @@ class RetryPolicy(_Strict):
             value.pop("startup_retries", None)
         if not self.retry_salad_stopped_no_output:
             value.pop("retry_salad_stopped_no_output", None)
+        if not self.wait_for_person_on_declined_review:
+            value.pop("wait_for_person_on_declined_review", None)
         if self.max_class_fallbacks == DEFAULT_CLASS_FALLBACKS:
             value.pop("max_class_fallbacks", None)
         if self.infra_retries == DEFAULT_INFRA_RETRIES:

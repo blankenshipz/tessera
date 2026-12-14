@@ -40,20 +40,29 @@ fail-closed.
 
 from __future__ import annotations
 
+import json
 import math
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from . import campaign_salad_lease_cap as lease_cap
+from . import control_stall
 from .campaign_autoreconcile import MAX_AUTO_REQUEUES, NOT_STARTED, repeat_count
 from .salad_precreate import launch_effects
-from .store import _parse_utc
-from .workers import HEARTBEAT_MAX_AGE
+from .store import _parse_utc, _utc_string
+from .workers import heartbeat_stale
 
 if TYPE_CHECKING:
+    import sqlite3
+
     from .campaign_runner import _Ctx
     from .campaign_salad import SaladStageDriver
 
+# Most a soft lease may be past its expiry before the route when control itself was stalled.
+SOFT_LAPSE_CREDIT_CAP_SECONDS = 300
+# Most a lease's hard expiry is extended, once, before the route for control's own stall.
+HARD_CREDIT_CAP_SECONDS = 600
+LEASE_STALL_CREDITED_EVENT = "execution.lease_stall_credited"
 # The lease the attempt was packaged under can no longer authorize its route.
 LEASE_LAPSED_BEFORE_ROUTE = "lease_lapsed_before_route"
 # Control refused a pre-route step because the attempt's worker is not ready or not seen
@@ -97,7 +106,7 @@ def lease_problem(driver: SaladStageDriver, row: dict[str, Any], now: datetime) 
     if row.get("lease_id") is None:
         return None
     lease = driver.runner._one(
-        "SELECT epoch, expires_at, hard_expires_at FROM execution_leases WHERE id=?",
+        "SELECT epoch, expires_at, hard_expires_at, renewed_at FROM execution_leases WHERE id=?",
         (row["lease_id"],),
     )
     if lease is None:
@@ -109,11 +118,24 @@ def lease_problem(driver: SaladStageDriver, row: dict[str, Any], now: datetime) 
         return LEASE_LAPSED_BEFORE_ROUTE
     if row.get("epoch") is not None and lease["epoch"] != row["epoch"]:
         return LEASE_LAPSED_BEFORE_ROUTE
-    # A lapsed soft lease is renewed again only inside a running live check, never before
-    # the route starts, so either bound passing ends this lease's authority.
-    if soft <= now or hard <= now:
+    if hard <= now:
+        return LEASE_LAPSED_BEFORE_ROUTE
+    # A soft lease that lapsed only while control itself was stalled is not yet lost: the
+    # executor renews a lapsed pre-route lease in process (same epoch, fenced as ever), so it
+    # gets as long past its expiry as control was stalled since its last renewal, capped.
+    if soft <= now and (now - soft).total_seconds() > soft_lapse_credit(lease, now):
         return LEASE_LAPSED_BEFORE_ROUTE
     return None
+
+
+def soft_lapse_credit(lease: Any, now: datetime) -> float:
+    """Seconds a soft lease may be past its expiry before the route (item 2): the control stall
+    recorded since its last renewal, at most ``SOFT_LAPSE_CREDIT_CAP_SECONDS``; 0 if unreadable."""
+    try:
+        renewed = _parse_utc(lease["renewed_at"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return 0.0
+    return min(SOFT_LAPSE_CREDIT_CAP_SECONDS, control_stall.stalled_seconds(renewed, now))
 
 
 def window_shortfall(
@@ -182,6 +204,143 @@ def short_need(driver: SaladStageDriver, row: dict[str, Any], now: datetime) -> 
     return need
 
 
+def stall_credit(
+    driver: SaladStageDriver,
+    ctx: _Ctx,
+    attempt: dict[str, Any],
+    row: dict[str, Any],
+    need: int,
+    now: datetime,
+) -> bool:
+    """Extend a short lease's hard expiry once by the time control itself was stalled (item 2,
+    step E), instead of requeueing; True when it was credited.
+
+    Only before ``start_route`` (``route_proposed``, start not completed) with no create or start
+    effect, no provider reference, no live receipt and no observation for the grant. Every
+    condition is re-checked in the ONE write transaction that moves ``hard_expires_at`` and
+    records ``LEASE_STALL_CREDITED_EVENT``: lease epoch current (attempt, grant and task epoch),
+    grant active and unexpired, no earlier credit for the lease. The shortfall is measured at the
+    executor's launch margin (``EXECUTOR_WINDOW_MARGIN_SECONDS``) so the executor's own window
+    check agrees; it must be at most ``min(HARD_CREDIT_CAP_SECONDS, stalled since issue)``, and
+    the new hard expiry ``min(grant expiry, worker credential expiry, old hard + shortfall)`` must
+    cover all of it, else nothing is written and the attempt requeues as before. Anything
+    unreadable or refused is False (fail closed)."""
+    from .campaign_salad_executor import EXECUTOR_WINDOW_MARGIN_SECONDS
+
+    try:
+        with driver.runner.store.runner_connection() as connection:
+            return _credit(
+                driver, connection, ctx, attempt, row, need, now, EXECUTOR_WINDOW_MARGIN_SECONDS
+            )
+    except Exception:  # noqa: BLE001 - any failure leaves the lease as it was: requeue
+        return False
+
+
+def _credit(
+    driver: SaladStageDriver,
+    connection: Any,
+    ctx: _Ctx,
+    attempt: dict[str, Any],
+    row: dict[str, Any],
+    need: int,
+    now: datetime,
+    margin: int,
+) -> bool:
+    salad = connection.execute(
+        """SELECT phase, lease_id, epoch, route_id, provider_id, live_receipt_json
+        FROM campaign_salad_attempts WHERE attempt_id=?""",
+        (attempt["id"],),
+    ).fetchone()
+    if (
+        salad is None
+        or salad["phase"] != "route_proposed"
+        or salad["lease_id"] is None
+        or salad["lease_id"] != row.get("lease_id")
+        or salad["route_id"] is None
+        or salad["provider_id"] is not None
+        or salad["live_receipt_json"] is not None
+    ):
+        return False
+    if driver.runner.steps.completed(
+        connection, ctx.campaign["id"], attempt["stage_key"], attempt["attempt"], "start_route", 0
+    ):
+        return False
+    lease = connection.execute(
+        "SELECT * FROM execution_leases WHERE id=?", (salad["lease_id"],)
+    ).fetchone()
+    if lease is None or (salad["epoch"] is not None and lease["epoch"] != salad["epoch"]):
+        return False
+    grant = connection.execute(
+        "SELECT * FROM execution_grants WHERE id=?", (lease["grant_id"],)
+    ).fetchone()
+    if grant is None or grant["status"] != "active" or grant["epoch"] != lease["epoch"]:
+        return False
+    task_epoch = connection.execute(
+        "SELECT epoch FROM execution_task_epochs WHERE task_id=?", (grant["task_id"],)
+    ).fetchone()
+    if task_epoch is None or task_epoch["epoch"] != lease["epoch"]:
+        return False
+    if connection.execute(
+        "SELECT 1 FROM execution_observations WHERE grant_id=? LIMIT 1", (grant["id"],)
+    ).fetchone():
+        return False
+    state = connection.execute(
+        """SELECT payload_json FROM events WHERE event_type='remote_execution.state'
+        AND json_extract(payload_json,'$.id')=? ORDER BY cursor DESC LIMIT 1""",
+        (salad["route_id"],),
+    ).fetchone()
+    if state is None:
+        return False
+    route = json.loads(state["payload_json"])
+    if route.get("provider_id") is not None or launch_effects(route):
+        return False
+    if connection.execute(
+        """SELECT 1 FROM events WHERE event_type=?
+        AND json_extract(payload_json,'$.lease_id')=? LIMIT 1""",
+        (LEASE_STALL_CREDITED_EVENT, lease["id"]),
+    ).fetchone():
+        return False
+    credential_expiry = _worker_credential_expiry(connection, lease, grant)
+    if credential_expiry is None:
+        return False
+    issued = _parse_utc(lease["issued_at"])
+    hard = _parse_utc(lease["hard_expires_at"])
+    grant_expiry = _parse_utc(grant["expires_at"])
+    if hard <= now or grant_expiry <= now or credential_expiry <= now:
+        return False
+    short = window_shortfall(issued, hard, now, need, margin=margin)
+    if short is None:
+        return False
+    stalled = control_stall.stalled_seconds(issued, now)
+    if short > min(HARD_CREDIT_CAP_SECONDS, stalled):
+        return False
+    wanted = hard + timedelta(seconds=short)
+    if min(grant_expiry, credential_expiry, wanted) < wanted:
+        return False  # the grant or credential bounds leave it short: requeue as before
+    updated = connection.execute(
+        """UPDATE execution_leases SET hard_expires_at=?
+        WHERE id=? AND epoch=? AND hard_expires_at=?""",
+        (_utc_string(wanted), lease["id"], lease["epoch"], lease["hard_expires_at"]),
+    )
+    if updated.rowcount != 1:
+        return False
+    driver.runner.store.record_runner_event(
+        connection,
+        ctx.campaign,
+        LEASE_STALL_CREDITED_EVENT,
+        {
+            "attempt_id": attempt["id"],
+            "grant_id": grant["id"],
+            "lease_id": lease["id"],
+            "epoch": lease["epoch"],
+            "seconds": int(short),
+            "stalled_seconds": round(stalled, 3),
+        },
+        task_id=grant["task_id"],
+    )
+    return True
+
+
 def capped_problem(
     driver: SaladStageDriver, ctx: _Ctx, attempt: dict[str, Any], need: int, now: datetime
 ) -> str | None:
@@ -216,6 +375,37 @@ def capped_problem(
     return lease_cap.LEASE_CAPPED_BY_EXPIRY
 
 
+def _worker_credential_expiry(
+    connection: sqlite3.Connection, lease: Any, grant: Any
+) -> datetime | None:
+    """The expiry that bounds a hard credit: the worker's own (``audience='worker'``) live
+    credential (``credentials.principal_id`` is unique, so at most one row). When the worker
+    registry binds a credential in the grant's project, only that one counts. None (no
+    credit) when no live worker credential binds or an expiry is unreadable."""
+    rows = connection.execute(
+        """SELECT id, expires_at FROM credentials WHERE principal_id=?
+        AND audience='worker' AND revoked_at IS NULL""",
+        (lease["worker_principal_id"],),
+    ).fetchall()
+    if not rows:
+        return None
+    try:
+        expiries = {row["id"]: _parse_utc(row["expires_at"]) for row in rows}
+    except (TypeError, ValueError):
+        return None
+    bound = connection.execute(
+        """SELECT credential_id FROM worker_registry WHERE worker_principal_id=?
+        AND project_id=? AND org_id=(SELECT org_id FROM projects WHERE id=?)""",
+        (lease["worker_principal_id"], grant["project_id"], grant["project_id"]),
+    ).fetchall()
+    if bound:
+        # The registry names the credential the worker uses: only that one bounds the
+        # credit; when it is revoked or not a worker credential, there is no credit.
+        used = {row["credential_id"] for row in bound} & set(expiries)
+        return expiries[used.pop()] if len(used) == 1 else None
+    return next(iter(expiries.values()))
+
+
 def worker_problem(driver: SaladStageDriver, grant: dict[str, Any], now: datetime) -> str | None:
     """Why control's ``require_ready_worker`` would refuse the grant's worker with a Conflict
     (not ready, invalid liveness, not seen within its heartbeat window), or None.
@@ -244,7 +434,7 @@ def worker_problem(driver: SaladStageDriver, grant: dict[str, Any], now: datetim
         seen = _parse_utc(worker["last_seen_at"])
     except (TypeError, ValueError):
         return WORKER_UNAVAILABLE_BEFORE_ROUTE
-    if seen < now - HEARTBEAT_MAX_AGE:
+    if heartbeat_stale(seen, now):
         return WORKER_UNAVAILABLE_BEFORE_ROUTE
     return None
 
@@ -470,6 +660,8 @@ def before_handler(
     need = short_need(driver, row, now)
     if need is None:
         return None
+    if phase == "route_proposed" and stall_credit(driver, ctx, attempt, row, need, now):
+        return None
     return capped_problem(driver, ctx, attempt, need, now) or LEASE_WINDOW_SHORT_BEFORE_ROUTE
 
 
@@ -503,7 +695,9 @@ def after_refusal(
 
 
 __all__ = [
+    "HARD_CREDIT_CAP_SECONDS",
     "LEASE_LAPSED_BEFORE_ROUTE",
+    "LEASE_STALL_CREDITED_EVENT",
     "LEASE_WINDOW_SHORT_BEFORE_ROUTE",
     "QUEUE_WAIT_DEFERRALS",
     "QUEUE_WAIT_TOKEN",
@@ -515,5 +709,6 @@ __all__ = [
     "queue_wait_hold",
     "queue_wait_releases",
     "requeue",
+    "stall_credit",
     "window_shortfall",
 ]

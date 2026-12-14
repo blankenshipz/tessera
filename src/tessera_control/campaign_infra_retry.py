@@ -3,8 +3,9 @@
 A stage attempt can end because the infrastructure under it failed, not because the task
 did: the engine or the kernel killed the container (exit 137, the out-of-memory killer
 among them). The runner then retries the stage itself, within a bound the approved spec
-sets (``retry.infra_retries``: 0 unless set, 2 written at submit for a Salad stage that leaves it
-unset, ADR 0215), and nothing else qualifies: a task failure, a
+sets (``retry.infra_retries``: 0 unless set; for a Salad stage that leaves it unset, 3 written at
+submit when the campaign cap covers the stage's worst case, else 2, ADR 0215 and ADR 0316), and
+nothing else qualifies: a task failure, a
 refused step, a policy denial or a budget refusal is never retried here, and a failure
 whose effect is unknown stays with a person.
 

@@ -18,7 +18,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from . import control_stall
 from .migrations import LATEST_SCHEMA_VERSION
+from .storage_retention_pacing import paced_chunks
 from .store import (
     DATABASE_NAME,
     OWNER_HEADER_NAME,
@@ -137,7 +139,7 @@ def _sha256(path: Path, start: float) -> str:
     digest = hashlib.sha256()
     size = 0
     with _open_regular(path, _limit()) as file:
-        while chunk := file.read(1024 * 1024):
+        for chunk in paced_chunks(file):
             _deadline(start)
             size += len(chunk)
             if size > _limit():
@@ -196,7 +198,7 @@ def _copy_regular(source: Path, destination: Path, size: int, start: float) -> s
             0o600,
         )
         try:
-            while chunk := input_file.read(1024 * 1024):
+            for chunk in paced_chunks(input_file):
                 _deadline(start)
                 copied += len(chunk)
                 if copied > size:
@@ -745,7 +747,12 @@ def _backup_state(state_dir: Path, output: Path) -> dict[str, Any]:
             if total_pages * page_size > _limit():
                 raise _size_error()
 
-        source.backup(destination, pages=128, progress=progress, sleep=0.001)
+        copy_started = time.monotonic()
+        try:
+            source.backup(destination, pages=128, progress=progress, sleep=0.001)
+        finally:
+            # The online copy holds a shared lock that writers wait behind (item 2).
+            control_stall.note_monotonic(copy_started)
         # A WAL source copies its journal-mode header too. Normalize only the
         # private destination so validation cannot leave sidecars in the bundle.
         if destination.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
@@ -1087,7 +1094,7 @@ def _hash_in_place(path: Path, start: float) -> tuple[str, int]:
     digest = hashlib.sha256()
     size = 0
     with _open_regular(path, _limit()) as file:
-        while chunk := file.read(1024 * 1024):
+        for chunk in paced_chunks(file):
             _deadline(start)
             size += len(chunk)
             if size > _limit():

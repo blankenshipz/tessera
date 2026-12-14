@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any
 
 from . import maintenance_lock, storage_retention
+from . import storage_retention_pacing as pacing
 from .storage_retention_models import (
     RetentionPolicy,
     disk_pressure_enabled,
@@ -193,11 +194,15 @@ def pressure_pass(
     free_bytes: Callable[[], int] | None = None,
     stop: threading.Event | None = None,
     pruned_this_tick: bool = False,
+    live: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Check free space and, under pressure, prune backups once; returns a summary, never raises.
 
     ``free_bytes`` reads free space on the backup filesystem (tests inject it); the same reader
-    is used to plan and, inside the apply, to confirm the pressure right before deleting."""
+    is used to plan and, inside the apply, to confirm the pressure right before deleting.
+    ``live`` says whether campaign work is live (default: ``storage_retention_pacing.live_work``);
+    while it is, free space is at or above ``disk_warn_free_bytes`` and the first deferral is
+    younger than ``pressure_defer_max_minutes``, the prune is deferred (``deferred_live_work``)."""
     state_dir = Path(state_dir)
     try:
         if policy is None:
@@ -208,7 +213,7 @@ def pressure_pass(
         if policy.auto_apply:
             # The tick's own apply plans backups with disk pressure under the same floor.
             return {"kind": KIND, "status": "covered_by_auto_apply"}
-        return _pressure(state_dir, policy, now or _now(), free_bytes, stop, pruned_this_tick)
+        return _pressure(state_dir, policy, now or _now(), free_bytes, stop, pruned_this_tick, live)
     except Exception as error:  # noqa: BLE001 - the timer must survive anything
         log.error("disk pressure prune failed: %s", type(error).__name__)
         return {"kind": KIND, "status": "failed", "reason": type(error).__name__}
@@ -267,6 +272,7 @@ def _pressure(
     free_bytes: Callable[[], int] | None,
     stop: threading.Event | None,
     pruned_this_tick: bool,
+    live: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     reader = free_bytes or storage_retention.free_space_reader(policy)
     threshold = policy.disk_free_min_bytes
@@ -291,6 +297,12 @@ def _pressure(
     if stop is not None and stop.is_set():
         log.info("disk pressure prune skipped: the timer is stopping")
         return {"kind": KIND, "status": "skipped", "reason": "stopping"}
+    probe = live or (lambda: pacing.live_work(state_dir))
+    if _defer_for_live_work(state_dir, policy, step, free, probe):
+        receipt, new = _stay_out(step, pacing.REASON_DEFERRED_LIVE)
+        if new:
+            log.info("disk pressure prune deferred: campaign work is live")
+        return receipt
     with ExitStack() as stack:
         try:
             stack.enter_context(maintenance_lock.shared(state_dir))
@@ -300,15 +312,59 @@ def _pressure(
             stack.enter_context(storage_retention.pass_lock(state_dir))
         except BlockingIOError:
             return step.finish("skipped", "pass_busy")
+        stack.enter_context(pacing.verification_pass())
+        stack.enter_context(pacing.pacing(pacing.Pacer(pacing.read_mib_per_second(policy), probe)))
         return _locked(state_dir, policy, step, reader)
+
+
+def _defer_for_live_work(
+    state_dir: Path,
+    policy: RetentionPolicy,
+    step: _Step,
+    free: int,
+    live: Callable[[], bool],
+) -> bool:
+    """Defer this prune while work is live, within hard bounds (v0.149.0).
+
+    Never when free space is below ``disk_warn_free_bytes``, when the policy's
+    ``pressure_defer_max_minutes`` is 0, or once the first deferral of the current run of
+    deferrals (the newest pressure receipt, folded) is that old. Never while the newest receipt
+    is a refusal or failure either: a deferral could not be recorded then, so its age could not
+    be bounded. An unreadable live state counts as live."""
+    limit = pacing.pressure_defer_max_minutes(policy)
+    if limit <= 0 or free < policy.disk_warn_free_bytes or _alerting(state_dir):
+        return False
+    try:
+        busy = bool(live())
+    except Exception:  # noqa: BLE001 - unreadable counts as live
+        busy = True
+    if not busy:
+        return False
+    found = latest(state_dir)
+    if found is not None:
+        previous = found[1]
+        if (
+            previous.get("status") == "skipped"
+            and previous.get("reason") == pacing.REASON_DEFERRED_LIVE
+        ):
+            first = _parse(previous.get("started_at"))
+            if first is None or step.now - first >= timedelta(minutes=limit):
+                return False
+    return True
 
 
 def _locked(
     state_dir: Path, policy: RetentionPolicy, step: _Step, reader: Callable[[], int]
 ) -> dict[str, Any]:
     floor = storage_retention.timer_min_current(policy)
-    # Quarantined failed backups are never restorable and go before any backup (ADR 0311).
     assert policy.backup_root is not None and policy.disk_free_min_bytes is not None
+    from .storage_retention_backups import finish_deleting, nothing_removable
+
+    # A deletion a stopped pass left half done is finished first (never counted as a backup).
+    finished = finish_deleting(Path(policy.backup_root))
+    if finished:
+        step.receipt["unfinished_deletions_removed"] = finished
+    # Quarantined failed backups are never restorable and go before any backup (ADR 0311).
     dropped = drop_failed_backups(
         Path(policy.backup_root), keep=0, why="disk_pressure", now=step.now
     )
@@ -320,6 +376,18 @@ def _locked(
                 return step.finish("complete", "failed_backup_evidence_removed")
         except Exception:  # noqa: BLE001 - fall through to the guarded plan
             pass
+    try:
+        # Decided from manifests alone: a pass with nothing to delete hashes nothing.
+        if nothing_removable(
+            Path(policy.backup_root),
+            policy,
+            now=step.now,
+            free_bytes=reader,
+            min_current_main=floor,
+        ):
+            return step.finish("refused", "nothing_removable_above_floor")
+    except Exception:  # noqa: BLE001 - fall through to the verified plan
+        pass
     try:
         plan = storage_retention.build_plan(
             state_dir,

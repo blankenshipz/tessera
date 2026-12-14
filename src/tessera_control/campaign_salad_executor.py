@@ -814,6 +814,27 @@ KEEPALIVE_SECONDS = 20
 KEPT_ALIVE_PHASES = LEASE_HELD_PHASES | {"route_started", "executing"}
 
 
+def _pre_route(item: Mapping[str, Any], in_flight: Any) -> bool:
+    """v0.149.0 item 2: an attempt before its route (a lease-held phase, or a lease taken this
+    pass whose packaging failed) and not in flight. Only these renew a lapsed soft lease;
+    ``route_started`` and ``executing`` keep today's renewal."""
+    if item["attempt_id"] in in_flight:
+        return False
+    return item.get("phase") in LEASE_HELD_PHASES or item.get("phase") == "awaiting_lease"
+
+
+def _renew(control: Any, lease: tuple[str, int], pre_route: bool) -> None:
+    """Renew ``lease``; before the route, through the in-process store's ``renew_lapsed`` opt-in
+    (``renew_before_route``) so a soft lease that lapsed while control stalled is renewed on the
+    same epoch. The store still fences a moved epoch, an inactive grant, a reported launch
+    error and a passed hard expiry. A control without that method renews as before."""
+    method = getattr(control, "renew_before_route", None) if pre_route else None
+    if method is None:
+        control.renew(*lease)
+    else:
+        method(*lease)
+
+
 def _renewal_refused(error: BaseException) -> bool:
     """A renewal control refused (the lease is fenced, foreign or gone): final for this process.
     Anything else (a held write lock, a timeout, a connection error, an unclassified failure) is
@@ -881,8 +902,11 @@ class _Keepalive:
         interval: float,
         own: tuple[str, tuple[str, int]] | None = None,
         watchdog: Any = None,
+        pre_route: frozenset[str] = frozenset(),
     ) -> None:
         self.control, self.interval = control, interval
+        # Attempts (keys of ``leases``) before their route: renewed with ``_renew(pre_route)``.
+        self.pre_route = frozenset(pre_route)
         self.watchdog = watchdog
         self.leases = dict(leases)
         self.own = own
@@ -926,7 +950,7 @@ class _Keepalive:
             if self._stop.is_set():
                 return  # stopping: the pass renews what is left itself
             try:
-                self.control.renew(*lease)
+                _renew(self.control, lease, attempt in self.pre_route)
                 with self._lock:
                     self._streak.pop(attempt, None)
             except Exception as error:  # noqa: BLE001 - classified below
@@ -1654,7 +1678,7 @@ class SaladCampaignExecutor:
         except Exception as error:  # noqa: BLE001 - liveness is retried next pass, never a fence
             self._note("heartbeat_failed", attempt, type(error).__name__)
         try:
-            self.control.renew(*lease)
+            _renew(self.control, lease, _pre_route(item, self._in_flight))
             self._renewal_streak.pop(attempt, None)
             self._running_lease_lapsed.discard(attempt)
         except Exception as error:
@@ -1723,6 +1747,7 @@ class SaladCampaignExecutor:
         the running route's own lease (``_Keepalive.own``), and the registry heartbeat. Another
         concurrent route's child renews its own lease and is left to it."""
         leases: dict[str, tuple[str, int]] = {}
+        pre_route: set[str] = set()
         found = None if running in self.fenced else self._leases.get(running)
         own = None if found is None else (running, found)
         for item in self._pass_items:
@@ -1741,7 +1766,16 @@ class SaladCampaignExecutor:
                 continue
             if lease is not None:
                 leases[attempt] = lease
-        return _Keepalive(self.control, leases, self.keepalive_seconds, own, self.watchdog)
+                if _pre_route(item, self._in_flight):
+                    pre_route.add(attempt)
+        return _Keepalive(
+            self.control,
+            leases,
+            self.keepalive_seconds,
+            own,
+            self.watchdog,
+            pre_route=frozenset(pre_route),
+        )
 
     @contextmanager
     def _kept_alive(self, running: str):
@@ -2917,6 +2951,8 @@ class StoreControl:
         self.route_capacity: dict[str, Any] | None = None
         # Set by the executor: receives (action, detail) for every retried or abandoned write.
         self.on_write_event: Callable[[str, str], None] | None = None
+        # Monotonic time of each lease's last successful renewal here (soft life left, item 2).
+        self._renewed_at: dict[str, float] = {}
         # Heartbeat persistence (see ``_ensure_heartbeat_persistence``). The injectable seams
         # exist for tests: ``persist_wait(delay)`` returns True when the control was stopped.
         self._persist_lock = threading.Lock()
@@ -3150,20 +3186,38 @@ class StoreControl:
         )
 
     def renew(self, lease_id, epoch):
+        self._renew(lease_id, epoch, renew_lapsed=False)
+
+    def renew_before_route(self, lease_id, epoch):
+        """Renew a pre-route attempt's lease even if its soft lease lapsed while control was
+        stalled (the in-process ``renew_lapsed`` opt-in; never the HTTP route). Same epoch,
+        same fencing: a moved epoch, an inactive grant, a reported launch error or a passed
+        hard expiry still refuse."""
+        self._renew(lease_id, epoch, renew_lapsed=True)
+
+    def _renew(self, lease_id, epoch, *, renew_lapsed):
         import uuid
 
+        from .control_write_retry import retry_control_write
+        from .execution import LEASE_SECONDS
+
         payload = {"lease_id": lease_id, "expected_epoch": epoch}
-        self._retrying(
-            "renewal",
+        renewed = self._renewed_at.get(lease_id)
+        soft_left = None if renewed is None else LEASE_SECONDS - (time.monotonic() - renewed)
+        retry_control_write(
+            f"renewal {lease_id}",
             lambda: self.executions.renew_execution_lease(
                 self.worker,
                 lease_id,
                 "salad-exec-renew-" + uuid.uuid4().hex,
                 canonical_digest(payload),
                 epoch,
+                renew_lapsed=renew_lapsed,
             ),
-            lease_id,
+            on_event=self.on_write_event,
+            lease_soft_seconds_left=soft_left,
         )
+        self._renewed_at[lease_id] = time.monotonic()
 
     def route(self, route_id):
         return self.routes.get(self.worker, route_id)

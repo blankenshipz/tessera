@@ -200,7 +200,7 @@ def _never_started_refusal(
         found = connection.execute(
             """SELECT e.payload_json FROM events e JOIN campaigns c ON c.id=?
             WHERE e.event_type='remote_execution.state' AND e.org_id=c.org_id
-            AND e.project_id=c.project_id AND json_extract(e.payload_json,'$.id')=?
+            AND +e.project_id=c.project_id AND json_extract(e.payload_json,'$.id')=?
             ORDER BY e.cursor DESC LIMIT 1""",
             (campaign_id, row["route_id"]),
         ).fetchone()
@@ -210,7 +210,7 @@ def _never_started_refusal(
         claimed = connection.execute(
             """SELECT 1 FROM events e JOIN campaigns c ON c.id=?
             WHERE e.event_type='salad_proxy.claim' AND e.org_id=c.org_id
-            AND e.project_id=c.project_id AND json_extract(e.payload_json,'$.route_id')=?
+            AND +e.project_id=c.project_id AND json_extract(e.payload_json,'$.route_id')=?
             AND json_extract(e.payload_json,'$.action')='start' LIMIT 1""",
             (campaign_id, row["route_id"]),
         ).fetchone()
@@ -322,3 +322,241 @@ def retry_detail(detail: object) -> str:
         f"{INFRA_SALAD_STOPPED_NO_OUTPUT}: the provider confirmed the exact group stopped and no "
         f"output was kept; {text}"
     )[:500]
+
+
+# v0.149.0: the driver's cancel classes of a stop control itself caused by fencing a lease during
+# a control stall (salad_live_check.CANCEL_CAUSE_CLASSES): our liveness bounds and a platform
+# refusal of a fenced lease. Never completion, the deadline, a budget, prestart or an error.
+CONTROL_FENCE_CANCEL_CAUSES = frozenset(
+    {
+        "control_cancel_requested",
+        "control_refused",
+        "control_stall",
+        "silence_bound",
+        "guardian_unavailable",
+        "observe_timeout",
+    }
+)
+# Control's own records of a decision to stop the campaign or a stage (an owner, agent or
+# operator cancel, a steering stop, a sibling-failure or budget stop): any one refuses.
+_DECISION_EVENTS = (
+    "campaign.cancel_requested",
+    "campaign.stage_cancel_requested",
+    "campaign.stopping",
+)
+# Control's record of a cancel command for one grant (``execution.grant_cancel_requested``).
+_GRANT_CANCEL_EVENT = "execution.grant_cancel_requested"
+CONTROL_FENCE_RULE = "control_fence_nothing_ran"
+STOPPED_NO_OUTPUT_RULE = "stopped_no_output"
+
+
+def control_fence_nothing_ran_refusal(
+    connection: sqlite3.Connection,
+    attempt: Mapping[str, Any],
+    detail: object,
+) -> str | None:
+    """``None`` when a not-passed attempt control itself fenced (its lease lapsed during a
+    control stall) and whose guardian records positively show nothing ran may end as
+    ``infra_salad_stopped_no_output`` without the stage's opt-in; else the closed code of the
+    first unmet condition (the attempt keeps ``salad_not_passed``). Pure read; unknown refuses."""
+    from .campaign_infra_retry import _events_show_no_exit, receipt_nothing_ran
+    from .salad_events import closed_record
+
+    if attempt.get("salad_verdict") != "failed":
+        return "verdict_not_failed"
+    reason = not_passed_reason(detail)
+    if reason is None:
+        return "not_a_confirmed_stop_detail"
+    if reason not in RETRYABLE_REASONS:
+        return "reason_not_retryable"
+    try:
+        row = connection.execute(
+            """SELECT guardian_final_json, live_receipt_json, manifest_id
+            FROM campaign_salad_attempts WHERE attempt_id=?""",
+            (attempt.get("id"),),
+        ).fetchone()
+    except sqlite3.Error:
+        return "no_salad_record"
+    if row is None:
+        return "no_salad_record"
+    refusal = _final_refusal(row["guardian_final_json"])
+    if refusal is not None:
+        return refusal
+    if row["manifest_id"] is not None or attempt.get("manifest_id") is not None:
+        return "output_collected"
+    grant_id = attempt.get("grant_id")
+    if grant_id is None:
+        return "no_grant"
+    for table in ("artifact_manifests", "artifacts"):
+        if (
+            connection.execute(
+                f"SELECT 1 FROM {table} WHERE grant_id=? LIMIT 1", (grant_id,)
+            ).fetchone()
+            is not None
+        ):
+            return "output_collected"
+    try:
+        receipt = json.loads(row["live_receipt_json"] or "null")
+        final = json.loads(row["guardian_final_json"])
+    except (TypeError, ValueError):
+        return "live_receipt_unreadable"
+    if type(receipt) is not dict or type(final) is not dict:
+        return "live_receipt_unreadable"
+    cancel = receipt.get("control_cancel")
+    if (
+        receipt.get("status") == "passed"
+        or receipt.get("outputs")
+        or receipt.get("output_sha256") is not None
+        or (type(cancel) is dict and cancel.get("output_retained") is True)
+    ):
+        return "output_retained"
+    if receipt.get("custody_work_begun") is None:
+        return "custody_word_missing"
+    if not receipt_nothing_ran(receipt):
+        return "custody_or_exit_recorded"
+    if final.get("workload_exit_code") is not None:
+        return "workload_exit_recorded"
+    if final.get("start_events") is None:
+        return "start_events_missing"
+    events = closed_record(final.get("start_events"))
+    if events is None:
+        return "start_events_unreadable"
+    # Fail closed (owner decision): an events read that was not answered (``unavailable``,
+    # ``log_quota_exhausted`` or anything but ``read``/``empty``) is no evidence that nothing
+    # exited, so it refuses.
+    if events["outcome"] not in ("read", "empty"):
+        return "start_events_unreadable"
+    if not _events_show_no_exit(final.get("start_events")):
+        return "start_events_show_exit"
+    if _EXITED_NONZERO in (receipt.get("route_ended"), receipt.get("reason")):
+        return "container_exited_nonzero"
+    if receipt.get("create_rejection") is not None:
+        return "create_rejection"
+    recorded = recorded_stop_cause(row["guardian_final_json"])
+    cause = recorded if recorded is not None else receipt.get("guardian_stop_cause")
+    if cause is None:
+        return "stop_cause_unrecorded"
+    if cause != "control_cancel":
+        return "stop_cause_not_control_cancel"
+    cancel_cause = receipt.get("cancel_cause")
+    if type(cancel_cause) is not dict or cancel_cause.get("class") not in (
+        CONTROL_FENCE_CANCEL_CAUSES
+    ):
+        return "cancel_cause_not_liveness"
+    return _fence_origin_refusal(connection, attempt, grant_id)
+
+
+def _fence_origin_refusal(
+    connection: sqlite3.Connection, attempt: Mapping[str, Any], grant_id: object
+) -> str | None:
+    """``None`` when control's own records show a liveness fence, not a decision.
+
+    Always: the campaign is still ``running`` with no stop reason and no cancel, stage-cancel or
+    stopping event. Then one of two positive records:
+
+    - before the route: the runner's own pre-route unwind requeued the attempt for a lease or
+      worker lapse (``REQUEUE_EVENT``) and no cancel command exists for the grant; or
+    - after the route started, an ordered chain, every link read from control's rows:
+      the grant's latest lease lapsed unrenewed (``expires_at``) -> then exactly one cancel
+      command for the grant, written by the route's own executor worker (the event's actor is the
+      operation's worker principal and the route state's ``stop_provenance`` says
+      ``cancel_authority == "executor_worker"`` for that principal) -> then the grant was
+      reconciled; and this process's own stall record (``control_stall``) overlaps the lease's
+      last renewal window, so a recorded control stall overlapped the lapse.
+
+    A cancel by anyone else (a person, the campaign, an agent, an operator) refuses, as does a
+    missing, unordered or unreadable link. A refused lease renewal leaves no durable row, and the
+    stall record is in process only: after a control restart the lapse cannot be attributed and
+    the rule refuses (``control_stall_unrecorded``)."""
+    from . import control_stall
+    from .campaign_salad_lease_lapse import LAPSE_REASONS, REQUEUE_EVENT
+    from .store import _parse_utc
+
+    campaign_id = attempt.get("campaign_id")
+    if campaign_id is None or attempt.get("id") is None:
+        return "fence_origin_unproven"
+    try:
+        campaign = connection.execute(
+            "SELECT status, stop_reason, project_id FROM campaigns WHERE id=?", (campaign_id,)
+        ).fetchone()
+        if campaign is None:
+            return "fence_origin_unproven"
+        if campaign["status"] != "running" or campaign["stop_reason"] is not None:
+            return "campaign_stopping"
+        marks = ",".join("?" for _ in _DECISION_EVENTS)
+        if connection.execute(
+            f"""SELECT 1 FROM events WHERE +project_id=? AND event_type IN ({marks})
+            AND json_extract(payload_json,'$.campaign_id')=? LIMIT 1""",
+            (campaign["project_id"], *_DECISION_EVENTS, campaign_id),
+        ).fetchone():
+            return "campaign_stopping"
+        cancels = connection.execute(
+            """SELECT actor_principal_id, created_at FROM events WHERE +project_id=?
+            AND event_type=? AND json_extract(payload_json,'$.grant_id')=? ORDER BY cursor""",
+            (campaign["project_id"], _GRANT_CANCEL_EVENT, grant_id),
+        ).fetchall()
+        requeued = connection.execute(
+            """SELECT json_extract(payload_json,'$.reason') AS reason FROM events
+            WHERE +project_id=? AND event_type=? AND json_extract(payload_json,'$.campaign_id')=?
+            AND json_extract(payload_json,'$.attempt_id')=? LIMIT 1""",
+            (campaign["project_id"], REQUEUE_EVENT, campaign_id, attempt["id"]),
+        ).fetchone()
+        if requeued is not None and requeued["reason"] in LAPSE_REASONS:
+            return "grant_cancel_requested" if cancels else None
+        route = connection.execute(
+            """SELECT sa.route_id, o.worker_principal_id, o.org_id, o.project_id, o.grant_id
+            FROM campaign_salad_attempts sa
+            JOIN external_operations o ON o.operation_id=sa.operation_id
+            WHERE sa.attempt_id=?""",
+            (attempt["id"],),
+        ).fetchall()
+        if len(route) != 1 or route[0]["grant_id"] != grant_id:
+            return "grant_cancel_requested" if cancels else "fence_origin_unproven"
+        worker = route[0]["worker_principal_id"]
+        if not cancels:
+            return "worker_cancel_unrecorded"
+        if worker is None or [c["actor_principal_id"] for c in cancels] != [worker]:
+            return "grant_cancel_requested"
+        state = connection.execute(
+            """SELECT payload_json FROM events WHERE event_type='remote_execution.state'
+            AND org_id=? AND project_id=? AND json_extract(payload_json,'$.id')=?
+            ORDER BY cursor DESC LIMIT 1""",
+            (route[0]["org_id"], route[0]["project_id"], route[0]["route_id"]),
+        ).fetchone()
+        provenance = None if state is None else json.loads(state["payload_json"])
+        provenance = provenance.get("stop_provenance") if type(provenance) is dict else None
+        if (
+            type(provenance) is not dict
+            or provenance.get("cancel_authority") != "executor_worker"
+            or provenance.get("worker_principal_id") != worker
+        ):
+            return "grant_cancel_requested"
+        grant = connection.execute(
+            "SELECT status, reconciled_at FROM execution_grants WHERE id=?", (grant_id,)
+        ).fetchone()
+        lease = connection.execute(
+            """SELECT renewed_at, expires_at FROM execution_leases WHERE grant_id=?
+            ORDER BY epoch DESC LIMIT 1""",
+            (grant_id,),
+        ).fetchone()
+        if grant is None or lease is None or grant["reconciled_at"] is None:
+            return "fence_origin_unproven"
+        renewed = _parse_utc(str(lease["renewed_at"]))
+        lapsed = _parse_utc(str(lease["expires_at"]))
+        cancelled = _parse_utc(str(cancels[0]["created_at"]))
+        stopped = _parse_utc(str(grant["reconciled_at"]))
+    except (sqlite3.Error, AttributeError, KeyError, TypeError, ValueError):
+        return "fence_origin_unproven"
+    # Ordered: last renewal -> soft expiry passed unrenewed -> the worker's cancel -> the stop.
+    if not (renewed < lapsed < cancelled <= stopped):
+        return "fence_origin_unproven"
+    # The lapse is control's: a stall this process recorded overlaps the renewal window.
+    if not control_stall.stalled_seconds(renewed, lapsed) > 0:
+        return "control_stall_unrecorded"
+    return None
+
+
+def control_fence_retry_detail(detail: object) -> str:
+    """The attempt's detail when control's own liveness fence stopped a run that never began."""
+    text = str(detail or "").removeprefix("salad:")
+    return (f"{INFRA_SALAD_STOPPED_NO_OUTPUT}: control fenced the lease; nothing ran; {text}")[:500]

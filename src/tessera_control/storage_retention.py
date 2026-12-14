@@ -38,6 +38,7 @@ from pydantic import ValidationError
 
 from .sqlite_diagnostics import loop_error_label
 from .storage_retention_models import (
+    OPTIONAL_DIGEST_KEYS,
     POLICY_FILE,
     Candidate,
     Plan,
@@ -97,7 +98,14 @@ def load_policy(state_dir: Path) -> RetentionPolicy | None:
 
 
 def policy_digest(policy: RetentionPolicy) -> str:
-    body = json.dumps(policy.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    # Keys added later count only once an operator sets them, so an existing file's digest
+    # (and every plan digest listed from it) is unchanged by an upgrade.
+    values = {
+        key: value
+        for key, value in policy.model_dump(mode="json").items()
+        if not (key in OPTIONAL_DIGEST_KEYS and value is None)
+    }
+    body = json.dumps(values, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(body.encode()).hexdigest()
 
 
@@ -286,6 +294,8 @@ def run(
     read again here through ``free_bytes``, is below ``disk_free_min_bytes``. If free space
     cannot be read, or is no longer below the threshold, the apply is refused.
     """
+    from .storage_retention_pacing import pacer_for, pacing, verification_pass
+
     with ExitStack() as stack:
         busy = False
         if mode == "apply" and not holding_pass_lock:
@@ -293,6 +303,15 @@ def run(
                 stack.enter_context(pass_lock(state_dir))
             except BlockingIOError:
                 busy = True
+        # One pass: each bundle is fully verified at most once, and reads are paced while
+        # work is live (storage_retention_pacing).
+        stack.enter_context(verification_pass())
+        try:
+            paced_policy = load_policy(state_dir)
+        except RetentionError:
+            paced_policy = None  # _run refuses it with its own receipt
+        if paced_policy is not None:
+            stack.enter_context(pacing(pacer_for(state_dir, paced_policy)))
         return _run(
             state_dir,
             mode=mode,
@@ -413,6 +432,11 @@ def _run(
             _write_receipt(directory, name, receipt)
             raise RetentionError(refusal)
     _write_receipt(directory, name, receipt)
+    if mode == "apply" and policy is not None and policy.backup_root is not None:
+        from .storage_retention_backups import finish_deleting
+
+        # A deletion a stopped pass left half done is finished first (never a listed backup).
+        finish_deleting(Path(policy.backup_root))
     if mode == "apply":
         from .storage_retention_artifacts import delete_artifact as artifact_delete
         from .storage_retention_backups import delete_backup as backup_delete
@@ -562,7 +586,10 @@ def verify(
     cache = verify_cache(state_dir, policy, started)
     if full:
         cache.clear()  # nothing is trusted; every success is remembered afresh
-    result = verify_all(root, cache)
+    from .storage_retention_pacing import pacer_for, pacing
+
+    with pacing(pacer_for(state_dir, policy)):  # paced while work is live, like a prune
+        result = verify_all(root, cache)
     try:
         cache.keep_only(os.listdir(root))
     except OSError:
@@ -644,6 +671,7 @@ def tick(
     from .storage_retention_pressure import pressure_pass
 
     pressure_pass(state_dir, policy, stop=stop, pruned_this_tick=pruned)
+    finish_leftover_deletions(state_dir, policy)
     plan = build_plan(state_dir, policy, min_current_main=timer_min_current(policy))
     if not plan.deletions():
         return None
@@ -653,6 +681,35 @@ def tick(
     if plan.digest() != last_dry_digest:
         run(state_dir, mode="dry_run", trigger="timer")
     return plan.digest()
+
+
+def finish_leftover_deletions(state_dir: Path, policy: RetentionPolicy) -> list[str]:
+    """Finish a ``*.deleting`` bundle a stopped pass left, on an ordinary tick too (not only an
+    apply or a pressure pass). Such a bundle is never listed, so this frees space only; it runs
+    under the same maintenance and pass locks as a delete, is skipped when either is busy,
+    and never raises. Returns the names removed."""
+    if policy.backup_root is None:
+        return []
+    from . import maintenance_lock
+    from .storage_retention_backups import finish_deleting
+
+    try:
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(maintenance_lock.shared(state_dir))
+            except maintenance_lock.MaintenanceBusy:
+                return []
+            try:
+                stack.enter_context(pass_lock(state_dir))
+            except BlockingIOError:
+                return []
+            finished = finish_deleting(Path(policy.backup_root))
+    except Exception as error:  # noqa: BLE001 - a leftover must never block the plan
+        log.error("unfinished backup deletion failed: %s", loop_error_label(error))
+        return []
+    if finished:
+        log.info("finished %d unfinished backup deletion(s)", len(finished))
+    return finished
 
 
 # While waiting out the interval, the timer looks at the policy file this often (ADR 0289).
@@ -684,12 +741,53 @@ def _wait(state_dir: Path, stop: threading.Event, interval: float, seen: object)
             return
 
 
-def start_background(state_dir: Path) -> TimerHandle:
+def first_tick_delay(state_dir: Path, free_bytes: Callable[[], int] | None = None) -> float:
+    """Seconds the first tick after start waits: none when free space on the backup filesystem
+    is below ``disk_warn_free_bytes`` (or cannot be read), else ``FIRST_TICK_DELAY_SECONDS``, so
+    a restart's start-up (campaigns resuming) does not meet a heavy pass in its first minute."""
+    from .storage_retention_pacing import FIRST_TICK_DELAY_SECONDS
+
+    try:
+        policy = load_policy(state_dir)
+    except RetentionError:
+        return FIRST_TICK_DELAY_SECONDS
+    if policy is None or policy.backup_root is None:
+        return FIRST_TICK_DELAY_SECONDS
+    try:
+        free = int((free_bytes or free_space_reader(policy))())
+    except Exception:  # noqa: BLE001 - an unreadable disk is treated as low: run at once
+        return 0.0
+    return 0.0 if free < policy.disk_warn_free_bytes else FIRST_TICK_DELAY_SECONDS
+
+
+def lower_thread_priority(niceness: int = 10) -> bool:
+    """Lower this thread's CPU priority on Linux (best effort, never fatal)."""
+    setpriority = getattr(os, "setpriority", None)
+    native = getattr(threading, "get_native_id", None)
+    if setpriority is None or native is None or not hasattr(os, "PRIO_PROCESS"):
+        return False
+    try:
+        setpriority(os.PRIO_PROCESS, native(), niceness)  # Linux: per thread
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def start_background(
+    state_dir: Path, *, free_bytes: Callable[[], int] | None = None
+) -> TimerHandle:
     """Control-plane timer; the interval is read from the policy each pass, and a policy edit
-    starts the next pass early (one extra pass per edit)."""
+    starts the next pass early (one extra pass per edit). The first pass waits
+    ``first_tick_delay`` after start; the thread runs at a lower CPU priority."""
     stop = threading.Event()
 
     def loop() -> None:
+        import sys
+
+        if sys.platform.startswith("linux"):
+            lower_thread_priority()
+        if stop.wait(first_tick_delay(state_dir, free_bytes)):
+            return
         digest: str | None = None  # kept across an early pass: an unchanged plan is not re-sent
         while not stop.is_set():
             interval = 3600

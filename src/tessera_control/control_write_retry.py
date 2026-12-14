@@ -42,6 +42,12 @@ TOTAL_BUDGET_SECONDS = 12.0
 MAX_ATTEMPTS = 6
 BACKOFF_BASE_SECONDS = 0.1
 BACKOFF_CAP_SECONDS = 1.5
+# v0.149.0 item 2: a lease renewal whose soft lease has under LOW_SOFT_LIFE_SECONDS left may keep
+# trying for RENEWAL_LOW_LIFE_BUDGET_SECONDS in all (same per-attempt lock wait), so a control
+# stall of 12-20 s does not cost the lease. Heartbeats and every other write keep the default.
+LOW_SOFT_LIFE_SECONDS = 60.0
+RENEWAL_LOW_LIFE_BUDGET_SECONDS = 20.0
+RENEWAL_LOW_LIFE_MAX_ATTEMPTS = 10
 
 
 def retry_control_write(
@@ -55,9 +61,17 @@ def retry_control_write(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     rng: Callable[[], float] = random.random,
+    lease_soft_seconds_left: float | None = None,
 ) -> T:
-    """Run ``call`` with a short lock wait per attempt; retry lock stalls with jittered backoff."""
+    """Run ``call`` with a short lock wait per attempt; retry lock stalls with jittered backoff.
+
+    ``lease_soft_seconds_left`` is given only by a lease renewal: under ``LOW_SOFT_LIFE_SECONDS``
+    the total budget rises to ``RENEWAL_LOW_LIFE_BUDGET_SECONDS`` (attempt wait unchanged)."""
     from .store import _lock_wait_ran_out, bounded_lock_wait
+
+    if lease_soft_seconds_left is not None and lease_soft_seconds_left < LOW_SOFT_LIFE_SECONDS:
+        budget = max(budget, RENEWAL_LOW_LIFE_BUDGET_SECONDS)
+        max_attempts = max(max_attempts, RENEWAL_LOW_LIFE_MAX_ATTEMPTS)
 
     started = clock()
     attempt = 0

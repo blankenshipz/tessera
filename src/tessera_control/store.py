@@ -19,6 +19,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from . import control_stall
 from .approval_trust import (
     AUTOMATION_KEY,
     CAMPAIGN_DELEGATION_KEY,
@@ -1760,6 +1761,8 @@ class Store:
                 _EVENT_LINEAGE.reset(lineage_token)
             connection.close()
             log_if_slow("command_write", write_started)
+            # Waiting for and holding the write lock both age leases and heartbeats (item 2).
+            control_stall.note_monotonic(write_started)
             # ``command_write`` includes the wait for the lock; this one starts once the write
             # owns it, so a slow line names a holder rather than a waiter (ADR 0258).
             if write_locked is not None:

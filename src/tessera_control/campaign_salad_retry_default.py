@@ -37,7 +37,11 @@ from pydantic import ValidationError
 
 from .campaign_models import SALAD_BACKEND, SALAD_PROVIDER
 
-SALAD_DEFAULT_INFRA_RETRIES = 2
+SALAD_DEFAULT_INFRA_RETRIES = 3
+# v0.149.0: the v0.148.0 default, tried when 3 does not fit. 3 is written only when the
+# stage's worst case with it is also within the campaign's ``budget_cap_cents``; 2 is tried
+# under exactly the v0.148.0 rules, so no stage gets fewer retries than it did before.
+SALAD_FALLBACK_INFRA_RETRIES = 2
 # ADR 0270: with the model default of 2 reallocation retries this makes a startup pool of 4
 # fresh attempts; the attempt-number cap of 5 per stage still binds.
 SALAD_DEFAULT_STARTUP_RETRIES = 2
@@ -145,19 +149,67 @@ def with_salad_infra_retry_default(spec: Any, profiles: Any = None) -> Any:
         return spec
     if profiles is None:
         profiles = _registered_profiles()
+    # 3 must hold within the campaign cap with every default the stage ends up with (the
+    # start-up default adds to the worst case too): a stage over it is redone without 3.
+    no_three: set[int] = set()
+    while True:
+        current = _apply(spec, targets, profiles, no_three)
+        over = {
+            index
+            for index, name, _ in targets
+            if name == "infra_retries"
+            and index not in no_three
+            and current.stages[index].retry.infra_retries > SALAD_FALLBACK_INFRA_RETRIES
+            and not _within_campaign_cap(current, index)
+        }
+        if not over:
+            return current
+        no_three |= over
+
+
+def _apply(spec: Any, targets: list[Any], profiles: Any, no_three: set[int]) -> Any:
     current = spec
     for index, name, value in targets:
-        data = current.model_dump(mode="json")
-        retry = dict(data["stages"][index].get("retry") or {})
-        retry[name] = value
-        data["stages"][index]["retry"] = retry
-        try:
-            trial = type(current).model_validate(data)
-        except (ValidationError, ValueError):
-            continue  # the stage does not admit it: unchanged, every check as before
-        if _fits_profiles(trial.stages[index], profiles):
+        for candidate, within_cap in _candidates(name, value):
+            if within_cap and index in no_three:
+                continue
+            trial = _trial(current, index, name, candidate)
+            if trial is None or not _fits_profiles(trial.stages[index], profiles):
+                continue  # the stage does not admit it: unchanged, every check as before
+            if within_cap and not _within_campaign_cap(trial, index):
+                continue
             current = trial
+            break
     return current
+
+
+def _candidates(name: str, value: int) -> tuple[tuple[int, bool], ...]:
+    """Values to try for ``name``, highest first, each with whether it must also fit the
+    campaign cap. Infrastructure retries try 3 (campaign-cap bound) then the v0.148.0 value 2
+    under the v0.148.0 rules."""
+    if name == "infra_retries" and value > SALAD_FALLBACK_INFRA_RETRIES:
+        return ((value, True), (SALAD_FALLBACK_INFRA_RETRIES, False))
+    return ((value, False),)
+
+
+def _trial(current: Any, index: int, name: str, value: int) -> Any:
+    data = current.model_dump(mode="json")
+    retry = dict(data["stages"][index].get("retry") or {})
+    retry[name] = value
+    data["stages"][index]["retry"] = retry
+    try:
+        return type(current).model_validate(data)
+    except (ValidationError, ValueError):
+        return None
+
+
+def _within_campaign_cap(spec: Any, index: int) -> bool:
+    """True when the stage's worst case is within the campaign's own budget cap."""
+    stage = spec.stages[index]
+    cap = getattr(spec, "budget_cap_cents", None)
+    if cap is None:
+        return False
+    return stage.max_exposure_cents * stage.retry.worst_case_attempts <= cap
 
 
 def author_spec_json(spec: Any) -> dict[str, Any]:
@@ -193,6 +245,7 @@ def request_payload(body: Any, **dump: Any) -> dict[str, Any]:
 
 __all__ = [
     "SALAD_DEFAULT_INFRA_RETRIES",
+    "SALAD_FALLBACK_INFRA_RETRIES",
     "SALAD_DEFAULT_STARTUP_RETRIES",
     "author_spec_json",
     "may_run_on_salad",

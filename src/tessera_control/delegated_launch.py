@@ -54,7 +54,7 @@ class AgentTransport:
         import urllib.error
         import urllib.request
 
-        from .agent_research_review import ReviewError
+        from .agent_research_review import transport_error, transport_timeout
 
         headers = {"Authorization": self.authorization, "Content-Type": "application/json"}
         if key:
@@ -65,16 +65,19 @@ class AgentTransport:
         request = urllib.request.Request(
             self.origin + path, data=data, headers=headers, method=method
         )
+        timeout = transport_timeout(method)
         try:
-            with self.opener.open(request, timeout=30) as response:
+            with self.opener.open(request, timeout=timeout) as response:
                 return response.status, json.loads(response.read(8 * 1024 * 1024))
         except urllib.error.HTTPError as error:
             try:
                 return error.code, json.loads(error.read(65536))
             except ValueError:
                 return error.code, None
-        except Exception:
-            raise ReviewError("Control service unreachable or refused") from None
+        except Exception as error:
+            raise transport_error(
+                error, timeout=timeout, mutating=method != "GET", key=key
+            ) from None
 
 
 class _Whoami:
@@ -109,6 +112,7 @@ def launch(
     object; returns 0 when approved, 1 when control refused a step, 78 for a credential refusal.
     ``transport_factory(authorization)`` builds the client for one credential."""
     from .campaign_models import SubmitCampaign
+    from .campaign_salad_retry_default import request_payload
 
     if submit_authorization == approve_authorization:
         return _refused(SAME_CREDENTIAL)
@@ -123,7 +127,7 @@ def launch(
         # Printed so a retry reuses it: the submit and the approval then replay, never repeat.
         key = "launch-" + uuid.uuid4().hex
         print(f"idempotency-key: {key}", file=sys.stderr)
-    body = SubmitCampaign(spec=spec).model_dump(mode="json")
+    body = request_payload(SubmitCampaign(spec=spec))
     project = quote(project_id, safe="")
     status, submitted = submitter("POST", f"/projects/{project}/campaigns", body, f"{key}-submit")
     if not (200 <= status < 300 and isinstance(submitted, dict) and submitted.get("id")):
@@ -156,7 +160,12 @@ def launch(
 
 def run_launch(arguments: Any, transport_factory: Callable[..., Transport] | None = None) -> int:
     """The ``tessera campaign launch`` entry point."""
-    from .agent_research_review import ReviewError, control_origin, read_owner_header
+    from .agent_research_review import (
+        ReviewError,
+        control_origin,
+        error_payload,
+        read_owner_header,
+    )
 
     try:
         origin = control_origin(arguments.control_url)
@@ -164,7 +173,7 @@ def run_launch(arguments: Any, transport_factory: Callable[..., Transport] | Non
         approve_authorization = read_owner_header(arguments.approve_header)
         spec = json.loads(Path(arguments.spec).read_text(encoding="utf-8"))
     except ReviewError as error:
-        print(json.dumps({"error": str(error)}), file=sys.stderr)
+        print(json.dumps(error_payload(error)), file=sys.stderr)
         return 1
     except (OSError, ValueError) as error:
         print(json.dumps({"error": f"Invalid campaign spec: {type(error).__name__}"}))
@@ -187,7 +196,7 @@ def run_launch(arguments: Any, transport_factory: Callable[..., Transport] | Non
             key=getattr(arguments, "idempotency_key", None),
         )
     except ReviewError as error:
-        print(json.dumps({"error": str(error)}), file=sys.stderr)
+        print(json.dumps(error_payload(error)), file=sys.stderr)
         return 1
     except ValueError as error:  # a spec the submit model refuses
         print(json.dumps({"error": f"Invalid campaign spec: {type(error).__name__}"}))

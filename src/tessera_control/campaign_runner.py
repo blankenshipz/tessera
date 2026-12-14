@@ -154,7 +154,14 @@ from .campaign_release_scope import (
     idle_holders,
     release_waiters_ahead,
 )
-from .campaign_salad_stop_retry import NOT_PASSED_CLASS, stopped_no_output_refusal
+from .campaign_salad_stop_retry import (
+    CONTROL_FENCE_RULE,
+    NOT_PASSED_CLASS,
+    STOPPED_NO_OUTPUT_RULE,
+    control_fence_nothing_ran_refusal,
+    control_fence_retry_detail,
+    stopped_no_output_refusal,
+)
 from .campaign_salad_stop_retry import retry_detail as stopped_no_output_detail
 from .campaign_settlement import (
     BASES,
@@ -207,6 +214,9 @@ from .snapshot_composition import composed_inventory
 from .sqlite_diagnostics import log_sqlite_error, loop_error_label
 from .store import Conflict, Forbidden, NotFound, _parse_utc, _utc_string, canonical_digest
 from .workspace import inventory_digest
+
+# v0.149.0: why a not-passed Salad attempt was not retried by a stop-retry rule.
+STOP_RETRY_REFUSED_EVENT = "campaign.salad_stop_retry_refused"
 
 log = logging.getLogger("tessera.campaign_runner")
 
@@ -899,14 +909,17 @@ class CampaignRunner:
             log.error("campaign %s blocked: %s", campaign_id, reason)
             self._actions.append(f"blocked:{campaign_id}:{reason}")
 
+    # Pure lookups read a snapshot without the write lock (v0.149.0): every caller passes a
+    # SELECT and none runs inside an open runner_connection(); ``query_only`` makes a hidden
+    # write fail loudly. A value read here that decides a write is re-checked by that write.
     def _campaign(self, campaign_id: str) -> dict[str, Any]:
-        with self.store.runner_connection() as connection:
+        with self.store.runner_read() as connection:
             return dict(
                 connection.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
             )
 
     def _rows(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
-        with self.store.runner_connection() as connection:
+        with self.store.runner_read() as connection:
             return [dict(row) for row in connection.execute(sql, params)]
 
     def _one(self, sql: str, params: tuple = ()) -> dict[str, Any] | None:
@@ -6599,22 +6612,38 @@ class CampaignRunner:
         if status == "unknown":
             failure_class = "observed_unknown"
         detail = observed.detail[:500] or None
-        not_passed_detail = None  # set only when the opt-in admits the stopped-no-output retry
-        if (
-            failure_class == NOT_PASSED_CLASS
-            and status == "failed_permanent"
-            and spec_stage.retry.retry_salad_stopped_no_output
-        ):
-            # ADR 0278 (opt-in): a not-passed run the provider confirmed stopped, with nothing
-            # kept and a stop that was not the stage's own, is infrastructure retried below
-            # within ``retry.infra_retries``; any unmet condition keeps ``salad_not_passed``.
-            with self.store.runner_connection() as connection:
-                refusal = stopped_no_output_refusal(connection, attempt, detail)
-            if refusal is None:
-                not_passed_detail = detail
-                status = "failed_transient"
-                failure_class = INFRA_SALAD_STOPPED_NO_OUTPUT
-                detail = stopped_no_output_detail(detail)
+        not_passed_detail = None  # set only when a stop-retry rule admits the retry
+        admitted_rule = None  # the rule that admitted it (re-read in the writing transaction)
+        refusals: dict[str, str] = {}  # rule -> closed refusal code, recorded once per attempt
+        if failure_class == NOT_PASSED_CLASS and status == "failed_permanent":
+            if spec_stage.retry.retry_salad_stopped_no_output:
+                # ADR 0278 (opt-in): a not-passed run the provider confirmed stopped, with nothing
+                # kept and a stop that was not the stage's own, is infrastructure retried below
+                # within ``retry.infra_retries``; any unmet condition keeps ``salad_not_passed``.
+                # Advisory read (a snapshot, no write lock); re-read in the writing transaction.
+                with self.store.runner_read() as connection:
+                    refusal = stopped_no_output_refusal(connection, attempt, detail)
+                if refusal is None:
+                    admitted_rule = STOPPED_NO_OUTPUT_RULE
+                    not_passed_detail = detail
+                    status = "failed_transient"
+                    failure_class = INFRA_SALAD_STOPPED_NO_OUTPUT
+                    detail = stopped_no_output_detail(detail)
+                else:
+                    refusals[STOPPED_NO_OUTPUT_RULE] = refusal
+            if admitted_rule is None:
+                # v0.149.0 (not opt-in): a run control itself fenced on a lease lapse, whose
+                # guardian records positively show nothing ran. Same class, same re-read.
+                with self.store.runner_read() as connection:
+                    refusal = control_fence_nothing_ran_refusal(connection, attempt, detail)
+                if refusal is None:
+                    admitted_rule = CONTROL_FENCE_RULE
+                    not_passed_detail = detail
+                    status = "failed_transient"
+                    failure_class = INFRA_SALAD_STOPPED_NO_OUTPUT
+                    detail = control_fence_retry_detail(detail)
+                else:
+                    refusals[CONTROL_FENCE_RULE] = refusal
         infra = self._infra_failure(
             ctx,
             stage["stage_key"],
@@ -6665,10 +6694,36 @@ class CampaignRunner:
         if failure_class == INFRA_SALAD_STOPPED_NO_OUTPUT and not_passed_detail is not None:
             # The refusal is read again in the transaction that writes the attempt (AGENTS.md):
             # if anything it reads changed since, the attempt keeps ``salad_not_passed``.
+            recheck = (
+                stopped_no_output_refusal
+                if admitted_rule == STOPPED_NO_OUTPUT_RULE
+                else control_fence_nothing_ran_refusal
+            )
+            self.warm_emit_index(ctx, STOP_RETRY_REFUSED_EVENT)
             with self.store.runner_connection() as connection:
-                if stopped_no_output_refusal(connection, attempt, not_passed_detail) is not None:
+                refusal = recheck(connection, attempt, not_passed_detail)
+                if refusal is not None:
                     status, failure_class = "failed_permanent", NOT_PASSED_CLASS
                     detail = not_passed_detail
+                    self._record_stop_retry_refused(
+                        connection, ctx, stage["stage_key"], attempt, {admitted_rule: refusal}
+                    )
+                self._touch(
+                    connection,
+                    "campaign_stage_attempts",
+                    "id=?",
+                    (attempt["id"],),
+                    status=status,
+                    failure_class=failure_class,
+                    failure_detail=detail,
+                )
+            return True
+        if refusals and failure_class == NOT_PASSED_CLASS:
+            self.warm_emit_index(ctx, STOP_RETRY_REFUSED_EVENT)
+            with self.store.runner_connection() as connection:
+                self._record_stop_retry_refused(
+                    connection, ctx, stage["stage_key"], attempt, refusals
+                )
                 self._touch(
                     connection,
                     "campaign_stage_attempts",
@@ -6683,6 +6738,25 @@ class CampaignRunner:
             attempt["id"], status=status, failure_class=failure_class, failure_detail=detail
         )
         return True
+
+    def _record_stop_retry_refused(
+        self,
+        connection: sqlite3.Connection,
+        ctx: _Ctx,
+        key: str,
+        attempt: Mapping[str, Any],
+        refusals: Mapping[str, str],
+    ) -> None:
+        """One ``campaign.salad_stop_retry_refused`` event per attempt naming the rule and the
+        closed code that kept it ``salad_not_passed`` (the last rule tried; all codes kept)."""
+        rule, code = list(refusals.items())[-1]
+        self._emit_once_in(
+            connection,
+            ctx,
+            STOP_RETRY_REFUSED_EVENT,
+            {"stage_key": key, "attempt": attempt["attempt"]},
+            {"rule": rule, "code": code, "codes": dict(refusals)},
+        )
 
     def _record_interrupted_checkpoint(
         self, ctx: _Ctx, key: str, spec_stage: NormalStage, attempt: dict[str, Any]

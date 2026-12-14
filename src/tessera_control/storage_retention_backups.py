@@ -28,6 +28,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -49,12 +50,21 @@ from tessera_control.storage_retention_models import (
     RetentionPolicy,
     is_reserved_backup_name,
 )
+from tessera_control.storage_retention_pacing import (
+    current_memo,
+    deleting_marker,
+    hide,
+    live_now,
+    paced_chunks,
+    remove_tree,
+)
 from tessera_control.storage_retention_verify_cache import (
     FingerprintError,
     VerifyCache,
     fingerprint,
 )
 
+log = logging.getLogger(__name__)
 MANIFEST_NAME = "manifest.json"
 SNAPSHOT_NAME = "snapshot.sqlite3"
 # The deploy-upgrade command's pre-migration snapshot (an older schema `tessera backup` refuses):
@@ -165,7 +175,7 @@ def _hash_regular(path: Path) -> tuple[int, str]:
     with os.fdopen(fd, "rb") as handle:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             raise BackupRetentionError("not a regular file")
-        while chunk := handle.read(1 << 20):
+        for chunk in paced_chunks(handle):
             size += len(chunk)
             digest.update(chunk)
     return size, digest.hexdigest()
@@ -317,22 +327,35 @@ def _manifest_keys(format_version: int) -> frozenset[str]:
     return _LEGACY_MANIFEST_KEYS
 
 
+def _verify_fresh(directory: Path, manifest: dict[str, Any]) -> None:
+    """``_verify_restorable``, at most once per retention pass for an unchanged bundle.
+
+    Inside ``storage_retention_pacing.verification_pass`` a bundle this pass already hashed in
+    full (same name, manifest digest and on-disk identity) is not hashed again; the verify cache
+    is never consulted, so every answer is a verification made in this pass."""
+    memo = current_memo()
+    if memo is None:
+        _verify_restorable(directory, manifest)
+        return
+    memo.verify(directory, manifest, lambda: _verify_restorable(directory, manifest))
+
+
 def _verify_cached(directory: Path, manifest: dict[str, Any], cache: VerifyCache | None) -> None:
     """``_verify_restorable``, answered from the cache when this exact bundle verified recently.
 
     A success is remembered only when the bundle's identity was the same before and after the
     hash, so a bundle changed while it was read is never remembered."""
     if cache is None:
-        _verify_restorable(directory, manifest)
+        _verify_fresh(directory, manifest)
         return
     try:
         before = fingerprint(directory)
     except FingerprintError:
-        _verify_restorable(directory, manifest)
+        _verify_fresh(directory, manifest)
         return
     if cache.hit(directory.name, before, manifest):
         return
-    _verify_restorable(directory, manifest)
+    _verify_fresh(directory, manifest)
     try:
         after = fingerprint(directory)
     except FingerprintError:
@@ -463,6 +486,8 @@ def list_backups(
             continue
         if not stat.S_ISDIR(info.st_mode):
             continue
+        if deleting_marker(child) is not None:
+            continue  # a deletion in progress: never a backup (finished by the next pass)
         base = name[: -len(COMPANION_SUFFIX)]
         if name.endswith(COMPANION_SUFFIX) and _companion(root, base) and _plain_dir(root / base):
             continue  # config copies kept beside a backup: listed and removed with it
@@ -597,7 +622,12 @@ def select_backups(
 
 
 def delete_backup(root: Path, candidate: Candidate) -> dict[str, Any]:
-    """Re-verify the bundle, then remove it. Raises and deletes nothing on any mismatch."""
+    """Re-verify the bundle, then remove it. Raises and deletes nothing on any mismatch.
+
+    The manifest id and digest are always checked again. The full re-hash is skipped only when
+    this retention pass already verified this exact bundle (same manifest digest and on-disk
+    identity). Removal is stepwise: the manifest is renamed first (the bundle is no longer
+    listed or restorable), then large files shrink in steps before the tree goes."""
     if candidate.kind != "backup":
         raise BackupRetentionError("not a backup candidate")
     name = candidate.path
@@ -622,12 +652,16 @@ def delete_backup(root: Path, candidate: Candidate) -> dict[str, Any]:
             manifest = _manifest(directory)
             if manifest["backup_id"] != candidate.ref or manifest["sha256"] != candidate.sha256:
                 raise BackupRetentionError("manifest changed since planning")
-            _verify_restorable(directory, manifest)
+            memo = current_memo()
+            if memo is None or not memo.verified(directory, manifest):
+                _verify_restorable(directory, manifest)
         except (OSError, ValueError) as error:
             raise BackupRetentionError(f"backup no longer verifies: {_why(error)}") from error
         companion = _companion(root, name)
         companion_bytes = _tree_bytes(companion) if companion is not None else 0
-        shutil.rmtree(directory)  # does not follow symlinks
+        live = live_now()
+        hide(directory)  # under the exclusive hold: unlistable and unrestorable from here on
+        remove_tree(directory, live=live)  # does not follow symlinks
     result = {
         "ref": candidate.ref,
         "path": name,
@@ -637,12 +671,39 @@ def delete_backup(root: Path, candidate: Candidate) -> dict[str, Any]:
     if companion is not None:
         # The backup is gone whatever happens next: say so, and say what happened to the copies.
         try:
-            shutil.rmtree(companion)  # the config copies kept beside this backup go with it
+            # The config copies kept beside this backup go with it (a few small files).
+            shutil.rmtree(companion)
             result["companion"] = "removed"
         except OSError as error:
             result["companion"] = f"not removed: {_why(error)}"
             result["size_bytes"] = max(0, candidate.size_bytes - companion_bytes)
     return result
+
+
+def finish_deleting(root: Path) -> list[str]:
+    """Finish deletions a stopped pass left (a manifest renamed to ``*.deleting``); returns the
+    names removed. Such a directory is never listed as a backup, so it holds no restore."""
+    finished: list[str] = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return finished
+    for name in names:
+        if is_reserved_backup_name(name):
+            continue
+        directory = root / name
+        if not _plain_dir(directory) or deleting_marker(directory) is None:
+            continue
+        companion = _companion(root, name)
+        try:
+            remove_tree(directory, live=live_now())
+            if companion is not None:
+                shutil.rmtree(companion)  # a few small config copies
+        except OSError as error:
+            log.warning("unfinished backup deletion not removed: %s", _why(error))
+            continue
+        finished.append(name)
+    return finished
 
 
 def verify_candidate(root: Path, candidate: Candidate, cache: VerifyCache | None = None) -> None:
@@ -782,6 +843,42 @@ def plan_backups(
         for entry in unverified:
             if not check(entry):
                 pool = [c for c in pool if c.path != entry.path]
+
+
+def nothing_removable(
+    root: Path,
+    policy: RetentionPolicy,
+    *,
+    now: datetime,
+    free_bytes: Callable[[], int] | int,
+    min_current_main: int = 0,
+) -> bool:
+    """True when no plan could delete a backup, decided from manifests alone (nothing hashed).
+
+    Selection as if every listed bundle restored, protecting only the newest
+    ``min_current_main`` current-schema control database bundles and no rollback point. A real
+    plan can only delete less: a bundle that fails verification leaves the pool, which moves
+    older bundles into the keep floor and frees no bytes, and the real plan protects at least
+    as much. So when this selects nothing, ``plan_backups`` would select nothing either."""
+    entries, _ = list_backups(root, verify=False)
+    protected: set[str] = set()
+    if min_current_main > 0:
+        ordered = sorted(
+            (c for c in entries if series_of(c.path) == MAIN_SERIES),
+            key=lambda c: (_parse_time(c.created_at), c.ref),
+            reverse=True,
+        )
+        counted: set[str] = set()
+        for entry in ordered:
+            if len(counted) >= min_current_main:
+                break
+            if is_current_bundle(root, entry):
+                protected.add(entry.path)
+                counted.add(entry.ref)
+    result = select_backups(
+        entries, policy, now=now, free_bytes=free_bytes, protected=frozenset(protected)
+    )
+    return not any(c.decision == "delete" for c in result)
 
 
 def _rollback_schema_key(root: Path, candidate: Candidate) -> str:

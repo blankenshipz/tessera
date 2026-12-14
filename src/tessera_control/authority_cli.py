@@ -155,7 +155,7 @@ def grant_summary(grant: dict) -> dict:
 
 
 def _transport_class():
-    from .agent_research_review import LocalTransport, ReviewError
+    from .agent_research_review import LocalTransport, transport_error, transport_timeout
 
     class AuthorityTransport(LocalTransport):
         """Relays the control's bounded refusal body (a stable code); carries the identity."""
@@ -170,16 +170,19 @@ def _transport_class():
                 headers=self.request_headers(key),
                 method=method,
             )
+            timeout = transport_timeout(method)
             try:
-                with self.opener.open(request, timeout=30) as response:
+                with self.opener.open(request, timeout=timeout) as response:
                     return response.status, json.loads(response.read(1024 * 1024))
             except urllib.error.HTTPError as error:
                 try:
                     return error.code, json.loads(error.read(8192))
                 except ValueError:
                     return error.code, None
-            except Exception:
-                raise ReviewError("Control service unreachable or refused") from None
+            except Exception as error:
+                raise transport_error(
+                    error, timeout=timeout, mutating=method != "GET", key=key
+                ) from None
 
     return AuthorityTransport
 
@@ -197,6 +200,7 @@ def run_authority(arguments: argparse.Namespace, transport_factory=None) -> int:
         LocalTransport,
         ReviewError,
         control_origin,
+        error_payload,
         read_owner_header,
     )
     from .owner_identity import IdentityError, resolve_identity
@@ -238,7 +242,7 @@ def run_authority(arguments: argparse.Namespace, transport_factory=None) -> int:
             "POST", f"/projects/{project}/agent-authority-grants", body, key
         )
     except ReviewError as error:
-        print(json.dumps({"error": str(error)}, sort_keys=True), file=sys.stderr)
+        print(json.dumps(error_payload(error), sort_keys=True), file=sys.stderr)
         return 1
     if not (200 <= status < 300 and isinstance(response, dict)):
         print(json.dumps(_refusal(status, response), sort_keys=True))

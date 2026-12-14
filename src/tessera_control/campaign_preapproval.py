@@ -14,8 +14,11 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import sqlite3
+import threading
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -47,6 +50,70 @@ WRONG_PROVIDER = "wrong_provider"
 WRONG_PROFILE = "wrong_profile"
 
 _DENIED = "Campaign pre-approval does not authorize this review."
+
+
+# -- memo of immutable event facts (v0.149.0) -------------------------------------------
+# Three lookups scan ``events`` by JSON payload (no usable index). Their answers hang on a
+# row whose recording event is written in that row's own transaction and events are never
+# updated or deleted, so once the row is visible the answer can never change:
+#   - the review delegation an approving owner bound (``REVIEW_DELEGATION_EVENT``, written
+#     with the approval, ``campaign_store`` approve), keyed by approval id;
+#   - the provider and profiles a pre-approval covers (the ``campaign.approved`` event that
+#     inserts approve-body rows, or ``DELEGATED_PREAPPROVAL_EVENT`` written in the delegated
+#     insert's transaction), keyed by pre-approval id.
+# A found event is cached at once. "No event" is cached only from a connection that has
+# written nothing (so its snapshot holds committed rows only): inside the transaction that is
+# inserting the row, the event may not be written yet. Ids are uuids, never reused; the key
+# also names the database file, so another database in the same process never shares an
+# answer. Any memo error falls back to the database read.
+MEMO_MAX = 4096
+_MEMO: OrderedDict[tuple, Any] = OrderedDict()
+_MEMO_LOCK = threading.Lock()
+_MISS = object()
+
+
+def clear_memo() -> None:
+    with _MEMO_LOCK:
+        _MEMO.clear()
+
+
+def _memo_key(connection: sqlite3.Connection, kind: str, key: Any) -> tuple | None:
+    try:
+        if not isinstance(key, str) or not key:
+            return None
+        main = connection.execute("PRAGMA database_list").fetchone()
+        path = main[2] if main is not None else ""
+        if not path:
+            return None  # an in-memory or temporary database: never memoised
+        stat = os.stat(path)
+        return (kind, key, path, stat.st_dev, stat.st_ino)
+    except Exception:  # noqa: BLE001 - any memo error reads the database
+        return None
+
+
+def _memo_get(key: tuple | None) -> Any:
+    if key is None:
+        return _MISS
+    try:
+        with _MEMO_LOCK:
+            return _MEMO.get(key, _MISS)
+    except Exception:  # noqa: BLE001 - any memo error reads the database
+        return _MISS
+
+
+def _memo_put(connection: sqlite3.Connection, key: tuple | None, value: Any, found: bool) -> None:
+    if key is None:
+        return
+    try:
+        if not found and connection.in_transaction and connection.total_changes:
+            return  # an absence seen inside a writing transaction may not be final
+        with _MEMO_LOCK:
+            _MEMO[key] = value
+            _MEMO.move_to_end(key)
+            while len(_MEMO) > MEMO_MAX:
+                _MEMO.popitem(last=False)
+    except Exception:  # noqa: BLE001 - a memo failure never disturbs the caller
+        pass
 
 
 def create_preapproval_schema(connection: sqlite3.Connection) -> None:
@@ -200,11 +267,22 @@ def covered_provider(
 
     An entry approved before alternates could be named (no ``provider_id`` recorded) covers the
     stage's own provider only."""
+    key = _memo_key(connection, "covered_provider", f"{pre['campaign_id']}/{pre['id']}")
+    recorded = _memo_get(key)
+    if recorded is _MISS:
+        recorded, found = _covered_provider_read(connection, pre)
+        _memo_put(connection, key, recorded, found)
+    return recorded or stage_provider_id
+
+
+def _covered_provider_read(
+    connection: sqlite3.Connection, pre: dict[str, Any]
+) -> tuple[str | None, bool]:
     row = connection.execute(
         """SELECT json_extract(p.value, '$.provider_id') AS provider_id
         FROM events e JOIN campaigns c ON c.id=?, json_each(e.payload_json, '$.preapprovals') p
         WHERE e.event_type='campaign.approved' AND e.org_id=c.org_id
-        AND e.project_id=c.project_id AND json_extract(e.payload_json, '$.campaign_id')=c.id
+        AND +e.project_id=c.project_id AND json_extract(e.payload_json, '$.campaign_id')=c.id
         AND json_extract(p.value, '$.id')=? LIMIT 1""",
         (pre["campaign_id"], pre["id"]),
     ).fetchone()
@@ -218,7 +296,7 @@ def covered_provider(
             AND json_extract(e.payload_json, '$.preapproval_id')=? LIMIT 1""",
             (DELEGATED_PREAPPROVAL_EVENT, pre["campaign_id"], pre["id"]),
         ).fetchone()
-    return (row["provider_id"] if row is not None else None) or stage_provider_id
+    return (row["provider_id"] if row is not None else None), row is not None
 
 
 def bound_profiles(placed_stage: Any, entry: Any) -> list[dict[str, str]] | None:
@@ -267,11 +345,24 @@ def recorded_profiles(connection: sqlite3.Connection, pre: dict[str, Any]) -> li
 
     ``None`` for an entry whose candidate listed no alternate profiles (or one approved before
     ADR 0151): it covers its own profile with its ``plan_digest`` only."""
+    key = _memo_key(connection, "recorded_profiles", f"{pre['campaign_id']}/{pre['id']}")
+    recorded = _memo_get(key)
+    if recorded is _MISS:
+        recorded, found = _recorded_profiles_read(connection, pre)
+        _memo_put(connection, key, recorded, found)
+    # A copy: callers may change the list they get without changing the memo.
+    return None if recorded is None else json.loads(recorded)
+
+
+def _recorded_profiles_read(
+    connection: sqlite3.Connection, pre: dict[str, Any]
+) -> tuple[str | None, bool]:
+    """The recorded ``profiles`` JSON text (None when absent) and whether an event was found."""
     row = connection.execute(
         """SELECT json_extract(p.value, '$.profiles') AS profiles
         FROM events e JOIN campaigns c ON c.id=?, json_each(e.payload_json, '$.preapprovals') p
         WHERE e.event_type='campaign.approved' AND e.org_id=c.org_id
-        AND e.project_id=c.project_id AND json_extract(e.payload_json, '$.campaign_id')=c.id
+        AND +e.project_id=c.project_id AND json_extract(e.payload_json, '$.campaign_id')=c.id
         AND json_extract(p.value, '$.id')=? LIMIT 1""",
         (pre["campaign_id"], pre["id"]),
     ).fetchone()
@@ -286,8 +377,8 @@ def recorded_profiles(connection: sqlite3.Connection, pre: dict[str, Any]) -> li
             (DELEGATED_PREAPPROVAL_EVENT, pre["campaign_id"], pre["id"]),
         ).fetchone()
     if row is None or not row["profiles"]:
-        return None
-    return list(json.loads(row["profiles"]))
+        return None, row is not None
+    return json.dumps(list(json.loads(row["profiles"]))), True
 
 
 def _profile_plan_digest(
@@ -550,16 +641,27 @@ def bound_review_delegation(connection: sqlite3.Connection, approval: Any) -> st
         approval_id, campaign_id = approval["id"], approval["campaign_id"]
     except (KeyError, IndexError):
         return None
+    key = _memo_key(connection, "bound_review_delegation", f"{campaign_id}/{approval_id}")
+    found = _memo_get(key)
+    if found is _MISS:
+        found, seen = _bound_review_delegation_read(connection, approval_id, campaign_id)
+        _memo_put(connection, key, found, seen)
+    return found
+
+
+def _bound_review_delegation_read(
+    connection: sqlite3.Connection, approval_id: str, campaign_id: str
+) -> tuple[str | None, bool]:
     row = connection.execute(
-        """SELECT e.payload_json FROM events e JOIN campaigns c ON c.project_id = e.project_id
+        """SELECT e.payload_json FROM events e JOIN campaigns c ON c.project_id = +e.project_id
         WHERE c.id=? AND e.event_type=? AND json_extract(e.payload_json,'$.campaign_id')=?
         AND json_extract(e.payload_json,'$.approval_id')=? ORDER BY e.cursor LIMIT 1""",
         (campaign_id, REVIEW_DELEGATION_EVENT, campaign_id, approval_id),
     ).fetchone()
     if row is None:
-        return None
+        return None, False
     value = json.loads(row[0]).get("delegation_id")
-    return value if isinstance(value, str) else None
+    return (value if isinstance(value, str) else None), True
 
 
 def delegated_review_reasons(
@@ -597,7 +699,51 @@ def delegated_review_reasons(
     return list(evaluate_review(connection, delegation, campaign, stage, kind, now=now).reasons)
 
 
-def record_delegated_preapproval(
+BASIS_CHANGED = "basis_changed"
+
+
+@dataclass(frozen=True)
+class DelegatedPlan:
+    """What ``plan_delegated_preapproval`` read: the stage's existing row, or a proposal with
+    the basis it was derived from, or the reasons nothing is recorded (both None then)."""
+
+    existing: dict[str, Any] | None
+    proposal: dict[str, Any] | None
+    basis: dict[str, Any] | None
+    reasons: tuple[str, ...] = ()
+
+
+def _delegated_basis(
+    connection: sqlite3.Connection,
+    campaign_id: str,
+    approval_id: str,
+    stage_key: str,
+    delegation_id: str,
+) -> dict[str, Any] | None:
+    """The rows a delegated pre-approval was derived from, each read by primary key."""
+    campaign = connection.execute(
+        "SELECT budget_cap_cents, status, org_id FROM campaigns WHERE id=?", (campaign_id,)
+    ).fetchone()
+    approval = connection.execute(
+        "SELECT status, expires_at FROM campaign_approvals WHERE id=? AND campaign_id=?",
+        (approval_id, campaign_id),
+    ).fetchone()
+    if campaign is None or approval is None:
+        return None
+    delegation = connection.execute(
+        """SELECT id, terms_digest, expires_at, status, revision, revoked_at
+        FROM approval_delegations WHERE id=? AND org_id=?""",
+        (delegation_id, campaign["org_id"]),
+    ).fetchone()
+    return {
+        "campaign": dict(campaign),
+        "approval": dict(approval),
+        "delegation": None if delegation is None else dict(delegation),
+        "placed_provider": placed_provider(connection, campaign_id, stage_key),
+    }
+
+
+def plan_delegated_preapproval(
     connection: sqlite3.Connection,
     *,
     campaign_id: str,
@@ -605,35 +751,37 @@ def record_delegated_preapproval(
     stage_key: str,
     digests: dict[str, str],
     alternate_profiles: list[dict[str, str]] | None = None,
-) -> tuple[dict[str, Any] | None, list[str]]:
-    """Inside the runner's write transaction, at a stage's first review stop: record the review
-    pre-approval the delegation the campaign was approved under writes for this stage, or the
-    reasons it does not (nothing is written then).
+) -> DelegatedPlan:
+    """Every read of a delegated review pre-approval (ADR 0150), on a read snapshot: the
+    stage's existing row, or the row the delegation the campaign was approved under writes
+    for this stage with the basis it was derived from, or the reasons it writes none.
 
     The row is the same one an approve body records (ADR 0044) and is enforced by the same
     exact-digest ``evaluate``. ``alternate_profiles`` names every profile the approved spec
     lists, the candidate's own first (``plan_digest`` binds it), with each other one's plan
     digest (ADR 0151); they are returned as ``profiles`` for the caller to record on the event,
     and bind ``UNCOVERED_DIGEST`` when the plan kind is not covered. The digests are the ones
-    the runner itself derives from the
-    approved spec and profile, a kind the rule does not cover binds ``UNCOVERED_DIGEST``, the
-    attempt cap is the stage's own hold (never the rule's larger cap), the total is the
-    smaller of the campaign's cap and the delegation's per-run cap, and it expires with the
-    approval or the delegation, whichever is first. Returns (row, []) or (None, reasons)."""
+    the runner itself derives from the approved spec and profile, a kind the rule does not
+    cover binds ``UNCOVERED_DIGEST``, the attempt cap is the stage's own hold (never the rule's
+    larger cap), the total is the smaller of the campaign's cap and the delegation's per-run
+    cap, and it expires with the approval or the delegation, whichever is first."""
     from .delegation_rules import parse_terms
+
+    def refused(*reasons: str) -> DelegatedPlan:
+        return DelegatedPlan(None, None, None, tuple(reasons))
 
     campaign = connection.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
     approval = connection.execute(
         "SELECT * FROM campaign_approvals WHERE id=? AND campaign_id=?", (approval_id, campaign_id)
     ).fetchone()
     if campaign is None or approval is None or approval["status"] != "active":
-        return None, [APPROVAL_INACTIVE]
+        return refused(APPROVAL_INACTIVE)
     delegation_id = _delegation_of(approval, connection)
     if delegation_id is None:
-        return None, [NO_PREAPPROVAL]
+        return refused(NO_PREAPPROVAL)
     existing = stage_preapproval(connection, approval_id, stage_key)
     if existing is not None:
-        return existing, []
+        return DelegatedPlan(existing, None, None)
     now = _parse_utc(utc_now())
     covered = []
     reasons: list[str] = []
@@ -643,22 +791,21 @@ def record_delegated_preapproval(
             covered.append(kind)
         reasons += [code for code in found if code not in reasons]
     if not covered:
-        return None, reasons
+        return refused(*reasons)
     delegation = connection.execute(
         "SELECT * FROM approval_delegations WHERE id=? AND org_id=?",
         (delegation_id, campaign["org_id"]),
     ).fetchone()
     if delegation is None:
-        return None, ["delegation_missing"]
+        return refused("delegation_missing")
     terms = parse_terms(delegation)
-    exposure = _stage_exposure(
-        connection, campaign, stage_key, placed_provider(connection, campaign_id, stage_key)
-    )
+    placed = placed_provider(connection, campaign_id, stage_key)
+    exposure = _stage_exposure(connection, campaign, stage_key, placed)
     if terms is None or exposure is None:
-        return None, ["delegation_terms_invalid"]
+        return refused("delegation_terms_invalid")
     total = min(int(campaign["budget_cap_cents"]), terms.per_run_cap_cents)
     if exposure < 1 or total < exposure:
-        return None, ["review_cap_exceeded"]
+        return refused("review_cap_exceeded")
     expires = min(
         (approval["expires_at"], delegation["expires_at"]), key=lambda value: _parse_utc(value)
     )
@@ -667,7 +814,7 @@ def record_delegated_preapproval(
         KIND_PLAN: digests["plan_digest"],
         KIND_SOURCE_USE: digests["source_use_digest"],
     }
-    row = {
+    row: dict[str, Any] = {
         "id": "preapproval_" + uuid.uuid4().hex,
         "campaign_id": campaign_id,
         "approval_id": approval_id,
@@ -682,14 +829,6 @@ def record_delegated_preapproval(
         "expires_at": _utc(expires),
         "created_at": utc_now(),
     }
-    connection.execute(
-        """INSERT INTO campaign_review_preapprovals (id, campaign_id, approval_id,
-        stage_key, source_digest, plan_digest, source_use_digest, max_attempt_cents,
-        max_total_cents, expires_at, created_at) VALUES (:id,:campaign_id,:approval_id,
-        :stage_key,:source_digest,:plan_digest,:source_use_digest,:max_attempt_cents,
-        :max_total_cents,:expires_at,:created_at)""",
-        row,
-    )
     row["covered_kinds"] = covered
     if alternate_profiles:
         plan_covered = KIND_PLAN in covered
@@ -709,7 +848,86 @@ def record_delegated_preapproval(
         ]
     row["delegation_id"] = delegation["id"]
     row["terms_digest"] = delegation["terms_digest"]
+    basis = _delegated_basis(connection, campaign_id, approval_id, stage_key, delegation["id"])
+    if basis is None or basis["placed_provider"] != placed:
+        return refused(BASIS_CHANGED)
+    return DelegatedPlan(None, row, basis)
+
+
+def commit_delegated_preapproval(
+    connection: sqlite3.Connection, plan: DelegatedPlan
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Inside the runner's short write transaction: record a planned delegated pre-approval.
+
+    No event scan here: the basis rows are re-read by primary key and must equal the plan's
+    exactly, or nothing is written and ``(None, ["basis_changed"])`` is returned (not a
+    decline: the next pass plans again). A row already recorded for the stage is returned
+    unchanged (idempotent). The row authorizes nothing by itself: every use runs the full
+    ``evaluate`` and the cap sum inside ``authorize_delegated``'s own write transaction."""
+    if plan.proposal is None:
+        return plan.existing, list(plan.reasons)
+    proposal = plan.proposal
+    basis = _delegated_basis(
+        connection,
+        proposal["campaign_id"],
+        proposal["approval_id"],
+        proposal["stage_key"],
+        proposal["delegation_id"],
+    )
+    if basis is None or basis != plan.basis:
+        return None, [BASIS_CHANGED]
+    existing = stage_preapproval(connection, proposal["approval_id"], proposal["stage_key"])
+    if existing is not None:
+        return existing, []
+    row = dict(proposal)
+    row["created_at"] = utc_now()
+    connection.execute(
+        """INSERT INTO campaign_review_preapprovals (id, campaign_id, approval_id,
+        stage_key, source_digest, plan_digest, source_use_digest, max_attempt_cents,
+        max_total_cents, expires_at, created_at) VALUES (:id,:campaign_id,:approval_id,
+        :stage_key,:source_digest,:plan_digest,:source_use_digest,:max_attempt_cents,
+        :max_total_cents,:expires_at,:created_at)""",
+        {
+            key: row[key]
+            for key in (
+                "id",
+                "campaign_id",
+                "approval_id",
+                "stage_key",
+                "source_digest",
+                "plan_digest",
+                "source_use_digest",
+                "max_attempt_cents",
+                "max_total_cents",
+                "expires_at",
+                "created_at",
+            )
+        },
+    )
     return row, []
+
+
+def record_delegated_preapproval(
+    connection: sqlite3.Connection,
+    *,
+    campaign_id: str,
+    approval_id: str,
+    stage_key: str,
+    digests: dict[str, str],
+    alternate_profiles: list[dict[str, str]] | None = None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """``plan_delegated_preapproval`` then ``commit_delegated_preapproval`` on one connection
+    (inside a write transaction). Returns (row, []) or (None, reasons); nothing is written on
+    a refusal."""
+    plan = plan_delegated_preapproval(
+        connection,
+        campaign_id=campaign_id,
+        approval_id=approval_id,
+        stage_key=stage_key,
+        digests=digests,
+        alternate_profiles=alternate_profiles,
+    )
+    return commit_delegated_preapproval(connection, plan)
 
 
 def _utc(value: str) -> str:

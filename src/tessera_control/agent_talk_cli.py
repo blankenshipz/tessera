@@ -148,7 +148,10 @@ def run(arguments: argparse.Namespace, transport_factory=None, out=print, sleep=
         LocalTransport,
         ReviewError,
         control_origin,
+        error_payload,
         read_owner_header,
+        transport_error,
+        transport_timeout,
     )
     from .owner_identity import IdentityError, resolve_identity
 
@@ -170,16 +173,19 @@ def run(arguments: argparse.Namespace, transport_factory=None, out=print, sleep=
                 headers=self.request_headers(key),
                 method=method,
             )
+            timeout = transport_timeout(method)
             try:
-                with self.opener.open(request, timeout=30) as response:
+                with self.opener.open(request, timeout=timeout) as response:
                     return response.status, json.loads(response.read(8 * 1024 * 1024))
             except urllib.error.HTTPError as error:
                 try:
                     return error.code, json.loads(error.read(65536))
                 except ValueError:
                     return error.code, None
-            except Exception:
-                raise ReviewError("Control service unreachable or refused") from None
+            except Exception as error:
+                raise transport_error(
+                    error, timeout=timeout, mutating=method != "GET", key=key
+                ) from None
 
     def fail(status, body) -> int:
         print(json.dumps({"status": status, "body": body}, sort_keys=True), file=sys.stderr)
@@ -227,7 +233,7 @@ def run(arguments: argparse.Namespace, transport_factory=None, out=print, sleep=
             call = ("POST", f"{base}/agents/{agent}/{action}", {"reason": arguments.reason}, key)
         status, body = transport(*call)
     except ReviewError as error:
-        print(json.dumps({"error": str(error)}, sort_keys=True), file=sys.stderr)
+        print(json.dumps(error_payload(error), sort_keys=True), file=sys.stderr)
         return 1
     if not 200 <= status < 300:
         return fail(status, body)
