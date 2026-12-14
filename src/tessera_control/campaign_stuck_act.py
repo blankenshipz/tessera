@@ -53,6 +53,7 @@ from .campaign_models import TERMINAL_CAMPAIGN
 from .campaign_unclaimed_recovery import AUTOMATIC_REQUESTER, REQUEST_EVENT, assess_campaign
 from .grant_release import campaign_actor
 from .salad_retryable_reconcile import _guardian_reader, guardian_read, retryable_refusal
+from .sqlite_diagnostics import loop_error_label
 from .store import Store, StoreError, _connect, canonical_digest
 
 log = logging.getLogger(__name__)
@@ -447,7 +448,7 @@ def make_pass(
         try:
             summary = act_once(database_path, settings, campaigns, retryable)
         except Exception as error:  # noqa: BLE001 - never crash the scanner; log no payloads
-            log.warning("stuck acting pass failed: %s", type(error).__name__)
+            log.warning("stuck acting pass failed: %s", loop_error_label(error))
             return
         if summary[ACTED] or summary[WOULD_ACT] or summary["capped"]:
             log.info("stuck acting pass (%s): %s", settings.mode, summary)

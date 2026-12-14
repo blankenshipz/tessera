@@ -318,6 +318,13 @@ def _read_only_uri(path: Path, immutable: bool) -> str:
     return path.absolute().as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
 
 
+# Bounds on the diagnostic detail a failed snapshot validation carries (ADR 0311).
+_INTEGRITY_ROWS = 20
+_FOREIGN_KEY_ROWS = 1000
+_FOREIGN_KEY_SHOWN = 5
+_DETAIL_TEXT = 200
+
+
 def _validate_snapshot(
     path: Path, start: float | None = None, *, immutable: bool = False
 ) -> tuple[int, int]:
@@ -346,9 +353,28 @@ def _validate_snapshot(
                 raise StoreError("Backup schema does not match supported control tables.")
         if actual_triggers != expected_triggers:
             raise StoreError("Backup schema does not match supported control tables.")
-        integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
-        if integrity != "ok" or connection.execute("PRAGMA foreign_key_check").fetchone():
-            raise StoreError("Backup database integrity validation failed.")
+        # Bounded: at most _INTEGRITY_ROWS problems are reported, each truncated.
+        integrity = [
+            str(row[0])[:_DETAIL_TEXT]
+            for row in connection.execute(f"PRAGMA integrity_check({_INTEGRITY_ROWS})")
+        ]
+        foreign = connection.execute("PRAGMA foreign_key_check").fetchmany(_FOREIGN_KEY_ROWS)
+        if integrity != ["ok"] or foreign:
+            failure = StoreError("Backup database integrity validation failed.")
+            # Diagnostic detail for the scheduled pass's receipt (ADR 0311); the message stays
+            # fixed text. integrity_check's own words and table names only: no paths, no rows.
+            failure.details = {  # type: ignore[attr-defined]
+                "integrity": [] if integrity == ["ok"] else integrity,
+                "foreign_key": {
+                    "count": len(foreign),
+                    "truncated": len(foreign) >= _FOREIGN_KEY_ROWS,
+                    "first": [
+                        [str(row[0])[:_DETAIL_TEXT], str(row[2])[:_DETAIL_TEXT]]
+                        for row in foreign[:_FOREIGN_KEY_SHOWN]
+                    ],
+                },
+            }
+            raise failure
         schema = connection.execute("SELECT schema_version FROM schema_meta").fetchall()
         recovery = connection.execute("SELECT singleton,state FROM control_recovery").fetchall()
         if (
@@ -362,7 +388,13 @@ def _validate_snapshot(
         return schema[0][0], watermark
     except sqlite3.Error as error:
         _deadline(start)
-        raise StoreError("Backup database validation failed.") from error
+        failure = StoreError("Backup database validation failed.")
+        failure.details = {  # type: ignore[attr-defined]
+            "error_type": type(error).__name__,
+            "sqlite_errorname": getattr(error, "sqlite_errorname", None),
+            "sqlite_errorcode": getattr(error, "sqlite_errorcode", None),
+        }
+        raise failure from error
     finally:
         connection.close()
 

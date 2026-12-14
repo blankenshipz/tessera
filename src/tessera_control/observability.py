@@ -217,6 +217,9 @@ def _scheduled_backup_health(
             alerts.append({"code": "scheduled_backup_failed", "severity": "critical"})
         elif scheduled["status"] == "refused":
             alerts.append({"code": "scheduled_backup_refused", "severity": "warning"})
+        if (scheduled.get("deferred") or {}).get("alert"):
+            # Deferred for database errors longer than its bound (ADR 0311).
+            alerts.append({"code": "scheduled_backup_deferred", "severity": "warning"})
         if scheduled["quarantined_count_7d"]:
             alerts.append({"code": "backup_quarantined", "severity": "warning"})
         if scheduled["enabled"] and not scheduled["retention_rule_set"]:

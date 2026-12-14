@@ -46,6 +46,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from .sqlite_diagnostics import loop_error_label
 from .store import canonical_digest
 
 log = logging.getLogger(__name__)
@@ -198,7 +199,7 @@ def release_settled_frames(
         except _LeaseLost:
             raise
         except Exception as error:  # noqa: BLE001 - unreceipted: asked again next sweep
-            log.error("guardian frame release receipt failed: %s", type(error).__name__)
+            log.error("guardian frame release receipt failed: %s", loop_error_label(error))
 
     for row in _pending(runner, limit, now):
         if monotonic() - started >= budget_seconds:
@@ -218,7 +219,7 @@ def release_settled_frames(
         except _LeaseLost:
             raise
         except Exception as error:  # noqa: BLE001 - a failed ask is retried after its backoff
-            log.error("guardian frame release ask failed: %s", type(error).__name__)
+            log.error("guardian frame release ask failed: %s", loop_error_label(error))
             result = {"outcome": "unavailable", "code": None}
         batch.append((row, reservation, unclaimed, result))
         if len(batch) >= RECEIPT_BATCH:

@@ -114,3 +114,10 @@ gating including `scheduled_backup_prune: false`, an unset knob on a policy with
 an explicit opt-in, the `run` gate and the `tick` integration), plus the existing retention, scheduled
 backup, disk guard, disk/backup health and recovery suites. Operator documentation:
 `docs/recovery.md`.
+
+## Amendment (ADR 0311)
+
+The pressure prune removes quarantined failed-backup evidence before planning any backup
+deletion, and the scheduled pass runs one disk-pressure prune before writing when the new
+backup would land below `disk_free_min_bytes` (floor: two verified current-schema backups). See
+ADR 0311.

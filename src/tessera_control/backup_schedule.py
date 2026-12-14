@@ -27,7 +27,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import deploy_state, disk_guard, maintenance_lock, recovery, storage_retention
+from . import (
+    deploy_state,
+    disk_guard,
+    maintenance_lock,
+    recovery,
+    sqlite_diagnostics,
+    storage_retention,
+)
 from .storage_retention_backups import (
     _tree_bytes,
     newest_verified_current,
@@ -35,12 +42,16 @@ from .storage_retention_backups import (
 from .storage_retention_models import (
     AUTO_PREFIX,
     RetentionPolicy,
+    disk_pressure_enabled,
     prune_enabled,
     receipt_dir,
     scheduled_enabled,
 )
 from .storage_retention_quarantine import (
+    FAILED_BACKUP_KEEP,
+    REASON_FRESH_FAILED,
     REASON_FRESH_UNVERIFIED,
+    drop_failed_backups,
     plan_quarantine,
     purge_quarantine,
     quarantine,
@@ -56,6 +67,20 @@ RETRY_AFTER = timedelta(hours=1)
 _SCAN_LIMIT = 20  # receipts read when looking for the last attempt
 _RECEIPT_BYTES = 1 << 20
 _STAMP = "%Y%m%dT%H%M%SZ"
+# ADR 0311: a database error of the kind ``sqlite_diagnostics.defers_backup`` counts, noted in
+# this process within DEFER_WINDOW, defers a scheduled backup; continuous deferral longer than
+# DEFER_ALERT_AFTER (or with no good backup within DEFER_STALE_AFTER) raises an alert.
+DEFER_WINDOW = timedelta(minutes=5)
+DEFER_ALERT_AFTER = timedelta(hours=6)
+DEFER_STALE_AFTER = timedelta(hours=24)
+REASON_DEFERRED = "control_db_errors_recent"
+# Skips that only mean another pass was busy: they do not end a deferral streak.
+_BUSY_REASONS = frozenset({"maintenance_busy", "pass_busy"})
+_DEFER_LOCK = threading.Lock()
+# A backup over its size or count bound fails the same way again: never retried (ADR 0311).
+_SIZE_LIMIT_PREFIX = "Backup exceeds"
+_DETAIL_ROWS = 20
+_DETAIL_TEXT = 200
 
 
 def _now() -> datetime:
@@ -70,6 +95,12 @@ def live_watermark(state_dir: Path) -> int:
         return int(connection.execute("SELECT COALESCE(MAX(cursor), 0) FROM events").fetchone()[0])
     finally:
         connection.close()
+
+
+def _recent_db_errors() -> list[str]:
+    """Database errors this process noted within ``DEFER_WINDOW`` (empty in another process,
+    such as the CLI: the recorder lives in the serve process's memory)."""
+    return sqlite_diagnostics.recent_database_errors(DEFER_WINDOW.total_seconds())
 
 
 def _backup_unrecorded(state_dir: Path, output: Path, *, max_bytes: int) -> dict[str, Any]:
@@ -90,6 +121,8 @@ class Deps:
     # Operator backup health is written only once the outcome is known: success after the
     # fresh bundle verifies, failure when the backup or its verification fails.
     health: Callable[..., None] = recovery.record_backup_health
+    # Names of recent database errors in this process; any defers the backup (ADR 0311).
+    recent_db_errors: Callable[[], list[str]] = _recent_db_errors
 
 
 def _parse(value: Any) -> datetime | None:
@@ -226,6 +259,7 @@ class _Pass:
             ("scheduled_backup_failed", status == "failed"),
             ("scheduled_backup_refused", status == "refused"),
             ("backup_quarantined", bool(self.receipt["quarantined"])),
+            ("scheduled_backup_retried", bool((self.receipt["backup"] or {}).get("retried"))),
         ):
             if wanted and code not in alerts:
                 alerts.append(code)
@@ -361,12 +395,84 @@ def _fsync_dir(path: Path) -> None:
         os.close(descriptor)
 
 
-def _make_backup(
-    state_dir: Path, policy: RetentionPolicy, run: _Pass, root: Path, max_bytes: int
+def _text(value: Any) -> str | None:
+    return None if value is None else str(value)[:_DETAIL_TEXT]
+
+
+def _code(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _failure_detail(stage: str, error: BaseException) -> dict[str, Any]:
+    """Bounded, path-free detail of a failed backup or fresh verification (ADR 0311): the error
+    class, the SQLite error name and code when one is in the chain, and the integrity_check /
+    foreign_key_check summary ``recovery._validate_snapshot`` attaches. Never a message text."""
+    detail: dict[str, Any] = {
+        "stage": stage,
+        "error_type": type(error).__name__,
+        "cause_type": None,
+        "sqlite_errorname": None,
+        "sqlite_errorcode": None,
+    }
+    extra = getattr(error, "details", None)
+    extra = extra if isinstance(extra, dict) else {}
+    fields = {**sqlite_diagnostics.sqlite_error_fields(error), **extra}
+    if fields.get("error_type") is not None:
+        detail["cause_type"] = _text(fields["error_type"])
+    detail["sqlite_errorname"] = _text(fields.get("sqlite_errorname"))
+    detail["sqlite_errorcode"] = _code(fields.get("sqlite_errorcode"))
+    integrity = extra.get("integrity")
+    if isinstance(integrity, list):
+        detail["integrity"] = [str(row)[:_DETAIL_TEXT] for row in integrity[:_DETAIL_ROWS]]
+    foreign = extra.get("foreign_key")
+    if isinstance(foreign, dict):
+        first = foreign.get("first")
+        detail["foreign_key"] = {
+            "count": _code(foreign.get("count")),
+            "truncated": bool(foreign.get("truncated")),
+            "first": [
+                [_text(pair[0]), _text(pair[1])]
+                for pair in (first if isinstance(first, list) else [])[:5]
+                if isinstance(pair, list | tuple) and len(pair) == 2
+            ],
+        }
+    return detail
+
+
+def _size_limited(reason: Any) -> bool:
+    """Whether a failure was the backup outgrowing its size or count bound."""
+    return isinstance(reason, str) and reason.startswith(_SIZE_LIMIT_PREFIX)
+
+
+def _keep_evidence(
+    run: _Pass, root: Path, staging: Path, reason: str, failure: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Move a failed staging directory into the quarantine as evidence and keep only the newest
+    ``FAILED_BACKUP_KEEP`` such entries. ``None`` when it could not be moved."""
+    try:
+        item = {
+            "name": staging.name,
+            "reason": reason,
+            "check": "fresh",
+            "fingerprint": fingerprint(staging),
+            "diagnostic": failure,
+        }
+        moved = quarantine(root, item, now=run.now, run_id=run.run_id)
+    except (Exception, FingerprintError) as error:  # noqa: BLE001 - evidence is best effort
+        log.error("failed backup evidence not kept: %s", type(error).__name__)
+        return None
+    run.receipt["quarantined"].append(moved)
+    dropped = drop_failed_backups(root, keep=FAILED_BACKUP_KEEP, why="superseded", now=run.now)
+    if dropped:
+        run.receipt.setdefault("evidence_dropped", []).extend(dropped)
+    return moved
+
+
+def _attempt(
+    state_dir: Path, run: _Pass, root: Path, max_bytes: int, stamp: str
 ) -> tuple[str, str | None]:
-    """Backup into staging, verify, rename into place. Returns ``(status, reason)``."""
+    """One backup into staging, verify, rename into place. Returns ``(status, reason)``."""
     deps = run.deps
-    stamp = run.now.astimezone(UTC).strftime(_STAMP)
     staging, final = root / f".backup-auto-{stamp}.partial", root / f"{AUTO_PREFIX}{stamp}"
     if os.path.lexists(final) or os.path.lexists(staging):
         return "failed", "backup_name_in_use"
@@ -374,15 +480,21 @@ def _make_backup(
         manifest = deps.backup(state_dir, staging, max_bytes=max_bytes)
     except Exception as error:  # noqa: BLE001 - recorded, the pass ends as failed
         reason = storage_retention._reason(error)
+        failure = _failure_detail("backup_state", error)
         deps.health(state_dir, manifest=None, failure=True)
-        removed = False
+        removed, evidence = False, None
+        too_big = _size_limited(reason)
         if os.path.lexists(staging) and not (staging / "manifest.json").exists():
-            # Nothing restorable was ever in it and this pass made it: do not leak the space.
-            try:
-                shutil.rmtree(staging)
-                removed = True
-            except OSError:
-                pass
+            if not too_big and (staging / recovery.BACKUP_DATABASE).exists():
+                # A snapshot was written: keep it, bounded, for an operator to inspect.
+                evidence = _keep_evidence(run, root, staging, REASON_FRESH_FAILED, failure)
+            if evidence is None:
+                # Nothing to inspect (or it could not be moved): do not leak the space.
+                try:
+                    shutil.rmtree(staging)
+                    removed = True
+                except OSError:
+                    pass
         run.receipt["backup"] = {
             "name": final.name,
             "backup_id": None,
@@ -393,7 +505,12 @@ def _make_backup(
             "verified": False,
             "verify_error": reason,
             "staging_removed": removed,
+            "failure": failure,
+            "evidence": None if evidence is None else evidence.get("moved_to"),
         }
+        if too_big:
+            # A snapshot as large as the bound is not kept as evidence: the detail is enough.
+            run.receipt["backup"]["evidence_dropped"] = "size_limit"
         return "failed", f"backup_failed: {reason}"
     run.receipt["backup"] = {
         "name": final.name,
@@ -410,20 +527,20 @@ def _make_backup(
         deps.verify(staging)
     except Exception as error:  # noqa: BLE001 - an unverified fresh bundle is set aside
         reason = storage_retention._reason(error)
+        failure = _failure_detail("fresh_verify", error)
         deps.health(state_dir, manifest=None, failure=True)
         run.receipt["backup"]["verify_error"] = reason
-        try:
-            item = {
-                "name": staging.name,
-                "reason": REASON_FRESH_UNVERIFIED,
-                "check": "fresh",
-                "fingerprint": fingerprint(staging),
-            }
-            run.receipt["quarantined"].append(
-                quarantine(root, item, now=run.now, run_id=run.run_id)
-            )
-        except (Exception, FingerprintError) as moving:  # noqa: BLE001
-            run.receipt["backup"]["quarantine_error"] = storage_retention._reason(moving)
+        run.receipt["backup"]["failure"] = failure
+        if _size_limited(reason):
+            # Over the restore size bound: not kept as evidence (and not retried).
+            shutil.rmtree(staging, ignore_errors=True)
+            run.receipt["backup"]["evidence"] = None
+            run.receipt["backup"]["evidence_dropped"] = "size_limit"
+            return "failed", f"fresh_backup_unverified: {reason}"
+        evidence = _keep_evidence(run, root, staging, REASON_FRESH_UNVERIFIED, failure)
+        run.receipt["backup"]["evidence"] = None if evidence is None else evidence.get("moved_to")
+        if evidence is None:
+            run.receipt["backup"]["quarantine_error"] = "QuarantineError"
         return "failed", f"fresh_backup_unverified: {reason}"
     os.rename(staging, final)
     _fsync_dir(root)
@@ -431,6 +548,66 @@ def _make_backup(
     run.receipt["backup"]["verified"] = True
     deps.health(state_dir, manifest=manifest, failure=False)
     return "complete", None
+
+
+def _retry_stamp(run: _Pass, root: Path, first: str) -> str:
+    """A second staging/final name for the retry, later than the first attempt's."""
+    moment = max(run.clock(), run.now + timedelta(seconds=1)).astimezone(UTC)
+    for _ in range(10):
+        stamp = moment.strftime(_STAMP)
+        if stamp != first and not (
+            os.path.lexists(root / f".backup-auto-{stamp}.partial")
+            or os.path.lexists(root / f"{AUTO_PREFIX}{stamp}")
+        ):
+            return stamp
+        moment += timedelta(seconds=1)
+    return moment.strftime(_STAMP)
+
+
+def _make_backup(
+    state_dir: Path,
+    run: _Pass,
+    root: Path,
+    max_bytes: int,
+    room: Callable[[], dict[str, Any]],
+    stop: threading.Event | None,
+) -> tuple[str, str | None]:
+    """Back up, and after a failed backup or fresh verification try exactly once more in a new
+    staging name (ADR 0311). The pass fails only when the retry fails or cannot run."""
+    stamp = run.now.astimezone(UTC).strftime(_STAMP)
+    status, reason = _attempt(state_dir, run, root, max_bytes, stamp)
+    if status == "complete" or reason == "backup_name_in_use":
+        return status, reason
+    first = run.receipt["backup"]
+    if _size_limited(first.get("verify_error")):
+        # Like over_cap: the database outgrew the bound, so a second copy would fail the same
+        # way after copying as much again.
+        first["retry"] = {"status": "skipped", "reason": "size_limit"}
+        run.save()
+        return status, reason
+    run.save()
+    if stop is not None and stop.is_set():
+        first["retry"] = {"status": "skipped", "reason": "stopping"}
+        return status, reason
+    check = room()
+    if not check.get("ok"):
+        # A good backup beats evidence: free the quarantined failed backup, then look again.
+        dropped = drop_failed_backups(root, keep=0, why="evidence_dropped_for_room", now=run.now)
+        if dropped:
+            run.receipt.setdefault("evidence_dropped", []).extend(dropped)
+            first["evidence_dropped_for_room"] = True
+            check = room()
+    if not check.get("ok"):
+        first["retry"] = {"status": "refused", "reason": str(check.get("reason"))}
+        return status, reason
+    second, why = _attempt(state_dir, run, root, max_bytes, _retry_stamp(run, root, stamp))
+    record = run.receipt["backup"] if run.receipt["backup"] is not first else None
+    if record is None:  # the retry never started (its name was taken)
+        first["retry"] = {"status": "failed", "reason": why}
+        return status, reason
+    record["first_attempt"] = {"reason": reason, **first}
+    record["retried"] = True
+    return second, why
 
 
 def _pass_lock(state_dir: Path):
@@ -461,6 +638,10 @@ def _pass(
             return run.skip(why)
     if stop is not None and stop.is_set():
         return run.finish("skipped", "stopping")
+    if apply:
+        recent = deps.recent_db_errors()
+        if recent:
+            return _defer(state_dir, run, recent)
     stack = ExitStack()
     try:
         stack.enter_context(maintenance_lock.shared(state_dir))
@@ -473,6 +654,174 @@ def _pass(
             except BlockingIOError:
                 return run.finish("skipped", "pass_busy")
         return _locked_pass(state_dir, policy, run, apply=apply, force=force, stop=stop, deps=deps)
+
+
+def _defer(state_dir: Path, run: _Pass, recent: list[str]) -> dict[str, Any]:
+    """End the pass skipped because this process saw database errors recently (ADR 0311).
+
+    Not an attempt: the next tick is still due. A run of deferrals folds into one receipt
+    (``repeat_count``), and the ``scheduled_backup_deferred`` alert is raised once it has lasted
+    ``DEFER_ALERT_AFTER`` or the last good pass is older than ``DEFER_STALE_AFTER``."""
+    with _DEFER_LOCK:
+        return _defer_locked(state_dir, run, recent)
+
+
+def _streak_start(state_dir: Path, mode: str) -> tuple[Path | None, dict[str, Any] | None, Any]:
+    """The receipt to fold into (the newest, when it is a deferral) and the streak's ``since``.
+
+    ``maintenance_busy``/``pass_busy`` skips in the middle of a streak are passed over, so they
+    neither end the streak nor reset ``since``; any other receipt ends it."""
+    paths = _receipts(state_dir)
+    for index, path in enumerate(paths[:_SCAN_LIMIT]):
+        receipt = _read_receipt(path)
+        if receipt is None or receipt.get("mode") != mode:
+            continue
+        if receipt.get("status") == "skipped" and receipt.get("reason") in _BUSY_REASONS:
+            continue
+        if receipt.get("status") == "skipped" and receipt.get("reason") == REASON_DEFERRED:
+            since = _parse((receipt.get("deferred") or {}).get("since"))
+            return (path, receipt, since) if index == 0 else (None, None, since)
+        break
+    return None, None, None
+
+
+def _defer_locked(state_dir: Path, run: _Pass, recent: list[str]) -> dict[str, Any]:
+    # The read-modify-write of the folded receipt runs under _DEFER_LOCK, so two passes in this
+    # process (timer and a manual API pass) cannot interleave it. Only the serve process can
+    # defer (the recorder is in-process), so no other process folds the same receipt. Should a
+    # write still race, the cost is one lost ``repeat_count`` increment: ``since`` is always
+    # carried forward from the streak's receipt, never recomputed from a count.
+    names = [str(name)[:40] for name in recent]
+    path, folded, carried = _streak_start(state_dir, run.receipt["mode"])
+    since = carried or run.now
+    last_good = None
+    for receipt in latest_receipts(state_dir, _SCAN_LIMIT):
+        if receipt.get("status") == "complete" or receipt.get("reason") == "up_to_date":
+            last_good = _parse(receipt.get("finished_at")) or _parse(receipt.get("started_at"))
+            break
+    alert = run.now - since >= DEFER_ALERT_AFTER or (
+        last_good is not None and run.now - last_good >= DEFER_STALE_AFTER
+    )
+    deferred = {
+        "since": since.isoformat(),
+        "last_seen_at": run.now.isoformat(),
+        "window_seconds": int(DEFER_WINDOW.total_seconds()),
+        "errors": len(names),
+        "error_names": sorted(set(names))[:5],
+        "alert": alert,
+    }
+    log.warning(
+        "scheduled backup deferred: %d recent control database errors (%s)",
+        len(names),
+        " ".join(deferred["error_names"]),
+    )
+    if folded is not None and path is not None and run.persist:
+        count = folded.get("repeat_count")
+        folded["repeat_count"] = (count if isinstance(count, int) else 1) + 1
+        folded["deferred"] = deferred
+        folded["finished_at"] = run.clock().isoformat()
+        alerts = [a for a in folded.get("alerts") or [] if a != "scheduled_backup_deferred"]
+        folded["alerts"] = alerts + (["scheduled_backup_deferred"] if alert else [])
+        try:
+            storage_retention._write_receipt(receipt_dir(state_dir), path.name, folded)
+        except Exception as error:  # noqa: BLE001 - a receipt problem must not raise out
+            log.error("scheduled backup receipt not written: %s", type(error).__name__)
+        return folded
+    run.receipt["deferred"] = deferred
+    run.receipt["repeat_count"] = 1
+    if alert:
+        run.receipt["alerts"].append("scheduled_backup_deferred")
+    return run.finish("skipped", REASON_DEFERRED)
+
+
+def _pre_prune(
+    state_dir: Path,
+    policy: RetentionPolicy,
+    run: _Pass,
+    root: Path,
+    estimate: int,
+    thresholds: Any,
+    usage: disk_guard.Usage,
+    *,
+    apply: bool,
+) -> dict[str, Any] | None:
+    """Prune backups once BEFORE writing when the new backup would land below the disk-pressure
+    threshold (ADR 0311), under a floor of ``max(2, backup_min_restorable)`` verified
+    current-schema backups that hold before the new one exists. Quarantined failed backups go
+    first. Never raises; a refusal leaves the pass to proceed as before."""
+    threshold = policy.disk_free_min_bytes
+    if threshold is None or not disk_pressure_enabled(policy):
+        return None
+    margin = int(thresholds.backup_margin_bytes)
+
+    def projected() -> int:
+        return int(disk_guard._measure(root, usage)[1]) - estimate - margin
+
+    try:
+        before = projected()
+    except OSError:
+        return {"status": "refused", "reason": "disk_unreadable"}
+    result: dict[str, Any] = {
+        "status": "not_needed",
+        "reason": None,
+        "threshold_bytes": threshold,
+        "projected_free_bytes": before,
+        "floor": max(2, policy.backup_min_restorable),
+        "evidence_dropped": 0,
+        "deleted": 0,
+        "bytes_freed": 0,
+        "run_id": None,
+    }
+    if before >= threshold:
+        return result
+    if not apply:
+        return {**result, "status": "dry_run"}
+    if run.receipt["trigger"] != "timer":
+        # A disk-pressure apply is a timer action (ADR 0289); the later pressure pass covers it.
+        return {**result, "status": "skipped", "reason": "not_timer"}
+    dropped = drop_failed_backups(root, keep=0, why="disk_pressure", now=run.now)
+    if dropped:
+        run.receipt.setdefault("evidence_dropped", []).extend(dropped)
+        result["evidence_dropped"] = sum(1 for item in dropped if item["status"] == "dropped")
+        try:
+            if projected() >= threshold:
+                return {**result, "status": "complete"}
+        except OSError:
+            return {**result, "status": "refused", "reason": "disk_unreadable"}
+    floor = result["floor"]
+    try:
+        plan = storage_retention.build_plan(
+            state_dir,
+            policy,
+            now=run.now,
+            backups_only=True,
+            min_current_main=floor,
+            free_bytes=projected,
+        )
+        if not plan.deletions():
+            return {**result, "status": "refused", "reason": "nothing_removable_above_floor"}
+        applied = storage_retention.run(
+            state_dir,
+            mode="apply",
+            trigger="timer",
+            expect_plan_digest=plan.digest(),
+            now=run.now,
+            backups_only=True,
+            min_current_main=floor,
+            holding_pass_lock=True,  # the pass holds it for its whole writing part
+            disk_pressure=True,
+            free_bytes=projected,
+        )
+    except Exception as error:  # noqa: BLE001 - a refused pre-prune must not end the pass
+        return {**result, "status": "refused", "reason": storage_retention._reason(error)}
+    return {
+        **result,
+        "status": applied.get("status"),
+        "reason": applied.get("reason"),
+        "deleted": len(applied.get("deleted", [])),
+        "bytes_freed": applied.get("bytes_freed", 0),
+        "run_id": applied.get("run_id"),
+    }
 
 
 def _locked_pass(
@@ -522,12 +871,22 @@ def _locked_pass(
         else:
             room = disk_guard.check_backup_room(root, estimate, thresholds, usage=usage)
             run.receipt["disk"]["required_bytes"] = room.get("required_bytes")
+            if not room.get("ok") and apply:
+                # Quarantined failed backups are never restorable: they go before any backup.
+                dropped = drop_failed_backups(root, keep=0, why="disk_room", now=run.now)
+                if dropped:
+                    run.receipt.setdefault("evidence_dropped", []).extend(dropped)
+                    room = disk_guard.check_backup_room(root, estimate, thresholds, usage=usage)
             if not room.get("ok") and apply and prune_enabled(policy):
                 run.receipt["retention"] = _prune(state_dir, policy, run, apply=True)
                 room = disk_guard.check_backup_room(root, estimate, thresholds, usage=usage)
                 run.receipt["disk"]["required_bytes"] = room.get("required_bytes")
             if not room.get("ok"):
                 status, reason, attempt_backup = "refused", str(room.get("reason")), False
+            else:
+                run.receipt["pre_prune"] = _pre_prune(
+                    state_dir, policy, run, root, estimate, thresholds, usage, apply=apply
+                )
         run.save()
 
     if attempt_backup and stop is not None and stop.is_set():
@@ -537,7 +896,14 @@ def _locked_pass(
         if not apply:
             status, reason = "skipped", "dry_run_would_back_up"
         else:
-            status, reason = _make_backup(state_dir, policy, run, root, max_bytes)
+            status, reason = _make_backup(
+                state_dir,
+                run,
+                root,
+                max_bytes,
+                lambda: disk_guard.check_backup_room(root, estimate, thresholds, usage=usage),
+                stop,
+            )
         run.save()
 
     if status != "failed" and reason != "stopping":
@@ -604,7 +970,10 @@ def scheduled_pass(
 
 
 __all__ = [
+    "DEFER_ALERT_AFTER",
+    "DEFER_WINDOW",
     "Deps",
+    "REASON_DEFERRED",
     "RETRY_AFTER",
     "SCHEDULE_KEEP",
     "SCHEDULE_SUFFIX",

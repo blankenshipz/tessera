@@ -35,6 +35,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from .sqlite_diagnostics import loop_error_label
 from .storage_retention_models import (
     POLICY_FILE,
     Candidate,
@@ -613,7 +614,7 @@ def tick(
         if _verify_due(state_dir, policy, _now()):
             verify(state_dir, trigger="timer")
     except Exception as error:  # noqa: BLE001 - a failing sweep must never block the plan
-        log.error("storage retention sweep failed: %s", type(error).__name__)
+        log.error("storage retention sweep failed: %s", loop_error_label(error))
     pruned = False
     if scheduled_enabled(policy):
         try:
@@ -652,7 +653,7 @@ def start_background(state_dir: Path) -> TimerHandle:
                 interval = policy.timer_interval_seconds if policy else interval
                 digest = tick(state_dir, digest, stop)
             except Exception as error:  # noqa: BLE001 - keep the timer alive, log no payloads
-                log.error("storage retention pass failed: %s", type(error).__name__)
+                log.error("storage retention pass failed: %s", loop_error_label(error))
             stop.wait(interval)
 
     thread = threading.Thread(target=loop, name="storage-retention", daemon=True)

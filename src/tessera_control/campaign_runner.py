@@ -204,7 +204,7 @@ from .image_provenance import IMAGE_PROVENANCE_EVENT, image_provenance
 from .provider_fetch_record import OUTPUT_NAME as PROVIDER_FETCH_OUTPUT
 from .remote_execution_models import TargetPolicy
 from .snapshot_composition import composed_inventory
-from .sqlite_diagnostics import log_sqlite_error
+from .sqlite_diagnostics import log_sqlite_error, loop_error_label
 from .store import Conflict, Forbidden, NotFound, _parse_utc, _utc_string, canonical_digest
 from .workspace import inventory_digest
 
@@ -8420,7 +8420,7 @@ def start_background(
                 log.error(
                     "campaign runner tick failed (%d in a row): %s",
                     failures,
-                    type(error).__name__,
+                    loop_error_label(error),
                 )
             stop.wait(backoff_seconds(interval_seconds, failures))
 

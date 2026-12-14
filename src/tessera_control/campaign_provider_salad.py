@@ -109,6 +109,7 @@ from .salad_workload_contract import (
     gpu_runtime_inline_manifest,
     is_image_item,
 )
+from .sqlite_diagnostics import loop_error_label
 from .store import Conflict, Store
 
 PROVIDER_ID = "salad"
@@ -2327,7 +2328,7 @@ class SaladRouteProvider:
             except _LeaseLost:
                 raise
             except Exception as error:  # noqa: BLE001 - the next sweep asks again
-                log.error("guardian frame release sweep failed: %s", type(error).__name__)
+                log.error("guardian frame release sweep failed: %s", loop_error_label(error))
 
     # -- receipts ---------------------------------------------------------------------------
 

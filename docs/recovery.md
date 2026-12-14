@@ -378,8 +378,30 @@ How a pass behaves:
   while a pass holds it the apply is refused with a receipt ("another retention pass is
   running"), so list the plan again when it ends. Dry runs and plans do not need it.
 - The bundle is written to `.backup-auto-<stamp>.partial` inside `backup_root`, verified with
-  restore's own checks, and only then renamed to `backup-auto-<stamp>`. A bundle that fails its
-  verification is moved to quarantine and the pass is `failed`.
+  restore's own checks, and only then renamed to `backup-auto-<stamp>`. A backup or fresh
+  verification that fails records bounded detail in the receipt (`backup.failure`: stage, error
+  class, SQLite error name and code, up to 20 `integrity_check` rows and a `foreign_key_check`
+  summary; no paths), moves a staging directory that holds a snapshot to quarantine as evidence
+  (reason `fresh_backup_failed` or `fresh_backup_unverified`, at most one kept, removed first when
+  space is short), and retries once under a new name. A `fresh_backup_unverified` bundle,
+  including one quarantined before this behaviour existed, is now bounded to one and is the
+  first thing removed when room is short. A backup over its size or count bound (`Backup
+  exceeds ...`) is not retried and its snapshot is not kept (`evidence_dropped: size_limit`). A
+  successful retry ends `complete` with `backup.retried` and `backup.first_attempt` (alert
+  `scheduled_backup_retried`, not critical);
+  only a failed retry ends the pass `failed` (ADR 0311).
+- While the serve process has logged a database error that signals an unwell database
+  (SQLITE_CORRUPT, SQLITE_NOTADB, SQLITE_IOERR, SQLITE_FULL, SQLITE_CANTOPEN, or a plain
+  `DatabaseError` with no code; not generic SQLITE_ERROR or BUSY/LOCKED/INTERRUPT) in the last
+  5 minutes, the pass ends `skipped` with `control_db_errors_recent` before copying; that is not
+  an attempt and the next tick is still due. Repeats fold into one receipt (a
+  `maintenance_busy`/`pass_busy` skip in between keeps the streak's start); after 6 hours of
+  deferral (or with no good pass for 24 hours) health raises `scheduled_backup_deferred`. A CLI
+  `--apply` runs in
+  another process and never defers.
+- When disk-pressure pruning is on and the new backup would leave free space below
+  `disk_free_min_bytes`, a timer pass first runs one disk-pressure prune (failed-backup evidence
+  first, at least two verified current-schema backups kept); the receipt records `pre_prune`.
 - Before writing, the backup filesystem must have free space of at least the larger of
   "estimate + 10% of the estimate + `disk_backup_margin_bytes`" and "estimate +
   `disk_warn_free_bytes`". Because the warn value is never below the floor, this also covers the
@@ -422,6 +444,7 @@ under `storage-retention/` (newest 90 kept) with the status, reason, watermarks,
 bundle and anything quarantined or pruned. A pass that is disabled or not due, and a dry run,
 write none (a dry run prints the result it would have had). Health (`GET /operator/health`, owner only) shows `backups.scheduled` and a
 `disk_state` block, with alerts `scheduled_backup_failed` (critical), `scheduled_backup_refused`,
+`scheduled_backup_deferred`,
 `backup_quarantined`, `backup_retention_unset` (backups accumulate with no rule) and
 `disk_space_low` / `disk_space_floor`. A quiet system whose newest pass was `up_to_date` keeps
 `backups.freshness: stale` but does not raise `backup_stale`; nothing is faked as fresh.

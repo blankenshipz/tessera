@@ -114,3 +114,10 @@ receipt, no paths in output, schedule receipts not read as run receipts),
 `tests/test_storage_retention_min_restorable.py`, `tests/test_backup_schedule.py` and
 `tests/test_disk_guard.py`, plus the existing retention, deploy-check, observability and
 compaction suites. Operator documentation: `docs/recovery.md`.
+
+## Amendment (ADR 0311)
+
+A failed backup or fresh verification now records bounded diagnostic detail, keeps at most one
+failed-backup directory in the quarantine as evidence (removed first when room is short), and
+retries once in the same pass; a pass defers while the serve process has seen recent
+non-contention database errors. See ADR 0311.

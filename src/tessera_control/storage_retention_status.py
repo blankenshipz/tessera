@@ -164,6 +164,19 @@ def schedule_status(state_dir: Path, *, now: datetime | None = None) -> dict[str
         if finished is not None and moment - finished <= QUARANTINE_WINDOW:
             quarantined += len(items) if isinstance(items, list) else 0
     newest = receipts[0] if receipts else None
+    deferred = None
+    if newest is not None and newest.get("reason") == "control_db_errors_recent":
+        # A deferral (ADR 0311) is not an attempt: report the last real outcome, plus the
+        # deferral, so it neither hides an earlier failure nor raises one by itself.
+        info = newest.get("deferred") if isinstance(newest.get("deferred"), dict) else {}
+        deferred = {
+            "since": _text(info.get("since"), 40),
+            "last_seen_at": _text(info.get("last_seen_at"), 40),
+            "alert": info.get("alert") is True,
+        }
+        newest = next(
+            (r for r in receipts[1:] if r.get("reason") != "control_db_errors_recent"), None
+        )
     status = None
     reason = None
     if newest is not None:
@@ -182,6 +195,7 @@ def schedule_status(state_dir: Path, *, now: datetime | None = None) -> dict[str
         "live_watermark": live if isinstance(live, int) and not isinstance(live, bool) else None,
         "newest_backup_event_watermark": _watermark(newest) if newest else None,
         "quarantined_count_7d": quarantined,
+        "deferred": deferred,
         "unreadable_receipts": unreadable,
     }
 

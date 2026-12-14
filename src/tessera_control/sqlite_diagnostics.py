@@ -222,3 +222,110 @@ def log_wal_size_if_large(
         return size
     except Exception:  # noqa: BLE001 - diagnostics must never disturb the caller
         return None
+
+
+# --- Named loop errors and the in-process database-error recorder (ADR 0311) ---------------
+
+# Primary result codes that are a sign the database (or its disk) is unwell. Anything else,
+# including generic SQLITE_ERROR (a code bug such as a missing table) and BUSY/LOCKED/INTERRUPT
+# contention, is only logged.
+_UNWELL_CODES = frozenset(
+    {
+        10,  # SQLITE_IOERR
+        11,  # SQLITE_CORRUPT
+        13,  # SQLITE_FULL
+        14,  # SQLITE_CANTOPEN
+        26,  # SQLITE_NOTADB
+    }
+)
+_RECENT_LIMIT = 64
+_recent_errors: list[tuple[float, str]] = []
+_recent_lock = threading.Lock()
+
+
+def sqlite_error_of(error: BaseException | None) -> sqlite3.Error | None:
+    """The first ``sqlite3.Error`` in ``error`` and its ``__cause__``/``__context__`` chain."""
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen and len(seen) < 8:
+        seen.add(id(error))
+        if isinstance(error, sqlite3.Error):
+            return error
+        error = error.__cause__ or error.__context__
+    return None
+
+
+def sqlite_error_fields(error: BaseException | None) -> dict[str, object]:
+    """``error_type``, ``sqlite_errorname`` and ``sqlite_errorcode`` of the SQLite error in the
+    chain; empty when there is none. Never the message text (it can carry paths or values)."""
+    found = sqlite_error_of(error)
+    if found is None:
+        return {}
+    return {
+        "error_type": type(found).__name__,
+        "sqlite_errorname": getattr(found, "sqlite_errorname", None),
+        "sqlite_errorcode": getattr(found, "sqlite_errorcode", None),
+    }
+
+
+def defers_backup(error: BaseException | None) -> bool:
+    """Whether ``error`` hints that the control database is unwell (so a scheduled backup
+    should wait): a ``sqlite3.DatabaseError`` whose primary result code is SQLITE_CORRUPT,
+    SQLITE_NOTADB, SQLITE_IOERR, SQLITE_FULL or SQLITE_CANTOPEN, or a plain ``DatabaseError``
+    (not a subclass) with no code. Generic SQLITE_ERROR, BUSY, LOCKED, INTERRUPT, constraint
+    and programming errors do not count."""
+    found = sqlite_error_of(error)
+    if not isinstance(found, sqlite3.DatabaseError):
+        return False
+    code = getattr(found, "sqlite_errorcode", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        return (code & 0xFF) in _UNWELL_CODES
+    return type(found) is sqlite3.DatabaseError
+
+
+def note_database_error(error: BaseException | None, *, clock=time.monotonic) -> bool:
+    """Record ``error`` in the process-wide recorder when ``defers_backup`` says it counts.
+    Thread-safe, bounded, never raises. Returns whether it was recorded."""
+    try:
+        if not defers_backup(error):
+            return False
+        found = sqlite_error_of(error)
+        name = str(getattr(found, "sqlite_errorname", None) or type(found).__name__)[:40]
+        with _recent_lock:
+            _recent_errors.append((clock(), name))
+            del _recent_errors[:-_RECENT_LIMIT]
+        return True
+    except Exception:  # noqa: BLE001 - diagnostics must never disturb the caller
+        return False
+
+
+def recent_database_errors(window_seconds: float, *, clock=time.monotonic) -> list[str]:
+    """Names of the recorded database errors within the last ``window_seconds``, oldest first.
+    Only this process's errors: another process (such as the CLI) sees an empty list."""
+    cutoff = clock() - window_seconds
+    with _recent_lock:
+        return [name for at, name in _recent_errors if at >= cutoff]
+
+
+def reset_database_errors() -> None:
+    """Forget every recorded error (tests)."""
+    with _recent_lock:
+        _recent_errors.clear()
+
+
+def loop_error_label(error: BaseException) -> str:
+    """The exception class name plus, for a SQLite error in its chain, ``sqlite_errorname`` and
+    ``sqlite_errorcode`` (never the message). Also notes the error in the recorder."""
+    label = type(error).__name__
+    try:
+        fields = sqlite_error_fields(error)
+        if fields:
+            if fields["error_type"] != label:
+                label += f" cause={fields['error_type']}"
+            label += (
+                f" sqlite_errorname={fields['sqlite_errorname']}"
+                f" sqlite_errorcode={fields['sqlite_errorcode']}"
+            )
+        note_database_error(error)
+    except Exception:  # noqa: BLE001 - diagnostics must never disturb the caller
+        pass
+    return label

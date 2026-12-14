@@ -44,6 +44,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .guardian_record_reader import validate_delete_reply, validate_frame_record
+from .sqlite_diagnostics import loop_error_label
 from .store import _parse_utc, canonical_digest
 
 log = logging.getLogger(__name__)
@@ -421,5 +422,5 @@ def sweep_settled_groups(
             raise
         except Exception as error:  # noqa: BLE001 - one attempt never stops the sweep
             retry_at[key] = when + timedelta(seconds=RETRY_AFTER_SECONDS)
-            log.error("settled group cleanup of one attempt failed: %s", type(error).__name__)
+            log.error("settled group cleanup of one attempt failed: %s", loop_error_label(error))
     return deleted

@@ -39,6 +39,12 @@ from .storage_retention_verify_cache import FingerprintError, fingerprint
 
 REASON_STALE_STAGING = "stale_staging"
 REASON_FRESH_UNVERIFIED = "fresh_backup_unverified"
+REASON_FRESH_FAILED = "fresh_backup_failed"
+# A scheduled pass's own failed backup kept as evidence (ADR 0311): never restorable, never
+# counted toward the restorable floor, at most FAILED_BACKUP_KEEP kept, and the first thing a
+# room check or disk-pressure prune removes.
+FAILED_BACKUP_REASONS = frozenset({REASON_FRESH_FAILED, REASON_FRESH_UNVERIFIED})
+FAILED_BACKUP_KEEP = 1
 _SIDECAR = ".json"
 _RUN_PREFIX = 8
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,200}$")
@@ -190,6 +196,8 @@ def quarantine(
         "fingerprint": item["fingerprint"],
         "quarantined_at": moment,
     }
+    if isinstance(item.get("diagnostic"), dict):
+        record["diagnostic"] = item["diagnostic"]
     sidecar = holding / f"{moved}{_SIDECAR}"
     try:
         _fsync_dir(root)
@@ -215,6 +223,76 @@ def _quarantined_at(holding: Path, moved: str) -> datetime | None:
         return datetime.fromisoformat(str(raw["quarantined_at"]))
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def _sidecar(holding: Path, moved: str) -> dict[str, Any] | None:
+    try:
+        raw = json.loads((holding / f"{moved}{_SIDECAR}").read_bytes()[:65_536])
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def failed_backup_entries(backup_root: Path) -> list[dict[str, Any]]:
+    """Quarantined failed scheduled backups (sidecar reason in ``FAILED_BACKUP_REASONS``),
+    oldest first: ``{"name", "quarantined_at", "size_bytes"}``. Never raises."""
+    holding = Path(backup_root) / QUARANTINE_DIR
+    try:
+        if holding.is_symlink() or not holding.is_dir():
+            return []
+        names = sorted(os.listdir(holding))
+    except OSError:
+        return []
+    found: list[dict[str, Any]] = []
+    for name in names:
+        if name.endswith(_SIDECAR) or not _SAFE_NAME.fullmatch(name):
+            continue
+        record = _sidecar(holding, name)
+        if record is None or record.get("reason") not in FAILED_BACKUP_REASONS:
+            continue
+        try:
+            if (holding / name).is_symlink() or not (holding / name).is_dir():
+                continue
+        except OSError:
+            continue
+        found.append(
+            {
+                "name": name,
+                "quarantined_at": str(record.get("quarantined_at", "")),
+                "size_bytes": record.get("size_bytes"),
+            }
+        )
+    found.sort(key=lambda entry: (entry["quarantined_at"], entry["name"]))
+    return found
+
+
+def drop_failed_backups(
+    backup_root: Path, *, keep: int, why: str, now: datetime
+) -> list[dict[str, Any]]:
+    """Remove quarantined failed backups beyond the newest ``keep``. They never had a valid,
+    verified manifest, so no restorable-floor guard applies. Never raises."""
+    holding = Path(backup_root) / QUARANTINE_DIR
+    entries = failed_backup_entries(backup_root)
+    dropped: list[dict[str, Any]] = []
+    for entry in entries[: max(len(entries) - max(keep, 0), 0)]:
+        name = entry["name"]
+        try:
+            shutil.rmtree(holding / name)  # does not follow symlinks
+            (holding / f"{name}{_SIDECAR}").unlink(missing_ok=True)
+            _fsync_dir(holding)
+        except OSError as error:
+            dropped.append({"status": "failed", "name": name, "reason": type(error).__name__})
+            continue
+        dropped.append(
+            {
+                "status": "dropped",
+                "name": f"{QUARANTINE_DIR}/{name}",
+                "size_bytes": entry["size_bytes"],
+                "reason": why,
+                "dropped_at": now.astimezone(UTC).isoformat(),
+            }
+        )
+    return dropped
 
 
 def purge_quarantine(
@@ -279,9 +357,14 @@ def purge_quarantine(
 
 
 __all__ = [
+    "FAILED_BACKUP_KEEP",
+    "FAILED_BACKUP_REASONS",
     "QuarantineError",
+    "REASON_FRESH_FAILED",
     "REASON_FRESH_UNVERIFIED",
     "REASON_STALE_STAGING",
+    "drop_failed_backups",
+    "failed_backup_entries",
     "plan_quarantine",
     "purge_quarantine",
     "quarantine",

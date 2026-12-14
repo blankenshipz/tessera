@@ -45,6 +45,7 @@ from .storage_retention_models import (
     disk_pressure_enabled,
     receipt_dir,
 )
+from .storage_retention_quarantine import drop_failed_backups
 
 log = logging.getLogger(__name__)
 
@@ -252,6 +253,19 @@ def _locked(
     state_dir: Path, policy: RetentionPolicy, step: _Step, reader: Callable[[], int]
 ) -> dict[str, Any]:
     floor = storage_retention.timer_min_current(policy)
+    # Quarantined failed backups are never restorable and go before any backup (ADR 0311).
+    assert policy.backup_root is not None and policy.disk_free_min_bytes is not None
+    dropped = drop_failed_backups(
+        Path(policy.backup_root), keep=0, why="disk_pressure", now=step.now
+    )
+    if dropped:
+        step.receipt["evidence_dropped"] = dropped
+        try:
+            if int(reader()) >= policy.disk_free_min_bytes:
+                step.receipt["free_after_bytes"] = int(reader())
+                return step.finish("complete", "failed_backup_evidence_removed")
+        except Exception:  # noqa: BLE001 - fall through to the guarded plan
+            pass
     try:
         plan = storage_retention.build_plan(
             state_dir,
