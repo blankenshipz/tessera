@@ -782,3 +782,46 @@ def test_stage_status_shows_the_latest_rejection_and_code_counts_without_free_te
     text = json.dumps(body)
     for forbidden in ("host.example.invalid", "10.0.0.9", "secret-token"):
         assert forbidden not in text
+
+
+def test_budget_is_byte_identical_with_the_policy_off_and_shows_the_estimate_in_record_mode(world):
+    from tessera_control import salad_settlement_policy as policy
+
+    env, client, campaign = world
+    path = f"/campaigns/{campaign['id']}/budget"
+    try:
+        policy.reset()
+        before = _get(client, path, "full").content
+        env.execute(
+            "INSERT INTO campaign_stage_attempts (id, campaign_id, stage_key, attempt, status, "
+            "hold_cents, settled_cents, settlement_basis, revision, created_at, updated_at) "
+            "VALUES ('a1', ?, 's1', 1, 'succeeded', 6, 6, 'guardian_bounded_hold', 1, "
+            "'2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            campaign["id"],
+        )
+        env.execute(
+            "INSERT INTO salad_settlement_evidence (attempt_id, org_id, hold_cents, bound_cents, "
+            "uplift_percent, tail_seconds, evidence_digest, created_at) "
+            "SELECT 'a1', org_id, 6, 2, 25, 120, ?, '2026-01-01T00:00:00Z' FROM campaigns "
+            "WHERE id=?",
+            "a" * 64,
+            campaign["id"],
+        )
+        # Mode off: the evidence row is never read and the reply does not change by a byte.
+        assert _get(client, path, "full").content == before
+        assert b"estimated" not in before and b"settlement_mode" not in before
+
+        env.execute("UPDATE campaigns SET settled_cents = 6 WHERE id = ?", campaign["id"])
+        counted = _get(client, path, "full").json()
+        policy.configure(
+            policy.SettlementPolicy.model_validate(
+                {"schema": policy.SETTLEMENT_POLICY_SCHEMA, "mode": "record"}
+            )
+        )
+        shown = _get(client, path, "full").json()
+        assert shown["estimated_spent_cents"] == 2 and shown["settlement_mode"] == "record"
+        # The counted figures, and the room computed from them, are exactly as with the policy off.
+        assert {k: v for k, v in shown.items() if k in counted} == counted
+        assert set(shown) - set(counted) == {"estimated_spent_cents", "settlement_mode"}
+    finally:
+        policy.reset()

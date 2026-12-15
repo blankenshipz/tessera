@@ -511,3 +511,96 @@ def test_other_projects_campaigns_are_not_in_a_window(tmp_path):
         connection, world.env.project["id"], "2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z"
     )
     assert report["totals"]["campaigns"] == 2
+
+
+def _policy(mode: str):
+    from tessera_control import salad_settlement_policy as policy
+
+    policy.configure(
+        policy.SettlementPolicy.model_validate(
+            {"schema": policy.SETTLEMENT_POLICY_SCHEMA, "mode": mode}
+        )
+    )
+
+
+def _provisional_attempt(connection, cid: str, *, hold: int) -> str:
+    """Make the campaign's attempt a bounded-hold settlement at exactly ``hold``."""
+    attempt = connection.execute(
+        "SELECT id FROM campaign_stage_attempts WHERE campaign_id=?", (cid,)
+    ).fetchone()[0]
+    connection.execute(
+        "UPDATE campaign_stage_attempts SET hold_cents=?, settled_cents=?, "
+        "settlement_basis='guardian_bounded_hold' WHERE id=?",
+        (hold, hold, attempt),
+    )
+    return attempt
+
+
+def _evidence(connection, cid: str, attempt: str, *, hold: int, bound: int) -> None:
+    connection.execute(
+        "INSERT INTO salad_settlement_evidence (attempt_id, org_id, hold_cents, bound_cents, "
+        "uplift_percent, tail_seconds, evidence_digest, created_at) "
+        "SELECT ?, org_id, ?, ?, 25, 120, ?, '2026-01-01T00:00:00Z' FROM campaigns WHERE id=?",
+        (attempt, hold, bound, "a" * 64, cid),
+    )
+
+
+def test_estimated_spend_is_absent_with_the_policy_off_and_shown_in_record_mode(ok):
+    from tessera_control import salad_settlement_policy as policy
+
+    world, campaign = ok
+    cid = campaign["id"]
+    connection = _conn(world)
+
+    def documents():
+        report = build_report(connection, cid)
+        detailed = build_report(connection, cid, detail=True)
+        return json.dumps(report), render_text(report), json.dumps(detailed)
+
+    try:
+        policy.reset()
+        attempt = _provisional_attempt(connection, cid, hold=40)
+        before = documents()
+        _evidence(connection, cid, attempt, hold=40, bound=3)
+        # Mode off: an evidence row changes nothing, byte for byte.
+        assert documents() == before
+        assert "estimated" not in before[0] and "settlement_mode" not in before[0]
+
+        _policy("record")
+        spent = build_report(connection, cid)["campaign"]["cost"]["spent_cents"]
+        cost = build_report(connection, cid)["campaign"]["cost"]
+        assert cost["spent_cents"] == spent  # the counted figure is untouched
+        assert cost["settlement_mode"] == "record"
+        assert report_module.estimated_spend_cents(connection, cid, 40) == 3
+        assert cost["estimated_spent_cents"] == spent - 37
+        assert cost["estimated_spent_dollars"] == report_module._dollars_from_cents(spent - 37)
+        assert "Estimated spend" in render_text(build_report(connection, cid))
+
+        # A human charge, a changed amount or a true-up release replaces the estimate.
+        connection.execute(
+            "UPDATE campaign_stage_attempts SET settlement_basis='human_charge' WHERE id=?",
+            (attempt,),
+        )
+        assert report_module.estimated_spend_cents(connection, cid, 40) == 40
+        connection.execute(
+            "UPDATE campaign_stage_attempts SET settlement_basis='guardian_bounded_hold', "
+            "settled_cents=45 WHERE id=?",
+            (attempt,),
+        )
+        assert report_module.estimated_spend_cents(connection, cid, 45) == 45
+        connection.execute(
+            "UPDATE campaign_stage_attempts SET settled_cents=40 WHERE id=?", (attempt,)
+        )
+        assert report_module.estimated_spend_cents(connection, cid, 40) == 3
+        connection.execute(
+            "INSERT INTO salad_trueup_releases (attempt_id, period_id, hold_cents, bound_cents, "
+            "released_to_cents, created_at) VALUES (?, 'p', 40, 3, 40, 't')",
+            (attempt,),
+        )
+        assert report_module.estimated_spend_cents(connection, cid, 40) == 40
+
+        policy.reset()
+        assert report_module.estimated_spend_cents(connection, cid, 40) is None
+    finally:
+        policy.reset()
+        connection.close()

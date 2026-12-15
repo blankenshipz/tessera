@@ -31,12 +31,44 @@ def test_cli_writes_valid_agent_view(tmp_path, capsys):
     assert not list(tmp_path.glob(".manifest.json.*"))
 
 
-def test_committed_manifest_is_current(tmp_path):
+def _generated(tmp_path) -> str:
     state = tmp_path / "state"
     initialize_state(state)
-    expected = render_manifest(agent_view(platform_registry(create_app(state)).export_manifest()))
-    assert COMMITTED.read_text(encoding="utf-8") == expected, (
-        f"{COMMITTED.name} is stale; regenerate it with: {COMMAND}"
+    return render_manifest(agent_view(platform_registry(create_app(state)).export_manifest()))
+
+
+def _without_mcp_schemas(doc: dict) -> dict:
+    """The manifest minus the fields only the ``mcp`` extra can produce: each tool's
+    ``mcp_input_schema`` and the input schema of a LOCAL tool, which is that same schema."""
+    tools = []
+    for tool in doc["tools"]:
+        tool = {**tool, "mcp_input_schema": None}
+        if tool["method"] == "LOCAL" and tool["mcp_tool"]:
+            tool["input_schema"] = None
+        tools.append(tool)
+    return {**doc, "tools": tools}
+
+
+def test_committed_manifest_is_current(tmp_path):
+    # The committed file is generated with the mcp extra installed; without it the generator
+    # writes the registry declarations alone (no MCP input schemas), so the exact comparison
+    # only means something where the extra is present.
+    pytest.importorskip(
+        "mcp",
+        reason="the committed manifest carries MCP input schemas, which need the mcp extra; "
+        "test_committed_manifest_matches_without_mcp_schemas covers the rest",
+    )
+    assert COMMITTED.read_text(encoding="utf-8") == _generated(tmp_path), (
+        f"{COMMITTED.name} is stale; regenerate it with the mcp extra installed: {COMMAND}"
+    )
+
+
+def test_committed_manifest_matches_without_mcp_schemas(tmp_path):
+    # Runs with or without the mcp extra: everything not derived from MCP must match.
+    committed = json.loads(COMMITTED.read_text(encoding="utf-8"))
+    generated = json.loads(_generated(tmp_path))
+    assert _without_mcp_schemas(committed) == _without_mcp_schemas(generated), (
+        f"{COMMITTED.name} is stale; regenerate it with the mcp extra installed: {COMMAND}"
     )
 
 

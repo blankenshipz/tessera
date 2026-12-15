@@ -7,7 +7,10 @@ import time
 import pytest
 from test_salad_guardian_prestart_read import poll, world  # noqa: F401  (fixture)
 from test_salad_live_check import LocalSession, drive
-from test_salad_safety_service import service_case  # noqa: F401  (fixture)
+from test_salad_safety_service import (
+    _more_failed_polls,
+    service_case,  # noqa: F401  (fixture)
+)
 
 from tessera_control import salad_safety_service as service
 from tessera_control.remote_execution import RouteRevisionChanged
@@ -66,11 +69,9 @@ def test_group_read_always_timing_out_stops_within_the_poststart_limit(service_c
     # The run already began, so the first failed poll is retried (q-2505) ...
     status = s.admin(dict(operation="status", reservation=b["reservation"]))
     assert status["status"] == "armed" and status["stop_cause"] is None
-    for wait in (5, 10):  # ... but the third consecutive failed poll stops it, as before
-        s.admin(dict(operation="heartbeat", reservation=b["reservation"]))
-        clock[0] += wait  # the guardian's growing read-retry backoff
-        s.loop()
-    status = s.admin(dict(operation="status", reservation=b["reservation"]))
+    # ... and failed polls keep being retried until the post-start window (60 s since the
+    # first failure, ADR 0204) ends; the next failed poll stops it.
+    status = _more_failed_polls(s, b, clock)
     assert status["status"] == "unknown" and status["stop_cause"] == "provider_unavailable"
     assert status["provider_read_retries"] == 6  # two in-pass retries on each of three polls
 
@@ -138,7 +139,16 @@ def test_other_conflicts_are_not_retried_and_get_a_closed_reason_without_text():
     receipt = drive(session, max_polls=4)
     assert receipt["settle_conflict_retries"] == 0 and session.observes <= 2
     assert receipt["prestart_failure"]["reason"] == "conflict"
-    assert "SECRET" not in str(receipt)
+    assert "SECRET" not in str(receipt) and "text must not appear" not in str(receipt)
+    refusals = [
+        r
+        for r in (
+            receipt.get("control_refusal"),
+            (receipt.get("cancel_cause") or {}).get("refusal"),
+        )
+        if r is not None
+    ]
+    assert refusals and all(r["detail"] == "conflict_other" for r in refusals)
     assert "start" not in session.actions
 
 

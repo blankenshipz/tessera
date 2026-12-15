@@ -75,6 +75,7 @@ from .campaign_salad import (
     SaladStageDriver,
     credential_blocked,
     credential_message,
+    record_settlement_evidence,
     salad_config,
 )
 from .campaign_salad_adapter import (
@@ -593,6 +594,31 @@ REPORTED_CUSTODY_STOP_CAUSES = frozenset(
 CUSTODY_UNAVAILABLE_SIGNAL = "custody_channel_failed"
 
 
+def reported_custody_reason(final: Any, receipt: Any) -> str | None:
+    """The runtime's closed reason (``input``, ``input_fetch`` or ``custody``) when the
+    guardian's own final says the frame's first stop was the runtime's accepted report of a
+    custody-channel failure, with no workload exit code, no output kept (final or receipt) and
+    no status line naming ``entry``/``entry_timeout`` in any log tail; else None. The shared gate
+    of ``_reported_custody_failure`` (ADR 0315) and the bounded resubmission (ADR 0328)."""
+    from .salad_container_log import runtime_status_lines
+
+    if type(final) is not dict:
+        return None
+    cause = final.get("stop_cause")
+    if cause not in REPORTED_CUSTODY_STOP_CAUSES:
+        return None
+    if final.get("workload_exit_code") is not None or final.get("output_retained") is True:
+        return None
+    if final.get("retained_before_move") is not None or _receipt_kept_output(receipt):
+        return None
+    if type(receipt) is dict and receipt.get("output_bytes") not in (None, 0):
+        return None
+    lines = runtime_status_lines(final.get("container_log"))
+    if any(line.get("reason") in RUNTIME_ENTRY_REASONS for line in lines):
+        return None
+    return cause.split(":", 1)[1]
+
+
 def _reported_custody_failure(final: Any, receipt: Any) -> str | None:
     """ADR 0315: ``infra_salad_custody_unavailable`` detail for a REPORTED ``input``/``custody``
     (ADR 0317: or ``input_fetch``) failure the guardian's own record explains; else None (the
@@ -614,6 +640,13 @@ def _reported_custody_failure(final: Any, receipt: Any) -> str | None:
       failure from long before, is never enough);
     - ``late``: it answered this frame's custody call late within GUARDIAN_LATE_WINDOW_SECONDS of
       its first stop (ADR 0293);
+    - ``read`` also (ADR 0328) when the last counted read failure fell at most
+      GUARDIAN_LATE_WINDOW_SECONDS before its first stop and no content refusal followed it
+      (``read_failure_lead_seconds``), whatever other refusal came later;
+    - ``output_stall`` (``custody`` only, ADR 0328): it answered at least one of the frame's
+      authenticated output-plan or output-chunk calls late on its own clock (``output_stall``:
+      ``late`` or ``cut_off``), the last at most GUARDIAN_LATE_WINDOW_SECONDS before its first
+      stop, and it refused no output call of the frame for its content (``content_refused`` 0);
     - ``input_cut_off`` (``input`` or ``input_fetch``): it served at least one input range but
       fewer than the verified manifest plans, AND it cut off at least one reply to an input call
       mid-write (``workload_connections.input_cut_off``; cut-offs on other paths, e.g. an output
@@ -635,23 +668,9 @@ def _reported_custody_failure(final: Any, receipt: Any) -> str | None:
     ``input_fetch`` too. A bad input fails the same way on every attempt, so with that record an
     ``input`` or ``input_fetch`` report is never retryable, whatever other evidence exists.
     """
-    from .salad_container_log import runtime_status_lines
-
-    if type(final) is not dict:
+    reason = reported_custody_reason(final, receipt)
+    if reason is None:
         return None
-    cause = final.get("stop_cause")
-    if cause not in REPORTED_CUSTODY_STOP_CAUSES:
-        return None
-    if final.get("workload_exit_code") is not None or final.get("output_retained") is True:
-        return None
-    if final.get("retained_before_move") is not None or _receipt_kept_output(receipt):
-        return None
-    if type(receipt) is dict and receipt.get("output_bytes") not in (None, 0):
-        return None
-    lines = runtime_status_lines(final.get("container_log"))
-    if any(line.get("reason") in RUNTIME_ENTRY_REASONS for line in lines):
-        return None
-    reason = cause.split(":", 1)[1]
     if reason in ("input", "input_fetch") and _input_verification_failed(final):
         return None
     evidence = None
@@ -663,8 +682,25 @@ def _reported_custody_failure(final: Any, receipt: Any) -> str | None:
     planned = pull.get("planned") if type(pull) is dict else None
     connections = final.get("workload_connections")
     cut_off = connections.get("input_cut_off") if type(connections) is dict else None
+    read_lead = final.get("read_failure_lead_seconds")
+    stall = final.get("output_stall")
+    stall = stall if type(stall) is dict else {}
+    stall_late, stall_cut = stall.get("late"), stall.get("cut_off")
+    stall_lead = stall.get("lead_seconds")
     if type(count) is int and count >= 1 and final.get("last_refusal_read_failure") is True:
         evidence = f"read ({count} call(s) refused on failed provider reads)"
+    elif (
+        type(count) is int
+        and count >= 1
+        and type(read_lead) is int
+        and 0 <= read_lead <= GUARDIAN_LATE_WINDOW_SECONDS
+    ):
+        # ADR 0328: a later refusal for another reason no longer erases the read failure; the
+        # guardian gives the lead only when no content refusal followed it.
+        evidence = (
+            f"read ({count} call(s) refused on failed provider reads, the last {read_lead} s "
+            "before its stop)"
+        )
     elif final.get("last_refusal_provider_unknown") is True:
         evidence = "provider_unknown (its last refusal, after its own failed provider read)"
     elif (
@@ -674,6 +710,19 @@ def _reported_custody_failure(final: Any, receipt: Any) -> str | None:
         and 0 <= lead <= GUARDIAN_LATE_WINDOW_SECONDS
     ):
         evidence = f"late ({late} custody call(s) answered late, {lead} s before its stop)"
+    elif (
+        reason == "custody"
+        and type(stall_late) is int
+        and type(stall_cut) is int
+        and (stall_late >= 1 or stall_cut >= 1)
+        and stall.get("content_refused") == 0
+        and type(stall_lead) is int
+        and 0 <= stall_lead <= GUARDIAN_LATE_WINDOW_SECONDS
+    ):
+        evidence = (
+            f"output_stall ({stall_late} output call(s) answered late, {stall_cut} of the "
+            f"replies cut off, the last {stall_lead} s before its stop)"
+        )
     elif (
         reason in ("input", "input_fetch")
         and type(served) is int
@@ -2309,7 +2358,11 @@ class SaladRouteProvider:
     ) -> None:
         """Runs in the settle transaction: record the charge and close the Salad phase.
 
-        An attempt proven unclaimed keeps that phase; any other becomes ``settled``."""
+        An attempt proven unclaimed keeps that phase; any other becomes ``settled``. With a
+        Salad settlement policy that is not off, the evidence row of a bounded-hold settlement
+        is stored first (it reads the Salad record as it was before this charge initialisation)
+        and commits with the settlement; with the policy off that call returns at once."""
+        record_settlement_evidence(connection, attempt_id, cents, stamp)
         connection.execute(
             """UPDATE campaign_salad_attempts SET charged_cents=?,
             phase=CASE WHEN phase='unclaimed' THEN phase ELSE 'settled' END,

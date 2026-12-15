@@ -84,7 +84,11 @@ def _failure_detail(error):
 
 def _counted(service, row, action, provider_id, reads):
     reads[0] += 1
-    return service._send(row, action, provider_id)
+    calling = getattr(service, "_calling", None)  # the call counter's purpose label (v0.150.0)
+    if calling is None:
+        return service._send(row, action, provider_id)
+    with calling("operator_read"):
+        return service._send(row, action, provider_id)
 
 
 def _group_fields(observation):

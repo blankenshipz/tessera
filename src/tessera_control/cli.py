@@ -895,6 +895,9 @@ def parser() -> argparse.ArgumentParser:
 
     add_agent_proposal_commands(subcommands)
     _add_campaign_commands(subcommands)
+    from .salad_trueup_cli import add_commands as _add_salad_trueup_commands
+
+    _add_salad_trueup_commands(subcommands)
     from .status_cli import add_status_command
 
     add_status_command(subcommands)
@@ -1123,6 +1126,15 @@ def parser() -> argparse.ArgumentParser:
         help=(
             "owner-only program budget file (tessera.program-budget.v1): caps on the money "
             "committed across campaigns, counted at every admission and start (ADR 0045)"
+        ),
+    )
+    serve.add_argument(
+        "--salad-settlement-policy",
+        type=Path,
+        help=(
+            "owner-only Salad settlement policy file (tessera.salad-settlement-policy.v1): "
+            "mode off, record or release for evidence beside full-hold Salad settlements "
+            "(default: off; an unusable file is also off, with a warning)"
         ),
     )
     serve.add_argument(
@@ -1800,6 +1812,18 @@ def _serve_startup(arguments: argparse.Namespace, *, check_only: bool) -> _Serve
             if arguments.program_budget is not None
             else None
         )
+        from . import salad_settlement_policy
+
+        # No file is off; an unusable file is also off (the fail-closed mode) with a warning.
+        salad_settlement_policy.configure_from_file(
+            getattr(arguments, "salad_settlement_policy", None)
+        )
+        if salad_settlement_policy.warning() is not None:
+            print(
+                "warning: --salad-settlement-policy could not be used; the Salad settlement "
+                f"policy is off ({salad_settlement_policy.warning()})",
+                file=sys.stderr,
+            )
         sandbox_backend = None
         if arguments.agent_sandbox_config is not None or arguments.agent_sandbox_sha256:
             if check_only:
@@ -2000,6 +2024,10 @@ def main(argv: list[str] | None = None) -> int:
         return run_mcp(arguments)
     if arguments.command == "campaign":
         return run_campaign(arguments)
+    if arguments.command == "salad-trueup":
+        from .salad_trueup_cli import run as run_salad_trueup
+
+        return run_salad_trueup(arguments)
     if arguments.command == "status":
         from .status_cli import run_status
 

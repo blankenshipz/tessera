@@ -150,8 +150,54 @@ def test_campaign_read_tables_are_covered_by_cursor(world, monkeypatch):
     type(world.env.store)(world.env.state).get_campaign(world.env.owner, campaign["id"])
     recorder.on = False
     assert "campaigns" in recorder.tables
-    allowed = set(cursor_module.CAMPAIGN_TABLES) | set(cursor_module.ACCESS_TABLES) | {"events"}
+    # A research table the read joins is covered only because the campaign read also carries
+    # its project's research key, and only when the research triggers watch that table.
+    assert set(cursor_module.CAMPAIGN_RESEARCH_TABLES) <= set(cursor_module.RESEARCH_TABLES)
+    resources = cursor_module.campaign_resources(campaign["id"], world.project)
+    assert f"research:{world.project}" in resources and "research:*" in resources
+    allowed = (
+        set(cursor_module.CAMPAIGN_TABLES)
+        | set(cursor_module.CAMPAIGN_RESEARCH_TABLES)
+        | set(cursor_module.ACCESS_TABLES)
+        | {"events"}
+    )
     _assert_covered(recorder.tables, allowed, "get_campaign")
+
+
+def test_salad_stage_row_change_refuses_old_campaign_cursor(world):
+    campaign = world.env.submit()
+    with sqlite3.connect(world.env.state / "tessera.sqlite3") as db:
+        stage = db.execute(
+            "SELECT stage_key FROM campaign_stages WHERE campaign_id = ? LIMIT 1",
+            (campaign["id"],),
+        ).fetchone()[0]
+    old = world.get_campaign(campaign["id"]).json()["as_of_cursor"]
+    world.env.execute(
+        "INSERT INTO campaign_salad_stages (campaign_id, stage_key, profile, revision, updated_at)"
+        " VALUES (?, ?, 'p', 1, 't')",
+        campaign["id"],
+        stage,
+    )
+    stale = world.get_campaign(campaign["id"], old)
+    assert stale.status_code == 409 and stale.json()["code"] == "cursor_unavailable"
+    assert world.get_campaign(campaign["id"]).status_code == 200
+
+
+def test_project_research_change_refuses_old_campaign_cursor(world):
+    campaign = world.env.submit()
+    old = world.get_campaign(campaign["id"]).json()["as_of_cursor"]
+    with sqlite3.connect(world.env.state / "tessera.sqlite3") as db:
+        org = db.execute("SELECT org_id FROM campaigns WHERE id = ?", (campaign["id"],)).fetchone()
+        # What the research triggers do when a study source of this project changes.
+        db.execute("INSERT OR IGNORE INTO agent_state_clocks (org_id, seq) VALUES (?, 0)", org)
+        db.execute("UPDATE agent_state_clocks SET seq = seq + 1 WHERE org_id = ?", org)
+        db.execute(
+            "INSERT OR REPLACE INTO agent_state_versions (org_id, resource, seq) "
+            "SELECT org_id, ?, seq FROM agent_state_clocks WHERE org_id = ?",
+            (f"research:{world.project}", org[0]),
+        )
+    stale = world.get_campaign(campaign["id"], old)
+    assert stale.status_code == 409 and stale.json()["code"] == "cursor_unavailable"
 
 
 def test_research_read_tables_are_covered_by_cursor(research_world, monkeypatch):
@@ -225,11 +271,11 @@ def test_schema_92_database_migrates_to_93_with_triggers(tmp_path):
     finally:
         db.close()
     assert _trigger_count(state) == 0
-    assert migrate_state(state) == 96
+    assert migrate_state(state) == 97
     assert _trigger_count(state) == cursor_module.EXPECTED_TRIGGERS
     with sqlite3.connect(state / "tessera.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM agent_state_clocks").fetchone() == (0,)
-        assert db.execute("SELECT schema_version FROM schema_meta").fetchone() == (96,)
+        assert db.execute("SELECT schema_version FROM schema_meta").fetchone() == (97,)
     # Fresh-versus-upgraded parity for every table, index and trigger schema 96 adds.
     from tessera_control.recovery import _table_shapes
     from tessera_control.store import _create_schema

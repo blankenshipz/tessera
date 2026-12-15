@@ -3953,6 +3953,11 @@
      "maxItems": 16,
      "title": "Transient Exit Codes",
      "type": "array"
+    },
+    "wait_for_person_on_declined_review": {
+     "default": false,
+     "title": "Wait For Person On Declined Review",
+     "type": "boolean"
     }
    },
    "title": "RetryPolicy",
@@ -16925,6 +16930,11 @@
         "maxItems": 16,
         "title": "Transient Exit Codes",
         "type": "array"
+       },
+       "wait_for_person_on_declined_review": {
+        "default": false,
+        "title": "Wait For Person On Declined Review",
+        "type": "boolean"
        }
       },
       "title": "RetryPolicy",
@@ -20424,6 +20434,11 @@
         "maxItems": 16,
         "title": "Transient Exit Codes",
         "type": "array"
+       },
+       "wait_for_person_on_declined_review": {
+        "default": false,
+        "title": "Wait For Person On Declined Review",
+        "type": "boolean"
        }
       },
       "title": "RetryPolicy",

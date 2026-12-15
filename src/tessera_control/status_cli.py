@@ -235,6 +235,13 @@ def gather(transport: Callable[..., tuple[int, Any]], project_id: str) -> dict[s
             stages = (read("campaign stages", path + "/stage-status") or {}).get("stages")
             data["holds"][cid] = _open_holds(stages)
     data["stuck"] = read("stuck findings", f"/projects/{project}/campaign-stuck?status=open")
+    # Only a report that carries a settlement mode (the Salad settlement policy is not off)
+    # leads to the true-up status read; with the policy off nothing extra is requested.
+    if any(
+        isinstance(r, dict) and "settlement_mode" in ((r.get("campaign") or {}).get("cost") or {})
+        for r in data["reports"].values()
+    ):
+        data["settlement"] = read("settlement true-up status", "/salad/settlement/status")
     data["health"] = read("platform health", "/operator/health")
     return data
 
@@ -448,6 +455,11 @@ def _campaign_entry(
             "spent_cents": cost.get("spent_cents"),
             "held_cents": cost.get("held_cents"),
             "cap_cents": cost.get("cap_cents"),
+            **(
+                {"estimated_spent_cents": cost["estimated_spent_cents"]}
+                if "estimated_spent_cents" in cost
+                else {}
+            ),
         },
         "last_change_seconds": age,
         "hold": None
@@ -720,6 +732,35 @@ def build_view(data: dict[str, Any], now: datetime | None = None) -> dict[str, A
         "stuck": _stuck_entries(data.get("stuck"), names, now),
         "health": _health_entry(data.get("health")),
         "notices": notices,
+        **({"settlement": _settlement_entry(data["settlement"])} if "settlement" in data else {}),
+    }
+
+
+def _settlement_entry(status: Any) -> dict[str, Any] | None:
+    """The true-up latch and the oldest estimate not yet covered by a true-up, if read."""
+    if not isinstance(status, dict):
+        return None
+    latched = status.get("latched") is True
+    oldest = status.get("oldest_untrued_stop_at")
+    line = f"Salad settlement: mode {status.get('mode')}"
+    line += (
+        ", true-up mismatch LATCHED"
+        + (f" ({status['latched_reason']})" if status.get("latched_reason") else "")
+        + "; no release until a person acknowledges it"
+        if latched
+        else ", no mismatch latch"
+    )
+    line += (
+        f"; oldest estimate without a true-up: stop observed {oldest}"
+        if isinstance(oldest, str)
+        else "; every estimate is covered by a true-up"
+    )
+    return {
+        "mode": status.get("mode"),
+        "latched": latched,
+        "latched_reason": status.get("latched_reason"),
+        "oldest_untrued_stop_at": oldest if isinstance(oldest, str) else None,
+        "line": line,
     }
 
 
@@ -748,6 +789,11 @@ def render_text(view: dict[str, Any]) -> str:
                 f"    spent {_dollars(spend.get('spent_cents')) or 'unknown'}"
                 f" of {_dollars(spend['cap_cents'])}"
                 + (f", {_dollars(spend['held_cents'])} held" if spend.get("held_cents") else "")
+                + (
+                    f" (estimated spend {_dollars(spend['estimated_spent_cents'])})"
+                    if isinstance(spend.get("estimated_spent_cents"), int)
+                    else ""
+                )
             )
         losses = c.get("losses")
         if losses and (losses["failed_stages"] or losses["retried_attempts"]):
@@ -777,6 +823,8 @@ def render_text(view: dict[str, Any]) -> str:
     lines.extend("- " + s["line"] for s in stuck)
     if view.get("health"):
         lines.append(view["health"]["line"])
+    if view.get("settlement"):
+        lines.append(view["settlement"]["line"])
     for notice in view.get("notices") or []:
         lines.append("Note: " + notice)
     return "\n".join(lines)

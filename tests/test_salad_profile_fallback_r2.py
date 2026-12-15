@@ -268,7 +268,10 @@ def test_preapproval_profile_reads_ignore_another_tenants_approve_event(tmp_path
     with world.env.store.runner_connection() as connection:
         assert pre.covered_provider(connection, given, "stage-provider") == "stage-provider"
         assert pre.recorded_profiles(connection, given) is None
-    # ... and this campaign's own event is read.
+    # ... and this campaign's own event is read. Production writes that event in the row's
+    # own transaction, so a remembered "no event" never goes stale there (v0.149.0 memo); this
+    # test inserts it afterwards, so it forgets the remembered absence first.
+    pre.clear_memo()
     _insert_event(world, campaign["org_id"], campaign["project_id"], event)
     with world.env.store.runner_connection() as connection:
         assert pre.covered_provider(connection, given, "stage-provider") == "other-provider"

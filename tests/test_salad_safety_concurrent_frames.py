@@ -255,6 +255,9 @@ def test_one_frames_accrual_never_reduces_the_other_frames_hold(tmp_path):
 def test_a_cap_breach_stops_only_that_frame(tmp_path):
     service, clock, provider, a, b = _two_frames_one_running(tmp_path, 40)
     try:
+        # The fake publishes a price per group, which Salad cannot (one price per class and
+        # priority), so the shared price read (v0.150.0) is off here: this tests the cap rule.
+        service._price_key = lambda row: None
         provider.rates["attempt-" + "a" * 32] = "5000"  # A's own rate jumps past its cap
         clock[0] += 5
         service.loop()

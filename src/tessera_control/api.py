@@ -296,6 +296,13 @@ def create_app(
             "deployment_profile": deployment.profile,
             "public_origin": deployment.public_origin,
         }
+        # A requested Salad settlement policy that could not be used means the mode is off;
+        # the closed code is shown here, and only then (the reply is otherwise unchanged).
+        from . import salad_settlement_policy
+
+        policy_warning = salad_settlement_policy.warning()
+        if policy_warning is not None:
+            payload["warnings"] = [policy_warning]
         return JSONResponse(
             status_code=200 if status["status"] == "ready" else 503, content=payload
         )
@@ -561,6 +568,21 @@ def create_app(
     declare_routes(
         salad_unclaimed_router,
         {"POST /execution-grants/{grant_id}/reconcile-unclaimed-salad": "owner"},
+    )
+    from .salad_trueup import SaladTrueupStore
+    from .salad_trueup_api import router as salad_trueup_router
+
+    # Evidence-based Salad settlement: the true-up commands refuse while the policy is off.
+    app.state.salad_trueup = SaladTrueupStore(state_dir)
+    app.include_router(salad_trueup_router)
+    declare_routes(
+        salad_trueup_router,
+        {
+            "POST /salad/settlement/trueups": "owner",
+            "POST /salad/settlement/release-enablement": "owner",
+            "POST /salad/settlement/latch/ack": "owner",
+            "GET /salad/settlement/status": "owner",
+        },
     )
     from .salad_retryable_reconcile import SaladRetryableReconcileStore
     from .salad_retryable_reconcile_api import router as salad_retryable_router

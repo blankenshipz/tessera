@@ -83,6 +83,7 @@ from .campaign_infra_retry import (
     INFRA_CONTAINER_KILLED,
     INFRA_RECONCILED_RETRYABLE,
     INFRA_RESOURCE_LIMIT,
+    INFRA_SALAD_CUSTODY_UNEXPLAINED,
     INFRA_SALAD_STOPPED_NO_OUTPUT,
     PLACEMENT_RETRY_CLASSES,
     REALLOCATED_PRECUSTODY,
@@ -156,10 +157,14 @@ from .campaign_release_scope import (
 )
 from .campaign_salad_stop_retry import (
     CONTROL_FENCE_RULE,
+    CUSTODY_RESUBMIT_RULE,
+    NOT_CUSTODY_SHAPE,
     NOT_PASSED_CLASS,
     STOPPED_NO_OUTPUT_RULE,
     control_fence_nothing_ran_refusal,
     control_fence_retry_detail,
+    custody_resubmit_detail,
+    custody_resubmit_refusal,
     stopped_no_output_refusal,
 )
 from .campaign_salad_stop_retry import retry_detail as stopped_no_output_detail
@@ -6644,6 +6649,20 @@ class CampaignRunner:
                     detail = control_fence_retry_detail(detail)
                 else:
                     refusals[CONTROL_FENCE_RULE] = refusal
+            if admitted_rule is None:
+                # ADR 0328 (not opt-in): a reported custody failure with no exit code, nothing
+                # kept and no guardian-side evidence is resubmitted at most twice per stage,
+                # within ``retry.infra_retries``, the attempt numbers and the campaign budget.
+                with self.store.runner_read() as connection:
+                    refusal = self._custody_resubmit_refusal(connection, spec_stage, attempt)
+                if refusal is None:
+                    admitted_rule = CUSTODY_RESUBMIT_RULE
+                    not_passed_detail = detail
+                    status = "failed_transient"
+                    failure_class = INFRA_SALAD_CUSTODY_UNEXPLAINED
+                    detail = custody_resubmit_detail(detail)
+                elif refusal != NOT_CUSTODY_SHAPE:
+                    refusals[CUSTODY_RESUBMIT_RULE] = refusal
         infra = self._infra_failure(
             ctx,
             stage["stage_key"],
@@ -6691,14 +6710,21 @@ class CampaignRunner:
             status, detail = self._placement_failure(
                 ctx, stage["stage_key"], spec_stage, attempt, detail
             )
-        if failure_class == INFRA_SALAD_STOPPED_NO_OUTPUT and not_passed_detail is not None:
+        if (
+            failure_class in (INFRA_SALAD_STOPPED_NO_OUTPUT, INFRA_SALAD_CUSTODY_UNEXPLAINED)
+            and not_passed_detail is not None
+        ):
             # The refusal is read again in the transaction that writes the attempt (AGENTS.md):
             # if anything it reads changed since, the attempt keeps ``salad_not_passed``.
-            recheck = (
-                stopped_no_output_refusal
-                if admitted_rule == STOPPED_NO_OUTPUT_RULE
-                else control_fence_nothing_ran_refusal
-            )
+            if admitted_rule == CUSTODY_RESUBMIT_RULE:
+
+                def recheck(connection, attempt, _detail):
+                    return self._custody_resubmit_refusal(connection, spec_stage, attempt)
+
+            elif admitted_rule == STOPPED_NO_OUTPUT_RULE:
+                recheck = stopped_no_output_refusal
+            else:
+                recheck = control_fence_nothing_ran_refusal
             self.warm_emit_index(ctx, STOP_RETRY_REFUSED_EVENT)
             with self.store.runner_connection() as connection:
                 refusal = recheck(connection, attempt, not_passed_detail)
@@ -6738,6 +6764,20 @@ class CampaignRunner:
             attempt["id"], status=status, failure_class=failure_class, failure_detail=detail
         )
         return True
+
+    @staticmethod
+    def _custody_resubmit_refusal(
+        connection: sqlite3.Connection, spec_stage: NormalStage, attempt: Mapping[str, Any]
+    ) -> str | None:
+        """ADR 0328: ``custody_resubmit_refusal`` with this stage's approved bounds (its whole
+        hold as the worst case of one more attempt, its infra retries, the attempt numbers)."""
+        return custody_resubmit_refusal(
+            connection,
+            attempt,
+            hold_cents=spec_stage.max_exposure_cents,
+            infra_retries=spec_stage.retry.infra_retries,
+            attempt_numbers=MAX_ATTEMPT_NUMBERS,
+        )
 
     def _record_stop_retry_refused(
         self,

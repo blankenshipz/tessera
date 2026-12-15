@@ -108,7 +108,9 @@ the MCP tool definitions it offers.
    `research:<project_id>`, `events`); a child row reaches its project or campaign through its parents. One
    tenant's writes therefore never move, reveal or invalidate another tenant's cursor. A row whose organization
    or key cannot be derived (a child deleted after its parent) stamps `campaign:*` or `research:*` in every
-   organization: fail closed, never a missed change. `POST /projects/{id}/agent-tools/{name}/read` answers at
+   organization: fail closed, never a missed change. The campaign-status read also joins a Salad stage's study
+   source, so it depends on its project's `research:<project_id>` key as well as its own `campaign:<id>` key.
+   `POST /projects/{id}/agent-tools/{name}/read` answers at
    the caller's organization head and echoes it; given a cursor it answers only if the cursor is not ahead of
    that head and none of the read's resources changed after it, and otherwise refuses `cursor_unavailable`,
    never silently fresher data. A malformed or future cursor, a change during the

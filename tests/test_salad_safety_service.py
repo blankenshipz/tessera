@@ -28,6 +28,7 @@ from tessera_control.models import ExecutionSpec
 from tessera_control.remote_execution_models import RemoteProposal
 from tessera_control.salad_safety_service import (
     ALLOCATION_CONFIRM_GAP_SECONDS,
+    RUNNING_POLL_SECONDS,
     SafetyHTTPSClient,
     SafetyHTTPServer,
     SaladSafetyService,
@@ -140,6 +141,29 @@ def reservation(
         deadline=now + seconds,
         route_digest=digest,
     )
+
+
+def _close_checks(s):
+    """Count the loop's own uncertain-orphan close checks (attestation None) from here on."""
+    seen, real = [], s._close_uncertain_stopped
+
+    def counted(row, *, attestation=None):
+        if attestation is None:
+            seen.append(row["reservation"])
+        return real(row, attestation=attestation)
+
+    s._close_uncertain_stopped = counted
+    return seen
+
+
+def _stop_turn_then_close_check(s, clock):
+    """v0.150.0 pass shape (ADR 0326): the close check never shares a turn with a stop. A turn
+    past the stop retry interval resends the stop; the check runs on a later turn that sends
+    none. So: one turn that may stop, then one a few seconds on that cannot."""
+    clock[0] += 40
+    s.loop()
+    clock[0] += 6
+    s.loop()
 
 
 def _confirm(s, clock):
@@ -313,7 +337,7 @@ def make_service(root, clock, key, provider, **kwargs):
     jwt.load(key_document(key), observed_at=clock())
     resolver = FakeSecretResolver("credential-ref:guardian", now=clock)
     resolver.expires_at = clock() + 3600
-    return SaladSafetyService(
+    service = SaladSafetyService(
         root,
         organization_ids={"acme": ORG},
         resolver=resolver,
@@ -325,6 +349,10 @@ def make_service(root, clock, key, provider, **kwargs):
         clock=clock,
         **kwargs,
     )
+    # These tests step a pre-start frame every 5 s; the slower pre-start phase cadence is
+    # tested on its own in test_guardian_phase_cadence.
+    service.prestart_poll_seconds = RUNNING_POLL_SECONDS
+    return service
 
 
 @pytest.fixture
@@ -1648,9 +1676,10 @@ def test_provider_confirmed_stop_closes_uncertain_orphan_without_operator(tmp_pa
         assert status["status"] == "unknown" and status["allocation_uncertain"]
         # Group-level "stopped" while an instance still runs is not exact: keep stopping.
         provider.group_state = "stopped"
+        checks = _close_checks(s)
         for _ in range(2):
-            clock[0] += 40
-            s.loop()
+            _stop_turn_then_close_check(s, clock)
+        assert len(checks) == 2  # the check ran and refused: not vacuous
         status = s.admin(dict(operation="status", reservation=b["reservation"]))
         assert status["status"] == "unknown" and status["orphan"] is True
         assert "stop" in provider.calls
@@ -1660,8 +1689,16 @@ def test_provider_confirmed_stop_closes_uncertain_orphan_without_operator(tmp_pa
         # Exact stopped group, zero instances: closed by the provider's own read.
         provider.group_state = None
         provider.state = "stopped"
+        # A turn past the stop retry interval resends the stop and leaves the check out.
         clock[0] += 40
         s.loop()
+        assert len(checks) == 2
+        status = s.admin(dict(operation="status", reservation=b["reservation"]))
+        assert status["status"] == "unknown" and status["orphan"] is True
+        # The next turn sends no stop: the check runs there and the provider's read closes it.
+        clock[0] += 6
+        s.loop()
+        assert len(checks) == 3
         status = s.admin(dict(operation="status", reservation=b["reservation"]))
         assert status["status"] == "reconciled"
         assert status["reason"] == "provider_confirmed_exact_group_stopped"
@@ -2734,7 +2771,8 @@ def test_lost_create_operator_path_needs_a_list_read_that_reached_the_project(tm
         assert record["kind"] == "operator" and record["attestation"] == "sha256:" + digest
         assert record["list_read"] == "absent_partial" and record["zero_cost_refused"] is True
         assert s._row(b["reservation"])["reconciled_attestation"] == digest
-        # The hold stays committed (the settled bound); the watch is covered by the hold-floor tests.
+        # The hold stays committed (the settled bound); the watch is covered by the hold-floor
+        # tests.
         cap = Decimal(b["proposal"]["selection"]["salad"]["execution"]["max_cost_cents"])
         assert s._committed(account=False) >= cap
         assert [tuple(r) for r in s.db.execute("SELECT kind FROM events")] == [
@@ -3226,6 +3264,8 @@ def test_heartbeat_with_slow_budget_refresh_is_judged_at_acceptance(tmp_path):
     s, clock, provider, body = _running_reservation(tmp_path)
     try:
         heartbeat = dict(operation="heartbeat", reservation=body["reservation"])
+        # This times the heartbeat's own rate read, so the shared price read is off here.
+        s._price_key = lambda row: None
         provider.slow = 3
         clock[0] += 1
         s.loop()
@@ -3274,6 +3314,8 @@ def test_heartbeat_with_stale_loop_at_acceptance_is_refused(tmp_path):
     s, clock, provider, body = _running_reservation(tmp_path)
     try:
         heartbeat = dict(operation="heartbeat", reservation=body["reservation"])
+        # This times the heartbeat's own rate read, so the shared price read is off here.
+        s._price_key = lambda row: None
         clock[0] += 3  # no loop pass for 3 s before this request is accepted
         with pytest.raises(ValueError, match="^guardian_loop_unready$"):
             s.admin(dict(heartbeat), accepted_at=clock[0])
@@ -3560,9 +3602,13 @@ def test_counts_salad_did_not_send_are_the_only_thing_between_a_stopped_read_and
         s.loop()
         provider.state = "stopped"
         provider.counts_complete = False  # Salad never sent the counts: the transport zero-filled
+        checks = _close_checks(s)
         for _ in range(4):
-            clock[0] += 40
-            s.loop()
+            _stop_turn_then_close_check(s, clock)
+        # The first round only confirms the allocation change (ADR 0226); from then on the
+        # observation path looked every round and refused.
+        refused = len(checks)
+        assert refused == 3
         status = s.admin(dict(operation="status", reservation=b["reservation"]))
         assert status["status"] == "unknown" and status["orphan"] is True  # observation path
         with pytest.raises(ValueError, match="reconcile_requires_exact_stopped_group"):
@@ -3577,9 +3623,8 @@ def test_counts_salad_did_not_send_are_the_only_thing_between_a_stopped_read_and
         assert "provider_confirmed_stop" not in kinds and "exact_terminal" not in kinds
         # The only change: the provider now reports every count (all zero). It is confirmed.
         provider.counts_complete = True
-        for _ in range(2):
-            clock[0] += 40
-            s.loop()
+        _stop_turn_then_close_check(s, clock)
+        assert len(checks) == refused + 1
         status = s.admin(dict(operation="status", reservation=b["reservation"]))
         assert status["status"] == "reconciled"
         assert status["reason"] == "provider_confirmed_exact_group_stopped"

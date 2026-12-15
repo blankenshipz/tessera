@@ -15,12 +15,13 @@ this is recorded status, exit code, failure class and bounded detail), ``budget:
 import json
 from typing import Any
 
-from . import license_labels
+from . import license_labels, salad_settlement_policy
 from .agent_stage_status import salad_profile_views
 from .campaign_holdout import campaign_claims, project_claims
 from .campaign_infra_retry import STARTUP_POOL_CLASSES, infra_attempts, is_infra_class
 from .campaign_models import TERMINAL_CAMPAIGN, normalize, parse_spec_json
 from .campaign_read_scope import own_clause, reads_every_campaign
+from .campaign_report import estimated_spend_cents
 from .campaign_rerun import custody_released
 from .campaign_store import CampaignStore
 from .data_class import snapshot_data_class
@@ -521,7 +522,7 @@ class AgentCampaignReads(CampaignStore):
                 campaign["held_cents"],
                 campaign["settled_cents"],
             )
-            return {
+            result = {
                 "campaign_id": campaign_id,
                 "budget_cap_cents": cap,
                 "held_cents": held,
@@ -530,5 +531,12 @@ class AgentCampaignReads(CampaignStore):
                 "currency": spec.get("currency", "USD"),
                 "boundary": BOUNDARY,
             }
+            # Policy off (the default): the reply is exactly as before. Otherwise the evidence
+            # estimate is shown beside the counted figure; remaining_cents stays counted.
+            estimated = estimated_spend_cents(connection, campaign_id, settled)
+            if estimated is not None:
+                result["estimated_spent_cents"] = estimated
+                result["settlement_mode"] = salad_settlement_policy.mode()
+            return result
         finally:
             connection.close()

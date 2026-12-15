@@ -258,6 +258,11 @@ class ExecutorConfig(_Closed):
     poll_seconds: Annotated[int, Field(ge=2, le=30)]
     # The guardian may not have reached ``stopped`` right after the exit: re-read a few
     # times, a short fixed delay apart, before the runner falls back to a human charge.
+    # Seconds between two provider observes of a route the live check last read running
+    # (salad_live_check.RUNNING_OBSERVE_INTERVAL_SECONDS and its bounds); the heartbeat and the
+    # guardian status read keep the normal interval. Written to the live config only when set
+    # away from the default, so a default config is byte-identical to earlier ones.
+    running_observe_interval_seconds: Annotated[int, Field(ge=5, le=60)] = 30
     guardian_retries: Annotated[int, Field(ge=0, le=10)] = 3
     guardian_retry_seconds: Annotated[int, Field(ge=0, le=30)] = 2
     # ADR 0149: after a reallocated route stops, read the provider again (one route observe per
@@ -1958,6 +1963,10 @@ class SaladCampaignExecutor:
             provisioning_allowance_seconds=SALAD_PROVISIONING_ALLOWANCE_SECONDS,
             source=route_window_source(profile, max_seconds),
         )
+        if self.config.running_observe_interval_seconds != 30:
+            config["running_observe_interval_seconds"] = (
+                self.config.running_observe_interval_seconds
+            )
         if watch_signals_file is not None:
             config["watch_signals_file"] = str(watch_signals_file)
         path = directory / "live-config.json"
@@ -3437,6 +3446,36 @@ PROVIDER_UNKNOWN_READ_FAILURE_WINDOW_SECONDS = 300
 PROVIDER_UNKNOWN_RECORD_SLACK_SECONDS = 60
 
 
+def _output_stall(status: Mapping[str, Any]) -> dict[str, int] | None:
+    """ADR 0328: the closed ``output_stall`` record of a guardian status, or None when the
+    guardian recorded no late or cut-off output answer and no content refusal of an output call
+    (or is older and has no such counts). A content refusal alone is projected too: it is the
+    veto of the bounded custody resubmission, whether or not any answer was late.
+
+    A malformed late or cut-off count does not drop a well-formed content refusal: the record
+    keeps the veto with that count at 0 and no lead, which can never read as stall evidence
+    (that needs zero content refusals). Any other malformed count projects nothing."""
+    counts: dict[str, int] = {}
+    malformed = False
+    for key in ("late", "cut_off", "content_refused"):
+        value = status.get(f"output_{key}")
+        if type(value) is not int or not 0 <= value <= 1_000_000:
+            malformed = True
+            value = 0
+        counts[key] = value
+    if malformed:
+        refused = status.get("output_content_refused")
+        if type(refused) is not int or not 1 <= refused <= 1_000_000:
+            return None
+        return counts
+    if counts["late"] < 1 and counts["cut_off"] < 1 and counts["content_refused"] < 1:
+        return None
+    lead = status.get("output_trouble_lead_seconds")
+    if type(lead) is int and 0 <= lead <= 1_000_000:
+        counts["lead_seconds"] = lead
+    return counts
+
+
 def _read_failure_before_refusal(failure_at: Any, refusal_at: Any) -> bool:
     """True when both guardian times are finite numbers and the read failure fell within the
     window before the refusal (allowing the records' dedup slack); missing times never count."""
@@ -3627,6 +3666,21 @@ def project_guardian_final(
             # Additive (ADR 0293): seconds from the latest late custody call, still the
             # frame's last authenticated call, to the guardian's first recorded stop.
             projected["workload_late_lead_seconds"] = lead
+    output_stall = _output_stall(status)
+    if output_stall is not None:
+        # Additive (ADR 0328): the guardian's own record of late or cut-off answers to this
+        # frame's output calls (the last at most 1,000,000 s before its first recorded stop)
+        # and of the output calls it refused for their content.
+        projected["output_stall"] = output_stall
+    read_lead = status.get("read_failure_lead_seconds")
+    if (
+        "workload_read_failures" in projected
+        and type(read_lead) is int
+        and 0 <= read_lead <= 1_000_000
+    ):
+        # Additive (ADR 0328): seconds from the last call refused on a failed provider read to
+        # the first recorded stop; the guardian gives it only with no content refusal since.
+        projected["read_failure_lead_seconds"] = read_lead
     if (
         status.get("last_workload_refusal") == "provider_unknown"
         and status.get("last_provider_read_failure") is not None

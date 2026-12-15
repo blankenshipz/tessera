@@ -12,6 +12,8 @@ import sqlite3
 import pytest
 from salad_campaign_fixture import HOLD, SaladWorld, salad_provider_reset, salad_stage  # noqa: F401
 
+from tessera_control.campaign_salad import CHARGE_EARLY_SETTLED_EVENT, CLOSED_FINAL_RULE
+
 CLEAN = dict(
     status="stopped",
     reason="deadline",
@@ -92,12 +94,7 @@ def test_a_failed_verdict_with_a_clean_final_is_bounded_too(tmp_path):
         {"orphan": True},
         {"allocation_uncertain": True},
         {"escalation_pending": True},
-        {"budget_fenced": True},
-        {"rate_unknown": True},
         {"status": "reconciled"},
-        {"published_hourly_rate_usd": None},
-        {"actual_billed_cost_cents": 5},
-        {"estimated_exposure_cents": None},
         "none",
     ],
 )
@@ -109,6 +106,33 @@ def test_anything_short_of_a_clean_final_waits_for_a_human_charge(tmp_path, chan
     world.tick(3)
     assert world.phase() == "awaiting_charge" and world.attempt()["settled_cents"] is None
     assert campaign(world)["held_cents"] == HOLD
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"budget_fenced": True},
+        {"rate_unknown": True},
+        {"published_hourly_rate_usd": None},
+        {"actual_billed_cost_cents": 5},
+        {"estimated_exposure_cents": None},
+    ],
+    ids=["budget_fenced", "rate_unknown", "rate_none", "billed_within_hold", "estimate_none"],
+)
+def test_a_closed_final_that_is_only_not_clean_settles_at_the_whole_hold(tmp_path, change):
+    """ADR 0294 (decision 5): a closed final that fails only the clean-guardian check no longer
+    waits for a human charge. It settles at the whole hold (never the smaller estimate or
+    bill), provisionally, so a recorded charge still raises or confirms it."""
+    world = SaladWorld(tmp_path)
+    run(world, dict(CLEAN, **change))
+    world.tick_until(lambda: world.attempt()["settled_cents"] is not None)
+    attempt = world.attempt()
+    assert attempt["settled_cents"] == HOLD
+    assert attempt["settlement_basis"] == "guardian_bounded_hold"
+    assert (campaign(world)["held_cents"], campaign(world)["settled_cents"]) == (0, HOLD)
+    (early,) = world.events(CHARGE_EARLY_SETTLED_EVENT)
+    assert early["settlement_cents"] == HOLD and early["settlement_is_estimate"] is True
+    assert early["rule"] == CLOSED_FINAL_RULE
 
 
 def test_a_malformed_stored_estimate_is_never_trusted(tmp_path):

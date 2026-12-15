@@ -17,7 +17,10 @@ from test_salad_http import (
     selection,
 )
 from test_salad_live_check import LocalSession, drive
-from test_salad_safety_service import service_case  # noqa: F401  (fixture)
+from test_salad_safety_service import (
+    _more_failed_polls,
+    service_case,  # noqa: F401  (fixture)
+)
 
 from tessera_control.salad_http import SaladHTTPTransport
 from tessera_control.salad_live_check import PRESTART_STEPS
@@ -235,15 +238,14 @@ def test_provider_read_failed_records_closed_reason_and_field(service_case, reas
     assert status["last_provider_read_failure_detail"] == detail
     assert status["last_provider_read_failure_field"] == field
     assert status["last_provider_read_failure_request_kind"] == "read_instance"
-    # A transient failure after start is retried at the next poll (q-2505); the third
-    # consecutive one (or a deterministic one at once) stops the run as before.
-    for wait in (5, 10):
-        if status["stop_cause"] is not None:
-            break
-        s.admin(dict(operation="heartbeat", reservation=b["reservation"]))
-        service_case[4][0] += wait
-        s.loop()
-        status = _status(s, b)
+    # A deterministic failure stops the run at once. A transient one after start is retried
+    # at the next poll (q-2505, ADR 0181) until the 60 s post-start window ends (ADR 0204);
+    # the next failed poll then stops the run.
+    if reason == "identity_mismatch":
+        assert status["stop_cause"] == "provider_unavailable"
+    else:
+        assert status["stop_cause"] is None
+        status = _more_failed_polls(s, b, service_case[4])
     assert status["stop_cause"] == "provider_unavailable"
     events = s.db.execute(
         "SELECT kind, detail FROM events WHERE reservation=? AND kind LIKE 'provider_read_failed%'",

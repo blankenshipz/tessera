@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from . import campaign_hold
+from . import campaign_hold, salad_settlement_policy
 from .campaign_models import parse_spec_json
 from .campaign_read_scope import own_clause
 from .campaign_receipt_read import load_verified_receipt
@@ -72,6 +72,9 @@ _FAILURES = {
     "infra_salad_custody_unavailable": "the cloud safety service could not serve the run's "
     "input or storage calls, so the run reported a failure before its own code failed and "
     "before any output was kept",
+    "infra_salad_custody_unexplained": "the run reported that it could not reach the cloud "
+    "safety service to save its work, before its own code failed and before any output was "
+    "kept; the platform tried the stage again",
     "infra_salad_never_allocated": "the cloud provider never gave it a machine before the "
     "route ended (nothing ran)",
     "infra_salad_exit_before_custody": "the container exited as it started, before any of its "
@@ -119,6 +122,7 @@ _RETRY_ENDED = frozenset(
         "infra_salad_provider_read_failed",
         "infra_salad_guardian_late",
         "infra_salad_custody_unavailable",
+        "infra_salad_custody_unexplained",
         "infra_salad_never_allocated",
         "infra_salad_exit_before_custody",
         "infra_salad_startup_no_work",
@@ -213,6 +217,36 @@ def _seconds_between(start: str | None, end: str | None) -> int | None:
     if first is None or last is None:
         return None
     return max(0, int((last - first).total_seconds()))
+
+
+def estimated_spend_cents(
+    connection: sqlite3.Connection, campaign_id: str, settled_cents: int
+) -> int | None:
+    """The campaign's estimated spend beside its counted figure, or None with the policy off.
+
+    Display only: it never feeds a cap, and it is never above the counted figure. An attempt
+    counts at its evidence bound only while its settlement is still the untouched provisional
+    one: basis ``guardian_bounded_hold``, settled at exactly the hold the evidence was recorded
+    for, no human charge absorbed and no true-up release. Every other attempt counts at what it
+    settled, so a recorded charge or an accepted billed total always replaces the estimate.
+    With the settlement policy off (the default) this returns None before any read, so no
+    report, status or API reply changes.
+    """
+    if salad_settlement_policy.mode() == "off":
+        return None
+    row = connection.execute(
+        """SELECT COALESCE(SUM(a.settled_cents - e.bound_cents), 0)
+        FROM salad_settlement_evidence e
+        JOIN campaign_stage_attempts a ON a.id = e.attempt_id
+        LEFT JOIN campaign_salad_attempts s ON s.attempt_id = e.attempt_id
+        WHERE a.campaign_id = ? AND e.bound_cents IS NOT NULL
+        AND a.settlement_basis = 'guardian_bounded_hold'
+        AND a.settled_cents = e.hold_cents AND a.settled_cents > e.bound_cents
+        AND s.settlement_confirmed_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM salad_trueup_releases r WHERE r.attempt_id = e.attempt_id)""",
+        (campaign_id,),
+    ).fetchone()
+    return settled_cents - int(row[0])
 
 
 def _now() -> str:
@@ -686,6 +720,13 @@ def _campaign_report(
             "spent_dollars": _dollars_from_cents(spent),
         },
     }
+    estimated = estimated_spend_cents(connection, campaign["id"], spent)
+    if estimated is not None:
+        # Present only when the Salad settlement policy is not off; "spent" stays the figure
+        # counted against caps.
+        campaign_info["cost"]["estimated_spent_cents"] = estimated
+        campaign_info["cost"]["estimated_spent_dollars"] = _dollars_from_cents(estimated)
+        campaign_info["cost"]["settlement_mode"] = salad_settlement_policy.mode()
     if hold is not None:
         campaign_info["waiting"] = hold
         campaign_info["why"] = "its start time (not_before) has not come yet"
@@ -965,6 +1006,11 @@ def render_text(report: dict) -> str:
     money = f"Spent {cost['spent_dollars']} of the {cost['cap_dollars']} cap."
     if cost["held_cents"]:
         money += f" {_dollars_from_cents(cost['held_cents'])} is still held for unfinished work."
+    if "estimated_spent_cents" in cost:
+        money += (
+            f" Estimated spend {cost['estimated_spent_dollars']}"
+            " (evidence estimate; the spent figure is what counts against caps)."
+        )
     lines += [money, "", "Stage by stage:"]
     lines += [_stage_text(i, s) for i, s in enumerate(report["stages"], 1)]
     lines += ["", _spend_text(report["model_spend"])]

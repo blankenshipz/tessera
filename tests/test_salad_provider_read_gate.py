@@ -319,13 +319,17 @@ def _abandon(prior, now):
     saved = {}
     stub = SimpleNamespace(
         unwind=lambda ctx, key, attempt: True,
+        # No pre-approval here (ctx is None), so no money-cap decline is pending (v0.149.0).
+        _pending_money_cap_declines=lambda ctx, key, attempt: [],
         runner=SimpleNamespace(
             _attempts=lambda ctx, key: prior + [{"id": 99}],
             _set_attempt=lambda attempt_id, **fields: saved.update(fields),
             now=lambda: now,
         ),
     )
-    spec = SimpleNamespace(retry=SimpleNamespace(infra_retries=0))
+    # retry.wait_for_person_on_declined_review is the v0.149.0 optional field (default False).
+    retry = SimpleNamespace(infra_retries=0, wait_for_person_on_declined_review=False)
+    spec = SimpleNamespace(retry=retry)
     SaladStageDriver._abandon(
         stub,
         None,

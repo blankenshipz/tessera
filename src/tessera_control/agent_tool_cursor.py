@@ -35,11 +35,17 @@ CAMPAIGN_TABLES = (
     "campaign_approvals",
     "campaign_holdout_claims",
     "campaign_salad_attempts",
+    "campaign_salad_stages",
     "campaign_stage_attempts",
     "campaign_stages",
     "campaign_step_intents",
     "campaigns",
 )
+# Research tables the campaign status read also reads (``pending_human_approval`` joins a Salad
+# stage's study source for its verdict). They are keyed per project, not per campaign, so a
+# campaign read also depends on its project's research key (``campaign_resources``): any research
+# change in the project refuses an older campaign cursor. Coarse, and never a missed change.
+CAMPAIGN_RESEARCH_TABLES = ("research_sources",)
 # Tables the result summaries (``AgentResultStore``: experiment and program sections, budgets,
 # program history, gate evidence, staging) read, keyed as one ``research`` resource. A superset:
 # every research, gate and experiment-budget table today; the coverage test fails on any other.
@@ -310,8 +316,16 @@ def decode_cursor(token: Any) -> int | None:
     return None if match is None else int(match.group(1))
 
 
-def campaign_resources(campaign_id: str) -> tuple[str, ...]:
-    return (f"campaign:{campaign_id}", "campaign:*", "events")
+def campaign_resources(campaign_id: str, project_id: str) -> tuple[str, ...]:
+    """The keys a campaign status read depends on: the campaign's own rows and, because the
+    read joins ``CAMPAIGN_RESEARCH_TABLES``, its project's research rows."""
+    return (
+        f"campaign:{campaign_id}",
+        "campaign:*",
+        f"research:{project_id}",
+        "research:*",
+        "events",
+    )
 
 
 def research_resources(project_id: str) -> tuple[str, ...]:

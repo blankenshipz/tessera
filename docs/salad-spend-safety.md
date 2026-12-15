@@ -422,3 +422,21 @@ server maps allocating, downloading, creating, pending and deploying to it, and 
 it for provider failures and reallocation, which therefore see the slower cadence too;
 the guardian, not the driver, stops work), the live driver observes every 30 s instead of 10 s, still
 heartbeating every 10 s, so a long cold image pull does not exhaust the budget.
+
+While the route reads `running` the driver also spaces out its observes: after one successful
+exact read of a running group (no reallocation, no desired stop) it reuses that state for
+`running_observe_interval_seconds` (executor setting, default 30, bounds 5 to 60; 5 is the
+earlier every-pass cadence) instead of observing on every pass. One observe is three provider
+reads, so a running route costs the management key at most 6 reads a minute from the driver
+instead of 36. Only the observe is spaced out. The guardian heartbeat, the cancel check and the
+guardian status read stay on every pass (5 s for windows up to an hour, at most 10 s), and the
+number of passes and their sleeps do not change, so the route window, the poll bound and the
+guardian's silence bound are unaffected. The next pass observes afresh whenever the guardian's
+status shows any stop signal (a stop cause, its own record that the group stopped, a confirmed
+stop, retained output, a runtime failure before custody), whenever the guardian status read or
+the observe failed, and whenever a pass was held. Completion, every guardian stop cause, the
+deadline and a requested cancel are read from the guardian or the clock and are not delayed. A
+group the provider stopped before the guardian recorded anything is seen up to 25 s later than
+before (at the default); such a group is already stopped. The guardian, not the driver, decides
+stops, retention and billing from its own provider reads, which this setting does not touch
+([ADR 0327](decisions/0327-live-check-running-observe-cadence.md)).

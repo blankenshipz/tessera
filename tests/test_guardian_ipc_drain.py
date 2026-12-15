@@ -6,6 +6,7 @@ as a silent controller. Fake provider, fake unix listener and fake clock only; n
 
 from __future__ import annotations
 
+import itertools
 import json
 import socket
 import struct
@@ -35,6 +36,7 @@ PROXY_UID = 4242
 OPERATIONS = ["a" * 32, "b" * 32, "c" * 32, "d" * 32]
 GROUPS = [GROUP, OTHER_GROUP, "e" * 32, "f" * 32]
 LIVENESS_CAUSES = {"heartbeat_silence", "control_disconnect", "missed_poll"}
+SLOW_PASS_LATENCY = 7.0  # seconds a provider request; five requests a pass: over 30 s
 
 
 class SlowProvider(TwoGroupProvider):
@@ -220,7 +222,10 @@ def _mid_pass_calls(log):
 
 
 def test_heartbeats_are_answered_between_frames_of_a_slow_pass(tmp_path):
-    service, clock, provider, bodies = _running_frames(tmp_path)
+    # ADR 0321: the four frames share one published-price read a pass, so a pass is five provider
+    # requests (one price read, four observes), not eight. The latency is set so a single pass
+    # still outlasts the old 30 s heartbeat bound.
+    service, clock, provider, bodies = _running_frames(tmp_path, latency=SLOW_PASS_LATENCY)
     try:
         log, replies, stamps = [], [], []
         listener = FakeListener(log)
@@ -261,6 +266,7 @@ def test_heartbeats_are_answered_between_frames_of_a_slow_pass(tmp_path):
         )
         # A pass took far more than the old 30 s heartbeat bound, and no liveness stop fired.
         assert clock[0] - started > 2 * 30
+        assert max(b - a for a, b in itertools.pairwise(passes)) > 30
         for body, (cause, recovery) in _causes(service, bodies).items():
             assert (cause, recovery) == (None, 0), (body, cause)
         assert not LIVENESS_CAUSES & _guardian_reasons(service, bodies)

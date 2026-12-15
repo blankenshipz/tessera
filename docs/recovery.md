@@ -222,6 +222,21 @@ attempt should be resubmitted by hand:
   guardian's own record of a provider-read refusal, a late answer, or an input reply it cut off
   during a partly served input, is `infra_salad_custody_unavailable` (within `retry.infra_retries`). A
   partly served input alone stays permanent (a corrupt chunk fails the same way every time).
+- Since ADR 0328 a `custody` report is also `infra_salad_custody_unavailable` when the guardian
+  recorded a late or cut-off answer to an output call at most 360 s before the stop
+  (`output_stall` on the recorded final) and refused no output call for its content. A `custody`
+  report with no exit code, nothing kept and no such record is resubmitted as
+  `infra_salad_custody_unexplained`, at most twice per stage, each within `retry.infra_retries`
+  and the campaign budget; a refusal is a `campaign.salad_stop_retry_refused` event with rule
+  `custody_unexplained`. Any content refusal of an output call (`output_stall.content_refused`
+  at least 1, with or without a late answer) keeps the attempt permanent.
+- The `output_stall` record does not detect a runtime that timed out while the guardian was
+  busy before accepting its connection; that shape is retried only by the bounded resubmission
+  (ADR 0328, "What the output record does not cover").
+- Upgrade order for this change is mandatory: control first, then the executor. An older
+  control refuses a recorded final that carries `output_stall` or `read_failure_lead_seconds`,
+  and nothing checks the versions for you. If the executor was upgraded first, upgrade control
+  before any further final is recorded; never edit the fields out of a final by hand.
 
 When reading an attempt's recorded guardian final, `workload_connections` (calls bound, replies
 served and cut off, header-alarm drops since the first call, seconds from running to the first

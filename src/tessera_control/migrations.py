@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 
 CAMPAIGN_SUBMISSIONS_SCHEMA_VERSION = 76
-# Literal: must equal the highest registered constant (AGENT_TOOL_SCHEMA_VERSION, below).
-LATEST_SCHEMA_VERSION = 96
+# Literal: must equal the highest registered constant (SALAD_TRUEUP_SCHEMA_VERSION, below).
+LATEST_SCHEMA_VERSION = 97
 LOCAL_ORG_ID = "org_local"
 
 
@@ -2290,3 +2290,37 @@ def migrate_agent_tool_schema(connection: sqlite3.Connection) -> None:
 
 
 MIGRATIONS.setdefault(AGENT_TOOL_SCHEMA_VERSION - 1, migrate_agent_tool_schema)
+
+
+# Evidence-based Salad settlement and its true-up (schema 97): the evidence bound recorded
+# beside a bounded-hold settlement, the accepted billed periods, the per-attempt releases and
+# the enablement/latch singleton. New tables only; no existing row or column changes, and
+# nothing writes them while the settlement policy is off. The next contiguous version after
+# the agent tool registry (96); if another change owns it when branches merge, raise
+# SALAD_TRUEUP_SCHEMA_VERSION, LATEST_SCHEMA_VERSION (the literal near the top) and the
+# fresh-database INSERT in store.py.
+SALAD_TRUEUP_SCHEMA_VERSION = 97
+
+
+def migrate_salad_trueup_schema(connection: sqlite3.Connection) -> None:
+    from .agent_tool_cursor import create_agent_tool_schema
+    from .salad_trueup_schema import create_salad_trueup_schema
+
+    create_salad_trueup_schema(connection)
+    # The campaign status read also reads campaign_salad_stages, which the store clock
+    # (ADR 0201) did not watch at schema 96. Re-running the idempotent clock schema adds the
+    # three missing triggers; a database without them serves no cursor at all (fail closed).
+    create_agent_tool_schema(connection)
+    connection.execute(
+        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
+        WHERE singleton=1 AND EXISTS (
+            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
+        )"""
+    )
+    connection.execute(
+        "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
+        (SALAD_TRUEUP_SCHEMA_VERSION,),
+    )
+
+
+MIGRATIONS.setdefault(SALAD_TRUEUP_SCHEMA_VERSION - 1, migrate_salad_trueup_schema)

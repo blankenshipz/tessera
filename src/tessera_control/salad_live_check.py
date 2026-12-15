@@ -375,7 +375,7 @@ def _config(path):
     }
     if (
         type(value) is not dict
-        or set(value) - {WATCH_SIGNALS_KEY, ROUTE_WINDOW_KEY} != keys
+        or set(value) - {WATCH_SIGNALS_KEY, ROUTE_WINDOW_KEY, RUNNING_OBSERVE_KEY} != keys
         or value["schema"] != "tessera.salad.live-config.v1"
     ):
         raise ValueError("closed server config required")
@@ -438,6 +438,8 @@ def _config(path):
             raise ValueError("closed route window required")
     if WATCH_SIGNALS_KEY in value:
         _watch_signals_path(value[WATCH_SIGNALS_KEY])
+    if RUNNING_OBSERVE_KEY in value:
+        running_observe_interval(value[RUNNING_OBSERVE_KEY])
     return value, policy, hashlib.sha256(raw).hexdigest()
 
 
@@ -447,6 +449,60 @@ WATCH_SIGNALS_KEY = "watch_signals_file"
 # Optional closed record of the approved route window (seconds, provisioning allowance, source),
 # shown on the receipt so a reviewer reads the window the run really had.
 ROUTE_WINDOW_KEY = "route_window"
+# Optional bounded setting: seconds between two provider observes of a route last read running.
+RUNNING_OBSERVE_KEY = "running_observe_interval_seconds"
+# While the last fresh observe affirmatively read the group running (and names no reallocation
+# and no desired stop) and the guardian's evidence shows no stop signal, later passes reuse that
+# state instead of spending three provider reads on it. Only the observe is spaced out: the
+# heartbeat, the cancel check and the guardian evidence read stay on every pass, each pass
+# still counts as one poll and sleeps the same interval, so no wall-clock window moves. The
+# guardian, not this driver, decides stops, retention and billing. The lower bound is the
+# earlier every-pass cadence.
+RUNNING_OBSERVE_INTERVAL_SECONDS = 30
+RUNNING_OBSERVE_INTERVAL_BOUNDS = (5, 60)
+
+
+def running_observe_interval(value=None):
+    """The bounded running-observe interval in seconds; the default when ``value`` is None."""
+    if value is None:
+        return RUNNING_OBSERVE_INTERVAL_SECONDS
+    lower, upper = RUNNING_OBSERVE_INTERVAL_BOUNDS
+    if type(value) is not int or not lower <= value <= upper:
+        raise ValueError("bounded running observe interval required")
+    return value
+
+
+def _guardian_stop_signal(evidence):
+    """True when one evidence read shows anything that could end the run: the next pass then
+    observes the provider afresh instead of reusing a running state. Never raises."""
+    try:
+        return (
+            evidence.get("stop_cause") is not None
+            or evidence.get("guardian_group_stopped") is True
+            or evidence.get("provider_stop_confirmed") is True
+            or evidence.get("stop_confirmed") is True
+            or evidence.get("output_retained") is True
+            or _runtime_failed_before_custody(evidence)
+        )
+    except Exception:
+        return True
+
+
+def _reusable_running(state):
+    """True when a fresh observe's state may stand in for the next ones: an affirmative read
+    of a running group that names no reallocation and no desired stop. Never raises."""
+    from .salad_running_latch import RUNNING_STATUS, observation
+
+    try:
+        status, affirmative = observation(state)
+        return (
+            affirmative
+            and status == RUNNING_STATUS
+            and state.get("reallocated") is not True
+            and state.get("desired") != "stop"
+        )
+    except Exception:
+        return False
 
 
 def _watch_signals_path(value):
@@ -1956,9 +2012,51 @@ def _refusal_detail(value):
         return UNRECOGNIZED_DETAIL
     if value in AUTHORITY_GONE_DETAILS:
         return value
+    # Forbidden details and HTTP refusal codes only: a Conflict carries a closed token
+    # (_conflict_detail), never its sentence.
     if not _REFUSAL_DETAIL_SHAPE.fullmatch(value) or _UNSAFE_DETAIL.search(value):
         return UNRECOGNIZED_DETAIL
     return value
+
+
+# An in-process control ``Conflict`` reaches the receipt (``control_refusal.detail`` and
+# ``cancel_cause.refusal.detail``) only as a closed token, never as its sentence: a known
+# cause by its class or its exact control sentence, anything else ``conflict_other``.
+CONFLICT_OTHER = "conflict_other"
+_CONFLICT_CLASS_TOKENS = {
+    "RouteRevisionChanged": "route_revision_changed",
+    "LeaseFenced": "lease_fenced",
+}
+_CONFLICT_SENTENCE_TOKENS = {
+    "Remote execution lease/epoch is fenced.": "lease_fenced",
+    "Effect already attempted; read-only reconciliation required.": "effect_already_attempted",
+    "Human stop/pause or grant cancellation required.": "stop_or_cancel_required",
+    "Exact stopped-group readback required before start.": "stopped_readback_required",
+    "Late/out-of-order receipt cannot overwrite current evidence.": "late_receipt",
+    "Receipt timestamp outside the effect window.": "receipt_outside_effect_window",
+}
+_CONFLICT_PREFIX_TOKENS = (("Workload route refused: ", "workload_route_refused"),)
+CONFLICT_DETAIL_TOKENS = frozenset(
+    {CONFLICT_OTHER, *_CONFLICT_CLASS_TOKENS.values(), *_CONFLICT_SENTENCE_TOKENS.values()}
+    | {token for _, token in _CONFLICT_PREFIX_TOKENS}
+)
+
+
+def _conflict_detail(error):
+    """The closed token for a control ``Conflict`` (CONFLICT_DETAIL_TOKENS; never its text)."""
+    for cls in type(error).__mro__:
+        token = _CONFLICT_CLASS_TOKENS.get(cls.__name__)
+        if token is not None:
+            return token
+    detail = error.args[0] if len(error.args) == 1 else None
+    if type(detail) is str:
+        token = _CONFLICT_SENTENCE_TOKENS.get(detail)
+        if token is not None:
+            return token
+        for prefix, token in _CONFLICT_PREFIX_TOKENS:
+            if detail.startswith(prefix):
+                return token
+    return CONFLICT_OTHER
 
 
 def _refusal(error):
@@ -1976,8 +2074,7 @@ def _refusal(error):
         verified = type(detail) is str and detail in AUTHORITY_GONE_DETAILS
         return "forbidden", None, _refusal_detail(detail), verified
     if isinstance(error, Conflict) and not isinstance(error, ProviderReadUnavailable):
-        detail = error.args[0] if len(error.args) == 1 else None
-        return "conflict", None, _refusal_detail(detail), False
+        return "conflict", None, _conflict_detail(error), False
     if isinstance(error, ControlChannelError) and error.status in {401, 403, 409}:
         kind = "conflict" if error.status == 409 else "forbidden"
         verified = error.status == 403 and error.authority_gone is True
@@ -2092,6 +2189,7 @@ def _drive(
     watch_signals_file=None,
     wall_clock=_wall_now,
     route_window=None,
+    running_observe_seconds=None,
 ):
     """Internal orchestration seam; isolated fake sessions prove only local behavior.
 
@@ -2247,6 +2345,11 @@ def _drive(
 
     deadline = clock() + max_seconds
     interval = min(POLL_INTERVAL_CAP_SECONDS, max(1, max_seconds / max_polls))
+    # None (this seam's default, used by isolated sessions that script each observe) observes
+    # on every pass; ``run`` always passes the bounded setting.
+    running_observe_seconds = (
+        0 if running_observe_seconds is None else running_observe_interval(running_observe_seconds)
+    )
     launched = False
     execution_complete = False
 
@@ -3004,6 +3107,9 @@ def _drive(
         # ADR 0307: consecutive successful passes that read the exact group stopped with all
         # four counts zero; any other pass (a skipped, failed or held one included) resets it.
         stopped_reads = 0
+        # The last fresh observe of a running route: its state, when it began, and whether the
+        # next pass must observe afresh (see RUNNING_OBSERVE_INTERVAL_SECONDS).
+        last_running = {"state": None, "at": None}
         for _ in range(max_polls):
             if clock() >= deadline:
                 break
@@ -3014,12 +3120,25 @@ def _drive(
                 beat_then_check(launched)
                 began = clock()
                 where["step"] = "observe"
-                observed = observe()
+                reused = (
+                    last_running["state"] is not None
+                    and began - last_running["at"] < running_observe_seconds
+                )
+                if reused:
+                    observed = last_running["state"]
+                    receipt["running_observes_reused"] = (
+                        receipt.get("running_observes_reused", 0) + 1
+                    )
+                else:
+                    last_running["state"] = None
+                    observed = observe()
                 if observed is None:
                     stopped_reads = 0
                     sleep(min(interval, max(0, deadline - clock())))
                     continue
                 state = observed
+                if not reused and _reusable_running(state):
+                    last_running["state"], last_running["at"] = state, began
                 # A latched route records only an affirmative observation's status: a failed,
                 # blocked or unknown read never overwrites it (nor lifts the latch). A partial
                 # reply that names no status never turns a running route into an unknown one.
@@ -3034,12 +3153,15 @@ def _drive(
                     # The guardian status read is a read too: a stall skips this pass like a
                     # failed observe (a dead guardian still ends the run at the next heartbeat).
                     stopped_reads = 0
+                    last_running["state"] = None  # no guardian answer: observe afresh
                     if not skip_read(error, "evidence"):
                         raise
                     sleep(min(interval, max(0, deadline - clock())))
                     continue
                 where["step"] = "record"
                 evidence = polled
+                if _guardian_stop_signal(evidence):
+                    last_running["state"] = None  # fast path: the next pass observes afresh
                 watch_poll(state, evidence)
                 receipt["financial"] = _financial(evidence.get("financial", {}))
                 receipt["guardian_rate_read_retries"] = evidence.get("rate_read_retries")
@@ -3136,6 +3258,7 @@ def _drive(
                         waited += slice_seconds
             except Exception as error:
                 stopped_reads = 0
+                last_running["state"] = None
                 if not hold(error, where["step"]):
                     raise
                 sleep(min(interval, max(0, deadline - clock())))
@@ -3674,6 +3797,7 @@ def run(session, *, route_id, source_revision, receipt_directory, max_seconds=30
         clock=time.monotonic,
         watch_signals_file=session.config.get(WATCH_SIGNALS_KEY),
         route_window=session.config.get(ROUTE_WINDOW_KEY),
+        running_observe_seconds=running_observe_interval(session.config.get(RUNNING_OBSERVE_KEY)),
     )
     try:
         # Beats the guardian took and the largest gap between two of them (ADR 0075).

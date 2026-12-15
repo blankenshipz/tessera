@@ -560,3 +560,122 @@ def control_fence_retry_detail(detail: object) -> str:
     """The attempt's detail when control's own liveness fence stopped a run that never began."""
     text = str(detail or "").removeprefix("salad:")
     return (f"{INFRA_SALAD_STOPPED_NO_OUTPUT}: control fenced the lease; nothing ran; {text}")[:500]
+
+
+# ADR 0328: the bounded resubmission of a reported custody failure nothing explains.
+CUSTODY_RESUBMIT_RULE = "custody_unexplained"
+# The closed code of an attempt that is not this shape at all (never recorded as a refusal).
+NOT_CUSTODY_SHAPE = "not_a_reported_custody_failure"
+
+
+def custody_resubmit_refusal(
+    connection: sqlite3.Connection,
+    attempt: Mapping[str, Any],
+    *,
+    hold_cents: int,
+    infra_retries: int,
+    attempt_numbers: int,
+) -> str | None:
+    """``None`` when a not-passed attempt may end as ``infra_salad_custody_unexplained`` (ADR
+    0328); else the closed code of the first unmet condition (the attempt keeps
+    ``salad_not_passed``). Pure read; unknown or unreadable refuses.
+
+    The shape (else ``NOT_CUSTODY_SHAPE``): verdict ``failed``; the guardian's recorded first
+    stop cause is exactly ``workload_failed:custody`` (never ``input``, ``input_fetch``,
+    ``entry``, ``entry_timeout``, ``output``, ``manifest`` or ``install``); no exit code on the
+    attempt or the final; no manifest on the attempt or its Salad row, no manifest or artifact
+    under its grant, no output on the final or the receipt; no status line naming the entry.
+
+    The bounds, each read here and again in the transaction that writes the attempt:
+
+    * the guardian refused none of the frame's output calls for its content
+      (``output_content_refused``);
+    * fewer than MAX_CUSTODY_RESUBMITS of the stage's other attempts already ended in this class
+      (``resubmits_spent``; the count is the stage's own attempt rows, so it survives restarts);
+    * an infrastructure retry is left (``infra_retries_spent``) and an attempt number is left
+      (``attempt_numbers_spent``);
+    * the campaign's budget cap covers every hold and settlement so far plus one more whole hold
+      of this stage (``budget_would_not_cover``): the worst case of the resubmission."""
+    from .campaign_infra_retry import (
+        INFRA_SALAD_CUSTODY_UNEXPLAINED,
+        MAX_CUSTODY_RESUBMITS,
+        infra_attempts,
+    )
+    from .campaign_provider_salad import reported_custody_reason
+
+    if attempt.get("salad_verdict") != "failed":
+        return NOT_CUSTODY_SHAPE
+    if attempt.get("exit_code") is not None or attempt.get("manifest_id") is not None:
+        return NOT_CUSTODY_SHAPE
+    try:
+        row = connection.execute(
+            """SELECT guardian_final_json, live_receipt_json, manifest_id
+            FROM campaign_salad_attempts WHERE attempt_id=?""",
+            (attempt.get("id"),),
+        ).fetchone()
+        if row is None or row["manifest_id"] is not None:
+            return NOT_CUSTODY_SHAPE
+        final = json.loads(row["guardian_final_json"] or "null")
+        receipt = json.loads(row["live_receipt_json"] or "null")
+    except (sqlite3.Error, ValueError, TypeError):
+        return NOT_CUSTODY_SHAPE
+    if reported_custody_reason(final, receipt) != "custody":
+        return NOT_CUSTODY_SHAPE
+    grant_id = attempt.get("grant_id")
+    if grant_id is None:
+        return NOT_CUSTODY_SHAPE
+    for table in ("artifact_manifests", "artifacts"):
+        if (
+            connection.execute(
+                f"SELECT 1 FROM {table} WHERE grant_id=? LIMIT 1", (grant_id,)
+            ).fetchone()
+            is not None
+        ):
+            return NOT_CUSTODY_SHAPE
+    stall = final.get("output_stall")
+    if stall is not None and (type(stall) is not dict or stall.get("content_refused") != 0):
+        return "output_content_refused"
+    campaign_id, key = attempt.get("campaign_id"), attempt.get("stage_key")
+    others = [
+        other
+        for other in connection.execute(
+            "SELECT * FROM campaign_stage_attempts WHERE campaign_id=? AND stage_key=?",
+            (campaign_id, key),
+        ).fetchall()
+        if other["id"] != attempt.get("id")
+    ]
+    spent = sum(1 for other in others if other["failure_class"] == INFRA_SALAD_CUSTODY_UNEXPLAINED)
+    if spent >= MAX_CUSTODY_RESUBMITS:
+        return "resubmits_spent"
+    if infra_attempts(others) >= infra_retries:
+        return "infra_retries_spent"
+    stage = connection.execute(
+        "SELECT attempts_used FROM campaign_stages WHERE campaign_id=? AND stage_key=?",
+        (campaign_id, key),
+    ).fetchone()
+    campaign = connection.execute(
+        "SELECT held_cents, settled_cents, budget_cap_cents FROM campaigns WHERE id=?",
+        (campaign_id,),
+    ).fetchone()
+    if stage is None or campaign is None:
+        return "budget_would_not_cover"
+    if stage["attempts_used"] >= attempt_numbers:
+        return "attempt_numbers_spent"
+    money = (campaign["held_cents"], campaign["settled_cents"], campaign["budget_cap_cents"])
+    if any(type(value) is not int for value in (*money, hold_cents)) or hold_cents < 0:
+        return "budget_would_not_cover"
+    if money[0] + money[1] + hold_cents > money[2]:
+        return "budget_would_not_cover"
+    return None
+
+
+def custody_resubmit_detail(detail: object) -> str:
+    """The attempt's detail when a reported custody failure nothing explains is resubmitted."""
+    from .campaign_infra_retry import INFRA_SALAD_CUSTODY_UNEXPLAINED, MAX_CUSTODY_RESUBMITS
+
+    text = str(detail or "").removeprefix("salad:")
+    return (
+        f"{INFRA_SALAD_CUSTODY_UNEXPLAINED}: the runtime reported a custody failure with no "
+        "exit code and nothing kept; the stage's own code never reports custody; resubmitted "
+        f"(at most {MAX_CUSTODY_RESUBMITS} per stage); {text}"
+    )[:500]

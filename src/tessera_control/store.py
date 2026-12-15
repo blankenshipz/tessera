@@ -244,7 +244,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
             schema_version INTEGER NOT NULL
         );
-        INSERT INTO schema_meta (singleton, schema_version) VALUES (1, 96);
+        INSERT INTO schema_meta (singleton, schema_version) VALUES (1, 97);
 
         CREATE TABLE organizations (
             id TEXT PRIMARY KEY,
@@ -536,6 +536,9 @@ def _create_schema(connection: sqlite3.Connection) -> None:
     from .agent_tool_cursor import create_agent_tool_schema
 
     create_agent_tool_schema(connection)
+    from .salad_trueup_schema import create_salad_trueup_schema
+
+    create_salad_trueup_schema(connection)
 
 
 def _lock_wait_ran_out(error: sqlite3.Error) -> bool:

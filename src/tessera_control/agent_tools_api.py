@@ -199,7 +199,7 @@ def _reader(request: Request, actor: dict[str, Any], project_id: str, name: str,
                     raise ToolRefused("not_found", "Campaign was not found.")
                 return found
 
-            return campaign_resources(campaign_id), read_campaign
+            return campaign_resources(campaign_id, project_id), read_campaign
         if name == "tessera_experiment_results":
             experiment_id = str(args["experiment_id"])
             return research_resources(project_id), lambda: state.agent_results.experiment_summary(

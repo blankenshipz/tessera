@@ -503,6 +503,35 @@ class SaladGuardian:
                     # The restart is the first stop decision of these operations only.
                     self._first_stop_cause(operation, GUARDIAN_RESTART_CAUSE)
         self.resumed = resumed
+        self._close_orphaned_start_events()
+
+    def _close_orphaned_start_events(self) -> None:
+        """Start-up sweep: a claimed post-stop events read whose result was never recorded (the
+        prior owner died while it was in flight or waiting for a limiter slot) is never retried,
+        so record the closed ``unavailable`` outcome now. This process holds the exclusive owner
+        lock, so no read of a prior owner can still record. Idempotent: an attempt that already
+        has a result is skipped, so the first result recorded stays the only one.
+
+        The events table is never pruned and is keyed only by ``sequence``, so this is one
+        pass over it (the markers ``EXCEPT`` the operations with a result) and one transaction
+        for the inserts. A correlated subquery, or ``record_start_events`` per orphan, would
+        scan the whole table once per claimed marker on every start."""
+        from .salad_events import closed_record, empty_record
+
+        kind = START_EVENTS_PREFIX + json.dumps(
+            closed_record(empty_record("unavailable")), sort_keys=True, separators=(",", ":")
+        )
+        with self.db:
+            orphaned = self.db.execute(
+                "SELECT operation FROM events WHERE kind=? EXCEPT "
+                "SELECT operation FROM events WHERE substr(kind,1,?)=?",
+                (START_EVENTS_ATTEMPT, len(START_EVENTS_PREFIX), START_EVENTS_PREFIX),
+            ).fetchall()
+            at = self.clock()
+            self.db.executemany(
+                "INSERT INTO events(operation,at,kind) VALUES(?,?,?)",
+                [(operation, at, kind) for (operation,) in orphaned],
+            )
 
     def _resumable(self, operation: str, now: float) -> bool:
         """True only when an armed, never-stopped operation would pass every pre-read rule of

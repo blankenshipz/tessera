@@ -16,6 +16,7 @@ import logging
 import math
 import re
 import sqlite3
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
@@ -23,7 +24,12 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
-from . import campaign_preapproval, operator_config_freshness, provider_trust
+from . import (
+    campaign_preapproval,
+    operator_config_freshness,
+    provider_trust,
+    salad_settlement_policy,
+)
 from . import campaign_review_carryover as review_carryover
 from . import campaign_salad_lease_lapse as lease_lapse
 from . import campaign_salad_provider_wait as provider_wait
@@ -63,11 +69,11 @@ from .campaign_salad_executor import (
     SUBPROCESS_GRACE_SECONDS,
     TERMINATION_CONFIRM_MAX_SECONDS,
 )
-from .campaign_settlement import apply_late_charge, confirm_settlement
+from .campaign_settlement import apply_late_charge, confirm_settlement, record_evidence
 from .campaign_stage_failure_stop import STAGE_FAILED_STOP
 from .campaign_stage_failure_stop import attempt_held as stop_held
 from .campaign_steps import StepFailed
-from .campaign_store import _GuardianFinal
+from .campaign_store import CampaignStore, _GuardianFinal
 from .campaign_unclaimed import Refused
 from .campaign_unclaimed import assess as assess_unclaimed
 from .execution import reconcile_grant_row
@@ -89,6 +95,13 @@ from .salad_campaign_profiles import (
     stage_data_policy,
     target_policy,
 )
+from .salad_evidence_bound import (
+    BOUNDED_HOLD_BASIS,
+    EVIDENCE_UNREADABLE,
+    GUARDIAN_FINAL_NOT_CLEAN,
+    evidence_bound_cents,
+    evidence_refusal,
+)
 from .salad_guardian import RECONCILE_PROVIDER
 from .salad_guardian_bound import (
     CHARGE_DEADLINE_SECONDS,
@@ -106,8 +119,9 @@ from .salad_termination import (
     UNCONFIRMED_NEW_ALLOCATION_CODE,
     provider_termination,
 )
+from .salad_trueup_schema import RELEASES_TABLE
 from .salad_unclaimed import create_claimed
-from .store import Conflict, _parse_utc, canonical_digest
+from .store import Conflict, _parse_utc, _utc_string, canonical_digest
 
 # Failure detail of an attempt whose live receipt shows the run ended before any create was
 # sent (ADR 0205); it is unwound as unclaimed (``t1_salad_unclaimed``).
@@ -408,6 +422,290 @@ def _termination_confirmed(state: dict[str, Any] | None) -> bool:
         state.get("termination_confirmed") is True
         and state.get("provider_status") == "stopped"
         and any(r.get("provenance") == "provider" for r in state.get("receipts", []))
+    )
+
+
+# -- evidence beside a bounded-hold settlement (salad settlement policy; default off) ---------
+
+EVIDENCE_EVENT = "campaign.salad_evidence_bound_recorded"
+
+
+def _route_state_on(connection: sqlite3.Connection, route_id: str | None) -> dict[str, Any] | None:
+    """The route's latest recorded state, read on the caller's connection (a pure read)."""
+    if route_id is None:
+        return None
+    found = connection.execute(
+        """SELECT payload_json FROM events WHERE event_type='remote_execution.state'
+        AND json_extract(payload_json,'$.id')=? ORDER BY cursor DESC LIMIT 1""",
+        (route_id,),
+    ).fetchone()
+    if found is None:
+        return None
+    try:
+        state = json.loads(found["payload_json"])
+    except ValueError:
+        return None
+    return state if type(state) is dict else None
+
+
+def _control_verdict_stopped(
+    connection: sqlite3.Connection, attempt_id: str, tenant: frames.Tenant
+) -> tuple[bool, str | None]:
+    """Whether control's own stored guardian reads say ``stopped``; a pure read.
+
+    True only when the attempt's frame has its guardian verdict digest set, the stored read
+    carrying that digest said ``stopped``, and the latest stored read still says ``stopped``.
+    Nothing is read from the guardian here: the settle hook must not cause a read, so a frame
+    whose verdict was never read (a deadline or closed-final settlement) is simply False."""
+    frame = frames.frame_for_attempt(connection, attempt_id, tenant)
+    if frame is None or not frame.get("guardian_verdict_digest"):
+        return False, None
+    reads = frames.guardian_reads(connection, frame["frame_id"], tenant)
+    if not reads or reads[-1]["verdict"] != "stopped":
+        return False, None
+    digest = frame["guardian_verdict_digest"]
+    if not any(r["record_digest"] == digest and r["verdict"] == "stopped" for r in reads):
+        return False, None
+    return True, digest
+
+
+def _recorded_charges(
+    connection: sqlite3.Connection, attempt: Mapping[str, Any]
+) -> list[int] | None:
+    """Compute charges recorded for the admitted attempt; None when they cannot be read."""
+    stage = connection.execute(
+        "SELECT experiment_id FROM campaign_stages WHERE campaign_id=? AND stage_key=?",
+        (attempt["campaign_id"], attempt["stage_key"]),
+    ).fetchone()
+    if stage is None:
+        return None
+    return [
+        int(entry["amount_cents"])
+        for entry in connection.execute(
+            """SELECT amount_cents FROM experiment_budget_entries WHERE experiment_id=?
+            AND admitted_attempt_id=? AND category='compute'""",
+            (stage["experiment_id"], attempt["admitted_attempt_id"]),
+        )
+    ]
+
+
+def _billing_scope(state: dict[str, Any] | None) -> str | None:
+    """The Salad organization the route's own proposal selected; None when not recorded."""
+    try:
+        scope = state["proposal"]["selection"]["salad"]["organization"]  # type: ignore[index]
+    except (KeyError, TypeError):
+        return None
+    return scope if type(scope) is str and 1 <= len(scope) <= 200 else None
+
+
+def _stop_observed_at(final: Any, state: dict[str, Any] | None, stamp: str) -> str:
+    """The latest time any stop evidence was observed, never after the settlement itself.
+
+    Later is the conservative direction (a true-up releases only attempts whose stop is old
+    enough), so an unreadable or future time falls back to the settlement's own stamp."""
+    times = [getattr(final, "observed_at", None)]
+    times += [
+        r.get("observed_at")
+        for r in (state or {}).get("receipts", [])
+        if type(r) is dict and r.get("provenance") == "provider"
+    ]
+    try:
+        limit = _parse_utc(stamp)
+        latest = max(_parse_utc(value) for value in times)  # a None or malformed value raises
+    except (TypeError, ValueError, AttributeError):
+        return stamp
+    return stamp if latest > limit else _utc_string(latest)
+
+
+def _evidence_for(
+    connection: sqlite3.Connection,
+    attempt: dict[str, Any],
+    row: dict[str, Any],
+    *,
+    cents: int,
+    policy: salad_settlement_policy.SettlementPolicy,
+    tenant: frames.Tenant,
+    stamp: str,
+) -> dict[str, Any]:
+    """The evidence row for one bounded-hold settlement: a bound, or the closed code saying
+    why the attempt has none. Pure reads on the settle transaction; it decides no money.
+
+    Every input that cannot be read is treated as absent, which refuses: the attempt keeps
+    its full hold either way. ``row`` is the Salad record as it was before this settlement
+    initialised its covered amount."""
+    state = _route_state_on(connection, row.get("route_id"))
+    verdict_read, verdict_digest = _control_verdict_stopped(connection, attempt["id"], tenant)
+    refusal = evidence_refusal(
+        attempt,
+        row,
+        settled_cents=cents,
+        settlement_basis=attempt.get("settlement_basis"),
+        verdict_read=verdict_read,
+        termination_confirmed=_termination_confirmed(state),
+        charges=_recorded_charges(connection, attempt),
+    )
+    estimate: Decimal | None = None
+    rate: Decimal | None = None
+    final = None
+    try:
+        final = _GuardianFinal.model_validate_json(row.get("guardian_final_json") or "")
+        estimate = Decimal(final.estimated_exposure_cents or "")
+        rate = Decimal(final.published_hourly_rate_usd or "")
+    except (ValueError, InvalidOperation):
+        estimate = rate = None
+    if estimate is not None and (not estimate.is_finite() or estimate < 0):
+        estimate = None
+    if rate is not None and (not rate.is_finite() or rate < 0):
+        rate = None
+    bound: int | None = None
+    if refusal is None:
+        try:
+            if estimate is None or rate is None:
+                raise ValueError("no estimate or rate")
+            bound = evidence_bound_cents(
+                int(attempt["hold_cents"]),
+                estimate,
+                rate,
+                uplift_percent=policy.rate_uplift_percent,
+                tail_seconds=policy.tail_seconds,
+            )
+        except ValueError:
+            # A bound that cannot be computed exactly is no bound: the hold stays.
+            refusal = GUARDIAN_FINAL_NOT_CLEAN
+    evidence = {
+        "bound_cents": bound,
+        "refusal_code": refusal,
+        "estimate_cents": None if estimate is None else format(estimate, "f"),
+        "rate_usd": None if rate is None else format(rate, "f"),
+        "uplift_percent": policy.rate_uplift_percent,
+        "tail_seconds": policy.tail_seconds,
+        "stop_observed_at": _stop_observed_at(final, state, stamp),
+        "billing_scope": _billing_scope(state),
+    }
+    evidence["evidence_digest"] = canonical_digest(
+        [
+            "tessera.salad-settlement-evidence.v1",
+            attempt["id"],
+            int(attempt["hold_cents"]),
+            verdict_digest,
+            evidence,
+        ]
+    )
+    return evidence
+
+
+def record_settlement_evidence(
+    connection: sqlite3.Connection, attempt_id: str, cents: int, stamp: str
+) -> None:
+    """Settle hook: store the evidence row beside a bounded-hold settlement (mode not off).
+
+    Runs inside the settle transaction after the attempt row is written, so the evidence and
+    the settlement commit or roll back together. It changes no amount anywhere. With the
+    policy off (the default) it returns before reading anything."""
+    policy = salad_settlement_policy.current()
+    if policy is None or policy.mode == "off":
+        return
+    # The hook decides no money, so it must never fail the settlement: whatever it cannot
+    # read becomes a refusal row (the attempt keeps its hold), and if even that cannot be
+    # stored the settlement commits without an evidence row, which also releases nothing.
+    for unreadable in (False, True):
+        connection.execute("SAVEPOINT salad_settlement_evidence")
+        try:
+            _store_settlement_evidence(
+                connection, attempt_id, cents, stamp, policy, unreadable=unreadable
+            )
+        except Exception as error:  # noqa: BLE001 - see above: never into the settlement
+            connection.execute("ROLLBACK TO SAVEPOINT salad_settlement_evidence")
+            connection.execute("RELEASE SAVEPOINT salad_settlement_evidence")
+            logger.warning(
+                "salad settlement evidence of %s not %s (%s)",
+                attempt_id,
+                "stored" if unreadable else "readable",
+                type(error).__name__,
+            )
+            continue
+        connection.execute("RELEASE SAVEPOINT salad_settlement_evidence")
+        return
+
+
+def _unreadable_evidence(
+    attempt: Mapping[str, Any], policy: salad_settlement_policy.SettlementPolicy, stamp: str
+) -> dict[str, Any]:
+    """The refusal row of an attempt whose stored evidence inputs could not be read."""
+    evidence: dict[str, Any] = {
+        "bound_cents": None,
+        "refusal_code": EVIDENCE_UNREADABLE,
+        "estimate_cents": None,
+        "rate_usd": None,
+        "uplift_percent": policy.rate_uplift_percent,
+        "tail_seconds": policy.tail_seconds,
+        "stop_observed_at": stamp,
+        "billing_scope": None,
+    }
+    evidence["evidence_digest"] = canonical_digest(
+        ["tessera.salad-settlement-evidence.v1", attempt["id"], attempt["hold_cents"], evidence]
+    )
+    return evidence
+
+
+def _store_settlement_evidence(
+    connection: sqlite3.Connection,
+    attempt_id: str,
+    cents: int,
+    stamp: str,
+    policy: salad_settlement_policy.SettlementPolicy,
+    *,
+    unreadable: bool,
+) -> None:
+    found = connection.execute(
+        """SELECT a.*, c.org_id, c.project_id FROM campaign_stage_attempts a
+        JOIN campaigns c ON c.id = a.campaign_id WHERE a.id=?""",
+        (attempt_id,),
+    ).fetchone()
+    if found is None or found["settlement_basis"] != BOUNDED_HOLD_BASIS:
+        return
+    salad = connection.execute(
+        "SELECT * FROM campaign_salad_attempts WHERE attempt_id=?", (attempt_id,)
+    ).fetchone()
+    if salad is None:
+        return
+    attempt = dict(found)
+    tenant = frames.Tenant(attempt.pop("org_id"), attempt.pop("project_id"))
+    if unreadable:
+        evidence = _unreadable_evidence(attempt, policy, stamp)
+    else:
+        evidence = _evidence_for(
+            connection,
+            attempt,
+            dict(salad),
+            cents=cents,
+            policy=policy,
+            tenant=tenant,
+            stamp=stamp,
+        )
+    stored = record_evidence(connection, attempt_id, now=stamp, **evidence)
+    if stored.get("replayed"):
+        return
+    campaign = connection.execute(
+        "SELECT * FROM campaigns WHERE id=? AND org_id=?", (attempt["campaign_id"], tenant.org_id)
+    ).fetchone()
+    # The store's event writer needs no instance state (its ``_event`` is static).
+    CampaignStore.record_runner_event(
+        CampaignStore,  # type: ignore[arg-type]
+        connection,
+        dict(campaign),
+        EVIDENCE_EVENT,
+        {
+            "attempt_id": attempt_id,
+            "stage_key": attempt["stage_key"],
+            "mode": policy.mode,
+            "hold_cents": int(attempt["hold_cents"]),
+            "settled_cents": cents,
+            "bound_cents": evidence["bound_cents"],
+            "refusal_code": evidence["refusal_code"],
+            "estimate_cents": evidence["estimate_cents"],
+            "evidence_digest": evidence["evidence_digest"],
+        },
     )
 
 
@@ -4629,8 +4927,11 @@ class SaladStageDriver:
         one is blocked).
         """
         rows = self.runner._rows(
-            """SELECT sa.attempt_id, sa.charged_cents, sa.revision, sa.settlement_confirmed_at,
-            a.settlement_basis, a.settled_cents AS covered FROM campaign_salad_attempts sa
+            f"""SELECT sa.attempt_id, sa.charged_cents, sa.revision, sa.settlement_confirmed_at,
+            a.settlement_basis, a.settled_cents AS covered,
+            EXISTS (SELECT 1 FROM {RELEASES_TABLE} r WHERE r.attempt_id = sa.attempt_id)
+              AS released
+            FROM campaign_salad_attempts sa
             JOIN campaign_stage_attempts a ON a.id = sa.attempt_id
             WHERE a.campaign_id=? AND sa.phase='settled'
             ORDER BY sa.attempt_id""",
@@ -4646,7 +4947,11 @@ class SaladStageDriver:
             # A settled attempt whose charge was never initialised is covered by its settled
             # amount, never by zero (no re-adding of already settled money).
             charged = entry["charged_cents"]
-            if charged is None:
+            if charged is None or entry["released"]:
+                # Once a true-up release lowered the attempt, the settlement covers only
+                # what is counted now, not the hold it was settled at: a later charge adds
+                # everything above the released amount. Every true-up write moves the
+                # revision swapped on below, so this read cannot be stale when it is used.
                 charged = entry["covered"] or 0
             if provisional and count == 0:
                 continue

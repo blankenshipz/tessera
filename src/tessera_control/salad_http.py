@@ -14,6 +14,7 @@ import logging
 import random
 import re
 import socket
+import ssl
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -23,6 +24,7 @@ from uuid import UUID
 from . import salad_presend
 from .address_family import connect_within
 from .remote_execution_models import ExecutionSelection
+from .salad_call_stats import outcome_for_status
 from .salad_container_log import container_output_diagnostic, summarize_container_log
 from .salad_events import summarize_events
 from .salad_proxy_contract import ProxyResult
@@ -264,6 +266,20 @@ def _mismatch(field, reason="identity_mismatch"):
 # Exact provider reads (``send`` operations): a local bound that runs out inside one is
 # re-raised as ``TimeoutError``, never turned into an "unknown" readback.
 READ_OPERATIONS = frozenset({"read_group", "read_instance"})
+
+
+# Request kinds only the call counter names (v0.150.0). A failure record keeps ``other`` for
+# them, so ProxyResult's closed vocabulary (validated by the executor) is unchanged.
+COUNTER_ONLY_KINDS = frozenset({"stop", "start", "delete"})
+
+
+def _record_kind(kind):
+    return "other" if kind in COUNTER_ONLY_KINDS else kind
+
+
+def _html_media_type(value):
+    """Whether a Content-Type header names ``text/html`` (the media type only)."""
+    return type(value) is str and value.split(";", 1)[0].strip().lower() == "text/html"
 
 
 def _retry_after_seconds(value):
@@ -562,7 +578,16 @@ class SaladHTTPTransport:
         that makes it use more must set them here (the credential-check tests exercise it)."""
         probe = object.__new__(cls)
         probe._factory, probe._post_sent, probe._last_status = connection_factory, False, None
+        probe._observer = probe._session = probe._gate = probe._request_seconds = None
         return probe
+
+    def attach(self, *, observer=None, session=None, gate=None, request_seconds=None):
+        """Optional per-transport hooks (v0.150.0). ``observer(kind, outcome, seconds, flags)``
+        is told about every request this transport attempts, with closed tokens only; it can
+        never change a result. ``session``, ``gate`` and ``request_seconds`` are stored for
+        the kept-open connection and the limiter; ``None`` (the default) is today's behaviour."""
+        self._observer, self._session = observer, session
+        self._gate, self._request_seconds = gate, request_seconds
 
     def __init__(
         self,
@@ -573,6 +598,7 @@ class SaladHTTPTransport:
         clock=time.monotonic,
     ):
         self._sleep, self._clock = sleep, clock
+        self._observer = self._session = self._gate = self._request_seconds = None
         self._selection = ExecutionSelection.model_validate_json(selection.model_dump_json())
         s = self._selection
         p, r = s.salad, s.resources
@@ -657,11 +683,25 @@ class SaladHTTPTransport:
         stays ``provider_unavailable``/``malformed_response``.
 
         ``limit`` bounds the body; only the project group-list read passes LIST_LIMIT."""
+        started = time.monotonic()
         connection = None
         session = getattr(_SESSIONS, "current", None)  # a preflight's one connection (ADR 0235)
         if session is not None and session["owner"] is not self:
             session = None
+        # v0.150.0: the guardian loop thread's kept-open connection, for GETs only, never inside
+        # a preflight and never on another thread (``salad_keepalive.ProviderSession``).
+        kept = getattr(self, "_session", None) if session is None and method == "GET" else None
+        # A transport built with another connection factory (an isolated test's fake) keeps it:
+        # the session stands in only for the factory it names.
+        if kept is not None and (
+            not kept.usable() or getattr(kept, "replaces", None) != self._factory
+        ):
+            kept = None
+        kept_reused = stale_retry = completed = clean = False
         self._request_kind = self._classify_request(method, path)
+        # Observer-only facts (v0.150.0 call counter); none of them changes a result.
+        self._last_http_status = status = None
+        caught, html, reused, retry_after = None, False, False, None
         self._address_family = None  # set only once this request's connect succeeded
         self._presend = None  # (token, type name) only for a request that was never sent
         phase = "local"  # local -> connect -> sent
@@ -677,7 +717,10 @@ class SaladHTTPTransport:
                         HOST, port=443, timeout=PREFLIGHT_READ_TOTAL_SECONDS
                     )
                 connection = session["connection"]
+            elif kept is not None and (acquired := kept.acquire(deadline)) is not None:
+                connection, kept_reused = acquired
             else:
+                kept = None
                 connection = self._factory(HOST, port=443, timeout=total)
             headers = {
                 "Salad-Api-Key": secret._buffer.decode("ascii"),
@@ -689,33 +732,76 @@ class SaladHTTPTransport:
                 if secret.contains_in(payload):
                     raise _Failure("credential_unavailable")
             # Connect first: a DNS or connect failure means no request bytes were sent.
-            phase = "connect"
+            # A reused kept connection makes no connect, so its phase goes straight to "sent".
             connect = getattr(connection, "connect", None)
-            if callable(connect) and (session is None or session["connected"] is not connection):
+            if kept_reused:
+                reused = True
+            elif callable(connect) and (session is None or session["connected"] is not connection):
+                phase = "connect"
                 connect()
                 if session is not None:
                     session["connected"] = connection
+            else:
+                phase = "connect"
+                reused = session is not None
             family = getattr(connection, "address_family", None)
             self._address_family = family if family in ("ipv4", "ipv6") else None
             phase = "sent"
             if method == "POST":
                 self._post_sent = True
-            connection.request(method, path, body=payload, headers=headers)
-            self._remaining(connection, deadline)
-            response = connection.getresponse()
+            try:
+                connection.request(method, path, body=payload, headers=headers)
+                self._remaining(connection, deadline)
+                response = connection.getresponse()
+            except (
+                ConnectionResetError,
+                BrokenPipeError,
+                http.client.BadStatusLine,
+                # A TLS peer that closed the kept socket shows as an SSL EOF on the write or
+                # on the first read (both OSError, neither of the above).
+                ssl.SSLEOFError,
+                ssl.SSLZeroReturnError,
+            ):
+                if not kept_reused or stale_retry:
+                    raise
+                # A reused kept connection the provider had already closed, before any reply
+                # byte: discard it, reconnect and resend this GET once, inside the same deadline.
+                stale_retry, kept_reused = True, False
+                kept.discard()
+                self._remaining(connection, deadline)
+                connection, kept_reused = kept.acquire(deadline)
+                phase = "connect"
+                connection.connect()
+                family = getattr(connection, "address_family", None)
+                self._address_family = family if family in ("ipv4", "ipv6") else None
+                phase = "sent"
+                connection.request(method, path, body=payload, headers=headers)
+                self._remaining(connection, deadline)
+                response = connection.getresponse()
             status = response.status
             self._last_status = status  # read only by the credential probe, never reported
+            self._last_http_status = status
             getheader = getattr(response, "getheader", None)
             declared = getheader("Content-Length") if callable(getheader) else None
             content_type = getheader("Content-Type") if callable(getheader) else None
+            html = _html_media_type(content_type)
+            if not 200 <= status < 300 and callable(getheader):
+                retry_after = _retry_after_seconds(getheader("Retry-After"))
             self._remaining(connection, deadline)
             raw = bytearray()
             while len(raw) <= limit:
                 self._remaining(connection, deadline)
                 chunk = response.read1(min(4096, limit + 1 - len(raw)))
                 if not chunk:
+                    # Kept only after a clean exchange: the body read to its end, no
+                    # ``Connection: close``, and not a 429 or 5xx (v0.150.0).
+                    clean = not getattr(response, "will_close", True) and not (
+                        status == 429 or status >= 500
+                    )
                     break
                 raw.extend(chunk)
+            html = html or raw.lstrip()[:1] == b"<"
+            clean = clean and not html
             if len(raw) > limit or secret.contains_in(raw):
                 raise _Failure("malformed_response")
             if 300 <= status < 400:
@@ -753,10 +839,12 @@ class SaladHTTPTransport:
                 )
                 if type(data) is not dict:
                     raise _Failure("malformed_response")
+                completed = True
                 return status, data
             if status == 202 or (method == "DELETE" and status in DELETE_OK_STATUSES):
                 # A DELETE's 2xx is acknowledged by status alone: Salad may answer it with no
                 # JSON body (204), so the body is never parsed (ADR 0228).
+                completed = True
                 return status, None
             if status not in {200, 201}:
                 raise _Failure(
@@ -780,22 +868,30 @@ class SaladHTTPTransport:
             )
             if type(data) is not dict:
                 raise _Failure("malformed_response")
+            completed = True
             return status, data
         except _Failure as error:
+            if error.reason == "malformed_response":
+                caught = "malformed"
+            elif error.detail == "timeout":
+                caught = "timeout"
             if phase != "sent":
                 self._note_presend(error, salad_presend.LOCAL_FAULT, error.reason)
             raise
         except (ValueError, UnicodeError) as error:
+            caught = "malformed"
             failure = _Failure("malformed_response", field="body")
             if phase != "sent":
                 self._note_presend(failure, salad_presend.classify(error, stage=phase), error)
             raise failure from None
         except TimeoutError as error:
+            caught = "timeout"
             failure = _Failure("provider_unavailable", detail="timeout")
             if phase != "sent":
                 self._note_presend(failure, salad_presend.classify(error, stage=phase), error)
             raise failure from None
         except (OSError, http.client.HTTPException) as error:
+            caught = "reset"
             failure = _Failure("provider_unavailable", detail="reset")
             if phase != "sent":
                 self._note_presend(failure, salad_presend.classify(error, stage=phase), error)
@@ -806,11 +902,40 @@ class SaladHTTPTransport:
                 self._note_presend(failure, salad_presend.classify(error, stage=phase), error)
             raise failure from None
         finally:
-            if connection is not None and (session is None or phase != "sent"):
+            if kept is not None:
+                # Any exception (the alarm's asynchronous TimeoutError included) discards: a
+                # half-read connection is never reused.
+                if connection is not None:
+                    kept.release(connection, completed and clean)
+            elif connection is not None and (session is None or phase != "sent"):
                 if session is not None:
                     session["connection"] = session["connected"] = None
                 try:
                     connection.close()
+                except Exception:
+                    pass
+            observer = getattr(self, "_observer", None)
+            if observer is not None:
+                try:
+                    if phase != "sent":
+                        outcome = phase  # "local" (refused before connect) or "connect"
+                    elif status is None or caught == "timeout" or caught == "reset":
+                        outcome = caught or "reset"
+                    elif caught == "malformed" and 200 <= status < 300:
+                        outcome = "malformed"
+                    else:
+                        outcome = outcome_for_status(status)
+                    observer(
+                        self._request_kind,
+                        outcome,
+                        time.monotonic() - started,
+                        {
+                            "html": html,
+                            "reused": reused,
+                            "stale_retry": stale_retry,
+                            "retry_after": retry_after,
+                        },
+                    )
                 except Exception:
                     pass
 
@@ -836,6 +961,12 @@ class SaladHTTPTransport:
             return "read_logs" if getattr(self, "_reading_logs", False) else "read_events"
         if method == "POST" and path == self._groups:
             return "create"
+        if method == "POST" and path == f"{self._group}/stop":
+            return "stop"
+        if method == "POST" and path == f"{self._group}/start":
+            return "start"
+        if method == "DELETE" and path == self._group:
+            return "delete"
         if method != "GET":
             return "other"
         if path.endswith("/quotas"):
@@ -981,7 +1112,7 @@ class SaladHTTPTransport:
             field=error.field,
             http_status=error.http_status,
             retry_after_seconds=error.retry_after,
-            request_kind=getattr(self, "_request_kind", None),
+            request_kind=_record_kind(getattr(self, "_request_kind", None)),
             presend=getattr(error, "presend", None),
             error_type=getattr(error, "error_type", None),
             address_family=getattr(self, "_address_family", None),

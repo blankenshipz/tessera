@@ -40,6 +40,10 @@ FRESH_SCHEMA_FINGERPRINTS: dict[int, str] = {
     94: "6875cb7ca38547f995006500287e31d80e3cc4b7aa4bf58af615d6fd199d24d3",
     95: "2c71fdad298d7e6458a4868f3bfa5634eff2cb0b5271566639e0b7ae70da0f90",
     96: "c6343bde2b09545403f58e8d75252dad271747a57a163650f54f63b7c91fa066",
+    # Schema 97 was recorded before it was released and then gained the three store-clock
+    # triggers on campaign_salad_stages (its migration re-runs the clock schema, so upgraded
+    # databases converge). No release ever carried the earlier value e44b91d3...
+    97: "ec2ef1cb101ffafbd757e3c41bed355ded5cc16c9dd182eeacd7b28e2089d41a",
 }
 
 

@@ -147,6 +147,20 @@ class _StartEvents(BaseModel):
     machines: Annotated[int, Field(ge=0, le=100)]
 
 
+class _OutputStall(BaseModel):
+    """ADR 0328: the guardian's own count of this frame's authenticated output-plan and
+    output-chunk calls it answered late on its own clock (``late``), of those the replies it
+    could not finish writing (``cut_off``), the output calls it refused for their content
+    (``content_refused``), and whole seconds from the last late or cut-off answer to its first
+    recorded stop (``lead_seconds``, absent when no stop followed it)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    late: Annotated[int, Field(ge=0, le=1_000_000)]
+    cut_off: Annotated[int, Field(ge=0, le=1_000_000)]
+    content_refused: Annotated[int, Field(ge=0, le=1_000_000)]
+    lead_seconds: Annotated[int, Field(ge=0, le=1_000_000)] | None = None
+
+
 class _WorkloadConnections(BaseModel):
     """ADR 0315 (B4): the guardian's own count of this frame's workload connections: calls
     authenticated and bound to the frame, replies fully written, replies cut off mid-write,
@@ -250,6 +264,12 @@ class _GuardianFinal(BaseModel):
     # ADR 0315 (B4): present only when the guardian counted at least one bound call or
     # header-alarm drop for the frame (``_WorkloadConnections``).
     workload_connections: _WorkloadConnections | None = None
+    # ADR 0328: present only when the guardian recorded a late or cut-off answer to one of the
+    # frame's output calls (``_OutputStall``).
+    output_stall: _OutputStall | None = None
+    # ADR 0328: present only with ``workload_read_failures`` while no content refusal followed
+    # the last counted read failure: whole seconds from it to the guardian's first recorded stop.
+    read_failure_lead_seconds: Annotated[int, Field(strict=True, ge=0, le=1_000_000)] | None = None
     # ADR 0315: present only when the workload's own failure report carried an exit code.
     workload_exit_code: Annotated[int, Field(strict=True, ge=-1_000_000, le=1_000_000)] | None = (
         None
@@ -282,6 +302,9 @@ def _final_dump(final: _GuardianFinal) -> dict:
         ):
             if connections.get(key) is None:
                 connections.pop(key, None)
+    stall = dumped.get("output_stall")
+    if type(stall) is dict and stall.get("lead_seconds") is None:
+        stall.pop("lead_seconds", None)
     cut = dumped.get("route_deadline")
     if type(cut) is dict and cut.get("custody_work_begun") is None:
         cut.pop("custody_work_begun", None)
@@ -318,6 +341,8 @@ def _stored_final(final: _GuardianFinal) -> str:
                 "input_verification_failed",
                 "workload_exit_code",
                 "workload_connections",
+                "output_stall",
+                "read_failure_lead_seconds",
             )
             or value is not None
         },

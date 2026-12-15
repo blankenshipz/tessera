@@ -123,8 +123,8 @@ def test_the_handler_reports_a_written_or_cut_off_reply(fail_reply, path):
 
     handler, replies = _handler(Service(), fail_reply, path)
     handler.do_POST()
-    # Only a cut-off reply to an input call is reported as one on the input path.
-    assert done == [(not fail_reply, INPUT_PATH if fail_reply and path == INPUT_PATH else None)]
+    # A cut-off reply to an input or output call is reported with its path (ADR 0328).
+    assert done == [(not fail_reply, path if fail_reply else None)]
     assert handler.server.dispatched is True
     assert replies == ([] if fail_reply else [200])
 

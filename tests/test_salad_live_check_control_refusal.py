@@ -220,7 +220,7 @@ def test_a_conflict_while_running_still_cancels_with_its_evidence():
     cause = receipt["cancel_cause"]
     assert cause["class"] == "control_refused"
     assert cause["refusal"]["kind"] == "conflict"
-    assert cause["refusal"]["detail"] == "Remote execution lease/epoch is fenced."
+    assert cause["refusal"]["detail"] == "lease_fenced"
     assert cause["refusal"]["control_readiness"] is None
     assert session.probes == 0
 

@@ -826,6 +826,207 @@ From [ADR 0228](decisions/0228-guardian-read-budget-settled-cleanup.md):
   - A group already gone (a 404, for example one deleted by hand) is the same success, recorded
     once with `already_gone` and never read again.
 
+### Salad call counter (ADR 0320)
+
+The guardian counts its own Salad API requests in memory (`salad_call_stats.py`). It counts;
+it never changes a request, result, retry or timing, and it resets when the process restarts.
+The executor's own Salad requests are not counted here.
+
+- **What is kept per request.** A closed request kind (`read_group`, `read_instance`, `list`,
+  `stop`, `start`, `delete`, `availability`, `read_events`, `read_logs`, ...), a closed outcome
+  (`2xx`, `404`, `429`, `4xx`, `5xx`, `3xx`, `timeout`, `connect`, `reset`, `malformed`,
+  `local`), the elapsed time, a closed purpose (why the guardian asked: `price`, `poll`,
+  `poll_stopping`, `custody_fresh`, `bind`, `probe`, `close_check`, `stop`, `delete`, `list`,
+  `absence`, `events`, `logs`, `operator_read`, `other`), whether the body looked like HTML,
+  and a Retry-After in whole seconds. No organization, project, group name, id, path, header
+  or body is kept.
+- **Health file.** The `salad_calls` key (schema `tessera.guardian-salad-calls.v1`), beside
+  `guardian_passes`, holds the current wall minute and the last 5 complete minutes (counts by
+  kind, outcome and purpose; nearest-rank p50/p95/max latency over up to 512 samples per
+  kind per minute), a sliding 60 s count, peaks, 429 and Retry-After counts, and
+  `last_5m`. Salad's rate-limit window type is unknown, so both the minute and the sliding
+  counts are reported.
+- **Capacity answer.** The read-only `open_frames` reply carries a compact `salad_calls`
+  beside `provider_reads`: `sliding_60s`, `last_minute_total`, `last_5m_total`,
+  `rate_limited_5m` and `timeouts_5m`.
+- **Failures.** A guardian `ProviderUnknown` now carries the provider's `http_status` and
+  `retry_after_seconds`; its text stays `provider_unknown`. A failure record's
+  `request_kind` keeps `other` for stop, start and delete, so that closed vocabulary is
+  unchanged.
+
+### One price read per GPU class (ADR 0321)
+
+The guardian keeps the last successful published-price read in memory, keyed by organization,
+GPU class, priority and the resources the read checks against the class bounds.
+
+- **Use.** Every rate read (loop, heartbeat, `ready`, `bind`, `begin-once`, `reserve`) returns
+  the shared price while its observation is at most 3 s old, after the same local credential
+  check a read makes. Otherwise it reads as before and stores a success.
+- **Refresh.** Each loop pass reads a class in use once when its shared price is older than
+  2.5 s, with the pass's rate retry window, so heartbeats and admission calls normally make
+  no read. Expect about 24 price reads a minute per GPU class in use, not per machine.
+- **Unchanged money rules.** The 5 s freshness check in `_budget`, the 60 s transient-read
+  tolerance on a running frame, the fence writes (never cleared) and the per-frame stored rate
+  and accrual are unchanged. A changed price fences every frame of the class at the higher
+  rate.
+- **Failures.** A failed refresh stores nothing. The frame whose read it was fails its next
+  price read exactly as that read did (tolerated or fenced by the rules above, never retried
+  twice in one pass); every other frame of the class reads for itself, as before.
+- CPU-only routes make no provider read and never use the shared price.
+
+### Phase cadence (ADR 0323)
+
+The loop polls each frame at an interval chosen from the row re-read after the tick. The read
+backoff still wins when it is longer, and the `urgent` recovery bypass is unchanged.
+
+- **Before running, 15 s.** Only a bound frame with guardian status `armed`/`armed`, no
+  recovery, nothing ever seen running or begun, no input or output request, no pending or
+  uncertain allocation, and whose read this tick positively showed nothing running (it
+  advanced `last_unseen_at`). A failed, empty or ambiguous read never selects 15 s.
+- **Running or uncertain, 5 s.** Everything else. A frame that ever ran stays on 5 s.
+- **Stopping, 2 s for the first 20 s** after this process first saw the frame stopping
+  (recovery, or guardian status not `armed`/`armed`, not yet `stopped`), then 5 s.
+- A frame on the 15 s cadence is ticked early when `(now - last tick) + 2 * pass gap + 10`
+  would exceed the missed-poll bound.
+
+Billing is never under-counted by the slower cadence: the first running sighting backdates
+both `first_running_at` and the accrual clock (`accounted_at`) to the last poll that
+positively saw nothing running; with no such poll, to the earlier of now minus the admission
+gap and the start admission. `begin-once` uses the same expressions. The running cap keeps
+today's worst case: on the first latch `seen_running_at` is moved back by how much the
+interval since the last unseen poll exceeded 5 s (at most 30 s), so a run may lose up to that
+much of its upload grace. `unseen_run_gap_seconds` and every hold are unchanged.
+
+### Request limiter (ADR 0322)
+
+The guardian bounds its own Salad requests (`salad_limiter.py`, memory only). The setting
+`salad_requests_per_minute` (integer, 60 to 220, default 150, restart-only, refusal
+`invalid_salad_requests_per_minute`) is this guardian's share of the key; the executor's
+requests on the same key are outside it. Every request the transport reports is counted in a
+sliding 60 s window and a 10 s burst window (at most a quarter of the limit).
+
+- **Classes.** P0 (a stop and the reads of a stopping tick) is always sent, also with a full
+  window, an open breaker or a 429 penalty. P1 (bind, fresh custody read, close check, probe,
+  every price read, a promoted poll) is admitted below `limit - 10`; P2 (a loop poll) below
+  `limit - 30`; P3 (background reads) below `limit - 50`.
+- **No sleep in a pass.** Inside a loop pass nothing waits and only a poll can be skipped.
+  Outside a pass a P1 read waits at most 1 s for room, then fails as a transient read
+  (`provider_unavailable`, detail `rate_deferred`); that call's own retries do not wait again.
+- **Skipped poll.** With no P2 room, a due poll of a frame that is not stopping is skipped this
+  pass only while its last completed tick is younger than 20 s (15 s before running) and
+  `since last tick + 2 x measured pass pace + 10 <= missed-poll bound`; otherwise it is sent
+  as P1 (promoted). A skip is not a failed read and moves neither `next_poll` nor `last_poll`,
+  so the missed-poll, deadline and heartbeat-silence checks still fire, and accrual still runs
+  by the clock until a stop is confirmed (a later poll can only charge more).
+- **429.** A penalty of `Retry-After` (capped at 60 s) or 2, 4, 8, 16, 30 s with 50 to 100%
+  jitter; during it P2 and P3 are refused and P1 is one per 2 s. The effective limit halves
+  (floor 60) and recovers by 10 per clean minute.
+- **Breaker.** Opens on 5 consecutive failed requests (5xx, timeout, connect, reset) or half
+  of 10 or more within 30 s; while open P3 is refused, P2 gets one probe at 5 s then 10, 20,
+  30 s, and P1 one per second. Two consecutive answered requests close it. It never extends a
+  read tolerance: a failed promoted or probe tick is an ordinary failed read.
+- **Single-attempt events read.** It is binding (P1) and is not gated before its durable claim.
+  Its own thread waits up to 20 s for room; with none it sends nothing and records the closed
+  outcome `unavailable` (one deferred P1 in the limiter block), never a silent gap.
+- The health file's `salad_calls` block gains `limiter` (`limit`, `effective_limit`,
+  `in_window_60s`, `deferred` by class, `promoted_polls`, `state`, `opened_total`,
+  `penalty_until_monotonic`, `last_429_monotonic`; both are monotonic seconds).
+
+### Custody calls answered from the last observation (ADR 0324)
+
+`custody_observation_max_age_seconds` (guardian config, number, 0 to 30, restart-only,
+refusal `invalid_custody_observation_max_age`) ships at **0: off**. With 0 every custody call
+makes its own fresh provider read exactly as before, and the health file's `salad_calls` block
+is unchanged.
+
+Above 0, the service keeps in memory the last successful provider read per frame (a restart
+starts empty). A read is *good* only when it shows exactly one instance, `running`, on the
+frame's bound allocation and machine, with no identity change pending or flagged; any other
+successful read is *bad* and replaces a good one. A failed read writes nothing.
+
+- **Answered from the observation.** Only an input piece, the output plan or a non-final
+  output chunk, after every existing check passed and the call was charged (token verified for
+  the bound group and machine, after begin-once), with no pending change, no fence or unknown
+  rate, a good entry for the row's current group, allocation and machine that is at most the
+  setting old on both the wall and the monotonic clock, a fresh control heartbeat and the stop
+  deadline not passed. Such a call makes no provider read, so it writes no allocation, machine,
+  sighting or event and moves no clock, accrual or read-health record.
+- **Always fresh.** Begin-once, the call that binds a machine, the legacy single output, the
+  failure report, any call while a change is pending, and the chunk that makes the outputs
+  complete: that chunk reads fresh before completion is recorded. A transient failure of that
+  read answers 503 with the chunk kept (the runtime's retry completes it); another identity or
+  a stopped group refuses and nothing is recorded complete.
+- **Residual exposure.** After a move or a provider-side stop the loop has not yet read, the
+  old container (still holding a token for the bound machine) can be served input pieces or
+  store chunks for at most the poll interval, capped by the setting. It cannot make outputs
+  final.
+- **Counts.** With the setting above 0, `salad_calls.custody` lists per minute the custody
+  calls (not requests) answered `cached`, read `fresh`, and read fresh before completion
+  (`fresh_final`).
+
+### Evidence settlement and true-up (ADR 0325, default off)
+
+Control can record an evidence estimate beside each guardian-bounded Salad settlement and, after
+a person records the Salad billed total for a closed period, lower the counted amount of
+finished campaigns toward that total. The full hold is always what settles first; the estimate
+alone never frees cap room. Without a policy file nothing here changes.
+
+Operator steps:
+
+1. Start in `record` mode: write a policy file with `"schema":
+   "tessera.salad-settlement-policy.v1"` and `"mode": "record"` and pass it to `serve` with
+   `--salad-settlement-policy PATH`. An unusable file means `off` and prints one warning.
+2. Let at least one round run. Reports, `tessera status` and the campaign-budget read now show
+   "estimated spend" beside the counted figure; `tessera status` also shows the true-up latch
+   and the oldest estimate not yet covered by a true-up.
+3. Compare the sum of estimates with the Salad bill for the same period. Switching to
+   `release` is the owner's decision (see [ADR 0325](decisions/0325-salad-evidence-settlement-and-true-up.md)).
+4. For `release`: set `"mode": "release"`, restart, then record the owner enablement with
+   `tessera salad-trueup enable`. Either step alone does nothing.
+5. After a period has closed (default at least 24 h ago), record its gross usage before credits
+   with `tessera salad-trueup record`, giving the Salad organization, period start and end, the
+   billed total in cents, a source reference and an evidence digest. A refusal names its closed
+   code; nothing is written.
+6. Read `tessera salad-trueup status`. If the latch is set (billed above the bounds, above
+   everything known, or a corrected total), investigate, then clear it with
+   `tessera salad-trueup ack` and a reason. No further release is accepted while latched.
+7. A higher corrected total for an accepted period adds the difference; a lower one is refused.
+
+Current limit: release needs each attempt's settled-group cleanup read (check R3), which control
+does not store for bounded-hold attempts today, so a true-up releases nothing yet (safe
+direction).
+
+### Kept-open connection for loop-thread reads (ADR 0326)
+
+The guardian keeps one HTTPS connection to Salad open between the loop thread's GETs
+(`salad_keepalive.ProviderSession`), so a poll no longer pays a DNS lookup, connect race
+and TLS handshake each time. Every deadline is unchanged: each request keeps its own 2 s
+total from its start, any reconnect included, and certificate and hostname checks are the
+default HTTPS context's.
+
+- Only GETs use it, never inside an executor preflight session, and only on the thread that
+  first used it (the loop thread, which also serves admin and custody calls). The post-stop
+  events read, the exit watch and the container-log read run on daemon threads and keep a
+  fresh connection per request. POST and DELETE always use a fresh connection, so a stop is
+  an identity GET on the kept connection plus a POST on a fresh one, and a POST is never
+  sent on a stale kept socket.
+- A reused connection that fails with a reset, broken pipe, remote disconnect or bad status
+  line before a reply is discarded, reopened and the GET resent once, inside the same
+  deadline (`stale_retry` in the call counter). A second failure is an ordinary failed read.
+- The connection is kept only after a clean exchange: headers and the whole body read within
+  the limit, no `Connection: close`, not a 429 or 5xx, not HTML. Any exception (the loop
+  alarm's asynchronous timeout included) discards it. It is also replaced after 30 s idle,
+  600 s of age or 1000 requests. The credential header is built per request and never kept.
+- The executor attaches no session, so its use of the transport is unchanged. No setting.
+- Pass shape. The uncertain-orphan close check never runs in a turn whose tick sent a stop
+  (it is throttled to 15 s and runs on a later pass), and an unbound recovering frame whose
+  probe binds a group is ticked on the next pass (the group was never started). A frame's
+  turn therefore makes at most 5 requests (its price read on a cache miss, the tick's two-read
+  observe, and the stop's identity GET plus POST), so `EXTRA_FRAME_PASS_REQUESTS` is 5 and the
+  pinned 16 s per further frame (`unseen_run_gap_seconds` = 60 + 16(n-1)) holds with room.
+  `tests/test_guardian_pass_time_model.py` re-derives this: change a deadline or what a turn
+  does and it must stay green.
+
 ## Container exited non-zero
 
 A one-shot container whose process exits with a non-zero code is restarted by Salad and later

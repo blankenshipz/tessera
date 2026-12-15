@@ -241,6 +241,14 @@ INFRA_SALAD_STOPPED_NO_OUTPUT = "infra_salad_stopped_no_output"
 # The ADR 0212 family: attempts settled at the guardian's bound with no worker-confirmed exit.
 GUARDIAN_CLOSED_NO_OUTPUT_CLASSES = (INFRA_SALAD_RECONCILED_NO_OUTPUT, INFRA_SALAD_EXECUTOR_LOST)
 
+# ADR 0328: a reported ``workload_failed:custody`` (no exit code, no output or manifest kept, no
+# content refusal) that no guardian-side evidence explains. The stage's own code never produces
+# ``custody``, so the platform resubmits the stage at most MAX_CUSTODY_RESUBMITS times (counted
+# from the stage's own attempt rows of this class), each within ``retry.infra_retries``, the
+# attempt-number cap and the campaign budget. Settlement is unchanged from ``salad_not_passed``.
+INFRA_SALAD_CUSTODY_UNEXPLAINED = "infra_salad_custody_unexplained"
+MAX_CUSTODY_RESUBMITS = 2
+
 # Transient Salad infrastructure classes the runner retries through ``_placement_failure``
 # (one ``retry.infra_retries`` each; with none left, the class/profile fallback decides and the
 # attempt fails permanently under the same class, never ``salad_not_passed``).
@@ -256,6 +264,7 @@ PLACEMENT_RETRY_CLASSES = frozenset(
         INFRA_SALAD_PROVIDER_READ_FAILED,
         INFRA_SALAD_GUARDIAN_LATE,
         INFRA_SALAD_CUSTODY_UNAVAILABLE,
+        INFRA_SALAD_CUSTODY_UNEXPLAINED,
         INFRA_SALAD_NEVER_ALLOCATED,
         INFRA_SALAD_STOPPED_NO_OUTPUT,
         INFRA_SALAD_START_SILENT,

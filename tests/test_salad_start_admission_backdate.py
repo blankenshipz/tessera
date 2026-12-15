@@ -185,8 +185,10 @@ def test_a_start_admitted_then_read_stopped_is_charged_from_the_admission(
         rate, seconds + GRACE - RACE + GAP
     )
     assert c.guardian_required() <= need <= hold
-    # Never above what the create check charged, and far below the whole remaining deadline.
-    assert need <= guardian.billed_bound_cents(rate, seconds + GRACE + GAP)
+    # Never above what the create check charged (the same seconds: accrual since the admission
+    # plus what remains; equal up to the last Decimal digit of the two-part sum), and far below
+    # the whole remaining deadline.
+    assert round(need, 20) <= round(guardian.billed_bound_cents(rate, seconds + GRACE + GAP), 20)
     assert guardian.billed_bound_cents(rate, c.window - SETTLE - RACE) > hold
     assert c.admin("ready")["state"] == "ready"  # the dispatch's own "ready"
     assert c.row()["start_admitted_at"] == admitted  # the first admission is kept
@@ -210,6 +212,65 @@ def test_a_run_that_stopped_between_two_polls_after_a_start_is_still_charged(cas
     assert c.row()["first_running_at"] == unseen > admitted
     c.service._account(c.row(), force=True)
     assert Decimal(c.row()["accrued_cents"]) == guardian.billed_bound_cents("0.20", GAP)
+
+
+PHASE = guardian.PRESTART_POLL_SECONDS  # the real pre-start cadence (15 s), not the harness's 5
+
+
+def _started_then_polled_unseen(case, polls=3):
+    """A start is admitted and sent; ``polls`` real passes at the pre-start phase cadence each
+    read the group pending with an allocating instance. Returns the case and the last such
+    read: the instant accrual is backdated to if the group is next read stopped."""
+    c = case("0.20", 600, 10)
+    c.service.prestart_poll_seconds = PHASE
+    c.tick(SETTLE)
+    assert c.admin("ready")["state"] == "ready"
+    admitted = c.clock[0]
+    c.provider.state, c.provider.instance_state, c.provider.machine = "pending", "allocating", None
+    for _ in range(polls):
+        c.beat(PHASE)
+        assert c.row()["first_running_at"] is None and c.row()["last_unseen_at"] == c.clock[0]
+    # Every one of those passes accounted the frame: accounted_at moved to the last of them.
+    assert c.row()["accounted_at"] == c.clock[0]
+    assert Decimal(c.row()["accrued_cents"]) == 0
+    return c, admitted, c.clock[0]
+
+
+def test_loop_flow_a_run_that_stopped_between_two_phase_polls_is_charged(case):
+    """Review S1: through the real pass (not a direct ``_observe``), the passes before the
+    stopped read have already moved ``accounted_at`` to the last unseen poll. The terminal
+    branch must move it back with ``first_running_at`` or the backdated interval is charged 0."""
+    c, admitted, unseen = _started_then_polled_unseen(case)
+    c.provider.state = "stopped"  # ran and stopped inside one 15 s poll interval
+    c.beat(PHASE)
+    row = c.row()
+    # At least one admission gap is charged, but never from before the start admission.
+    first = row["first_running_at"]
+    assert first == max(admitted, c.clock[0] - GAP) == admitted < unseen
+    assert row["accounted_at"] <= c.clock[0]
+    c.service._account(c.row())
+    accrued = Decimal(c.row()["accrued_cents"])
+    assert accrued > 0
+    # The backdated interval at the rate: admission -> now, 4 x 15 s.
+    assert c.clock[0] - first == 4 * PHASE
+    assert accrued == Decimal("0.20") * Decimal(str(c.clock[0] - first)) * 100 / 3600
+
+
+def test_loop_flow_the_backdated_interval_is_frozen_when_the_frame_is_already_stopping(case):
+    """Review S1: a frame that is already stopping has its amount frozen by the pass's forced
+    account right after the stopped read; the frozen amount is the backdated interval, not 0."""
+    c, admitted, unseen = _started_then_polled_unseen(case)
+    c.admin("cancel")
+    c.provider.state = "stopped"
+    c.tick(PHASE)
+    row = c.row()
+    assert c.service.guardian.status(row["operation"])["status"] == "stopped"
+    assert row["first_running_at"] == admitted < unseen
+    accrued = Decimal(row["accrued_cents"])
+    assert accrued > 0
+    assert accrued == Decimal("0.20") * Decimal(str(c.clock[0] - admitted)) * 100 / 3600
+    c.tick(60)  # frozen: a stopped frame accrues nothing more
+    assert Decimal(c.row()["accrued_cents"]) == accrued
 
 
 def test_a_database_from_before_the_column_keeps_the_old_backdate_for_bound_frames(tmp_path):
@@ -293,8 +354,11 @@ def test_the_a5_state_itself_now_passes_the_start_check(case, label, rate, secon
     with pytest.raises(ExposureCapBelowBilledBound):
         _require_exposure_within_cap(c.state, legacy, hold, c.clock[0])
 
-    need, _ = c.start_check()
-    assert need == guardian.billed_bound_cents(rate, seconds + GRACE)
+    need, status = c.start_check()
+    # Review S1: accrual is accounted from the same backdated instant as first_running_at, so
+    # the gap the legacy backdate assumes ran is charged too (it only ever charges more).
+    assert Decimal(status["estimated_exposure_cents"]) == guardian.billed_bound_cents(rate, GAP)
+    assert round(need, 20) == round(guardian.billed_bound_cents(rate, seconds + GRACE + GAP), 20)
     assert c.guardian_required() <= need <= hold
     assert c.admin("ready")["state"] == "ready"
 
@@ -307,15 +371,25 @@ def test_a_running_frame_is_charged_its_accrual_plus_the_guardians_remaining_bou
     c.beat(20)
     seen = c.clock[0]
     row = c.row()
-    # Accrual starts at the last read that saw nothing running; the running cap at the sighting.
-    assert row["seen_running_at"] == seen and row["first_running_at"] == T0 + SETTLE
+    # Accrual starts at the last read that saw nothing running; the running cap at the sighting,
+    # shifted back by how much that 20 s interval exceeded the 5 s running cadence (lane 6).
+    shift = 20 - guardian.RUNNING_POLL_SECONDS
+    assert row["seen_running_at"] == seen - shift and row["first_running_at"] == T0 + SETTLE
     c.beat(20)
     c.beat(20)
     need, status = c.start_check()
-    assert status["billed_remaining_seconds"] == 600 + GRACE - 40
-    assert Decimal(status["estimated_exposure_cents"]) == guardian.billed_bound_cents("0.20", 40)
-    assert need == guardian.billed_bound_cents("0.20", 40 + 680 + GAP)
-    assert c.guardian_required() == guardian.billed_bound_cents("0.20", 40 + 680)
+    assert status["billed_remaining_seconds"] == 600 + GRACE - 40 - shift
+    # Accrual is charged from the backdated first run (lane 6), not from the sighting.
+    accrued = 40 + (seen - row["first_running_at"])
+    assert round(Decimal(status["estimated_exposure_cents"]), 9) == round(
+        guardian.billed_bound_cents("0.20", accrued), 9
+    )
+    assert round(need, 9) == round(
+        guardian.billed_bound_cents("0.20", accrued + 680 - shift + GAP), 9
+    )
+    assert round(c.guardian_required(), 9) == round(
+        guardian.billed_bound_cents("0.20", accrued + 680 - shift), 9
+    )
     assert c.guardian_required() <= need <= 10
 
 
@@ -335,14 +409,15 @@ def test_a_running_frame_whose_accrual_leaves_too_little_is_refused(case):
     c.beat(20)
     assert c.row()["seen_running_at"] == c.clock[0]
     status = c.admin("status")
-    # The guardian's own budget still holds (accrued 400 s + 720 s = 9.33 c), so it is not fenced;
-    # the live check adds the gap and refuses a further start.
+    # The guardian's own budget still holds (accrued 405 s + 720 s = 9.375 c), so it is not
+    # fenced; the live check adds the gap and refuses a further start. Review S1: accrual is
+    # accounted from the admission the stopped read backdated to, not from that read (400 s).
     assert status["budget_fenced"] is False and status["billed_remaining_seconds"] == 720
-    assert round(Decimal(status["estimated_exposure_cents"]), 6) == Decimal("3.333333")  # 400 s
+    assert round(Decimal(status["estimated_exposure_cents"]), 6) == Decimal("3.375000")  # 405 s
     with pytest.raises(ExposureCapBelowBilledBound) as refused:
         _require_exposure_within_cap(c.state, status, 10, c.clock[0])
     assert refused.value.need_cents == 13 and refused.value.hold_cents == 10
-    assert round(guardian.billed_bound_cents("0.30", 400 + 720 + GAP), 2) == Decimal("12.20")
+    assert round(guardian.billed_bound_cents("0.30", 405 + 720 + GAP), 2) == Decimal("12.24")
     assert c.guardian_required() <= 10 < refused.value.need_cents
 
 

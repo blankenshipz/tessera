@@ -798,6 +798,11 @@ one unanswered request cannot hold up the renewal loop (the worker refuses a lar
 `renew_after_seconds` lowers the ceiling accordingly). Each observation report is also capped by
 the lease time left minus one renewal interval, never below 1 s.
 
+The Salad executor's optional `running_observe_interval_seconds` (integer, 5 to 60, default 30)
+is the time between two provider observes of a route its live check last read running; the
+guardian heartbeat and status read keep their interval. See "Observe budget" in
+[`salad-spend-safety.md`](salad-spend-safety.md).
+
 A grant the poller is recovering (an interrupted run, or one whose runtime descriptor is on
 disk) that control permanently refuses (an HTTP 4xx other than 401/403/408/425/429, such as a
 409 for a grant control already reconciled) is retried after `poll_seconds` doubling up to

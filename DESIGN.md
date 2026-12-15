@@ -888,6 +888,14 @@ duplicate provider charges. Record minimum charges, cancellation delay, storage,
 egress and unbounded/unknown exposure. Reject hard-cap work a provider cannot
 bound, or require explicit approval of the disclosed exposure.
 
+Salad evidence settlement (ADR 0325, policy default `off`): a guardian-bounded Salad attempt
+always settles at its full hold, and every cap counts that hold. An evidence estimate may be
+recorded and shown as "estimated spend" beside the counted figure, but it never frees cap room by
+itself. Only a person-recorded true-up of a closed billing period, in `release` mode with a
+recorded owner enablement, may lower a finished campaign's counted amount, never below the
+provider's billed total plus a margin nor below the evidence bounds; a mismatch latches further
+releases until acknowledged. With the policy `off` no ledger, event, report or reply changes.
+
 Limit concurrency, fan-out, model/tool calls, retries, duration, compute and storage.
 Keep interactive replies and emergency controls from being starved by experiment
 queues. Stop for achieved criteria, insufficient/no-progress evidence, repeated

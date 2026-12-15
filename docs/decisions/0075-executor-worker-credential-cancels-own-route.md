@@ -77,9 +77,14 @@ issue, and in a shared executor project it reaches every route in the project.
   nothing changes.
 - Every refusal leaves bounded evidence: `cancel_cause.refusal` and the receipt's
   `control_refusal` name the driver step, the in-process control call, the HTTP status when
-  there was one, control's plain-text detail (anything URL-, path- or token-shaped, or over
-  160 characters, is replaced by `unrecognized_detail`), whether it was verified, control's
-  readiness, and whether it was skipped. `cancel_cause.class` stays closed.
+  there was one, the detail, whether it was verified, control's readiness, and whether it
+  was skipped. `cancel_cause.class` stays closed. For a `Forbidden` the detail is control's
+  plain-text detail (anything URL-, path- or token-shaped, or over 160 characters, is
+  replaced by `unrecognized_detail`). Amended in v0.150.0: an
+  in-process `Conflict` carries only a closed token, never its sentence: `lease_fenced`,
+  `route_revision_changed`, `effect_already_attempted`, `stop_or_cancel_required`,
+  `stopped_readback_required`, `late_receipt`, `receipt_outside_effect_window`,
+  `workload_route_refused`, else `conflict_other`.
 - Control reads a credential and its latest renewal in one read snapshot, so a renewal
   committed between the two reads can no longer be read half-applied and refused as
   `Unauthorized`; a lock stays an `OperationalError`. A timed-out licence-label read stays a

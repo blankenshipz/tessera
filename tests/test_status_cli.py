@@ -525,3 +525,39 @@ def test_health_line_says_launches_cannot_proceed_for_the_executor_config():
     assert "fix or restore the named file(s) first" in line
     assert "launches cannot proceed on it (executor.json)" in line
     assert "a restart now would fail" not in line
+
+
+def test_settlement_policy_off_view_and_reads_are_unchanged():
+    # Policy off: no report carries a settlement mode, so no true-up read and no new field.
+    view, transport = _view()
+    assert "/salad/settlement/status" not in [path for _, path, _, _ in transport.calls]
+    assert "settlement" not in view
+    assert all("estimated_spent_cents" not in c["spend"] for c in view["campaigns"])
+    text = status_cli.render_text(view)
+    assert "estimated" not in text.lower() and "settlement" not in text.lower()
+
+
+def test_settlement_estimate_latch_and_oldest_period_shown_when_policy_on():
+    routes = _routes()
+    report = routes[f"/campaigns/{LIVE}/report?detail=false"][1]
+    report["campaign"]["cost"].update(estimated_spent_cents=30, settlement_mode="record")
+    routes["/salad/settlement/status"] = (
+        200,
+        {
+            "mode": "record",
+            "latched": True,
+            "latched_reason": "billed_above_bounds",
+            "oldest_untrued_stop_at": "2026-12-01T10:00:00Z",
+        },
+    )
+    transport = FakeTransport(routes)
+    view = status_cli.build_view(status_cli.gather(transport, "p1"), NOW)
+    live = next(c for c in view["campaigns"] if c["campaign_id"] == LIVE)
+    assert live["spend"]["estimated_spent_cents"] == 30
+    assert live["spend"]["spent_cents"] == 120
+    assert view["settlement"]["latched"] is True
+    assert view["settlement"]["oldest_untrued_stop_at"] == "2026-12-01T10:00:00Z"
+    text = status_cli.render_text(view)
+    assert "spent $1.20 of $25.00, $2.96 held (estimated spend $0.30)" in text
+    assert "LATCHED (billed_above_bounds)" in text
+    assert "oldest estimate without a true-up: stop observed 2026-12-01T10:00:00Z" in text

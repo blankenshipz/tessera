@@ -47,6 +47,7 @@ from .remote_execution_models import (
     derived_salad_argv,
     route_window_limit,
 )
+from .salad_call_stats import SaladCallStats, stale_resend
 from .salad_custody import CustodyBinding, SaladCustody, private_database
 from .salad_events import empty_record
 from .salad_exit_watch import ContainerExitWatch, nonzero_exit_codes
@@ -79,6 +80,12 @@ from .salad_guardian import (
 )
 from .salad_http import CREATE_DEADLINE_SECONDS, REQUEST_TIMEOUT_SECONDS, SaladHTTPTransport
 from .salad_input_delivery import GuardianInputs
+from .salad_keepalive import ProviderSession
+from .salad_limiter import (
+    DEFAULT_REQUESTS_PER_MINUTE,
+    SaladLimiter,
+    validate_requests_per_minute,
+)
 from .salad_presend import PRESEND_DETAILS
 from .salad_secret_files import PrivateFileSecretResolver
 from .salad_workload_contract import (
@@ -255,6 +262,31 @@ assert POSTSTART_READ_WINDOW_SECONDS == UNSEEN_RUN_GAP_SECONDS
 # post-start read window, so one brief provider outage is tolerated for one charged gap.
 RATE_STALE_WINDOW_SECONDS = POSTSTART_READ_WINDOW_SECONDS
 assert RATE_STALE_WINDOW_SECONDS <= UNSEEN_RUN_GAP_SECONDS
+# One published-price read per GPU class, shared by every caller (memory only). A successful
+# read is reused by any frame with the same organization, GPU class, priority and resources
+# while its observation is at most PRICE_SHARE_SECONDS old; otherwise the caller reads as
+# before. Only local work follows a shared hit before ``_budget``'s unchanged 5 s freshness
+# check, so a shared price is never judged stale by it. Each loop pass refreshes a class
+# whose shared price is older than PRICE_REFRESH_SECONDS, so heartbeats and admission calls
+# normally hit. A failed refresh stores nothing: each frame then reads for itself, exactly as
+# before. A CPU-only route makes no provider read and never uses the shared price.
+PRICE_SHARE_SECONDS = 3.0
+PRICE_REFRESH_SECONDS = 2.5
+assert PRICE_REFRESH_SECONDS < PRICE_SHARE_SECONDS
+assert PRICE_SHARE_SECONDS + 2 <= 5
+# v0.150.0 limiter (salad_limiter.py): a loop poll may be skipped for rate only while the
+# frame's last completed tick is younger than this (running / not yet seen running) and the
+# measured pass pace leaves room before the missed-poll bound; otherwise it is sent as P1.
+# A binding (P1) read outside a pass waits at most LIMITER_P1_WAIT_SECONDS for a slot.
+POLL_MAX_DEFER_SECONDS = 20.0
+POLL_MAX_DEFER_PRESTART_SECONDS = 15.0
+LIMITER_P1_WAIT_SECONDS = 1.0
+# The one post-stop events read (start-failure evidence) is binding (P1) and is never dropped
+# before its claim: its own daemon thread waits at most this long for a P1 slot, then records
+# the closed outcome ``unavailable`` (counted as a deferred P1) instead of sending.
+EVENTS_READ_WAIT_SECONDS = 20.0
+# The slowest pre-start cadence (15 s) plus its deferral stays inside half the unseen gap.
+assert 15 + POLL_MAX_DEFER_PRESTART_SECONDS <= UNSEEN_RUN_GAP_SECONDS / 2
 # Provider reads (published rate, group/instance): one fast transient failure (a Salad
 # 5xx or reset, reported as provider_unknown) is retried, still fail-closed. At most
 # len(BACKOFF) + 1 attempts per read; a retry starts only if another full read (the
@@ -300,6 +332,14 @@ assert 2 * PROVIDER_READ_SECONDS + PROVIDER_READ_BACKOFF_SECONDS[0] <= PROVIDER_
 assert PROVIDER_READ_SECONDS * 10 <= DEFAULT_PRESTART_READ_DEADLINE_SECONDS
 # Exact provider read that may close an uncertain orphan, at most this often.
 CLOSE_CHECK_SECONDS = 15
+# Phase cadence of the loop's provider poll (v0.150.0 lane 6). A frame that ever ran stays on
+# the running cadence; only a bound, armed frame whose read this tick positively showed nothing
+# running yet is polled at the slower pre-start cadence. A stopping frame is confirmed fast
+# for its first STOP_CONFIRM_FAST_SECONDS, then at the running cadence.
+RUNNING_POLL_SECONDS = 5
+PRESTART_POLL_SECONDS = 15
+STOP_CONFIRM_POLL_SECONDS = 2
+STOP_CONFIRM_FAST_SECONDS = 20
 UNIX_ADMIN_FRAME_SECONDS = 2
 UNIX_ADMIN_BUDGET_SECONDS = 10
 # Admin requests are judged against the guardian loop at acceptance (see admin()).
@@ -371,13 +411,16 @@ ORIGINAL_MAX_OPEN_BILLABLE_FRAMES = 4
 assert 1 <= ORIGINAL_MAX_OPEN_BILLABLE_FRAMES <= MAX_OPEN_BILLABLE_FRAMES_LIMIT
 # The unseen-run gap above is sized for a loop pass that reads ONE open frame. Each further open
 # frame adds its own first-attempt provider requests to every pass (its retries share the pass's
-# per-kind windows, already in LOOP_PASS_ALLOWANCE_SECONDS). Worst case per frame and pass: the
-# rate read (1), a group read plus the follow-up instance read (2), the tick's observe (2), the
-# stop (1) and the uncertain-orphan close check (2) = 8 requests, each bounded by the transport
-# deadline. (The never-bound lost-create probe, two requests for read_absence, replaces the
-# tick's reads in that pass, so it is no larger.)
-EXTRA_FRAME_PASS_REQUESTS = 8
-EXTRA_FRAME_PASS_SECONDS = EXTRA_FRAME_PASS_REQUESTS * PROVIDER_READ_SECONDS
+# per-kind windows, already in LOOP_PASS_ALLOWANCE_SECONDS). v0.150.0 pass-shape rules: the
+# uncertain-orphan close check never shares a turn with a stop (R1), and an unbound recovering
+# probe that binds leaves the tick to the next pass (R2). Worst case per frame and turn: its own
+# price read on a cache miss (1), the tick's observe (2) and the stop, an identity GET plus the
+# POST (2) = 5 requests, each bounded by the transport deadline; the unbound probe turn makes 3.
+# The seconds stay the pinned 16 (``unseen_run_gap_seconds`` is 60 + 16(n-1), which control and
+# its tests rely on); the model only has to fit inside them (tests/test_guardian_pass_time_model).
+EXTRA_FRAME_PASS_REQUESTS = 5
+EXTRA_FRAME_PASS_SECONDS = 16.0
+assert EXTRA_FRAME_PASS_REQUESTS * PROVIDER_READ_SECONDS <= EXTRA_FRAME_PASS_SECONDS
 
 
 def unseen_run_gap_seconds(frames):
@@ -420,10 +463,21 @@ class ProviderUnknown(ValueError):
     guardian reads them defensively, so an unlabeled failure is a generic transient one."""
 
     def __init__(
-        self, reason=None, detail=None, field=None, request_kind=None, address_family=None
+        self,
+        reason=None,
+        detail=None,
+        field=None,
+        request_kind=None,
+        address_family=None,
+        http_status=None,
+        retry_after_seconds=None,
     ):
         super().__init__("provider_unknown")
         self.request_kind = request_kind
+        # v0.150.0: the provider's HTTP status (e.g. 429) and Retry-After whole seconds, when
+        # the transport reported them; None otherwise. Never a body or header text.
+        self.http_status = http_status if type(http_status) is int else None
+        self.retry_after_seconds = retry_after_seconds if type(retry_after_seconds) is int else None
         # Which address family the failed request connected over (ADR 0229); None: it never
         # connected (every family failed) or no transport family was reported.
         self.address_family = address_family if address_family in ("ipv4", "ipv6") else None
@@ -635,6 +689,11 @@ assert (
 # below (ADR 0238): heartbeats are now answered between frames, so a live controller's last
 # heartbeat is never this old at the pass end where workload requests are served.
 WORKLOAD_HEARTBEAT_FRESH_SECONDS = 30
+# v0.150.0 lane 7: the oldest provider observation (seconds, both clocks) that may answer an
+# input piece, the output plan or a non-final output chunk without a fresh provider read
+# (``custody_observation_max_age_seconds``, 0..30, default 0: every custody call reads fresh).
+MAX_CUSTODY_OBSERVATION_MAX_AGE_SECONDS = 30
+assert MAX_CUSTODY_OBSERVATION_MAX_AGE_SECONDS <= WORKLOAD_HEARTBEAT_FRESH_SECONDS
 # ADR 0293: the shortest custody-call client timeout a shipped GPU runtime uses (10 s; newer
 # images allow 30 s per call). The guardian records a frame's own begin-once or retain call late
 # (``workload_late``) when it served that call in an HTTPS drain that began after the loop had
@@ -786,6 +845,25 @@ FAILED_PATH = "/v1/workload/failed"
 # Bound-workload calls whose token the guardian verifies (and charges) before its fresh provider
 # read, so a refusal on a failed read is counted (``workload_read_failures``) and answered 503.
 PROVIDER_READ_COUNTED_PATHS = frozenset({INPUT_PATH, OUTPUT_PLAN_PATH, OUTPUT_CHUNK_PATH})
+# ADR 0328: the output calls whose trouble on the guardian's side is recorded per frame
+# (``output_late``, ``output_cut_off``), and the closed refusal codes that mean the workload's
+# own output content was refused (a spec or workload fault, never the custody channel's).
+OUTPUT_CALL_PATHS = frozenset({OUTPUT_PLAN_PATH, OUTPUT_CHUNK_PATH})
+OUTPUT_CONTENT_REFUSALS = frozenset(
+    {
+        "output_rejected",
+        "chunk_conflict",
+        "chunk_integrity_mismatch",
+        "chunk_out_of_range",
+        "integrity_mismatch",
+        "invalid_chunk",
+        "output_cap",
+        "output_undeclared_or_oversize",
+        "upload_mismatch",
+        "chunk_budget_exhausted",
+    }
+)
+CONTENT_REFUSALS = OUTPUT_CONTENT_REFUSALS | {"operation_consumed"}
 # ADR 0315 (B4): the per-frame workload connection counters and their stored columns.
 # ``input_cut_off`` counts only the cut-off replies to input calls (manifest or range), the
 # only ones that are stall evidence for an incomplete input pull.
@@ -804,6 +882,29 @@ WORKLOAD_PATHS = frozenset(
         OUTPUT_CHUNK_PATH,
         FAILED_PATH,
     }
+)
+
+
+# Lane 6: SQL for the first-running backdate when no poll positively saw nothing running
+# (``last_unseen_at`` NULL). Two parameters: now - admission gap, twice. No start can have been
+# sent before the start admission, so it is the earlier of the two; it only ever charges more.
+# A legacy start_admitted_at of 0 (bound before that column existed) is no lower bound.
+_NO_UNSEEN_BACKDATE = "MIN(?,COALESCE(NULLIF(start_admitted_at,0),?))"
+# Lane 6: on the first latch only, accrual is accounted from the backdated first-running instant
+# (``_account`` accrues from ``accounted_at``, which passes before the sighting already moved past
+# it; nothing accrues before the first run, so moving it back only charges the backdated time).
+# Two parameters, as in _NO_UNSEEN_BACKDATE.
+_ACCOUNT_FROM_BACKDATE = (
+    "accounted_at=CASE WHEN first_running_at IS NULL THEN "
+    f"MIN(accounted_at,COALESCE(last_unseen_at,{_NO_UNSEEN_BACKDATE})) ELSE accounted_at END"
+)
+# Lane 6: on the first latch only, the running cap starts as early as a running-cadence poll
+# would have seen it: shifted back by how much the interval since the last unseen poll exceeded
+# RUNNING_POLL_SECONDS (at most 30 s; 0 with no unseen poll or once accrual already started).
+# One parameter: now. Assignments in one UPDATE read the row's old values.
+_CAP_START_SHIFT = (
+    "(CASE WHEN first_running_at IS NULL AND last_unseen_at IS NOT NULL THEN "
+    f"MIN(MAX(0,?-last_unseen_at-{RUNNING_POLL_SECONDS}),30) ELSE 0 END)"
 )
 
 
@@ -1081,6 +1182,8 @@ def validate_service_parameters(
     restart_resume_seconds=0,
     group_label=None,
     first_call_deadline_seconds=DEFAULT_FIRST_CALL_SECONDS,
+    salad_requests_per_minute=DEFAULT_REQUESTS_PER_MINUTE,
+    custody_observation_max_age_seconds=0,
 ):
     """Refuse (ValueError, a closed message naming the setting) a service parameter out of range.
 
@@ -1156,6 +1259,15 @@ def validate_service_parameters(
         type(group_label) is not str or not GROUP_LABEL_PATTERN.fullmatch(group_label)
     ):
         raise ValueError("invalid_group_label")
+    # v0.150.0: the guardian's own Salad requests a minute (30..220, default 150), restart-only.
+    validate_requests_per_minute(salad_requests_per_minute)
+    # v0.150.0 lane 7: custody calls answered from the loop's last observation (0 turns it off).
+    if (
+        type(custody_observation_max_age_seconds) not in {int, float}
+        or not math.isfinite(custody_observation_max_age_seconds)
+        or not 0 <= custody_observation_max_age_seconds <= MAX_CUSTODY_OBSERVATION_MAX_AGE_SECONDS
+    ):
+        raise ValueError("invalid_custody_observation_max_age")
     return provisioning_deadline_seconds
 
 
@@ -1191,6 +1303,8 @@ class SaladSafetyService(ContainerExitWatch):
         group_label=None,
         busy_timeout_seconds=5.0,
         first_call_deadline_seconds=DEFAULT_FIRST_CALL_SECONDS,
+        salad_requests_per_minute=DEFAULT_REQUESTS_PER_MINUTE,
+        custody_observation_max_age_seconds=0,
     ):
         # Named, validated settings, one validator shared with ``--check-config``: see
         # validate_service_parameters for each range.
@@ -1206,8 +1320,18 @@ class SaladSafetyService(ContainerExitWatch):
             restart_resume_seconds=restart_resume_seconds,
             group_label=group_label,
             first_call_deadline_seconds=first_call_deadline_seconds,
+            salad_requests_per_minute=salad_requests_per_minute,
+            custody_observation_max_age_seconds=custody_observation_max_age_seconds,
         )
         self.first_call_deadline_seconds = first_call_deadline_seconds
+        self.limiter = SaladLimiter(salad_requests_per_minute)
+        self.limiter_sleep, self.limiter_monotonic = time.sleep, time.monotonic
+        # Lane 7: reservation -> last successful provider observation (memory only, so a restart
+        # reads fresh); used only while the setting is above 0 (``_custody_cache_hit``).
+        self.custody_observation_max_age_seconds = custody_observation_max_age_seconds
+        self._observations = {}
+        self.monotonic = time.monotonic
+        self._custody_minutes = {}  # minute start -> {"cached", "fresh", "fresh_final"}
         # ADR 0305: set only when the config names a ``tunables_file``; then the capacity answer
         # shows the value in force and its source. None: today's answer, unchanged.
         self.tunables_report = None
@@ -1242,6 +1366,14 @@ class SaladSafetyService(ContainerExitWatch):
         self.organization_ids, self.reference, self.version = organization_ids, reference, version
         self.destination, self.transport_factory = destination, transport_factory
         self.jwt = verifier or SaladWorkloadJWT(clock=clock)
+        # v0.150.0: memory-only count of this guardian's own Salad requests, labelled with a
+        # closed purpose per thread (``_calling``); it never changes a request or result.
+        self.call_stats = SaladCallStats(clock())
+        self._purpose = threading.local()
+        # v0.150.0: one kept-open connection for the loop thread's Salad GETs (off-loop daemon
+        # reads are refused by the session and keep fresh connections).
+        self.provider_session = ProviderSession()
+        self._stops_sent = 0  # stop requests attempted (v0.150.0 R1: the pass-shape rule)
         if (
             type(busy_timeout_seconds) not in {int, float}
             or not math.isfinite(busy_timeout_seconds)
@@ -1320,6 +1452,8 @@ class SaladSafetyService(ContainerExitWatch):
         # The frame the current workload call was bound to (served/cut-off attribution) and,
         # per frame first bound in this process, the header-drop count at that moment.
         self._reply_reservation = None
+        # ADR 0328: whether the output call now being handled was already counted late.
+        self._output_call_late = False
         self._header_drops_at_bind = {}
         # Per-frame connection counts (and the first bind time) not yet written; flushed once
         # per loop pass (``flush_workload_connections``), merged into status until then.
@@ -1332,6 +1466,13 @@ class SaladSafetyService(ContainerExitWatch):
         # Requests the drain now running has finished: only its first may be recorded late.
         self._https_drain_served = 0
         self.next_poll = {}
+        # Lane 6: when each frame was last actually ticked, which frames are on the slow
+        # pre-start cadence, and when this process first saw each frame stopping.
+        self._polled_at = {}
+        self._slow_poll = set()
+        self._stop_intent_at = {}
+        # Not a setting: the pre-start cadence (a test harness may pin it to the running one).
+        self.prestart_poll_seconds = PRESTART_POLL_SECONDS
         # The one system-events read per stopped operation runs off the loop thread.
         self._start_events_done = []
         self._start_events_threads = []
@@ -1340,6 +1481,11 @@ class SaladSafetyService(ContainerExitWatch):
         self._init_exit_watch()
         self.next_close_check = {}
         self.next_rate = {}
+        # Shared published prices: _price_key(row) -> (price, observed_at) (PRICE_SHARE_SECONDS).
+        self._shared_prices = {}
+        # A failed refresh, kept for the frame whose read it was: reservation -> (when,
+        # transient) (replayed once by that frame's next ``_rate``, as if it had read).
+        self._refresh_refusals = {}
         self.next_absence = {}
         self._absence_reads_left = LOST_CREATE_READS_PER_PASS
         # ADR 0228: this pass's shared project group lists, keyed (organization, project), and
@@ -1482,6 +1628,24 @@ class SaladSafetyService(ContainerExitWatch):
             "first_bound_at": "REAL",
             "workload_late_at": "REAL",
             "workload_late_last": "INTEGER DEFAULT 0",
+            # ADR 0328: authenticated output-plan/output-chunk calls of this frame the guardian
+            # answered late on its own clock (``output_late``), of those the replies it could
+            # not finish writing (``output_cut_off``), the time of the last such event before
+            # any recorded stop, and the output calls refused for their content; capped, only
+            # increase. ``workload_late`` (ADR 0293) is unchanged by any of them.
+            "output_late": "INTEGER DEFAULT 0",
+            "output_cut_off": "INTEGER DEFAULT 0",
+            "output_trouble_at": "REAL",
+            "output_content_refused": "INTEGER DEFAULT 0",
+            # ADR 0328: when the last call was refused on a failed provider read
+            # (``workload_read_failures``), and when the last call was refused for its content
+            # (``CONTENT_REFUSALS``).
+            "workload_read_failure_at": "REAL",
+            "content_refusal_at": "REAL",
+            # ADR 0328: when the workload's own failure report was first accepted (the frame's
+            # first stop decision on that path; no ``stop_requested`` frame record is written
+            # for it). Set once.
+            "workload_failed_at": "REAL",
             # ADR 0293: the idempotency key of the begin-once that began this frame (NULL for a
             # keyless begin-once from an older runtime, which is never replayable).
             "begun_key": "TEXT",
@@ -1535,6 +1699,9 @@ class SaladSafetyService(ContainerExitWatch):
 
     def _close_partial(self):
         """Close whatever a failed build opened; never raises over the build's own error."""
+        session = getattr(self, "provider_session", None)
+        if session is not None:
+            session.discard()
         for db in (
             getattr(self.guardian, "db", None),
             getattr(self.custody, "db", None),
@@ -1668,6 +1835,7 @@ class SaladSafetyService(ContainerExitWatch):
             self.diagnostic_write_failures += 1
 
     def close(self):
+        self.provider_session.discard()
         self.guardian.close()
         self.custody.db.close()
         self.db.close()
@@ -1767,6 +1935,125 @@ class SaladSafetyService(ContainerExitWatch):
         with alarm_budget(6):
             return self._bounded_send(row, action, provider_id)
 
+    # Call-counter purpose of an action that has only one (a stop inside a poll is a stop).
+    ACTION_PURPOSES = {
+        "gpu_class": "price",
+        "list_groups": "list",
+        "stop": "stop",
+        "delete": "delete",
+        "read_events": "events",
+        "read_logs": "logs",
+    }
+    # Purpose of an action when no ``_calling`` block names one.
+    DEFAULT_PURPOSES = {"read_absence": "absence", "read_name": "absence"}
+
+    @contextmanager
+    def _calling(self, purpose):
+        """Label this thread's provider calls with a closed purpose (the call counter only)."""
+        local = getattr(self, "_purpose", None)
+        if local is None:
+            yield
+            return
+        previous = getattr(local, "name", None)
+        local.name = purpose
+        try:
+            yield
+        finally:
+            local.name = previous
+
+    def salad_calls(self):
+        """The ``salad_calls`` health block: this process's Salad request counts. With the
+        custody observation cache on it also has ``custody``: custody calls (not requests) per
+        minute answered from the cache, read fresh, and the fresh reads before outputs complete."""
+        block = self.call_stats.snapshot(self.clock())
+        limiter = getattr(self, "limiter", None)
+        if limiter is not None:
+            block["limiter"] = limiter.stats()
+        if self.custody_observation_max_age_seconds > 0:
+            block["custody"] = [
+                {"start": start, **counts}
+                for start, counts in sorted(self._custody_minutes.items())
+            ]
+        return block
+
+    # Limiter class of a call-counter purpose (salad_limiter.py). Unknown purposes are P3.
+    LIMIT_CLASSES = {
+        "stop": "P0",
+        "poll_stopping": "P0",
+        "bind": "P1",
+        "custody_fresh": "P1",
+        "close_check": "P1",
+        "probe": "P1",
+        "price": "P1",
+        "events": "P1",
+        "poll": "P2",
+    }
+
+    def _limit_class(self, purpose):
+        local = getattr(self, "_purpose", None)
+        if local is not None and getattr(local, "promoted", False) and purpose == "poll":
+            return "P1"
+        return self.LIMIT_CLASSES.get(purpose, "P3")
+
+    def _limit_wait(self, cls):
+        """A binding (P1) request outside a pass waits up to LIMITER_P1_WAIT_SECONDS for a
+        slot, then fails as a transient read. Inside a pass nothing waits or is refused here
+        (a P1 request is sent and counted; a poll was decided before its tick)."""
+        limiter = getattr(self, "limiter", None)
+        if limiter is None or cls != "P1" or self.retry_windows is not None:
+            return
+        if limiter.admit("P1"):
+            return
+        # One wait per refusal: the read's own retries right after a refusal do not wait
+        # again, so one call is delayed at most LIMITER_P1_WAIT_SECONDS in total.
+        local = getattr(self, "_purpose", None)
+        start = self.limiter_monotonic()
+        refused = None if local is None else getattr(local, "p1_refused_at", None)
+        if refused is None or not 0 <= start - refused < 2 * LIMITER_P1_WAIT_SECONDS:
+            while self.limiter_monotonic() < start + LIMITER_P1_WAIT_SECONDS:
+                self.limiter_sleep(0.05)
+                if limiter.admit("P1"):
+                    return
+        if local is not None:
+            local.p1_refused_at = self.limiter_monotonic()
+        limiter.note_deferred("P1")
+        raise ProviderUnknown("provider_unavailable", "rate_deferred")
+
+    def _note_custody(self, which):
+        """Count one custody call (``cached``, ``fresh`` or ``fresh_final``); last 6 minutes."""
+        if self.custody_observation_max_age_seconds <= 0:
+            return
+        start = int(self.clock() // 60) * 60
+        for old in [m for m in self._custody_minutes if m < start - 300]:
+            del self._custody_minutes[old]
+        counts = self._custody_minutes.setdefault(
+            start, {"cached": 0, "fresh": 0, "fresh_final": 0}
+        )
+        counts[which] += 1
+
+    def _call_observer(self, action):
+        stats, clock = self.call_stats, self.clock
+        local = getattr(self, "_purpose", None)
+        named = None if local is None else getattr(local, "name", None)
+        purpose = self.ACTION_PURPOSES.get(action) or named
+        purpose = purpose or self.DEFAULT_PURPOSES.get(action, "other")
+        limiter = getattr(self, "limiter", None)
+        cls = self._limit_class(purpose)
+
+        def observe(kind, outcome, seconds, flags):
+            stats.note(kind, purpose, outcome, seconds, flags, clock())
+            if limiter is not None and outcome != "local":
+                # Counted as it is reported (the transport reports each attempted request).
+                limiter.note_send(cls)
+                if stale_resend(outcome, flags):
+                    # One report, two wire requests: the stale first attempt counts too
+                    # (in the window only; the breaker sees the final outcome).
+                    limiter.note_send(cls)
+                retry_after = flags.get("retry_after") if isinstance(flags, dict) else None
+                limiter.note_result(outcome, retry_after)
+
+        return observe
+
     # Explicit admission reserve for stop/reconciliation after the run deadline.
     # This is not automatic renewal or proof the provider can always terminate.
     STOP_RECOVERY_MARGIN_SECONDS = 60
@@ -1790,10 +2077,22 @@ class SaladSafetyService(ContainerExitWatch):
             raise ValueError("stop_credential_window_insufficient")
 
     def _bounded_send(self, row, action, provider_id):
+        if action == "stop":
+            self._stops_sent = getattr(self, "_stops_sent", 0) + 1
         proposal = RemoteProposal.model_validate_json(row["proposal"])
         self._credential()
+        local = getattr(self, "_purpose", None)
+        named = None if local is None else getattr(local, "name", None)
+        purpose = self.ACTION_PURPOSES.get(action) or named
+        self._limit_wait(self._limit_class(purpose or self.DEFAULT_PURPOSES.get(action, "other")))
         with self.resolver.resolve(self.reference, self.version) as secret:
             transport = self.transport_factory(proposal.selection)
+            stats = getattr(self, "call_stats", None)
+            if stats is not None and callable(getattr(transport, "attach", None)):
+                transport.attach(
+                    observer=self._call_observer(action),
+                    session=getattr(self, "provider_session", None),
+                )
             if action == "gpu_class":
                 result = transport.gpu_class(proposal.selection, secret)
             elif action == "read_absence":
@@ -1811,6 +2110,8 @@ class SaladSafetyService(ContainerExitWatch):
                 getattr(result, "field", None),
                 getattr(result, "request_kind", None),
                 getattr(result, "address_family", None),
+                getattr(result, "http_status", None),
+                getattr(result, "retry_after_seconds", None),
             )
         return result
 
@@ -2018,14 +2319,98 @@ class SaladSafetyService(ContainerExitWatch):
         mismatched observation, a credential refusal or any other error is never
         retried, and when all attempts fail the rate is unknown and the caller fences
         and stops. Retries count in rate_read_retries.
+
+        A shared price (same ``_price_key``) observed at most PRICE_SHARE_SECONDS ago is
+        returned without a read, after the same local credential check a read makes.
         """
-        return self._retrying_read(
+        refused = self._refresh_refusals.pop(row.get("reservation"), None)
+        if refused is not None and 0 <= self.clock() - refused[0] <= PRICE_SHARE_SECONDS:
+            # This frame's own read already failed (with its retries) in this pass's refresh,
+            # recorded there: it fails here exactly as that read did, never retried twice.
+            error = ValueError("rate_unknown")
+            error.transient_read = refused[1]
+            raise error
+        key = self._price_key(row)
+        shared = self._shared_prices.get(key) if key is not None else None
+        if shared is not None and 0 <= self.clock() - shared[1] <= PRICE_SHARE_SECONDS:
+            try:
+                self._credential()
+            except ValueError:
+                pass  # read as before, which refuses the same way
+            else:
+                return shared
+        return self._read_rate(row, key)
+
+    def _read_rate(self, row, key):
+        """The bounded rate read; a success is stored as the shared price under ``key``."""
+        price, at = self._retrying_read(
             row,
             "rate_read_retries",
             lambda: self._rate_once(row),
             give_up=ValueError("rate_unknown"),
             failure_kind=RATE_READ_KIND,
         )
+        if key is not None:
+            shared = self._shared_prices.get(key)
+            if shared is None or not at < shared[1]:
+                self._shared_prices[key] = (price, at)
+        return price, at
+
+    @staticmethod
+    def _price_key(row):
+        """Shared-price key: organization, GPU class, priority and the resources the read checks
+        against the class bounds. None (never shared) for a CPU-only or unreadable proposal."""
+        try:
+            selection = RemoteProposal.model_validate_json(row["proposal"]).selection
+            r, salad = selection.resources, selection.salad
+            if r.gpu_count == 0 or salad is None:
+                return None
+            return (
+                salad.organization,
+                normalized_uuid(r.gpu_class),
+                salad.priority or "high",
+                r.gpu_count,
+                r.cpu_millicores,
+                r.memory_mb,
+                r.disk_mb,
+            )
+        except Exception:
+            return None
+
+    def _refresh_shared_prices(self):
+        """Once per loop pass: read each GPU class in use whose shared price is older than
+        PRICE_REFRESH_SECONDS, once, with the pass's rate retry window. Only frames that the
+        loop would still re-price count (not closed, settled or already stopping). A failure
+        stores nothing: the frame whose read it was fails its next price read as this read did
+        (``_refresh_refusals``: tolerated or fenced as before, never retried twice), and every
+        other frame reads for itself."""
+        done = set()
+        for (name,) in self.db.execute("SELECT reservation FROM reservations").fetchall():
+            if name in self._closed_frames:
+                continue
+            try:
+                row = self._row(name)
+                key = self._price_key(row)
+                if key is None or key in done:
+                    continue
+                if self._settled(row) or self._already_stopping(row):
+                    continue
+                done.add(key)
+                shared = self._shared_prices.get(key)
+                if shared is not None and 0 <= self.clock() - shared[1] <= PRICE_REFRESH_SECONDS:
+                    continue
+            except Exception:
+                continue
+            try:
+                self._read_rate(row, key)
+            except Exception as error:
+                # That frame's next price read fails as this read did (tolerated or fenced by
+                # today's rules); other frames of the class read for themselves.
+                if not is_db_busy(error):
+                    self._refresh_refusals[name] = (
+                        self.clock(),
+                        bool(getattr(error, "transient_read", False)),
+                    )
 
     def _rate_once(self, row):
         result = self._send(row, "gpu_class")
@@ -2616,6 +3001,14 @@ class SaladSafetyService(ContainerExitWatch):
             workload_late_at=row["workload_late_at"],
             workload_late_last=bool(row["workload_late_last"]),
             workload_late_lead_seconds=self._workload_late_lead(row),
+            # ADR 0328: the guardian's own record of trouble on this frame's output calls.
+            output_late=row.get("output_late") or 0,
+            output_cut_off=row.get("output_cut_off") or 0,
+            output_content_refused=row.get("output_content_refused") or 0,
+            output_trouble_lead_seconds=self._lead_to_first_stop(row, row.get("output_trouble_at")),
+            # ADR 0328: seconds from the last call refused on a failed provider read to the
+            # first recorded stop, only while no content refusal followed that read failure.
+            read_failure_lead_seconds=self._read_failure_lead(row),
             # Most recent ever (never cleared by later successful reads), with its time.
             last_rate_read_failure=self._last_event_detail(row["reservation"], "rate_read_failed"),
             last_rate_read_failure_at=self._last_event_at(row["reservation"], "rate_read_failed"),
@@ -2673,6 +3066,9 @@ class SaladSafetyService(ContainerExitWatch):
         request runs on a short-lived daemon thread under the transport's own deadline, and a
         later pass (``_drain_start_events``, on the loop's own thread) records the closed
         result. A failed, slow or rate-limited (``log_quota_exhausted``) read is never repeated.
+        The request limiter never drops it unrecorded: the read is binding (P1), its thread
+        waits up to EVENTS_READ_WAIT_SECONDS for a slot, and a read that still has no slot is
+        recorded as ``unavailable`` (a closed outcome in the frame record, never a silent gap).
         Nothing here raises."""
         try:
             self._drain_start_events()
@@ -2686,6 +3082,9 @@ class SaladSafetyService(ContainerExitWatch):
 
             def read():
                 try:
+                    if not SaladSafetyService._events_read_slot(self):
+                        done.append((operation, empty_record("unavailable")))
+                        return
                     observation = self._bounded_send(row, "read_events", provider_id).observation
                     record = dict(
                         outcome="empty" if observation.get("empty") else "read",
@@ -2706,6 +3105,23 @@ class SaladSafetyService(ContainerExitWatch):
             thread.start()
         except Exception:
             self.diagnostic_write_failures += 1
+
+    def _events_read_slot(self):
+        """Wait (events-read thread only, never the loop) up to EVENTS_READ_WAIT_SECONDS for
+        a P1 slot. False when there is still none: the caller records ``unavailable``."""
+        limiter = getattr(self, "limiter", None)
+        if limiter is None:
+            return True
+        try:
+            deadline = self.limiter_monotonic() + EVENTS_READ_WAIT_SECONDS
+            while not limiter.admit("P1"):
+                if self.limiter_monotonic() >= deadline:
+                    limiter.note_deferred("P1")
+                    return False
+                self.limiter_sleep(0.25)
+        except Exception:
+            return False
+        return True
 
     def _drain_start_events(self):
         """Record the closed results of finished events reads (loop thread only)."""
@@ -2794,7 +3210,8 @@ class SaladSafetyService(ContainerExitWatch):
             raise ValueError("group_cleanup_too_recent")
         gone = False
         try:
-            result = self._send(row, "read_instance", provider_id)
+            with self._calling("delete"):
+                result = self._send(row, "read_instance", provider_id)
         except ProviderUnknown as error:
             if error.reason != "group_gone":
                 raise ValueError("group_cleanup_read_failed") from None
@@ -2908,7 +3325,8 @@ class SaladSafetyService(ContainerExitWatch):
         ):
             raise ValueError("reconcile_not_applicable")
         # Fresh exact provider read by this service; caller claims are not evidence.
-        observation, *_ = self._provider(row)
+        with self._calling("close_check"):
+            observation, *_ = self._provider(row)
         counts = observation.get("instance_status_counts")
         if not (
             observation.get("state") == "stopped"
@@ -3764,13 +4182,121 @@ class SaladSafetyService(ContainerExitWatch):
                 # What the read returned while a change is pending (ADR 0226): its error class.
                 self._allocation_read(row, "error", error_class=type(error).__name__)
             raise
-        flagged = _flagged_identity(self._row(row["reservation"]))
+        current = self._row(row["reservation"])
+        flagged = _flagged_identity(current)
+        if self.custody_observation_max_age_seconds > 0:
+            self._observe_for_custody(current, result, flagged)
         if flagged is not None:
             # A change failed closed (confirmed, expired or a write while unconfirmed): the
             # guardian is always told the changed identity, so it stops with
             # ``allocation_changed`` whatever a later read shows (ADR 0226; review B1).
             return result[0], result[1], flagged[0], flagged[1]
         return result
+
+    def _observe_for_custody(self, row, result, flagged):
+        """Lane 7: record a completed provider read (the one writer of ``_observations``). Good
+        only for exactly one running instance on the row's bound allocation and machine with no
+        change flagged or pending; any other successful read is bad and replaces a good one
+        (bad news wins). A failed read never reaches here, so it refreshes nothing."""
+        observation, _, allocation, machine = result
+        instances = (observation.get("instances") or []) if type(observation) is dict else None
+        good = (
+            flagged is None
+            and type(instances) is list
+            and [i.get("state") if type(i) is dict else None for i in instances] == ["running"]
+            and bool(row["provider_id"])
+            and bool(row["machine"])
+            and not row["allocation_uncertain"]
+            and not row.get("allocation_pending")
+            and allocation == row["allocation"]
+            and machine == row["machine"]
+        )
+        mono = self.monotonic()
+        for name in [
+            n
+            for n, e in self._observations.items()
+            if not 0 <= mono - e["mono"] <= MAX_CUSTODY_OBSERVATION_MAX_AGE_SECONDS
+        ]:
+            del self._observations[name]
+        self._observations[row["reservation"]] = dict(
+            good=good,
+            provider_id=row["provider_id"],
+            allocation=row["allocation"],
+            machine=row["machine"],
+            wall=self.clock(),
+            mono=mono,
+        )
+
+    def _custody_cache_hit(self, path, row, status, acknowledging):
+        """Lane 7: the exact predicate under which a custody call is answered from the last
+        observation instead of a provider read. Called after every pre-check passed and the
+        call was charged (token verified for the bound group and machine). Otherwise False, and
+        the call reads fresh as before."""
+        max_age = self.custody_observation_max_age_seconds
+        if max_age <= 0 or path not in PROVIDER_READ_COUNTED_PATHS:
+            return False
+        entry = self._observations.get(row["reservation"])
+        if entry is None:
+            return False
+        if (
+            status["status"] != "armed"
+            or acknowledging
+            or status["allocation_uncertain"]
+            or row["recovery"]
+            or row["allocation_uncertain"]
+            or not row["begun"]
+            or not row["provider_id"]
+            or not row["machine"]
+            or row.get("allocation_pending")
+            or row["budget_fenced"]
+            or row["rate_unknown"]
+        ):
+            return False
+        mono_age, wall_age = self.monotonic() - entry["mono"], self.clock() - entry["wall"]
+        if (
+            not entry["good"]
+            or entry["provider_id"] != row["provider_id"]
+            or entry["allocation"] != row["allocation"]
+            or entry["machine"] != row["machine"]
+            or not 0 <= mono_age <= max_age
+            or not 0 <= wall_age <= max_age
+        ):
+            return False
+        return (
+            self.clock() < self._stop_deadline(row)
+            and self.clock() - row["heartbeat"] < WORKLOAD_HEARTBEAT_FRESH_SECONDS
+        )
+
+    def _custody_final_read(self, row, mark):
+        """Lane 7: a chunk answered from the cache completed the outputs; read the provider
+        fresh and apply the fresh path's identity checks before they are recorded complete.
+        A transient failure answers 503 (``custody_transient``) with the chunk stored and
+        completion unrecorded; another identity, a stopped group or a pending change refuses."""
+        self._note_custody("fresh_final")
+        try:
+            with self._calling("custody_fresh"):
+                observation, _, allocation, machine = self._provider(row)
+        except (ValueError, TimeoutError) as error:
+            if is_transient_read_failure(error):
+                mark["read_failure"] = True
+                self._note_workload_read_failure(row)
+                error.custody_transient = True
+            raise
+        row = self._row(row["reservation"])
+        instances = observation.get("instances") or []
+        if (
+            [i.get("state") for i in instances] != ["running"]
+            or not row["machine"]
+            or row["allocation_uncertain"]
+            or allocation != row["allocation"]
+            or machine != row["machine"]
+            or self.clock() >= self._stop_deadline(row)
+            or self.clock() - row["heartbeat"] >= WORKLOAD_HEARTBEAT_FRESH_SECONDS
+        ):
+            raise ValueError("workload_rejected")
+        if row.get("allocation_pending"):
+            self._flag_write_while_unconfirmed(row)
+            raise ValueError("workload_rejected")
 
     # -- ADR 0226: an allocation change is acted on only once confirmed ------------------
     #
@@ -4126,14 +4652,21 @@ class SaladSafetyService(ContainerExitWatch):
                     "UPDATE reservations SET seen_running=1,"
                     "accrual_only=CASE WHEN first_running_at IS NULL AND seen_running_at IS NULL"
                     " AND ?=0 THEN 1 ELSE accrual_only END,"
-                    "first_running_at=COALESCE(first_running_at,last_unseen_at,?),"
+                    f"{_ACCOUNT_FROM_BACKDATE},"
+                    "first_running_at=COALESCE(first_running_at,last_unseen_at,"
+                    f"{_NO_UNSEEN_BACKDATE}),"
                     "seen_running_at=COALESCE(seen_running_at,"
-                    "CASE WHEN ?=1 THEN ? END) WHERE reservation=?",
-                    # No earlier unseen poll: it may have run up to one poll gap.
+                    f"CASE WHEN ?=1 THEN ?-{_CAP_START_SHIFT} END) WHERE reservation=?",
+                    # No earlier unseen poll: it may have run up to one poll gap, and no
+                    # start can have been sent before the start admission.
                     (
                         int(latch),
                         now - self.admission_gap_seconds,
+                        now - self.admission_gap_seconds,
+                        now - self.admission_gap_seconds,
+                        now - self.admission_gap_seconds,
                         int(latch),
+                        now,
                         now,
                         row["reservation"],
                     ),
@@ -4150,9 +4683,21 @@ class SaladSafetyService(ContainerExitWatch):
                 with self.db:
                     backdated = self.db.execute(
                         "UPDATE reservations SET first_running_at=MAX(start_admitted_at,"
-                        "MIN(?, COALESCE(last_unseen_at,?))) WHERE reservation=? "
+                        "MIN(?, COALESCE(last_unseen_at,?))),"
+                        # Accrual is accounted from the same backdated instant, as at the
+                        # sibling latch sites (_ACCOUNT_FROM_BACKDATE): passes before this
+                        # read already moved accounted_at past it, and a frame that is
+                        # already stopping freezes the amount on its next forced account.
+                        "accounted_at=MIN(accounted_at,MAX(start_admitted_at,"
+                        "MIN(?, COALESCE(last_unseen_at,?)))) WHERE reservation=? "
                         "AND first_running_at IS NULL AND start_admitted_at IS NOT NULL",
-                        (now - self.admission_gap_seconds, now, row["reservation"]),
+                        (
+                            now - self.admission_gap_seconds,
+                            now,
+                            now - self.admission_gap_seconds,
+                            now,
+                            row["reservation"],
+                        ),
                     ).rowcount
             if backdated:
                 pass
@@ -4321,6 +4866,8 @@ class SaladSafetyService(ContainerExitWatch):
                 max_open_billable_frames=self.max_open_billable_frames,
                 observed_at=self.loop_at,
                 provider_reads=self.provider_reads(),
+                # v0.150.0: a few integers counting this guardian's own Salad requests.
+                salad_calls=self.call_stats.summary(self.clock()),
                 # ADR 0305: only with a tunables file, so a config without one answers as before.
                 **(
                     {} if self.tunables_report is None else {"tunables": dict(self.tunables_report)}
@@ -4601,7 +5148,8 @@ class SaladSafetyService(ContainerExitWatch):
             self._budget(row, refresh=True)
             # Caller-supplied allocation/group is not evidence. Independently
             # reconcile the exact approved selection through authenticated API.
-            _, group, _, _ = self._provider(row)
+            with self._calling("bind"):
+                _, group, _, _ = self._provider(row)
             if normalized_uuid(body["provider_id"]) != group:
                 raise ValueError("provider_identity_mismatch")
             row = self._row(reservation)
@@ -5160,6 +5708,7 @@ class SaladSafetyService(ContainerExitWatch):
         self.flush_workload_connections()
         self._drain_start_events()
         self._drain_container_logs()
+        self._refresh_shared_prices()
         now = self.clock()
         if self.jwt.refreshed is None or now - self.jwt.refreshed >= 1800:
             try:
@@ -5181,6 +5730,10 @@ class SaladSafetyService(ContainerExitWatch):
         self.last_pass_max_frame_tick_seconds = None
         for gone in set(self._frame_ticks) - set(frames):
             del self._frame_ticks[gone]
+        for gone in set(self._polled_at) - set(frames):
+            self._polled_at.pop(gone, None)
+            self._slow_poll.discard(gone)
+            self._stop_intent_at.pop(gone, None)
         busy = None
         for index, reservation in enumerate(frames):
             if index:
@@ -5251,7 +5804,8 @@ class SaladSafetyService(ContainerExitWatch):
             if now >= self.next_poll.get(reservation, 0):
                 self.next_poll[reservation] = now + 5
                 try:
-                    self.guardian.tick(row["operation"])
+                    with self._calling("poll_stopping"):
+                        self.guardian.tick(row["operation"])
                 except Exception:
                     pass  # no failed observation is a confirmed stop; the next pass retries
         try:
@@ -5271,6 +5825,52 @@ class SaladSafetyService(ContainerExitWatch):
                 self._frame_note(reservation, "loop_frame_failed", {"error_type": code}, once=True)
         except Exception:
             self.diagnostic_write_failures += 1
+
+    @contextmanager
+    def _promoted(self, promoted):
+        """Mark this thread's poll requests as promoted (limiter class P1)."""
+        local = getattr(self, "_purpose", None)
+        if local is None or not promoted:
+            yield
+            return
+        local.promoted = True
+        try:
+            yield
+        finally:
+            local.promoted = False
+
+    def _poll_rate_decision(self, row, now):
+        """``send``, ``defer`` (skip this pass) or ``promote`` (send as P1) for a due poll.
+
+        A poll is deferred only when the limiter has no P2 room, the guardian is not stopping
+        the frame, its last completed tick is younger than POLL_MAX_DEFER_SECONDS (running) or
+        POLL_MAX_DEFER_PRESTART_SECONDS (not yet seen running), and the measured pass pace
+        leaves room before the missed-poll bound. A skip never moves ``last_poll``."""
+        limiter = getattr(self, "limiter", None)
+        if limiter is None or limiter.admit("P2", 2):
+            return "send"
+        try:
+            state = self.guardian.db.execute(
+                "SELECT last_poll,stopping FROM assignments WHERE operation=?",
+                (row["operation"],),
+            ).fetchone()
+        except Exception:
+            state = None
+        pace = [g for g in (self.last_pass_gap_seconds, self.last_pass_seconds) if g is not None]
+        if state is not None and not state[1] and state[0] is not None and pace:
+            since = now - float(state[0])
+            bound = (
+                POLL_MAX_DEFER_SECONDS
+                if row["first_running_at"] is not None
+                else POLL_MAX_DEFER_PRESTART_SECONDS
+            )
+            if 0 <= since < bound and since + 2 * max(pace) + 10 <= self.missed_poll_seconds:
+                limiter.note_deferred("P2")
+                return "defer"
+        if state is not None and state[1]:
+            return "send"  # a stopping frame's tick is never held back
+        limiter.note_promoted()
+        return "promote"
 
     def _loop_frame(self, reservation, now):
         """One frame's share of a guardian pass: account, poll, stop and close checks."""
@@ -5375,9 +5975,15 @@ class SaladSafetyService(ContainerExitWatch):
                         )
                     # ADR 0309: a 404 here is the expected answer for a group that was never
                     # created, so this read is tried once and is not provider read-health.
-                    self._provider(row, health=False)
+                    with self._calling("probe"):
+                        self._provider(row, health=False)
                     row = self._row(reservation)
                     self.guardian.arm(self._assignment(row), stop_only=True)
+                    # v0.150.0 R2: the tick runs on the next pass, so this turn stays at the
+                    # probe's requests (EXTRA_FRAME_PASS_REQUESTS). Such a group was never
+                    # started (a start needs ``ready``, which recovery refuses): nothing bills.
+                    self.next_poll[reservation] = 0
+                    return
                 except Exception:
                     self.custody.close_writers(CustodyBinding(**json.loads(row["binding"])))
                     row = self._row(reservation)
@@ -5435,10 +6041,28 @@ class SaladSafetyService(ContainerExitWatch):
             self.guardian.arm(self._assignment(row))
         state = self.guardian.status(row["operation"])
         urgent = row["recovery"] and state["status"] == "armed"
-        if now < self.next_poll.get(reservation, 0) and not urgent:
+        if (
+            now < self.next_poll.get(reservation, 0)
+            and not urgent
+            and not self._slow_poll_overdue(reservation, now)
+        ):
             return
+        promoted = False
+        if not urgent and not row["recovery"]:
+            decision = self._poll_rate_decision(row, now)
+            if decision == "defer":
+                return  # skipped for rate: not a failed read; next_poll and last_poll unchanged
+            promoted = decision == "promote"
+        unseen_before = row["last_unseen_at"]
+        tick_at = self.clock()
+        self._polled_at[reservation] = tick_at
         try:
-            self.guardian.tick(row["operation"])
+            stops = getattr(self, "_stops_sent", 0)
+            with (
+                self._calling("poll_stopping" if row["recovery"] else "poll"),
+                self._promoted(promoted),
+            ):
+                self.guardian.tick(row["operation"])
             after = self.guardian.status(row["operation"])
             if after["status"] == "stopped":
                 self._account(self._row(reservation), force=True)
@@ -5448,8 +6072,11 @@ class SaladSafetyService(ContainerExitWatch):
                 # The guardian cannot self-confirm after an allocation change, but
                 # the provider's exact read can end the spend: stop retrying the
                 # stop, freeze accrual, release the fence (custody stays unsealed).
-                # Throttled: the close check is one more exact provider read.
-                if now >= self.next_close_check.get(reservation, 0):
+                # Throttled: the close check is one more exact provider read. v0.150.0 R1: never
+                # in a turn whose tick sent a stop; it runs on a later pass.
+                if getattr(self, "_stops_sent", 0) == stops and now >= self.next_close_check.get(
+                    reservation, 0
+                ):
                     self.next_close_check[reservation] = now + CLOSE_CHECK_SECONDS
                     try:
                         self._close_uncertain_stopped(self._row(reservation))
@@ -5465,7 +6092,55 @@ class SaladSafetyService(ContainerExitWatch):
             backoff = self.guardian.read_retry_backoff(row["operation"])
         except Exception:
             backoff = None
-        self.next_poll[reservation] = self.clock() + max(5, backoff or 0)
+        interval = self._poll_interval(reservation, row["operation"], unseen_before, tick_at)
+        self.next_poll[reservation] = self.clock() + max(interval, backoff or 0)
+
+    def _poll_interval(self, reservation, operation, unseen_before, tick_at):
+        """Lane 6: the loop's next provider-poll interval for one frame, from the row re-read
+        after this tick. Anything not positively before-running or stopping is polled at the
+        running cadence; a failed, empty or ambiguous read never selects the slow one."""
+        self._slow_poll.discard(reservation)
+        try:
+            row = self._row(reservation)
+            state = self.guardian.status(operation)
+        except Exception:
+            return RUNNING_POLL_SECONDS
+        armed = state["status"] == "armed" and state["reason"] == "armed"
+        if state["status"] not in {"stopped", "reconciled"} and (row["recovery"] or not armed):
+            started = self._stop_intent_at.setdefault(reservation, tick_at)
+            if tick_at - started < STOP_CONFIRM_FAST_SECONDS:
+                return STOP_CONFIRM_POLL_SECONDS
+            return RUNNING_POLL_SECONDS
+        unseen = row["last_unseen_at"]
+        if (
+            row["provider_id"]
+            and armed
+            and not row["recovery"]
+            and row["first_running_at"] is None
+            and not row["seen_running"]
+            and not row["begun"]
+            and not row["input_requests"]
+            and not row["output_requests"]
+            and row["allocation_pending"] is None
+            and not row["allocation_uncertain"]
+            # This tick's own read positively showed nothing running (it advanced the clock).
+            and unseen is not None
+            and unseen != unseen_before
+            and unseen >= tick_at
+        ):
+            self._slow_poll.add(reservation)
+            return self.prestart_poll_seconds
+        return RUNNING_POLL_SECONDS
+
+    def _slow_poll_overdue(self, reservation, now):
+        """Lane 6 (the measured-pace guard): a frame on the slow cadence is ticked anyway when
+        waiting for its next slot could bring its tick-to-tick interval near the missed-poll
+        bound, judged with the recent pass gap."""
+        last = self._polled_at.get(reservation)
+        if reservation not in self._slow_poll or last is None:
+            return False
+        gap = self.last_pass_gap_seconds or 0
+        return (now - last) + 2 * gap + 10 > self.missed_poll_seconds
 
     def _input(self, row, body):
         """Serve the held, verified snapshot to the identity-checked bound workload."""
@@ -5555,6 +6230,11 @@ class SaladSafetyService(ContainerExitWatch):
             )
             if not sent and path == INPUT_PATH:
                 self._bump_connection(reservation, "workload_conn_input_cut_off")
+            if not sent and path in OUTPUT_CALL_PATHS and self._output_call_late:
+                # ADR 0328: only a reply the guardian began after the client timeout on its own
+                # clock; a client that hangs up on a fast answer counts nowhere.
+                self._note_output_trouble(reservation, "output_cut_off")
+        self._output_call_late = False
 
     def _bump_connection(self, reservation, column):
         pending = self._conn_pending.setdefault(reservation, {})
@@ -5591,6 +6271,7 @@ class SaladSafetyService(ContainerExitWatch):
     def workload(self, path, body, token, accepted_at=None):
         """Bound-workload request; a refusal's closed code is recorded for diagnosis."""
         self._reply_reservation = None
+        self._output_call_late = False
         try:
             return self._workload(path, body, token, accepted_at)
         except Exception as error:
@@ -5598,13 +6279,19 @@ class SaladSafetyService(ContainerExitWatch):
             raise
 
     def _note_workload_read_failure(self, row):
-        """Count one bound-workload call refused on a failed provider read. Never raises."""
+        """Count one bound-workload call refused on a failed provider read. A read failure
+        after the frame's first recorded stop counts but never moves the time (ADR 0328, as
+        ``_note_output_trouble``): calls that go on after a failure report cannot erase the
+        lead of the read failure that came before it. Never raises."""
         try:
+            stopped = self._first_stop_at(row["reservation"]) is not None
             with self.db:
                 self.db.execute(
                     "UPDATE reservations SET workload_read_failures="
-                    "COALESCE(workload_read_failures,0)+1 WHERE reservation=?",
-                    (row["reservation"],),
+                    "COALESCE(workload_read_failures,0)+1"
+                    + ("" if stopped else ",workload_read_failure_at=?")
+                    + " WHERE reservation=?",
+                    (row["reservation"],) if stopped else (self.clock(), row["reservation"]),
                 )
         except Exception:  # noqa: BLE001 - a diagnostic write never masks the refusal
             self.diagnostic_write_failures += 1
@@ -5619,7 +6306,13 @@ class SaladSafetyService(ContainerExitWatch):
         chance of a late record (fails closed). Any call served on time (``late`` False) clears
         ``workload_late_last`` (the client reached the guardian after the late one); ``late``
         None (the wait is unknown) records and clears nothing. Never raises (a diagnostic write
-        never masks the call's own answer)."""
+        never masks the call's own answer).
+
+        ADR 0328: a late output-plan/output-chunk call (always authenticated by its charge) is
+        counted in ``output_late`` instead, once per call; ``workload_late`` never counts it."""
+        if late is True and path in OUTPUT_CALL_PATHS and not self._output_call_late:
+            self._output_call_late = True
+            self._note_output_trouble(row["reservation"], "output_late")
         try:
             first_retain = False
             if path == "/v1/workload/output":
@@ -5649,6 +6342,88 @@ class SaladSafetyService(ContainerExitWatch):
                     )
         except Exception:  # noqa: BLE001 - a diagnostic write never masks the answer
             self.diagnostic_write_failures += 1
+
+    def _first_stop_at(self, reservation):
+        """ADR 0328: the guardian's clock at the frame's first recorded stop: a non-zero exit
+        seen, a stop requested, or the workload's own failure report accepted; None before."""
+        found = self.db.execute(
+            "SELECT MIN(at) FROM frame_records WHERE reservation=? "
+            "AND kind IN ('container_exited_nonzero','stop_requested')",
+            (reservation,),
+        ).fetchone()
+        failed = self.db.execute(
+            "SELECT workload_failed_at FROM reservations WHERE reservation=?", (reservation,)
+        ).fetchone()
+        times = [
+            value
+            for value in (found[0] if found else None, failed[0] if failed else None)
+            if value is not None
+        ]
+        return min(times) if times else None
+
+    def _note_output_trouble(self, reservation, column):
+        """ADR 0328: count one late answer (``output_late``) or one cut-off late reply
+        (``output_cut_off``) of an authenticated output call on this frame, with its time. An
+        event after the frame's first recorded stop counts but never moves the time (uploads
+        that go on after a failure report cannot make older trouble look recent or erase it).
+        Never raises."""
+        try:
+            stopped = self._first_stop_at(reservation) is not None
+            with self.db:
+                self.db.execute(
+                    f"UPDATE reservations SET {column}=MIN(COALESCE({column},0)+1,1000000)"
+                    + ("" if stopped else ",output_trouble_at=?")
+                    + " WHERE reservation=?",
+                    (reservation,) if stopped else (self.clock(), reservation),
+                )
+        except Exception:  # noqa: BLE001 - a diagnostic write never masks the answer
+            self.diagnostic_write_failures += 1
+
+    def _note_output_answer(self, path, mark, started, error):
+        """ADR 0328: the service finished handling one call whose binding matched a frame
+        (``error`` when it is refusing it). A refusal for the call's own content is recorded
+        with its time; an authenticated output call answered more than the client timeout after
+        the service began handling it (after the body was read, on the guardian's clock, so
+        neither a slow sender nor a flood can make it so) is counted late. Never raises."""
+        try:
+            reservation = mark["reservation"]
+            code = None if error is None else refusal_code(error)
+            output = path in OUTPUT_CALL_PATHS and mark.get("output_authenticated")
+            if code in CONTENT_REFUSALS and (output or mark.get("bound")):
+                counted = output and code in OUTPUT_CONTENT_REFUSALS
+                counted = counted or (path == "/v1/workload/output" and code == "output_rejected")
+                with self.db:
+                    self.db.execute(
+                        "UPDATE reservations SET content_refusal_at=?,output_content_refused="
+                        "MIN(COALESCE(output_content_refused,0)+?,1000000) WHERE reservation=?",
+                        (self.clock(), 1 if counted else 0, reservation),
+                    )
+            if (
+                output
+                and not self._output_call_late
+                and self.clock() - started > WORKLOAD_CLIENT_TIMEOUT_SECONDS
+            ):
+                self._output_call_late = True
+                self._note_output_trouble(reservation, "output_late")
+        except Exception:  # noqa: BLE001 - a diagnostic write never masks the answer
+            self.diagnostic_write_failures += 1
+
+    def _lead_to_first_stop(self, row, at):
+        """Whole seconds from ``at`` (guardian clock) to the frame's first recorded stop, or
+        None (no time, no stop yet, or the stop came first)."""
+        if at is None:
+            return None
+        stop = self._first_stop_at(row["reservation"])
+        if stop is None or stop < at:
+            return None
+        return int(stop - at)
+
+    def _read_failure_lead(self, row):
+        at = row.get("workload_read_failure_at")
+        refused = row.get("content_refusal_at")
+        if at is None or (refused is not None and refused >= at):
+            return None
+        return self._lead_to_first_stop(row, at)
 
     def _workload_late_lead(self, row):
         """ADR 0293: whole seconds from the frame's latest late custody call to the guardian's
@@ -5761,12 +6536,16 @@ class SaladSafetyService(ContainerExitWatch):
         matched the frame records whether it was an input read refused on a failed provider
         read (``last_refusal_read_failure``), so control can tell the run's last refusal."""
         mark: dict = {}
+        started = self.clock()
         try:
-            return self._bound_workload(path, body, token, accepted_at, mark)
-        except BaseException:
+            result = self._bound_workload(path, body, token, accepted_at, mark)
+        except BaseException as error:
             if "reservation" in mark:
                 self._note_last_refusal(mark["reservation"], mark.get("read_failure", False))
+                self._note_output_answer(path, mark, started, error)
             raise
+        self._note_output_answer(path, mark, started, None)
+        return result
 
     def _bound_workload(self, path, body, token, accepted_at, mark):
         """Bound-workload request. ``accepted_at`` is the service clock when the
@@ -5826,6 +6605,7 @@ class SaladSafetyService(ContainerExitWatch):
             raise ValueError("workload_rejected")
         if path in {OUTPUT_PLAN_PATH, OUTPUT_CHUNK_PATH}:
             self._charge_output_request(row, proposal, token)
+            mark["output_authenticated"] = True
         if path == INPUT_PATH:
             self._charge_input_request(row, proposal, token)
         if path not in {INPUT_PATH, FAILED_PATH} and self._write_while_pending(row):
@@ -5844,10 +6624,28 @@ class SaladSafetyService(ContainerExitWatch):
             )
             self._flag_write_while_unconfirmed(row)
             raise ValueError("workload_rejected")
+        # Lane 7: an input piece, the output plan or a chunk may be answered from the loop's
+        # last good observation (``_custody_cache_hit``); it makes no provider read and so
+        # moves no clock. The checks below then run on the bound identity exactly as before.
+        cached = self._custody_cache_hit(path, row, status, acknowledging)
+        if cached:
+            self._note_custody("cached")
+        else:
+            self._note_custody("fresh")
         # A container may call right after start, before the next loop tick binds
         # its allocation; this fresh read binds a running instance first.
         try:
-            observation, group, allocation, machine = self._provider(row)
+            with self._calling("custody_fresh"):
+                observation, group, allocation, machine = (
+                    (
+                        {"instances": [{"state": "running"}]},
+                        row["provider_id"],
+                        row["allocation"],
+                        row["machine"],
+                    )
+                    if cached
+                    else self._provider(row)
+                )
         except (ValueError, TimeoutError) as error:
             if path in PROVIDER_READ_COUNTED_PATHS and is_transient_read_failure(error):
                 # An input read, output plan or output chunk (its token already verified for the
@@ -5922,6 +6720,7 @@ class SaladSafetyService(ContainerExitWatch):
         ):
             raise ValueError("workload_rejected")
         self._note_workload_bound(row)
+        mark["bound"] = True
         # ADR 0293: the call is authenticated and bound to this frame; record whether the
         # platform answered it late (served after an unattended listener stretch past the client
         # timeout, or a stale heartbeat it is about to be refused on). Never changes the answer.
@@ -5956,17 +6755,24 @@ class SaladSafetyService(ContainerExitWatch):
                 and (type(key) is not str or not BEGIN_ONCE_KEY_PATTERN.fullmatch(key))
             ):
                 raise ValueError("workload_rejected")
+            begun_at = self.clock()
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 changed = self.db.execute(
                     "UPDATE reservations SET begun=1,begun_key=?,"
-                    "first_running_at=COALESCE(first_running_at,last_unseen_at,?),"
-                    "seen_running_at=COALESCE(seen_running_at,?) "
+                    f"{_ACCOUNT_FROM_BACKDATE},"
+                    "first_running_at=COALESCE(first_running_at,last_unseen_at,"
+                    f"{_NO_UNSEEN_BACKDATE}),"
+                    f"seen_running_at=COALESCE(seen_running_at,?-{_CAP_START_SHIFT}) "
                     "WHERE operation=? AND begun=0 AND recovery=0",
                     (
                         key,
-                        self.clock() - self.admission_gap_seconds,
-                        self.clock(),
+                        begun_at - self.admission_gap_seconds,
+                        begun_at - self.admission_gap_seconds,
+                        begun_at - self.admission_gap_seconds,
+                        begun_at - self.admission_gap_seconds,
+                        begun_at,
+                        begun_at,
                         row["operation"],
                     ),
                 ).rowcount
@@ -5991,7 +6797,9 @@ class SaladSafetyService(ContainerExitWatch):
                 epoch=request["epoch"],
             )
         if path in {OUTPUT_PLAN_PATH, OUTPUT_CHUNK_PATH}:
-            return self._chunked_output(path, row, proposal, request, body)
+            return self._chunked_output(
+                path, row, proposal, request, body, final_read=mark if cached else None
+            )
         if (
             path != "/v1/workload/output"
             or set(body) != {"binding", "sha256", "output"}
@@ -6045,6 +6853,15 @@ class SaladSafetyService(ContainerExitWatch):
         cause = self.guardian.status(row["operation"])["stop_cause"]
         if cause != f"{WORKLOAD_FAILED_REASON}:{reason}":
             raise ValueError("workload_rejected")
+        try:
+            with self.db:
+                self.db.execute(
+                    "UPDATE reservations SET workload_failed_at=? "
+                    "WHERE reservation=? AND workload_failed_at IS NULL",
+                    (self.clock(), row["reservation"]),
+                )
+        except Exception:  # noqa: BLE001 - a diagnostic write never masks the answer
+            self.diagnostic_write_failures += 1
         if self.inputs:
             self.inputs.drop(row["operation"])
         # The stop intent is durable now; the group is stopped on the next guardian poll
@@ -6065,6 +6882,7 @@ class SaladSafetyService(ContainerExitWatch):
         first, then the output flag. An interruption after the stop intent still
         stops the job; one before it leaves a state a retried chunk re-completes.
         """
+        self._observations.pop(row["reservation"], None)
         self.guardian.complete(row["operation"])
         with self.db:
             self.db.execute(
@@ -6134,7 +6952,7 @@ class SaladSafetyService(ContainerExitWatch):
         if charged != 1:
             raise ValueError("input_request_budget_exhausted")
 
-    def _chunked_output(self, path, row, proposal, request, body):
+    def _chunked_output(self, path, row, proposal, request, body, final_read=None):
         """Declared multi-file output custody (ADR 0036 phase 3), workload_v1 only.
 
         The caller already verified the IMDS identity, binding and deadline. A chunk
@@ -6196,6 +7014,10 @@ class SaladSafetyService(ContainerExitWatch):
         else:
             result = self.custody.put_chunk(binding, expires=self._stop_deadline(row), **chunk)
         if result["outputs_complete"]:
+            if final_read is not None:
+                # Lane 7: answered from the cache; the step that makes outputs final reads
+                # the provider fresh first (a refusal leaves the stored chunk, not complete).
+                self._custody_final_read(row, final_read)
             # Durable stop intent first, then close writers; both idempotent, so a
             # retried chunk repairs an interruption between them.
             self._outputs_complete(row)
@@ -6403,8 +7225,8 @@ class SafetyHandler(BaseHTTPRequestHandler):
                 self._reply(200, result)
             except Exception:
                 if done is not None:
-                    if self.path == INPUT_PATH:
-                        done(False, path=INPUT_PATH)
+                    if self.path == INPUT_PATH or self.path in OUTPUT_CALL_PATHS:
+                        done(False, path=self.path)
                     else:
                         done(False)
                 if self.path == INPUT_PATH:
@@ -6584,9 +7406,18 @@ class GuardianHealth:
         # ADR 0305: the tunables report (value in force, source, finding); written only when
         # a tunables file is configured, so the document otherwise keeps its shape.
         self.tunables = None
+        # v0.150.0: the service's Salad call counts (``SaladSafetyService.salad_calls``).
+        self.calls = None
+        self._calls_source = None
 
     def write(self, state):
         self._last_write = self.monotonic()
+        if self._calls_source is not None:
+            # Built only when a document is written, not on every pass.
+            try:
+                self.calls = self._calls_source()
+            except Exception:  # noqa: BLE001 - a health file never stops the guardian
+                pass
         document = {
             "schema": HEALTH_SCHEMA,
             "name": HEALTH_NAME,
@@ -6599,6 +7430,7 @@ class GuardianHealth:
             "last_error_class": self.last_error_class,
             # ADR 0238: pass time and the admitted gap; passes over it are findings.
             **({} if self.passes is None else {"guardian_passes": self.passes}),
+            **({} if self.calls is None else {"salad_calls": self.calls}),
         }
         if self.alert is not None:
             document["alert"] = self.alert
@@ -6609,7 +7441,13 @@ class GuardianHealth:
         except Exception:  # noqa: BLE001 - a health file never stops the guardian
             print('{"service":"salad-guardian","action":"health_write_failed"}', file=sys.stderr)
 
-    def tick(self, passes=None):
+    def tick(self, passes=None, calls=None):
+        """``calls``: the ``salad_calls`` block, or a callable that builds it (called only
+        when this tick writes the file)."""
+        if callable(calls):
+            self._calls_source = calls
+        elif calls is not None:
+            self.calls = calls
         self.loops += 1
         self.last_loop_at = self.wall()
         if passes is not None:
@@ -6770,6 +7608,12 @@ def serve(
 
         service.ipc_drain = between_frames
     metrics = getattr(service, "pass_metrics", None)
+    calls = getattr(service, "salad_calls", None)
+    # The kept-open Salad connection belongs to this (the loop) thread from before the first
+    # pass, not to whichever thread happens to send first (ADR 0326).
+    bind = getattr(getattr(service, "provider_session", None), "bind", None)
+    if callable(bind):
+        bind()
     try:
         while not shutdown():
             service.loop()
@@ -6779,7 +7623,7 @@ def serve(
                     health.tunables = tunables.report()
                     health.write("running")  # a change or a finding is written at once
             if health is not None:
-                health.tick(None if metrics is None else metrics())
+                health.tick(None if metrics is None else metrics(), calls)
             if unix_listener is not None:
                 drain_unix_ipc(service, unix_listener, proxy_uid)
             if https:
@@ -6830,6 +7674,10 @@ GUARDIAN_CONFIG_OPTIONAL = {
     # ADR 0305: optional private JSON file of hot settings (GUARDIAN_TUNABLES); absent or null:
     # no file is read and nothing is hot.
     "tunables_file": "path",
+    # v0.150.0: the guardian's own Salad requests a minute (30..220, default 150).
+    "salad_requests_per_minute": "int",
+    # v0.150.0 lane 7: 0..30 seconds, default 0 (off: every custody call reads fresh).
+    "custody_observation_max_age_seconds": "number",
 }
 # Optional keys whose JSON null means "not set" (the service accepted null for these).
 GUARDIAN_CONFIG_NULLABLE = frozenset(
@@ -6920,9 +7768,14 @@ def validate_guardian_config(cfg):
             "first_call_deadline_seconds", DEFAULT_FIRST_CALL_SECONDS
         ),
     }
+    if cfg.get("salad_requests_per_minute") is not None:
+        params["salad_requests_per_minute"] = cfg["salad_requests_per_minute"]
     if cfg.get("group_label") is not None:
         # Passed only when set, so an unlabelled config builds exactly today's service.
         params["group_label"] = cfg["group_label"]
+    if "custody_observation_max_age_seconds" in cfg:
+        # Passed only when set, so a config without it builds exactly today's service.
+        params["custody_observation_max_age_seconds"] = cfg["custody_observation_max_age_seconds"]
     try:
         validate_service_parameters(**params)
     except ValueError as error:
