@@ -210,7 +210,7 @@ class Journey:
             "expected_revision": task["revision"],
             "expected_plan_digest": task["current_plan_digest"],
         }
-        self.call("POST", f"/tasks/{task['id']}/approve", approval, worker=True, expected=(401,))
+        self.call("POST", f"/tasks/{task['id']}/approve", approval, worker=True, expected=(403,))
         approved = self.call("POST", f"/tasks/{task['id']}/approve", approval)
         assert approved["execution_granted"] is False
         if kind == "baseline":
