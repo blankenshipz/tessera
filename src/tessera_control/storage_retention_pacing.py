@@ -229,35 +229,61 @@ def paced_chunks(file: BinaryIO, chunk_size: int = CHUNK) -> Iterator[bytes]:
 
 
 class PassMemo:
-    """Fresh verifications made in this pass, keyed by name, manifest digest and identity."""
+    """Fresh verifications made in this pass, keyed by name, manifest digest and identity, and
+    by the kind of verification (``mode``: strict current-schema, or the older-schema rollback
+    check), so one kind never answers for the other.
+
+    A failed verification of an unchanged bundle is remembered too and raised again for the rest
+    of the pass, so a corrupt bundle is read in full at most once per pass. That only ever
+    refuses more (a deletion guard that meets it refuses); ``verified`` reports successes only.
+    """
 
     def __init__(self) -> None:
-        self._seen: set[tuple[str, str, str]] = set()
+        self._seen: set[tuple[str, str, str, str]] = set()
+        self._failed: dict[tuple[str, str, str, str], BaseException] = {}
         self._lock = threading.Lock()
 
     @staticmethod
-    def _key(directory: Path, manifest: dict[str, Any]) -> tuple[str, str, str] | None:
+    def _key(
+        directory: Path, manifest: dict[str, Any], mode: str
+    ) -> tuple[str, str, str, str] | None:
         from .storage_retention_verify_cache import FingerprintError, fingerprint
 
         try:
-            return (directory.name, str(manifest.get("sha256")), fingerprint(directory))
+            return (mode, directory.name, str(manifest.get("sha256")), fingerprint(directory))
         except FingerprintError:
             return None
 
-    def verified(self, directory: Path, manifest: dict[str, Any]) -> bool:
-        key = self._key(directory, manifest)
+    def verified(self, directory: Path, manifest: dict[str, Any], mode: str = "strict") -> bool:
+        key = self._key(directory, manifest, mode)
         with self._lock:
             return key is not None and key in self._seen
 
-    def verify(self, directory: Path, manifest: dict[str, Any], check: Callable[[], None]) -> None:
+    def verify(
+        self,
+        directory: Path,
+        manifest: dict[str, Any],
+        check: Callable[[], None],
+        mode: str = "strict",
+    ) -> None:
         """Run ``check`` (a full verification) unless this pass already verified this exact
-        bundle; remember a success only when the bundle was unchanged across the check."""
-        before = self._key(directory, manifest)
+        bundle; remember the outcome (success, or the failure raised again later) only when
+        the bundle was unchanged across the check."""
+        before = self._key(directory, manifest, mode)
         with self._lock:
             if before is not None and before in self._seen:
                 return
-        check()
-        if before is not None and self._key(directory, manifest) == before:
+            remembered = self._failed.get(before) if before is not None else None
+        if remembered is not None:
+            raise remembered.with_traceback(None)
+        try:
+            check()
+        except Exception as error:
+            if before is not None and self._key(directory, manifest, mode) == before:
+                with self._lock:
+                    self._failed[before] = error
+            raise
+        if before is not None and self._key(directory, manifest, mode) == before:
             with self._lock:
                 self._seen.add(before)
 

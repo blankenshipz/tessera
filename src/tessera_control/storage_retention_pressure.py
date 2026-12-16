@@ -19,6 +19,11 @@ the same on every tick, through the same code path:
 3. Fail closed: free space that cannot be read, a plan that cannot be built, a floor that
    cannot be proven or nothing left to remove ends in a ``refused`` pressure receipt, which
    operator health reports. Nothing is deleted.
+4. Migration transition: while too few current-schema backups verify (a migrating deploy),
+   the floor is met by the newest verified older-schema bundles (``storage_retention_backups``);
+   the receipt then carries ``floor_mode: "transition"`` and the kept bundles' schemas. A
+   current-schema backup on disk that fails verification keeps the strict floor instead; the
+   receipt then carries ``transition_blocked`` (a plain reason).
 
 At most one prune runs per tick: the step does not run when the scheduled pass already deleted
 a backup in this tick (a ``skipped`` / ``pruned_this_tick`` receipt), nor when ``auto_apply`` is
@@ -400,6 +405,29 @@ def _locked(
     except Exception as error:  # noqa: BLE001 - restorability not proven: nothing is deleted
         return step.finish("refused", f"plan_failed: {storage_retention._reason(error)}")
     step.receipt["plan_digest"] = plan.digest()
+    from .storage_retention_backups import (
+        is_transition_plan,
+        transition_blocked,
+        transition_floor,
+        transition_unchecked,
+    )
+
+    blocked = transition_blocked(plan.skipped)
+    if blocked:
+        # A current-schema backup fails verification: the strict floor stays (ADR 0311), so
+        # the older-schema bundles are not pruned; the receipt says why in plain words.
+        step.receipt["transition_blocked"] = blocked
+    if is_transition_plan(plan.candidates):
+        # No current-schema backup yet (a migrating deploy): the floor is the newest verified
+        # older-schema bundles until the scheduled pass's fresh backup verifies (ADR 0311).
+        step.receipt["floor_mode"] = "transition"
+        step.receipt["transition_floor"] = transition_floor(
+            Path(policy.backup_root), plan.candidates
+        )
+        unchecked = transition_unchecked(plan.skipped)
+        if unchecked:
+            # A current-schema backup could not be checked (not corruption): kept, not counted.
+            step.receipt["transition_unchecked"] = unchecked
     if not plan.deletions():
         return step.finish("refused", "nothing_removable_above_floor")
     try:

@@ -16,6 +16,12 @@ bytes for an unchanged inode). Two limits keep that bounded:
 * the checks that guard a deletion never read the cache: right before the first deletion the
   bundles that must survive are re-hashed, and each deleted bundle is re-hashed before removal.
 
+Each entry also records the verification it stands for (``tag``: strict or older-schema
+rollback, and the schema and backup format versions of the release that made it). A release
+with another schema or format, or the other kind of verification, never reads it: after a
+migration every bundle is verified again by the new release's rules (an entry from a file
+written before tags existed has none and is never honoured).
+
 Only successful verifications are remembered; a failure is always checked again. The file is
 private (0600 in a 0700 directory) and bounded; a damaged or oversized file, or one not owned
 by this user or writable by its group or others, is treated as empty. An entry cannot cause a
@@ -132,12 +138,14 @@ class VerifyCache:
             if isinstance(name, str) and _valid_entry(entry):
                 self.entries[name] = entry
 
-    def hit(self, name: str, print_: str, manifest: dict[str, Any]) -> bool:
-        """True when this exact bundle (same identity, same manifest) verified recently."""
+    def hit(self, name: str, print_: str, manifest: dict[str, Any], *, tag: str) -> bool:
+        """True when this exact bundle (same identity, same manifest) verified recently, by the
+        same kind of verification under the same schema and backup formats (``tag``)."""
         entry = self.entries.get(name)
         fresh = False
         if (
             entry is not None
+            and entry.get("tag") == tag
             and entry["fingerprint"] == print_
             and entry["backup_id"] == manifest.get("backup_id")
             and entry["sha256"] == manifest.get("sha256")
@@ -154,8 +162,9 @@ class VerifyCache:
             self.misses += 1
         return fresh
 
-    def record(self, name: str, print_: str, manifest: dict[str, Any]) -> None:
+    def record(self, name: str, print_: str, manifest: dict[str, Any], *, tag: str) -> None:
         self.entries[name] = {
+            "tag": tag,
             "fingerprint": print_,
             "backup_id": manifest["backup_id"],
             "sha256": manifest["sha256"],

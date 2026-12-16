@@ -527,6 +527,61 @@ How a pass behaves:
   the newest 3 verified per schema version (older ones of that version are ordinary
   candidates). Manual
   `retention plan` and `apply` keep their earlier behavior.
+- Migration transition (ADR 0311 amendment): while fewer than `backup_min_restorable` (at least
+  2) current-schema backups verify, for example right after a deploy that migrated the schema,
+  the floor is the newest 2 (or `backup_min_restorable`) distinct verified full backups,
+  current schema first, then older-schema ones newest first (`transition_floor`). Snapshots do
+  not count toward the two: a pre-migration snapshot holds the database only, never satisfies
+  or fills the floor, and with fewer than two verified full backups nothing older-schema is
+  removed. Also kept as extras (`rollback_point`), each the newest that verifies: the newest
+  pre-migration snapshot, AND
+  separately the newest full `tessera backup` bundle of each older schema (the snapshot never
+  counts for it), AND every backup as new as or newer than the oldest floor backup. Only
+  control database backups strictly older than every floor backup may then be removed by age,
+  thinning, disk pressure or the room prune, so the first current-schema backup can be made; a
+  manual apply uses the same floor. Receipts say `floor_mode: "transition"`. The transition is
+  not used while a current-schema backup on disk is corrupt: the strict floor stays and
+  receipts (the scheduled pass's `room_prune` included) say `transition_blocked`, until the
+  scheduled pass quarantines it after 24 quiet hours (never with `backup_quarantine: false`)
+  or you remove it. A current-schema backup that could not be read or hit the time limit does
+  not block; receipts say `transition_unchecked`. A current-schema backup whose database
+  file is missing or unreadable counts as corrupt and blocks. The scheduled pass's room prune
+  (a timer pass only; never the disk-pressure pass, a manual pass or `retention apply`) alone
+  may also remove a pinned full backup of a second, older schema once the floor holds a
+  verified current-schema backup and the newest older full backup (`pin_released:
+  "older_full_for_room"`); it never removes a floor backup. As a last resort, when nothing
+  else it may remove makes room and removing it does, it also removes the newest
+  pre-migration snapshot (the deploy's rollback point; `pin_released: "snapshot_for_room"`,
+  with `kept_full` and `released_snapshot` in the receipt), but only while at least two
+  distinct full backups verify (re-hashed right before), every current-schema backup on disk
+  verifies, and no campaign work or execution lease is live (else `room_prune` says
+  `snapshot_release_deferred_live`, the backup is refused with reason
+  `room_prune_deferred_live`, nothing else is removed for room, and a later quiet pass
+  retries; with fewer than two verified full backups it says `snapshot_release_refused` and
+  removes nothing). After that,
+  rolling back to the state before the migration is only possible from those older full
+  backups (restore needs the older release for them), no longer from the snapshot; copy the
+  snapshot off the disk first if you want to keep it. On the garage-shaped disk (two older
+  full backups, the snapshot, room for one bundle) the passes then run: the first removes the
+  snapshot and writes current backup A; the second removes the oldest older full backup and
+  writes B; once A and B verify the strict floor applies and the room prune may remove the
+  remaining older full backup for room (`pin_released: "older_full_for_room"`), always
+  keeping at least two verified full backups. With `backup_keep_last` 3 or more the older full
+  backups stay inside keep-last, so after the snapshot and the first current backup the second
+  current backup waits (`disk_insufficient`) until you lower it or free room. Once enough
+  current-schema backups verify the rule above applies again, with one addition for room:
+  when the next backup does not fit, the scheduled timer pass's room prune (never the
+  disk-pressure pass, a manual pass or `retention apply`) removes current-schema backups
+  older than the floor of the two newest verified ones, oldest first and only as many as the
+  new backup needs, even ones keep-last or keep-daily would keep (`pin_released:
+  "current_beyond_floor_for_room"`, with `kept_full` and `released_current` in the receipt).
+  The two newest verified current backups are re-hashed right before and never removed; if
+  any current backup on disk fails verification, or removing them would still not make room,
+  nothing is removed and the pass is refused `disk_insufficient`. So the scheduled pass keeps
+  writing backups after the three recovery backups, on the default policy as on the garage
+  policy (`backup_keep_last` 2, `backup_keep_daily` 7). To keep taking backups the disk needs
+  room for roughly 2 x the database size plus one backup's room (about 22-23 GB on the
+  garage).
 
 Quarantine: a main-series backup with a manifest whose content is wrong and that has been quiet
 for 24 hours, and an abandoned staging directory of the same age, is moved to

@@ -17,7 +17,9 @@ from test_salad_moved_runtime_exit import status_line, tail
 from tessera_control.execution import LeaseFenced
 from tessera_control.salad_live_check import (
     ROUTE_ENDED_FAILED_BEFORE_CUSTODY,
+    ROUTE_ENDED_FENCED_STOPPED,
     STOP_CONFIRM_SECONDS,
+    TAIL_ENDED_CAP,
     _runtime_failed_before_custody,
 )
 
@@ -79,17 +81,22 @@ def test_an_unfenced_run_leaves_the_poll_loop_and_the_tail_on_the_same_facts():
     assert session.actions.count("stop") == 1
 
 
+LESS = [
+    {"begun": True},  # custody work began: ADR 0270's guardian-confirmed bound only
+    {"begun": None},  # the guardian never said
+    {"log": None},  # no runtime status line, no non-zero exit stop
+    {"log": tail(status_line("entry", exit_code=1))},  # the stage argv ran
+    {"log": tail(status_line("custody"), status_line("entry_timeout"))},
+]
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"begun": True},  # custody work began: ADR 0270's guardian-confirmed bound only
-        {"begun": None},  # the guardian never said
-        {"log": None},  # no runtime status line, no non-zero exit stop
-        {"log": tail(status_line("entry", exit_code=1))},  # the stage argv ran
-        {"log": tail(status_line("custody"), status_line("entry_timeout"))},
-        {"counts": "running"},
-        {"counts": "unknown"},
-        {"flaps": range(0, 2000, 2)},  # never two stopped reads in a row
+        *({"fence": False, "cause": None, **less} for less in LESS),
+        {"fence": False, "cause": None, "counts": "running"},
+        {"fence": False, "cause": None, "counts": "unknown"},
+        {"fence": False, "cause": None, "flaps": range(0, 2000, 2)},  # never two in a row
     ],
 )
 def test_anything_less_keeps_the_route_window(kwargs):
@@ -97,6 +104,24 @@ def test_anything_less_keeps_the_route_window(kwargs):
     receipt = drive(session)
     assert session.now >= WINDOW
     assert "stop_tail_ended" not in receipt
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"counts": "running"}, {"counts": "unknown"}, {"flaps": range(0, 2000, 2)}]
+)
+def test_a_fenced_tail_without_two_stopped_reads_leaves_at_the_absolute_cap(kwargs):
+    # ADR 0329: never this ADR's token; the executor holds for the guardian's confirmed stop.
+    session = PrecustodySession(**kwargs)
+    receipt = drive(session)
+    assert receipt["stop_tail_ended"] == TAIL_ENDED_CAP and receipt["stop_tail_bounded"] is True
+    assert session.now < WINDOW
+
+
+@pytest.mark.parametrize("kwargs", LESS)
+def test_anything_less_on_a_fenced_lease_ends_under_the_fenced_rule_instead(kwargs):
+    # ADR 0329: the fence plus control's two stopped reads end the tail; never this ADR's token.
+    receipt = drive(PrecustodySession(**kwargs))
+    assert receipt["stop_tail_ended"] == ROUTE_ENDED_FENCED_STOPPED
 
 
 def test_retained_output_is_never_cut_short():

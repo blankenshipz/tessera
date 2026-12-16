@@ -20,6 +20,7 @@ apply must be given the same options as the plan it was listed from:
 from __future__ import annotations
 
 import fcntl
+import functools
 import hashlib
 import json
 import logging
@@ -144,10 +145,15 @@ def build_plan(
     remove_unrestorable: bool = False,
     min_current_main: int = 0,
     free_bytes: Callable[[], int] | None = None,
+    transition_free_bytes: Callable[[], int] | None = None,
+    release_room_pin: bool = False,
 ):
     """Dry-run listing of everything the policy would delete or keep, with reasons.
 
-    ``free_bytes`` reads free space on the backup filesystem (default: ``shutil.disk_usage``)."""
+    ``free_bytes`` reads free space on the backup filesystem (default: ``shutil.disk_usage``);
+    ``transition_free_bytes`` replaces it only in a migration transition plan (the scheduled
+    pass's room prune). ``release_room_pin`` is for that room prune only
+    (``storage_retention_backups.plan_backups``)."""
     now = now or _now()
     policy = policy or RetentionPolicy()
     candidates: list[Candidate] = []
@@ -170,6 +176,8 @@ def build_plan(
             verify_all_bundles=remove_unrestorable,
             min_restorable_main=MIN_RESTORABLE_FOR_REMOVAL if remove_unrestorable else 0,
             min_current_main=min_current_main,
+            transition_free_bytes=transition_free_bytes,
+            release_room_pin=release_room_pin,
         )
         cache.save()
         if remove_unrestorable:
@@ -271,6 +279,9 @@ def run(
     holding_pass_lock: bool = False,
     disk_pressure: bool = False,
     free_bytes: Callable[[], int] | None = None,
+    transition_free_bytes: Callable[[], int] | None = None,
+    release_room_pin: bool = False,
+    live: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Plan, and in ``apply`` mode delete; every run leaves a receipt, rewritten per deletion.
 
@@ -293,6 +304,15 @@ def run(
     apply allowed by ``disk_pressure_auto_apply`` while free space on the backup filesystem,
     read again here through ``free_bytes``, is below ``disk_free_min_bytes``. If free space
     cannot be read, or is no longer below the threshold, the apply is refused.
+
+    ``release_room_pin`` is the scheduled backup pass's room prune only (a ``timer``,
+    ``backups_only`` run; refused with ``disk_pressure``, ``remove_unrestorable`` or any other
+    trigger): in a migration transition plan it may release the pin of an older full bundle
+    older than the floor, and as a last resort for room the newest pre-migration snapshot;
+    after the transition the older-schema full bundles kept as rollback points (ADR 0311
+    amendment; two verified full bundles always stay). A snapshot is released only while
+    ``live`` (default: ``storage_retention_pacing.live_work``; an error counts as live) reads
+    nothing live, checked before the first deletion and again right before the snapshot's.
     """
     from .storage_retention_pacing import pacer_for, pacing, verification_pass
 
@@ -328,6 +348,9 @@ def run(
             busy=busy,
             disk_pressure=disk_pressure,
             free_bytes=free_bytes,
+            transition_free_bytes=transition_free_bytes,
+            release_room_pin=release_room_pin,
+            live=live,
         )
 
 
@@ -348,6 +371,9 @@ def _run(
     busy: bool,
     disk_pressure: bool = False,
     free_bytes: Callable[[], int] | None = None,
+    transition_free_bytes: Callable[[], int] | None = None,
+    release_room_pin: bool = False,
+    live: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     if mode not in {"dry_run", "apply"} or trigger not in {"timer", "manual", "agent"}:
         raise RetentionError("mode is dry_run or apply; trigger is timer, manual or agent")
@@ -355,6 +381,10 @@ def _run(
         raise RetentionError("removing unrestorable backups is a manual run only")
     if disk_pressure and (trigger != "timer" or not backups_only or mode != "apply"):
         raise RetentionError("a disk-pressure prune is a backups-only timer apply")
+    if release_room_pin and (
+        disk_pressure or remove_unrestorable or not backups_only or trigger != "timer"
+    ):
+        raise RetentionError("only the scheduled backup's room prune may release a rollback pin")
     policy = load_policy(state_dir)
     if min_current_main is None:
         min_current_main = timer_min_current(policy) if trigger == "timer" else 0
@@ -368,6 +398,8 @@ def _run(
         remove_unrestorable=remove_unrestorable,
         min_current_main=min_current_main,
         free_bytes=free_bytes,
+        transition_free_bytes=transition_free_bytes,
+        release_room_pin=release_room_pin,
     )
     receipt: dict[str, Any] = {
         "run_id": run_id,
@@ -388,6 +420,54 @@ def _run(
     }
     if disk_pressure:
         receipt["disk_pressure"] = True
+    transition = False
+    if policy is not None and policy.backup_root is not None:
+        from .storage_retention_backups import (
+            CURRENT_RELEASED,
+            CURRENT_RELEASED_REASON,
+            PIN_RELEASED_REASON,
+            PIN_RELEASED_STRICT_REASON,
+            is_transition_plan,
+            pin_released,
+            snapshot_kept,
+            transition_blocked,
+            transition_floor,
+            transition_unchecked,
+        )
+
+        transition = is_transition_plan(plan.candidates)
+        blocked = transition_blocked(plan.skipped)
+        if blocked:
+            # A current-schema backup fails verification: the strict floor stays (ADR 0311).
+            receipt["transition_blocked"] = blocked
+        if transition:
+            # The migration transition floor (ADR 0311 amendment): no current-schema backup
+            # yet, so the newest verified older-schema bundles stand in for it.
+            receipt["floor_mode"] = "transition"
+            receipt["transition_floor"] = transition_floor(
+                Path(policy.backup_root), plan.candidates
+            )
+            unchecked = transition_unchecked(plan.skipped)
+            if unchecked:
+                receipt["transition_unchecked"] = unchecked
+        released = pin_released(plan.candidates)
+        if released:
+            # The scheduled room prune deletes an older full bundle older than the floor (a
+            # current-schema backup and another full bundle remain), or after the transition
+            # an older-schema rollback point and, oldest first, current-schema backups older
+            # than the strict floor (two verified current-schema backups remain; ADR 0311
+            # amendment). What was really removed is recorded per deletion below.
+            receipt["pin_released"] = released
+            receipt["pin_released_reason"] = (
+                CURRENT_RELEASED_REASON
+                if released == CURRENT_RELEASED
+                else PIN_RELEASED_REASON
+                if transition
+                else PIN_RELEASED_STRICT_REASON
+            )
+        kept_note = snapshot_kept(plan.skipped)
+        if kept_note:
+            receipt["snapshot_release_refused"] = kept_note
     moment = (now or _now()).astimezone(UTC)
     name = f"{moment.strftime('%Y%m%dT%H%M%S%f')}Z-{run_id}.json"
     directory = receipt_dir(state_dir)
@@ -439,9 +519,34 @@ def _run(
         finish_deleting(Path(policy.backup_root))
     if mode == "apply":
         from .storage_retention_artifacts import delete_artifact as artifact_delete
+        from .storage_retention_backups import PIN_RELEASED, snapshot_released
         from .storage_retention_backups import delete_backup as backup_delete
 
-        remove_backup = delete_backup or backup_delete
+        def checked_delete(root: Path, candidate: Candidate) -> dict[str, Any]:
+            # Only a migration transition plan, or an older-schema rollback point the room
+            # prune released, lets an older-schema bundle pass its delete check.
+            rollback = transition or PIN_RELEASED in candidate.reasons
+            return backup_delete(root, candidate, rollback=rollback)
+
+        remove_backup = delete_backup or checked_delete
+        snapshot = snapshot_released(plan.candidates)
+
+        def is_live() -> bool:
+            from .storage_retention_pacing import live_work
+
+            try:
+                return bool((live or functools.partial(live_work, state_dir))())
+            except Exception:  # noqa: BLE001 - unreadable counts as live
+                return True
+
+        if snapshot is not None and is_live():
+            # The deploy's snapshot is never released while work is live (ADR 0311 amendment).
+            from .storage_retention_backups import SNAPSHOT_DEFERRED_LIVE
+
+            reason = SNAPSHOT_DEFERRED_LIVE
+            receipt.update(status="refused", reason=reason, finished_at=_now().isoformat())
+            _write_receipt(directory, name, receipt)
+            raise RetentionError(reason)
         remove_artifact = delete_artifact or artifact_delete
         remove_large = delete_large
         backend = None
@@ -453,24 +558,45 @@ def _run(
             try:
                 assert policy is not None and policy.backup_root is not None
                 reverify_kept(
-                    Path(policy.backup_root), [c for c in plan.candidates if c.kind == "backup"]
+                    Path(policy.backup_root),
+                    [c for c in plan.candidates if c.kind == "backup"],
+                    transition=transition,
                 )
             except Exception as error:  # noqa: BLE001 - any failure refuses the whole apply
                 reason = f"a kept bundle no longer verifies: {_reason(error)}"
                 receipt.update(status="refused", reason=reason, finished_at=_now().isoformat())
                 _write_receipt(directory, name, receipt)
                 raise RetentionError(reason) from None
-        if min_current_main > 0 and any(
-            c.kind in {"backup", "unrestorable_backup"} for c in plan.deletions()
-        ):
-            # The platform's own floor, re-hashed (never from the cache) right before deletion.
-            from .storage_retention_backups import require_current_restorable
+        if transition and any(c.kind == "backup" for c in plan.deletions()):
+            # The transition floor, re-hashed (never from the cache) right before deletion.
+            from .storage_retention_backups import require_transition_floor
 
             try:
                 assert policy is not None and policy.backup_root is not None
-                require_current_restorable(
+                require_transition_floor(
                     Path(policy.backup_root), plan.candidates, min_current_main
                 )
+            except Exception as error:  # noqa: BLE001 - any failure refuses the whole apply
+                reason = f"backups not removed: {_reason(error)}"
+                receipt.update(status="refused", reason=reason, finished_at=_now().isoformat())
+                _write_receipt(directory, name, receipt)
+                raise RetentionError(reason) from None
+        if (
+            min_current_main > 0
+            and not transition
+            and any(c.kind in {"backup", "unrestorable_backup"} for c in plan.deletions())
+        ):
+            # The platform's own floor, re-hashed (never from the cache) right before deletion.
+            from .storage_retention_backups import current_floor, floor_full
+
+            try:
+                assert policy is not None and policy.backup_root is not None
+                confirmed = current_floor(
+                    Path(policy.backup_root), plan.candidates, min_current_main
+                )
+                if "pin_released" in receipt:
+                    # The strict floor a room release leaves, as just re-hashed (n9).
+                    receipt["kept_full"] = floor_full(Path(policy.backup_root), confirmed)
             except Exception as error:  # noqa: BLE001 - any failure refuses the whole apply
                 reason = f"backups not removed: {_reason(error)}"
                 receipt.update(status="refused", reason=reason, finished_at=_now().isoformat())
@@ -493,8 +619,24 @@ def _run(
                 receipt.update(status="refused", reason=reason, finished_at=_now().isoformat())
                 _write_receipt(directory, name, receipt)
                 raise RetentionError(reason) from None
-        for candidate in plan.deletions():
+        deletions = plan.deletions()
+        if snapshot is not None:
+            # The snapshot goes first: if it is deferred for live work, the other deletions
+            # made for room alone would not make room, so they are kept too (n13).
+            deletions = [snapshot, *(c for c in deletions if c is not snapshot)]
+        room_deferred = False
+        for candidate in deletions:
+            if room_deferred and "disk_pressure" in candidate.reasons:
+                receipt.setdefault("kept_with_deferred_snapshot", []).append(candidate.path)
+                _write_receipt(directory, name, receipt)
+                continue
             try:
+                if candidate is snapshot and is_live():
+                    # Checked again right before the snapshot goes: kept while anything is live.
+                    from .storage_retention_backups import SNAPSHOT_DEFERRED_LIVE
+
+                    room_deferred = True
+                    raise RetentionError(SNAPSHOT_DEFERRED_LIVE)
                 if candidate.kind == "backup":
                     assert policy is not None and policy.backup_root is not None
                     removed = remove_backup(Path(policy.backup_root), candidate)
@@ -540,6 +682,32 @@ def _run(
                     }
                 )
                 receipt["bytes_freed"] += int(receipt["deleted"][-1]["size_bytes"])
+                from .storage_retention_backups import CURRENT_RELEASED
+
+                if CURRENT_RELEASED in candidate.reasons:
+                    # Recorded only once each is really gone.
+                    receipt.setdefault("released_current", []).append(
+                        {
+                            "name": candidate.path,
+                            "size_bytes": receipt["deleted"][-1]["size_bytes"],
+                        }
+                    )
+                if candidate is snapshot:
+                    # Recorded only once the snapshot is really gone (ADR 0311 amendment).
+                    from .storage_retention_backups import (
+                        SNAPSHOT_RELEASED,
+                        SNAPSHOT_RELEASED_REASON,
+                        kept_full,
+                    )
+
+                    assert policy is not None and policy.backup_root is not None
+                    receipt["pin_released"] = SNAPSHOT_RELEASED
+                    receipt["pin_released_reason"] = SNAPSHOT_RELEASED_REASON
+                    receipt["kept_full"] = kept_full(Path(policy.backup_root), plan.candidates)
+                    receipt["released_snapshot"] = {
+                        "name": candidate.path,
+                        "size_bytes": receipt["deleted"][-1]["size_bytes"],
+                    }
             except Exception as error:  # noqa: BLE001 - one refusal must not stop the rest
                 failure = {
                     "kind": candidate.kind,

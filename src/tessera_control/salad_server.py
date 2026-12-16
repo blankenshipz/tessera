@@ -175,6 +175,10 @@ CREATE_RELEASE_REASONS = frozenset({"provider_rejected_request", "request_not_se
 CLAIM_REFUSAL_ACTIONS = frozenset({"create", "start"})
 CLAIM_REFUSAL_STAGE = "use_time_recheck"
 CLAIM_REFUSAL_OPERATIONS = frozenset({"create_stopped", "start"})
+# ADR 0330: actions whose stale-preflight recheck refusal is answered by one fresh re-read, and
+# the closed causes a refused recheck is logged with.
+STALE_RECHECK_ACTIONS = frozenset({"create", "start", "stop"})
+RECHECK_CAUSES = frozenset({"preflight_stale", "claim_conflict", "claim_conflict_after_reread"})
 
 
 _ABSENT = object()
@@ -1088,14 +1092,9 @@ class TrustedSaladServer:
             ) as secret:
                 failure_reason = "admission_denied"
                 window = salad_presend.RECHECK_REFUSED
-                state = self.store.claim_proxy(
-                    self.worker,
-                    request.route_id,
-                    request.effect_id,
-                    self.policy,
-                    preflight,
-                    recheck=True,
-                )
+                # ADR 0330: a recheck refused only because slow control writes aged the
+                # preflight past its use-time bound re-reads it once (reads only) and rechecks.
+                state, preflight = self._recheck_claim(request, preflight, secret, reread=True)
                 failure_reason = "credential_unavailable"
                 window = salad_presend.CREDENTIAL_RECHECK
                 self._credential()
@@ -1118,13 +1117,11 @@ class TrustedSaladServer:
                 # target freshness, credential expiry or current execution authority.
                 failure_reason = "admission_denied"
                 window = salad_presend.RECHECK_REFUSED
-                state = self.store.claim_proxy(
-                    self.worker,
-                    request.route_id,
-                    request.effect_id,
-                    self.policy,
-                    preflight,
-                    recheck=True,
+                # After ``ready`` a create or start has no time left for another read (the
+                # guardian's DISPATCH_RECHECK_SECONDS already holds ``_fresh_after_ready``); a
+                # stop has no such clock, and the guardian cancel above may have been slow.
+                state, preflight = self._recheck_claim(
+                    request, preflight, secret, reread=request.operation == "stop"
                 )
                 failure_reason = "credential_unavailable"
                 window = salad_presend.CREDENTIAL_RECHECK
@@ -1178,6 +1175,73 @@ class TrustedSaladServer:
                 return self._refused_before_call(request, state, window, error, failure_reason)
             return ProxyResult(status="unknown", reason=failure_reason)
 
+    def _recheck_claim(self, request, preflight, secret, *, reread):
+        """``(state, preflight)``: the use-time recheck of the committed claim (ADR 0330).
+
+        A refused recheck is tagged with its closed cause (``recheck_cause``):
+        ``preflight_stale`` when the preflight it was given is older than its use-time bound
+        (``PREFLIGHT_MAX_AGE_SECONDS``), else ``claim_conflict``. With ``reread``, a create,
+        start or stop refused with a stale preflight reads the preflight again once and rechecks
+        with the fresh one: only reads are made, the claim is the same committed one, and every
+        other check of the recheck (authority, lease, budget, binding) runs again in full.
+        Anything else, a failed re-read and a second refusal propagate: no provider call."""
+        try:
+            return self._claim_recheck(request, preflight), preflight
+        except Conflict as refused:
+            action = ACTION.get(request.operation, "observe")
+            stale = False
+            try:
+                route = self.store.get(self.worker, request.route_id)
+                stale = (
+                    preflight_refusal(preflight, action, route["provider_id"]) == "preflight_stale"
+                )
+            except Exception:  # noqa: BLE001 - the refusal stands, its cause unnamed
+                route = None
+            refused.recheck_cause = "preflight_stale" if stale else "claim_conflict"
+            if not (reread and stale and action in STALE_RECHECK_ACTIONS):
+                raise
+            try:
+                fresh = self._reread_preflight(action, route, secret)
+            except Exception:  # noqa: BLE001 - a failed read: the original refusal stands
+                raise refused from None
+            try:
+                state = self._claim_recheck(request, fresh)
+            except Conflict as again:
+                again.recheck_cause = "claim_conflict_after_reread"
+                raise
+            _LOG.warning(
+                "salad claim recheck: operation=%s preflight_reread=recovered", request.operation
+            )
+            return state, fresh
+
+    def _claim_recheck(self, request, preflight):
+        return self.store.claim_proxy(
+            self.worker, request.route_id, request.effect_id, self.policy, preflight, recheck=True
+        )
+
+    def _reread_preflight(self, action, state, secret):
+        """One fresh preflight for ``action`` (reads only, no effect), shaped like
+        ``preflight``'s. A failed read raises; staleness is judged by the recheck itself."""
+        if action == "stop":
+            attempts = 1
+            result = self.transport.inspect_stop(
+                self.policy.target.selection, state["provider_id"], secret
+            )
+        else:
+            result, attempts = self._read_preflight(self.policy.target.selection, secret)
+        if result.status != "observed" or result.observation is None:
+            raise provider_read_unavailable(result, attempts)
+        observation = result.observation
+        return dict(
+            observation,
+            route_digest=state["proposal_digest"],
+            available=observation.get("available", False),
+            quota_ok=observation.get("quota_ok", False),
+            group_absent=observation.get("group_absent", False),
+            state=observation.get("state", "unknown"),
+            provider_id=observation.get("provider_id"),
+        )
+
     def _read_preflight(self, selection, secret):
         """``(result, attempts)``: the provider preflight, read again inside
         PREFLIGHT_RETRY_BUDGET_SECONDS while it fails with a 429, a 5xx, a timeout or a connection
@@ -1224,12 +1288,15 @@ class TrustedSaladServer:
         token and the exception type, record ``claim_refused`` (create/start), report the
         create unsent to the guardian with its own detail, and return a named result."""
         name = salad_presend.error_type(error)
+        cause = getattr(error, "recheck_cause", None)
         _LOG.warning(
             "salad request refused before the provider call: operation=%s detail=%s "
-            "error_type=%s",
+            "error_type=%s%s",
             request.operation,
             window,
             name,
+            # ADR 0330: which use-time recheck refused, as a closed token (never text).
+            f" cause={cause}" if cause in RECHECK_CAUSES else "",
         )
         if request.operation == "create_stopped":
             self._report_unsent_create(state, window)

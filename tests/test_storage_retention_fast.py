@@ -676,14 +676,19 @@ def test_a_group_or_world_writable_cache_file_is_ignored(tmp_path, hashed) -> No
 
 
 def test_a_forged_cache_entry_cannot_cause_a_deletion(tmp_path) -> None:
-    from tessera_control.storage_retention_backups import _manifest
+    from tessera_control.storage_retention_backups import STRICT, _cache_tag, _manifest
     from tessera_control.storage_retention_models import receipt_dir
     from tessera_control.storage_retention_verify_cache import fingerprint
 
     state, root = _cache_state(tmp_path)
     _rot(root / "backup-2")  # the newest, the only one the keep floor would keep
     forged = VerifyCache.for_state(receipt_dir(state), max_age_seconds=86_400, now=NOW)
-    forged.record("backup-2", fingerprint(root / "backup-2"), _manifest(root / "backup-2"))
+    forged.record(
+        "backup-2",
+        fingerprint(root / "backup-2"),
+        _manifest(root / "backup-2"),
+        tag=_cache_tag(STRICT),
+    )
     forged.save()
     listed = storage_retention.run(state, mode="dry_run", trigger="manual", now=NOW)
     # the forged entry fools the plan into keeping the rotten bundle and deleting the good one

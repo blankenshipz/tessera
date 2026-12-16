@@ -21,6 +21,54 @@ An unrestorable backup is removed only through the explicit ``remove_unrestorabl
 (``plan_unrestorable`` and ``delete_unrestorable``): a control database series bundle that has a
 manifest file, has been quiet for a day and that restore's validation definitely rejects. The
 caller refuses that path unless at least two restorable control database backups remain.
+
+Migration transition (ADR 0311 amendment, Unreleased): right after a release migrates the
+control database every bundle on disk is a schema behind, so no current-schema backup exists and
+the platform floor (``min_current_main``) could never be met; the scheduled backup could not
+make room for the first current-schema backup and the disk-pressure prune could not run. While
+fewer than ``max(min_current_main, 2)`` current-schema backups verify, an older-schema control
+database bundle exists, and NO current-schema control database bundle on disk fails its check
+(a rotted current backup keeps the strict floor: the plan notes ``TRANSITION_BLOCKED``), the
+floor is instead met by the newest ``TRANSITION_FLOOR`` (at least 2) distinct verified FULL
+``tessera backup`` bundles, current-schema first, then older-schema ones newest first (a bundle
+counts only after a full integrity check, ``storage_retention_rollback`` for an older schema; a
+newer schema never counts). A pre-migration snapshot holds the database only: it never counts
+toward, satisfies or fills the floor, so with fewer than that many verified full bundles the
+transition does not apply and the strict floor keeps everything older-schema. The floor is kept
+with reason ``transition_floor``. Kept beside it as ``rollback_point`` (each the newest that
+verifies), as extras: the newest pre-migration snapshot, separately the newest full ``tessera
+backup`` bundle of each older schema, and every control database bundle as new as or newer than
+the oldest floor bundle (copies of one backup included). Apply re-hashes the floor (never from
+the cache) and refuses unless enough distinct full bundles verify (a snapshot in it is not
+counted) and every deletion is strictly older than all of them (the same comparison as the
+plan, ``_older_than_floor``). Only
+control database series bundles get the older-schema check; an extra series keeps the strict
+check, so its older-schema bundles fail it and are never deleted (as before).
+
+A ``content`` failure (corruption) of a current-schema bundle, or a missing or unreadable
+database file in one (incomplete), blocks the transition; a read or time-limit failure of a
+bundle whose files are there is noted (``TRANSITION_UNCHECKED``), the bundle is kept and not
+counted.
+
+The scheduled backup pass's room prune alone (``release_room_pin``; never the disk-pressure
+pass or a manual apply) may release the pins of older full bundles strictly older than the
+floor (``PIN_RELEASED``: the newest full bundle of another, older schema) when the floor holds a
+verified current-schema bundle: the floor's two full bundles, current plus one older (or a
+second current), remain and apply re-hashes them. Never a floor bundle, so never below two
+verified full bundles, and never to keep a snapshot in its place.
+
+That room prune alone may also release, only as a last resort (nothing else it may take makes
+room, and taking it does), the newest pre-migration snapshot (``SNAPSHOT_RELEASED``): only in
+the transition with at least two distinct verified full bundles in the floor and every
+current-schema bundle on disk verifying, and only while nothing is live. Apply re-hashes the
+floor and every current-schema bundle (never from the cache) and reads live work again right
+before the snapshot goes (``SNAPSHOT_DEFERRED_LIVE`` otherwise). Once the strict floor holds
+(``min_current_main`` current-schema bundles verify), it may take for room, oldest first and
+only as much as the new backup needs: older-schema full bundles kept as rollback points
+(``PIN_RELEASED``, rollback integrity check), then current-schema backups strictly older than
+every floor bundle (``CURRENT_RELEASED``), only while every current-schema bundle on disk
+verifies. Apply re-hashes the floor (never from the cache) and refuses if any of the newest
+``min_current_main`` kept current-schema bundles fails. Neither release waits for live work.
 """
 
 from __future__ import annotations
@@ -84,6 +132,57 @@ ROLLBACK_KEEP_PER_SCHEMA = 3  # newest verified rollback points kept per schema 
 UNRESTORABLE_KIND = "unrestorable_backup"
 UNRESTORABLE_QUIET = timedelta(hours=24)  # never touch a directory something may still be writing
 MIN_RESTORABLE_FOR_REMOVAL = 2  # the operator's standing rule for removing unrestorable backups
+TRANSITION_FLOOR = 2  # distinct verified bundles the migration transition keeps, at least
+TRANSITION = "transition_floor"  # the keep reason of a bundle the transition floor relies on
+STRICT, ROLLBACK = "strict", "rollback"  # kinds of verification (cache and pass memo keys)
+TRANSITION_BLOCKED = (  # the plan note while a current-schema backup on disk is corrupt
+    "migration transition not used: a current-schema backup fails verification (corrupt, "
+    "incomplete or its database file unreadable), so the strict floor applies; replace or "
+    "remove that backup"
+)
+TRANSITION_UNCHECKED = (  # the plan note when a current-schema backup could not be checked
+    "a current-schema backup could not be fully checked (a read or time-limit failure while "
+    "its files are present and readable); it is kept and not counted, and the migration "
+    "transition continues"
+)
+# The scheduled room prune's release of an older full bundle's pin (receipt value, and
+# the extra reason on the deletion that used it).
+PIN_RELEASED = "older_full_for_room"
+PIN_RELEASED_REASON = (  # in the migration transition
+    "an older-schema full backup older than the floor was removed to make room for a "
+    "current-schema backup; a verified current-schema backup and another verified full backup "
+    "remain (a pre-migration snapshot never counts for either)"
+)
+PIN_RELEASED_STRICT_REASON = (  # after the transition: the strict floor holds
+    "an older-schema full backup kept as a rollback point was removed to make room for a "
+    "current-schema backup; the strict floor holds: at least two verified current-schema "
+    "backups remain"
+)
+# The scheduled room prune's release, once the strict floor holds, of current-schema backups
+# older than that floor (receipt value, and the extra reason on each deletion that used it).
+CURRENT_RELEASED = "current_beyond_floor_for_room"
+CURRENT_RELEASED_REASON = (
+    "current-schema backups older than the floor were removed, oldest first, to make room for "
+    "a new backup: the floor's verified current-schema backups (at least two, re-checked right "
+    "before deletion) and the newest backup remain"
+)
+# The scheduled room prune's release of the newest pre-migration snapshot (receipt value, and
+# the extra reason on the deletion that used it), and its plain reasons.
+SNAPSHOT_RELEASED = "snapshot_for_room"
+SNAPSHOT_RELEASED_REASON = (
+    "the deploy's pre-migration snapshot was removed to make room for a current-schema backup: "
+    "at least two verified full backups remain and no campaign work was live; rollback to the "
+    "state before the migration is now only to those full backups"
+)
+SNAPSHOT_DEFERRED_LIVE = "snapshot_release_deferred_live"
+SNAPSHOT_DEFERRED_LIVE_REASON = (
+    "the pre-migration snapshot is kept: campaign work or an execution lease is live (or could "
+    "not be read); a later pass releases it when nothing is live"
+)
+SNAPSHOT_KEPT = "snapshot_release_refused"
+SNAPSHOT_KEPT_REASON = (
+    "the pre-migration snapshot is kept: fewer than two verified full backups would remain"
+)
 
 
 class BackupRetentionError(Exception):
@@ -327,41 +426,75 @@ def _manifest_keys(format_version: int) -> frozenset[str]:
     return _LEGACY_MANIFEST_KEYS
 
 
-def _verify_fresh(directory: Path, manifest: dict[str, Any]) -> None:
-    """``_verify_restorable``, at most once per retention pass for an unchanged bundle.
+def _verify_mode(manifest: dict[str, Any], rollback: bool) -> str:
+    """``ROLLBACK`` for an older-schema ``tessera backup`` bundle when the caller accepts
+    rollback points (the migration transition), else ``STRICT`` (restore's own validation; a
+    pre-migration snapshot's check already accepts an older schema)."""
+    from tessera_control.storage_retention_rollback import is_older_bundle
+
+    return ROLLBACK if rollback and is_older_bundle(manifest, LATEST_SCHEMA_VERSION) else STRICT
+
+
+def _verify_by_mode(directory: Path, manifest: dict[str, Any], mode: str) -> None:
+    if mode == ROLLBACK:
+        from tessera_control.storage_retention_rollback import verify_older_schema
+
+        verify_older_schema(directory, manifest, LATEST_SCHEMA_VERSION)
+        return
+    _verify_restorable(directory, manifest)
+
+
+def _cache_tag(mode: str) -> str:
+    """What a remembered verification stands for: its kind, and this release's schema and
+    backup format versions. Another release (a migration) or kind never reads the entry."""
+    from tessera_control import recovery
+
+    return (
+        f"{mode}:schema={LATEST_SCHEMA_VERSION}:formats="
+        f"{recovery.LEGACY_BACKUP_FORMAT_VERSION},{recovery.BACKUP_FORMAT_VERSION}"
+    )
+
+
+def _verify_fresh(directory: Path, manifest: dict[str, Any], mode: str = STRICT) -> None:
+    """``_verify_restorable`` (or the rollback check), at most once per retention pass for an
+    unchanged bundle.
 
     Inside ``storage_retention_pacing.verification_pass`` a bundle this pass already hashed in
-    full (same name, manifest digest and on-disk identity) is not hashed again; the verify cache
-    is never consulted, so every answer is a verification made in this pass."""
+    full (same name, manifest digest, on-disk identity and kind of check) is not hashed again;
+    the verify cache is never consulted, so every answer is a verification made in this pass."""
     memo = current_memo()
     if memo is None:
-        _verify_restorable(directory, manifest)
+        _verify_by_mode(directory, manifest, mode)
         return
-    memo.verify(directory, manifest, lambda: _verify_restorable(directory, manifest))
+    memo.verify(directory, manifest, lambda: _verify_by_mode(directory, manifest, mode), mode)
 
 
-def _verify_cached(directory: Path, manifest: dict[str, Any], cache: VerifyCache | None) -> None:
-    """``_verify_restorable``, answered from the cache when this exact bundle verified recently.
+def _verify_cached(
+    directory: Path, manifest: dict[str, Any], cache: VerifyCache | None, mode: str = STRICT
+) -> None:
+    """``_verify_fresh``, answered from the cache when this exact bundle verified recently by
+    the same kind of check under this release's schema and formats.
 
     A success is remembered only when the bundle's identity was the same before and after the
     hash, so a bundle changed while it was read is never remembered."""
     if cache is None:
-        _verify_fresh(directory, manifest)
+        _verify_fresh(directory, manifest, mode)
         return
     try:
         before = fingerprint(directory)
     except FingerprintError:
-        _verify_fresh(directory, manifest)
+        _verify_fresh(directory, manifest, mode)
         return
-    if cache.hit(directory.name, before, manifest):
+    tag = _cache_tag(mode)
+    if cache.hit(directory.name, before, manifest, tag=tag):
         return
-    _verify_fresh(directory, manifest)
+    _verify_fresh(directory, manifest, mode)
     try:
         after = fingerprint(directory)
     except FingerprintError:
         return
     if after == before:
-        cache.record(directory.name, before, manifest)
+        cache.record(directory.name, before, manifest, tag=tag)
 
 
 def _verify_snapshot(directory: Path, manifest: dict[str, Any]) -> None:
@@ -541,8 +674,23 @@ def select_backups(
     free_bytes: Callable[[], int] | int,
     protected: frozenset[str] = frozenset(),
     rollback_points: frozenset[str] = frozenset(),
+    transition: frozenset[str] = frozenset(),
+    room_releasable: dict[str, str] | None = None,
+    room_free: Callable[[], int] | int | None = None,
 ) -> list[Candidate]:
     """Return the entries, newest first, with decision and reasons set.
+
+    ``room_releasable`` (the scheduled room prune only: name -> the release token) names kept
+    bundles that are taken, oldest first, when everything else disk pressure took (reading
+    ``free_bytes``) still leaves ``room_free`` below ``disk_free_min_bytes``, and only when
+    taking them reaches it (otherwise none is taken). Such a deletion carries the reasons
+    ``disk_pressure`` and its token. They come after disk pressure only: in a strict plan
+    ``free_bytes`` reads real free space, usually above the threshold, so disk pressure takes
+    nothing and these releases (older full bundles, then current-schema backups older than the
+    floor, oldest first) are what makes room.
+
+    ``transition`` names (the migration transition's floor, see the module docstring) are kept
+    with reason ``transition_floor`` and never taken by age, thinning or disk pressure.
 
     ``rollback_points`` names (verified pre-migration or old-schema bundles of the control
     database series) are kept with reason ``rollback_point`` and never taken by age, thinning
@@ -573,7 +721,10 @@ def select_backups(
         rank = seen.get(series, 0)
         seen[series] = rank + 1
         thin = daily is not None and series == MAIN_SERIES
-        if entry.path in rollback_points:
+        if entry.path in transition:
+            decisions.append(("keep", [TRANSITION]))
+            pinned.add(index)
+        elif entry.path in rollback_points:
             decisions.append(("keep", ["rollback_point"]))
             pinned.add(index)
         elif rank < floor:  # the floor is per series: an extra backup never takes a main slot
@@ -615,14 +766,33 @@ def select_backups(
                 if decisions[index][0] == "keep" and index not in pinned:
                     decisions[index] = ("delete", ["disk_pressure"])
                     freed += ordered[index].size_bytes
+    if threshold is not None and room_releasable and room_free is not None:
+        room = room_free() if callable(room_free) else room_free
+        freed = sum(ordered[i].size_bytes for i, (d, _) in enumerate(decisions) if d == "delete")
+        picks: list[int] = []
+        extra = 0
+        for index in range(len(ordered) - 1, -1, -1):  # oldest first, only while still short
+            if room + freed + extra >= threshold:
+                break
+            if ordered[index].path in room_releasable and decisions[index][0] == "keep":
+                picks.append(index)
+                extra += ordered[index].size_bytes
+        if picks and room + freed + extra >= threshold:  # never released when it cannot help
+            for index in picks:
+                token = room_releasable[ordered[index].path]
+                decisions[index] = ("delete", ["disk_pressure", token])
     return [
         replace(entry, decision=decision, reasons=reasons)  # type: ignore[arg-type]
         for entry, (decision, reasons) in zip(ordered, decisions, strict=True)
     ]
 
 
-def delete_backup(root: Path, candidate: Candidate) -> dict[str, Any]:
+def delete_backup(root: Path, candidate: Candidate, *, rollback: bool = False) -> dict[str, Any]:
     """Re-verify the bundle, then remove it. Raises and deletes nothing on any mismatch.
+
+    ``rollback`` (set by the caller only for a migration transition plan) lets an older-schema
+    control database ``tessera backup`` bundle pass with the rollback integrity check; without
+    it every bundle gets restore's own validation, which refuses an older schema.
 
     The manifest id and digest are always checked again. The full re-hash is skipped only when
     this retention pass already verified this exact bundle (same manifest digest and on-disk
@@ -652,9 +822,12 @@ def delete_backup(root: Path, candidate: Candidate) -> dict[str, Any]:
             manifest = _manifest(directory)
             if manifest["backup_id"] != candidate.ref or manifest["sha256"] != candidate.sha256:
                 raise BackupRetentionError("manifest changed since planning")
+            # An older-schema bundle is deleted only from a transition plan (the caller says
+            # so); it must still pass its full integrity check.
+            mode = _verify_mode(manifest, rollback and series_of(name) == MAIN_SERIES)
             memo = current_memo()
-            if memo is None or not memo.verified(directory, manifest):
-                _verify_restorable(directory, manifest)
+            if memo is None or not memo.verified(directory, manifest, mode):
+                _verify_by_mode(directory, manifest, mode)
         except (OSError, ValueError) as error:
             raise BackupRetentionError(f"backup no longer verifies: {_why(error)}") from error
         companion = _companion(root, name)
@@ -706,10 +879,14 @@ def finish_deleting(root: Path) -> list[str]:
     return finished
 
 
-def verify_candidate(root: Path, candidate: Candidate, cache: VerifyCache | None = None) -> None:
+def verify_candidate(
+    root: Path, candidate: Candidate, cache: VerifyCache | None = None, *, rollback: bool = False
+) -> None:
     """Re-hash one listed bundle with restore's validation (or, with ``cache``, accept a recent
     verification of the unchanged bundle); raises if restore would reject it or if it is no
-    longer the bundle that was listed. Deletion guards never pass a cache."""
+    longer the bundle that was listed. Deletion guards never pass a cache. With ``rollback`` an
+    older-schema ``tessera backup`` bundle of the control database series gets the rollback
+    integrity check instead (an extra series always gets restore's own validation)."""
     directory = root / candidate.path
     if candidate.path in {"", ".", ".."} or os.sep in candidate.path or directory.is_symlink():
         raise BackupRetentionError("backup is not a plain direct child")
@@ -717,7 +894,8 @@ def verify_candidate(root: Path, candidate: Candidate, cache: VerifyCache | None
         manifest = _manifest(directory)
         if manifest["backup_id"] != candidate.ref or manifest["sha256"] != candidate.sha256:
             raise BackupRetentionError("manifest changed since planning")
-        _verify_cached(directory, manifest, cache)
+        rollback = rollback and series_of(candidate.path) == MAIN_SERIES
+        _verify_cached(directory, manifest, cache, _verify_mode(manifest, rollback))
     except (OSError, ValueError) as error:
         raise BackupRetentionError(f"backup no longer verifies: {_why(error)}") from error
 
@@ -732,6 +910,8 @@ def plan_backups(
     verify_all_bundles: bool = False,
     min_restorable_main: int = 0,
     min_current_main: int = 0,
+    transition_free_bytes: Callable[[], int] | None = None,
+    release_room_pin: bool = False,
 ) -> tuple[list[Candidate], list[dict[str, str]]]:
     """Plan with bounded hashing: only bundles whose verdict matters are read in full.
 
@@ -749,6 +929,24 @@ def plan_backups(
     bundles are kept with reason ``min_restorable``; every verified control database entry that
     is not a current-schema bundle is kept with reason ``rollback_point`` (never aged out,
     thinned or taken by disk pressure), the newest ``ROLLBACK_KEEP_PER_SCHEMA`` per schema version.
+
+    In the migration transition (module docstring) the transition floor replaces that walk:
+    older-schema bundles are checked with the rollback integrity check, the floor is kept with
+    reason ``transition_floor`` and the extra rollback points with ``rollback_point``. This
+    holds for every ``min_current_main``, 0 (a manual run) included. ``transition_free_bytes``
+    (the scheduled pass's room reader) replaces ``free_bytes`` only in such a plan.
+    ``release_room_pin`` (the scheduled pass's room prune only) lets such a plan release the
+    pin of an older full bundle older than the floor (module docstring); a deletion that uses
+    it carries the extra reason ``PIN_RELEASED``. It also lets the room prune take, as a last
+    resort and only when nothing else makes room (``select_backups``' ``room_releasable``):
+    in the transition the newest pre-migration snapshot (``SNAPSHOT_RELEASED``) while at least
+    two verified full bundles form the floor and every current-schema bundle on disk verifies;
+    outside it, once ``min_current_main`` current-schema bundles verify (the strict floor), the
+    older-schema full bundles kept as rollback points (``PIN_RELEASED``; checked with the
+    rollback integrity check) and then the current-schema bundles strictly older than the
+    floor (``CURRENT_RELEASED``, only while every current-schema bundle on disk verifies). Read
+    against ``transition_free_bytes`` when given; ordinary disk pressure still reads
+    ``free_bytes`` (real free space).
     """
     cheap, skipped = list_backups(root, verify=verify_all_bundles, cache=cache)
     ordered = sorted(cheap, key=lambda c: (_parse_time(c.created_at), c.ref), reverse=True)
@@ -757,32 +955,64 @@ def plan_backups(
     verified: set[str] = {c.path for c in ordered} if verify_all_bundles else set()
 
     failed: set[str] = set()
+    categories: dict[str, str] = {}  # why a bundle failed: content, schema or unknown
+    rollback_ok = False  # set in the migration transition: older-schema bundles may count
 
-    def check(entry: Candidate) -> bool:
-        if entry.path in verified:
+    def probe(
+        entry: Candidate, rollback: bool, ok: set[str], bad: set[str], notes: list[dict[str, str]]
+    ) -> bool:
+        if entry.path in ok:
             return True
-        if entry.path in failed:
+        if entry.path in bad:
             return False
         try:
-            verify_candidate(root, entry, cache)
+            verify_candidate(root, entry, cache, rollback=rollback)
         except (OSError, BackupRetentionError) as error:
-            skipped.append(
-                {"path": entry.path, "reason": f"restore would reject it: {_why(error)}"}
-            )
-            failed.add(entry.path)
+            notes.append({"path": entry.path, "reason": f"restore would reject it: {_why(error)}"})
+            bad.add(entry.path)
+            categories[entry.path] = getattr(error, "category", UNKNOWN)
             return False
-        verified.add(entry.path)
+        ok.add(entry.path)
         return True
+
+    def check(entry: Candidate) -> bool:
+        return probe(entry, rollback_ok, verified, failed, skipped)
 
     protected: set[str] = set()
     rollback: set[str] = set()
     rollback_count: dict[str, int] = {}
-    if min_current_main > 0:
+    transition_floor: set[str] = set()
+    released: set[str] = set()
+    room: dict[str, str] = {}  # last-resort releases for room (select_backups)
+    room_free: Callable[[], int] | int | None = None
+    found = _plan_transition(
+        root,
+        ordered,
+        max(min_current_main, TRANSITION_FLOOR),
+        verified,
+        failed,
+        probe,
+        skipped,
+        categories,
+        release=release_room_pin,
+    )
+    if found is not None and transition_free_bytes is not None:
+        free_bytes = transition_free_bytes
+    if found is not None:
+        rollback_ok = True
+        transition_floor, rollback, checked, released, room = found
+        skipped += checked
+        room_free = free_bytes
+    elif min_current_main > 0:
         counted: set[str] = set()
+        older_full: list[Candidate] = []  # released for room only once the strict floor holds
         for entry in ordered:
             if series_of(entry.path) != MAIN_SERIES:
                 continue
             current = is_current_bundle(root, entry)
+            if not current and release_room_pin and _older_full(root, entry):
+                older_full.append(entry)
+                continue
             if not current:
                 # a verified pre-migration or old-schema bundle is a rollback point: the
                 # platform never deletes it, up to the newest ROLLBACK_KEEP_PER_SCHEMA per
@@ -798,6 +1028,26 @@ def plan_backups(
                 continue
             protected.add(entry.path)
             counted.add(entry.ref)
+        floor_met = len(counted) >= min_current_main
+        for entry in older_full:
+            if floor_met:
+                # The strict floor holds: the pins end for room. An older full bundle is kept as
+                # a rollback point but may go, oldest first, when nothing else makes room.
+                if probe(entry, True, verified, failed, skipped):
+                    rollback.add(entry.path)
+                    room[entry.path] = PIN_RELEASED
+                continue
+            key = _rollback_schema_key(root, entry)  # as without the room prune
+            if rollback_count.get(key, 0) < ROLLBACK_KEEP_PER_SCHEMA and check(entry):
+                rollback.add(entry.path)
+                rollback_count[key] = rollback_count.get(key, 0) + 1
+        if floor_met and release_room_pin and protected:
+            # The strict floor holds: current-schema backups older than it may go for room too,
+            # oldest first, only as much as the new backup needs, and only while every
+            # current-schema backup on disk verifies (a rotted one blocks, as before).
+            room.update(_current_beyond_floor(root, ordered, protected, check))
+        if room:
+            room_free = transition_free_bytes if transition_free_bytes is not None else free_bytes
 
     groups: dict[str, list[Candidate]] = {}
     for entry in ordered:
@@ -816,6 +1066,7 @@ def plan_backups(
     pool = [c for c in pool if c.path not in failed]
     frozen = frozenset(protected)
     frozen_rollback = frozenset(rollback)
+    frozen_transition = frozenset(transition_floor)
     while True:
         result = select_backups(
             pool,
@@ -824,6 +1075,11 @@ def plan_backups(
             free_bytes=free_bytes,
             protected=frozen,
             rollback_points=frozen_rollback,
+            transition=frozen_transition,
+            room_releasable={
+                p: t for p, t in room.items() if p in frozen_rollback or t == CURRENT_RELEASED
+            },
+            room_free=room_free,
         )
         unverified = [c for c in result if c.decision == "delete" and c.path not in verified]
         if not unverified and min_restorable_main:
@@ -837,12 +1093,258 @@ def plan_backups(
             return [
                 replace(c, reasons=["unverified"])
                 if c.decision == "keep" and not c.reasons and c.path not in verified
+                else replace(c, reasons=[*c.reasons, PIN_RELEASED])
+                if c.decision == "delete" and c.path in released
                 else c
                 for c in result
             ], skipped
         for entry in unverified:
             if not check(entry):
                 pool = [c for c in pool if c.path != entry.path]
+
+
+def _current_beyond_floor(
+    root: Path,
+    ordered: list[Candidate],
+    floor: set[str],
+    check: Callable[[Candidate], bool],
+) -> dict[str, str]:
+    """Once the strict floor holds (``floor``: the newest verified current-schema bundles), the
+    current-schema control database bundles strictly older than every floor bundle (never a
+    copy of one), each mapped to ``CURRENT_RELEASED``. Every current-schema control database
+    bundle on disk is checked; if any fails (corrupt, incomplete or unreadable) none is
+    released."""
+    main = [e for e in ordered if series_of(e.path) == MAIN_SERIES]
+    kept = [e for e in main if e.path in floor]
+    oldest = min(_parse_time(e.created_at) for e in kept)
+    refs = {e.ref for e in kept}
+    beyond = [e for e in main if e.path not in floor and is_current_bundle(root, e)]
+    if not all([check(e) for e in beyond]):  # every one checked: no short circuit
+        return {}
+    return {
+        e.path: CURRENT_RELEASED
+        for e in beyond
+        if e.ref not in refs and _older_than_floor(e.created_at, oldest)
+    }
+
+
+def _older_full(root: Path, entry: Candidate) -> bool:
+    """An older-schema ``tessera backup`` bundle of the control database series (manifest
+    only; never a pre-migration snapshot, never a newer or unstated schema)."""
+    from tessera_control.storage_retention_rollback import is_older_bundle
+
+    if series_of(entry.path) != MAIN_SERIES:
+        return False
+    try:
+        return is_older_bundle(_manifest(root / entry.path), LATEST_SCHEMA_VERSION)
+    except (OSError, ValueError, BackupRetentionError):
+        return False
+
+
+def _transition_view(
+    root: Path, ordered: list[Candidate]
+) -> tuple[list[Candidate], list[Candidate], dict[str, tuple[int | None, bool]]]:
+    """The control database series split into current-schema and older-schema entries (newest
+    first, from manifests alone), with each entry's (schema, is pre-migration snapshot). A
+    newer schema, or one no manifest states, is in neither list: it never counts."""
+    main = [e for e in ordered if series_of(e.path) == MAIN_SERIES]
+    info: dict[str, tuple[int | None, bool]] = {}
+    for entry in main:
+        try:
+            manifest = _manifest(root / entry.path)
+            schema = manifest.get("schema_version")
+            info[entry.path] = (
+                schema if type(schema) is int else None,
+                manifest.get("format") == "pre_migration_snapshot",
+            )
+        except (OSError, ValueError, BackupRetentionError):
+            info[entry.path] = (None, False)
+    current = [e for e in main if is_current_bundle(root, e)]
+    older = [
+        e
+        for e in main
+        if (schema := info[e.path][0]) is not None and 1 <= schema < LATEST_SCHEMA_VERSION
+    ]
+    return current, older, info
+
+
+def _older_than_floor(created_at: str, oldest: datetime) -> bool:
+    """The one comparison the transition plan and its apply guard share: only a bundle strictly
+    older than every floor bundle may go. A tie (or a copy of a floor bundle) stays."""
+    return _parse_time(created_at) < oldest
+
+
+def _transition_pins(
+    older: list[Candidate],
+    floor: list[Candidate],
+    info: dict[str, tuple[int | None, bool]],
+    keep: Callable[[Candidate], bool],
+) -> set[str]:
+    """The rollback points kept beside the transition floor (full bundles only), each the
+    newest that ``keep`` accepts (verifies): the newest pre-migration snapshot, an extra that
+    never counts toward the floor; separately, the newest full ``tessera backup`` bundle of
+    each older schema (a snapshot of that schema never stands in for it: it holds the database
+    only); and every bundle not older than the oldest floor one (so every deletion is strictly
+    older than the whole floor, ties and copies included)."""
+    paths = {e.path for e in floor}
+    oldest = min(_parse_time(e.created_at) for e in floor)
+    pins: set[str] = set()
+    snapshot_pinned = False
+    full_schemas: set[int | None] = set()
+    for entry in older:
+        schema, snapshot = info[entry.path]
+        wanted = (
+            entry.path in paths
+            or not _older_than_floor(entry.created_at, oldest)
+            or (snapshot and not snapshot_pinned)
+            or (not snapshot and schema not in full_schemas)
+        )
+        if not wanted or not keep(entry):
+            continue
+        if entry.path not in paths:
+            pins.add(entry.path)
+        if snapshot:
+            snapshot_pinned = True
+        else:
+            full_schemas.add(schema)
+    return pins
+
+
+def _plan_transition(
+    root: Path,
+    ordered: list[Candidate],
+    need: int,
+    verified: set[str],
+    failed: set[str],
+    probe: Callable[..., bool],
+    skipped: list[dict[str, str]],
+    categories: dict[str, str],
+    *,
+    release: bool = False,
+) -> tuple[set[str], set[str], list[dict[str, str]], set[str], dict[str, str]] | None:
+    """The migration transition's (floor, rollback points, skip notes, released pins, last-resort
+    room releases), or
+    ``None`` when it does not apply: no older-schema control database bundle, ``need``
+    current-schema bundles verify (the normal floor), a current-schema bundle on disk is corrupt
+    (a ``content`` failure in ``categories``: the strict floor stays; ``TRANSITION_BLOCKED`` is
+    noted in ``skipped``), or not even ``need`` distinct full bundles verify at all (the normal
+    floor then refuses any deletion). The floor holds full ``tessera backup`` bundles only: a
+    pre-migration snapshot never counts toward it (it may only be kept as a rollback point).
+    A current-schema bundle that fails for another reason (a read or time-limit failure) is
+    noted with ``TRANSITION_UNCHECKED`` and not counted.
+
+    With ``release`` (the scheduled room prune), when the floor holds a verified current-schema
+    bundle, the pins of older full bundles strictly older than the floor are released (returned
+    as the fourth item); the floor's full bundles always remain. Also with ``release``, the
+    newest pre-migration snapshot kept as a rollback point is returned as a last-resort room
+    release (``SNAPSHOT_RELEASED``, fifth item) when the floor holds at least ``need`` (2)
+    distinct verified full bundles and every current-schema bundle on disk verified; with
+    fewer verified full bundles ``SNAPSHOT_KEPT`` is noted instead.
+
+    A current-schema bundle whose files are incomplete or whose database file is missing or
+    unreadable counts as corrupt here (it blocks), like a ``content`` failure.
+
+    On ``None`` the verdicts made by restore's own validation (current-schema bundles and
+    pre-migration snapshots) go into ``verified`` / ``failed`` and their notes into
+    ``skipped``, so the strict walk never hashes them again; only the older-schema rollback
+    verdicts, which the strict walk does not use, are dropped."""
+    current, older, info = _transition_view(root, ordered)
+    if not older:
+        return None
+    ok, bad = set(verified), set(failed)
+    notes: list[dict[str, str]] = []
+    floor: list[Candidate] = []
+    refs: set[str] = set()
+    rotten: list[str] = []
+    unchecked: list[str] = []
+    for entry in current:  # current-schema first; all of them, unless ``need`` verify
+        if len(refs) >= need:
+            break
+        if probe(entry, True, ok, bad, notes):
+            floor.append(entry)
+            refs.add(entry.ref)
+        elif categories.get(entry.path) == CONTENT or _incomplete(root / entry.path):
+            rotten.append(entry.path)
+        else:
+            unchecked.append(entry.path)
+    if len(refs) < need and not rotten:
+        for entry in older:  # then older-schema full bundles, newest first; never a snapshot
+            if len(refs) >= need:
+                break
+            if info[entry.path][1]:
+                continue
+            if probe(entry, True, ok, bad, notes):
+                floor.append(entry)
+                refs.add(entry.ref)
+    if len(refs) >= need and not rotten and any(e not in current for e in floor):
+        pins = _transition_pins(older, floor, info, lambda e: probe(e, True, ok, bad, notes))
+        released: set[str] = set()
+        if release and any(e in current for e in floor):  # current + one more full remain
+            oldest = min(_parse_time(e.created_at) for e in floor)
+            released = {
+                path
+                for path in pins
+                if not info[path][1]
+                and _older_than_floor(next(e for e in older if e.path == path).created_at, oldest)
+            }
+            pins -= released
+        room: dict[str, str] = {}
+        if release and not unchecked:
+            # The newest verified snapshot (the deploy's rollback point) may go for room as a
+            # last resort: the floor's verified full bundles stay (ADR 0311 amendment).
+            snapshot = next((e for e in older if e.path in pins and info[e.path][1]), None)
+            if snapshot is not None:
+                room[snapshot.path] = SNAPSHOT_RELEASED
+        notes += [{"path": path, "reason": TRANSITION_UNCHECKED} for path in unchecked]
+        verified |= ok
+        failed |= bad
+        return {e.path for e in floor}, pins, notes, released, room
+    # Not a transition: keep restore's own verdicts for the strict walk.
+    rollback_only = {e.path for e in older if not info[e.path][1]}
+    verified |= ok - rollback_only
+    failed |= bad - rollback_only
+    skipped += [n for n in notes if n["path"] not in rollback_only]
+    if rotten and len(refs) < need:
+        skipped.append({"path": rotten[0], "reason": TRANSITION_BLOCKED})
+    elif release and len(refs) < need:
+        snapshot = next((e for e in older if info[e.path][1]), None)
+        if snapshot is not None:
+            skipped.append({"path": snapshot.path, "reason": SNAPSHOT_KEPT_REASON})
+    return None
+
+
+def _incomplete(directory: Path) -> bool:
+    """A ``tessera backup`` bundle whose database file is missing, not a regular file or not
+    readable (restore's "incomplete" or an unreadable file): treated as corrupt when it is a
+    current-schema bundle in the transition (it blocks, never merely "unchecked")."""
+    try:
+        info = (directory / SNAPSHOT_NAME).lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return True
+        with open(directory / SNAPSHOT_NAME, "rb") as handle:
+            handle.read(1)
+    except OSError:
+        return True
+    return False
+
+
+def transition_blocked(skipped: list[dict[str, Any]]) -> str | None:
+    """The plain reason a plan kept the strict floor although the transition would otherwise
+    have applied (a current-schema backup on disk fails verification), else ``None``."""
+    for note in skipped:
+        if note.get("reason") == TRANSITION_BLOCKED:
+            return TRANSITION_BLOCKED
+    return None
+
+
+def transition_unchecked(skipped: list[dict[str, Any]]) -> str | None:
+    """The plain note that a current-schema backup could not be fully checked (a read or
+    time-limit failure, its files present and readable) and the transition went on without
+    it, else ``None``."""
+    for note in skipped:
+        if note.get("reason") == TRANSITION_UNCHECKED:
+            return TRANSITION_UNCHECKED
+    return None
 
 
 def nothing_removable(
@@ -859,9 +1361,32 @@ def nothing_removable(
     ``min_current_main`` current-schema control database bundles and no rollback point. A real
     plan can only delete less: a bundle that fails verification leaves the pool, which moves
     older bundles into the keep floor and frees no bytes, and the real plan protects at least
-    as much. So when this selects nothing, ``plan_backups`` would select nothing either."""
+    as much. So when this selects nothing, ``plan_backups`` would select nothing either.
+
+    In the migration transition the same floor and rollback points as ``plan_backups`` are
+    protected, as if every bundle in them verified."""
     entries, _ = list_backups(root, verify=False)
     protected: set[str] = set()
+    ordered_all = sorted(entries, key=lambda c: (_parse_time(c.created_at), c.ref), reverse=True)
+    current, older, info = _transition_view(root, ordered_all)
+    need = max(min_current_main, TRANSITION_FLOOR)
+    if older and len({e.ref for e in current}) < need:
+        floor: list[Candidate] = []
+        refs: set[str] = set()
+        for entry in [*current, *(e for e in older if not info[e.path][1])]:  # full only
+            if len(refs) >= need:
+                break
+            floor.append(entry)
+            refs.add(entry.ref)
+        if len(refs) >= need:
+            protected = {e.path for e in floor} | _transition_pins(
+                older, floor, info, lambda _e: True
+            )
+            result = select_backups(
+                entries, policy, now=now, free_bytes=free_bytes, protected=frozenset(protected)
+            )
+            return not any(c.decision == "delete" for c in result)
+        protected = set()
     if min_current_main > 0:
         ordered = sorted(
             (c for c in entries if series_of(c.path) == MAIN_SERIES),
@@ -935,6 +1460,21 @@ def require_current_restorable(root: Path, candidates: list[Candidate], minimum:
 
     Raises when fewer remain, or when a backup selected for deletion is as new as the newest
     surviving verified one. Returns how many distinct backups were confirmed."""
+    return len(current_floor(root, candidates, minimum))
+
+
+def current_floor(root: Path, candidates: list[Candidate], minimum: int) -> list[Candidate]:
+    """``require_current_restorable``'s check, returning the confirmed floor (newest first).
+
+    When the plan releases current-schema backups for room (``CURRENT_RELEASED``) it is
+    stricter: the newest ``minimum`` kept current-schema bundles must all verify (any failure
+    among them refuses), and each such deletion must be strictly older than every floor bundle
+    and not a copy of one."""
+    releases = [
+        c
+        for c in candidates
+        if c.kind == "backup" and c.decision == "delete" and CURRENT_RELEASED in c.reasons
+    ]
     kept = sorted(
         (
             c
@@ -954,6 +1494,11 @@ def require_current_restorable(root: Path, candidates: list[Candidate], minimum:
         try:
             verify_candidate(root, entry)
         except (OSError, BackupRetentionError):
+            if releases:
+                raise BackupRetentionError(
+                    "a current-schema backup newer than those released for room no longer "
+                    "verifies; nothing is released"
+                ) from None
             continue
         passed[entry.ref] = entry
         if len(passed) >= minimum:
@@ -971,7 +1516,11 @@ def require_current_restorable(root: Path, candidates: list[Candidate], minimum:
             and _parse_time(doomed.created_at) >= newest
         ):
             raise BackupRetentionError("the newest verified backup would be deleted")
-    return len(passed)
+    oldest = min(_parse_time(c.created_at) for c in passed.values())
+    for doomed in releases:
+        if doomed.ref in passed or not _older_than_floor(doomed.created_at, oldest):
+            raise BackupRetentionError("a backup released for room is not older than the floor")
+    return list(passed.values())
 
 
 def restorable_main_kept(candidates: list[Candidate]) -> list[Candidate]:
@@ -1167,20 +1716,210 @@ def verify_all(root: Path, cache: VerifyCache | None = None) -> dict[str, Any]:
     return result
 
 
-def reverify_kept(root: Path, plan: list[Candidate]) -> None:
+def reverify_kept(root: Path, plan: list[Candidate], *, transition: bool = False) -> None:
     """Before any deletion: re-hash the bundles the plan relies on to survive (the keep floor).
 
     Closes the gap between planning and deleting; raises if ANY of them no longer verifies
     (stricter than "none still restores", and safe: nothing is deleted). Never reads the
-    verification cache."""
+    verification cache. With ``transition`` (a migration transition plan) the transition floor
+    is part of the keep floor and an older-schema bundle gets the rollback integrity check."""
+    reasons = [["keep_last"], ["min_keep"]] + ([[TRANSITION]] if transition else [])
     floor = [
-        c
-        for c in plan
-        if c.kind == "backup"
-        and c.decision == "keep"
-        and c.reasons in (["keep_last"], ["min_keep"])
+        c for c in plan if c.kind == "backup" and c.decision == "keep" and c.reasons in reasons
     ]
     if not floor:
         raise BackupRetentionError("no restorable backup is being kept")
     for entry in floor:
-        verify_candidate(root, entry)
+        verify_candidate(root, entry, rollback=transition)
+
+
+def is_transition_plan(candidates: list[Candidate]) -> bool:
+    """Whether a plan was made under the migration transition floor."""
+    return any(c.kind == "backup" and TRANSITION in c.reasons for c in candidates)
+
+
+def transition_floor(root: Path, candidates: list[Candidate]) -> list[dict[str, Any]]:
+    """The transition floor of a plan, newest first, for receipts: name, backup id, schema
+    version and kind of each kept bundle (no path beyond the directory name)."""
+    out: list[dict[str, Any]] = []
+    for entry in candidates:
+        if entry.kind != "backup" or TRANSITION not in entry.reasons:
+            continue
+        try:
+            manifest = _manifest(root / entry.path)
+            schema = manifest.get("schema_version")
+            snapshot = manifest.get("format") == "pre_migration_snapshot"
+        except (OSError, ValueError, BackupRetentionError):
+            schema, snapshot = None, False
+        out.append(
+            {
+                "name": entry.path,
+                "backup_id": entry.ref,
+                "schema_version": schema if type(schema) is int else None,
+                "kind": "pre_migration_snapshot" if snapshot else "bundle",
+                "current_schema": schema == LATEST_SCHEMA_VERSION and not snapshot,
+            }
+        )
+    return out
+
+
+def pin_released(candidates: list[Candidate]) -> str | None:
+    """``PIN_RELEASED`` when a plan deletes a bundle whose rollback pin the scheduled room prune
+    released (module docstring), else ``CURRENT_RELEASED`` when it releases current-schema
+    backups older than the strict floor, else ``None``."""
+    tokens = {
+        token
+        for entry in candidates
+        if entry.kind == "backup" and entry.decision == "delete"
+        for token in (PIN_RELEASED, CURRENT_RELEASED)
+        if token in entry.reasons
+    }
+    if PIN_RELEASED in tokens:
+        return PIN_RELEASED
+    return CURRENT_RELEASED if tokens else None
+
+
+def floor_full(root: Path, floor: list[Candidate]) -> list[dict[str, Any]]:
+    """Names and schemas of a confirmed floor (``current_floor``), for a release receipt."""
+    out: list[dict[str, Any]] = []
+    for entry in floor:
+        try:
+            schema = _manifest(root / entry.path).get("schema_version")
+        except (OSError, ValueError, BackupRetentionError):
+            schema = None
+        out.append({"name": entry.path, "schema_version": schema})
+    return out
+
+
+def snapshot_released(candidates: list[Candidate]) -> Candidate | None:
+    """The pre-migration snapshot a scheduled room prune plan releases for room, else ``None``."""
+    for entry in candidates:
+        if (
+            entry.kind == "backup"
+            and entry.decision == "delete"
+            and SNAPSHOT_RELEASED in entry.reasons
+        ):
+            return entry
+    return None
+
+
+def snapshot_kept(skipped: list[dict[str, Any]]) -> str | None:
+    """The plain reason a room prune kept the snapshot for want of two verified full backups."""
+    for note in skipped:
+        if note.get("reason") == SNAPSHOT_KEPT_REASON:
+            return SNAPSHOT_KEPT_REASON
+    return None
+
+
+def kept_full(root: Path, candidates: list[Candidate]) -> list[dict[str, Any]]:
+    """The full bundles a plan keeps in its transition floor (names and schemas), for the
+    receipt of a snapshot release."""
+    return [
+        {"name": e["name"], "schema_version": e["schema_version"]}
+        for e in transition_floor(root, candidates)
+        if e["kind"] == "bundle"
+    ]
+
+
+def require_transition_floor(root: Path, candidates: list[Candidate], minimum: int) -> int:
+    """Before a deletion from a migration transition plan: re-hash (never from the cache) the
+    transition floor and refuse unless at least ``minimum`` distinct full bundles verify
+    (current schema by restore's validation, older schema by the rollback integrity check, never
+    a newer schema; a pre-migration snapshot never counts), every control database deletion is
+    older than all of them, and none is of a schema newer than every verified survivor. When the
+    plan released an older full bundle's pin (``pin_released``) the verified floor must also
+    hold a current-schema bundle. When it releases the pre-migration snapshot for room
+    (``SNAPSHOT_RELEASED``), that deletion must be a snapshot of a schema not newer than this
+    release, it need not be older than the floor (it is newer than an older-schema floor by
+    nature), and every current-schema control database bundle on disk must verify too.
+    Returns how many distinct full backups were confirmed."""
+    floor = [
+        c
+        for c in candidates
+        if c.kind == "backup"
+        and c.decision == "keep"
+        and series_of(c.path) == MAIN_SERIES
+        and TRANSITION in c.reasons
+    ]
+    passed: dict[str, Candidate] = {}
+    schemas: list[int] = []
+    current = False  # a current-schema full bundle among the verified floor
+    for entry in floor:
+        try:
+            verify_candidate(root, entry, rollback=True)
+            manifest = _manifest(root / entry.path)
+            schema = manifest.get("schema_version")
+        except (OSError, ValueError, BackupRetentionError):
+            continue
+        if type(schema) is not int or schema > LATEST_SCHEMA_VERSION:
+            continue
+        if manifest.get("format") == "pre_migration_snapshot":
+            continue  # database only: never counts toward the floor
+        passed.setdefault(entry.ref, entry)
+        schemas.append(schema)
+        current = current or schema == LATEST_SCHEMA_VERSION
+    if len(passed) < max(minimum, TRANSITION_FLOOR):
+        raise BackupRetentionError(
+            f"fewer than {max(minimum, TRANSITION_FLOOR)} verified full control database "
+            "backups would remain (a pre-migration snapshot does not count); nothing is removed "
+            "until a fresh backup verifies"
+        )
+    if pin_released(candidates) and not current:
+        raise BackupRetentionError(
+            "the older full backup is kept: a verified current-schema backup must remain beside "
+            "another verified full backup"
+        )
+    released = snapshot_released(candidates)
+    if released is not None:
+        _require_snapshot_release(root, released, set(passed))
+    oldest = min(_parse_time(c.created_at) for c in passed.values())
+    for doomed in candidates:
+        if not (
+            doomed.kind == "backup"
+            and doomed.decision == "delete"
+            and series_of(doomed.path) == MAIN_SERIES
+        ):
+            continue
+        if doomed is released:
+            continue  # checked above: a snapshot, never counted, the floor verified apart
+        if not _older_than_floor(doomed.created_at, oldest):
+            raise BackupRetentionError("a backup as new as a kept verified one would be deleted")
+        try:
+            schema = _manifest(root / doomed.path).get("schema_version")
+        except (OSError, ValueError, BackupRetentionError):
+            schema = None
+        if type(schema) is not int or schema > max(schemas):
+            raise BackupRetentionError("a backup of a newer schema than every kept one would go")
+    return len(passed)
+
+
+def _require_snapshot_release(root: Path, snapshot: Candidate, floor_refs: set[str]) -> None:
+    """The snapshot release's own apply conditions, never from the cache: the deletion is a
+    pre-migration snapshot (not newer than this release, not one of the verified floor) and
+    every current-schema control database bundle on disk verifies."""
+    try:
+        manifest = _manifest(root / snapshot.path)
+    except (OSError, ValueError, BackupRetentionError) as error:
+        raise BackupRetentionError(
+            f"the snapshot to release is unreadable: {_why(error)}"
+        ) from error
+    schema = manifest.get("schema_version")
+    if (
+        manifest.get("format") != "pre_migration_snapshot"
+        or series_of(snapshot.path) != MAIN_SERIES
+        or type(schema) is not int
+        or schema > LATEST_SCHEMA_VERSION
+        or snapshot.ref in floor_refs
+    ):
+        raise BackupRetentionError("only a pre-migration snapshot outside the floor is released")
+    entries, _ = list_backups(root, verify=False)
+    for entry in entries:
+        if series_of(entry.path) != MAIN_SERIES or not is_current_bundle(root, entry):
+            continue
+        try:
+            verify_candidate(root, entry)
+        except (OSError, BackupRetentionError) as error:
+            raise BackupRetentionError(
+                "the pre-migration snapshot is kept: a current-schema backup on disk fails "
+                "verification"
+            ) from error

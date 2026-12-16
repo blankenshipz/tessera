@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -26,6 +27,8 @@ from .salad_guardian import START_FAILURE_REASON
 from .salad_presend import PLATFORM_FAULT_REASON, SERVER_PRESEND, platform_fault
 from .salad_running_latch import RunningLatch
 from .salad_workload_contract import WORKLOAD_FAILED_CAUSE_PREFIX, WORKLOAD_FAILURE_REASONS
+
+_LOG = logging.getLogger(__name__)
 
 # Route window from create through output and stop.
 # GPU node allocation plus a multi-GB CUDA image pull exceeds 5 minutes. Polls stay
@@ -152,6 +155,15 @@ ROUTE_ENDED_EXITED_NONZERO = "container_exited_nonzero"
 # all four instance counts zero on FENCED_STOP_CONFIRMATIONS consecutive passes.
 ROUTE_ENDED_FENCED_STOPPED = "lease_fenced_provider_stopped"
 FENCED_STOP_CONFIRMATIONS = 2
+# ADR 0329: the stop tail of a fenced route whose own provider reads the trusted server refused
+# before any provider call (``salad_presend.SERVER_PRESEND``) on FENCED_REFUSED_READS consecutive
+# passes: this driver can learn nothing more, so it leaves and the executor holds the outcome for
+# the guardian's confirmed stop. Kept on the receipt as ``stop_tail_ended``.
+TAIL_ENDED_FENCED_READS_REFUSED = "lease_fenced_reads_refused"
+FENCED_REFUSED_READS = 3
+# ADR 0329: the stop tail of a run that did not complete left at its absolute cap
+# (STOP_TAIL_CAP_SECONDS), whatever the guardian or control said.
+TAIL_ENDED_CAP = "stop_tail_cap"
 # ADR 0315: the runtime failed before any custody work (its status line in the guardian's
 # container-log tail, or the guardian's own non-zero exit stop) and control's observe read the
 # exact group stopped with all four counts zero on FENCED_STOP_CONFIRMATIONS consecutive passes.
@@ -194,6 +206,46 @@ def _counts_zero_stop(state, evidence):
         and state.get("provider_status") == "stopped"
         and state.get("termination_confirmed") is True
     )
+
+
+def _read_refused_before_call(state):
+    """True when the route's newest effect is an observe whose recorded readback says the trusted
+    server refused the read before any provider call (a closed ``SERVER_PRESEND`` token, e.g.
+    ``recheck_refused``): the read told this driver nothing about the group (ADR 0329)."""
+    try:
+        effect, last = state["effects"][-1], state["receipts"][-1]
+        return (
+            effect["action"] == "observe"
+            and last["effect_id"] == effect["id"]
+            and last.get("proxy_presend") in SERVER_PRESEND
+        )
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return False
+
+
+def _tail_settled(state, execution_complete):
+    """True when one fresh stop-tail observe reads the exact group stopped and a further observe
+    could tell this run nothing it still waits for (ADR 0329): a completed run also needs
+    control's confirmed termination (its pass does), any other run only the guardian's word."""
+    return (
+        state.get("provider_status") == "stopped"
+        and state.get("reallocated") is not True
+        and (not execution_complete or state.get("termination_confirmed") is True)
+    )
+
+
+def _tail_wait_reason(state, evidence):
+    """The closed reason (TAIL_WAIT_REASONS) a stop-tail pass that confirmed nothing is still
+    waiting, from that pass's own state and guardian status. Diagnostic only."""
+    if evidence.get("guardian_group_stopped") is True:
+        return "control_stop_unconfirmed"
+    if _read_refused_before_call(state):
+        return "read_refused_before_call"
+    if state.get("provider_status") != "stopped":
+        return "provider_not_stopped"
+    if state.get("termination_confirmed") is True:
+        return "guardian_stop_unreported"
+    return "provider_counts_unconfirmed"
 
 
 def _route_ended(state, evidence):
@@ -1624,6 +1676,44 @@ def _write_receipt(directory, receipt, *, name="salad-live-receipt.json"):
 
 POLL_INTERVAL_CAP_SECONDS = 10
 STOP_CONFIRM_SECONDS = 120
+# ADR 0329: the absolute bound on the stop tail's wait of a run that did not complete, counted
+# from the tail's first poll. Past it the driver leaves with ``stop_tail_bounded`` (the executor
+# holds the outcome for the guardian's confirmed stop) instead of waiting for the route window.
+STOP_TAIL_CAP_SECONDS = 600
+# ADR 0329: once TAIL_STOPPED_READS consecutive fresh tail observes read the group stopped, the
+# tail observes the provider only every TAIL_STOPPED_OBSERVE_SECONDS; passes in between reuse
+# that state and still read the guardian's status.
+# ADR 0329: why the stop tail is still waiting, logged to stderr at most once every
+# TAIL_WAIT_LOG_SECONDS as ``live check stop tail waiting: reason=<token> seconds=<n>`` (closed
+# tokens only; the executor's journal classifies the line) and kept on the receipt as
+# ``stop_tail_wait`` once logged.
+TAIL_WAIT_LOG_SECONDS = 60
+TAIL_WAIT_REASONS = frozenset(
+    {
+        "read_failed",  # the observe or the guardian status read failed this pass
+        "late_exit_events",  # the guardian's post-stop events read is not recorded yet
+        "custody_seal",  # the provider stopped; the guardian has not sealed the output
+        "control_stop_unconfirmed",  # the guardian stopped the group; control has not confirmed
+        "guardian_stop_unreported",  # control reads stopped, counts zero; the guardian is silent
+        "provider_counts_unconfirmed",  # the group reads stopped; its counts are not all zero
+        "read_refused_before_call",  # the trusted server refused this driver's read
+        "provider_not_stopped",  # the group does not read stopped
+    }
+)
+TAIL_STOPPED_READS = 2
+TAIL_STOPPED_OBSERVE_SECONDS = 30
+# The hard watchdog (``HardStop``): a timer thread that writes the receipt and ends the process
+# when the non-complete tail is still running this long after STOP_TAIL_CAP_SECONDS (the cancel
+# and stop dispatch retries come before the poll), or the whole run RUN_HARD_GRACE_SECONDS past
+# its window. The executor's own bound is 900 s past the window, so the watchdog fires first.
+TAIL_HARD_MARGIN_SECONDS = 300
+RUN_HARD_GRACE_SECONDS = 840
+# Why a hard stop wrote the receipt (``hard_stop`` on it): closed tokens.
+HARD_STOP_TAIL, HARD_STOP_RUN, HARD_STOP_WINDUP = "tail_watchdog", "run_watchdog", "executor_windup"
+HARD_STOP_CAUSES = frozenset({HARD_STOP_TAIL, HARD_STOP_RUN, HARD_STOP_WINDUP})
+# The signal with which the executor asks a live check past its bound to write its receipt and
+# leave (``salad_live_child.WINDUP_SIGNAL``). SIGTERM stays deferred: a restart sends that.
+WINDUP_SIGNAL = signal.SIGUSR1
 # How long the stop tail of a route that ended early (ADR 0257) waits, inside the stop bound,
 # for the guardian's one post-stop system-events read to be recorded on its status.
 LATE_EXIT_EVENTS_WAIT_SECONDS = 60
@@ -2190,6 +2280,7 @@ def _drive(
     wall_clock=_wall_now,
     route_window=None,
     running_observe_seconds=None,
+    monitor=None,
 ):
     """Internal orchestration seam; isolated fake sessions prove only local behavior.
 
@@ -2324,6 +2415,17 @@ def _drive(
         # failure. Closed values only.
     }
     step = {"name": None}
+
+    def tell_monitor(name, *args):
+        """Tell the hard watchdog (``HardStop``; None for isolated sessions) which receipt is
+        live and when the tail began. It never changes the journey and never raises."""
+        try:
+            if monitor is not None:
+                getattr(monitor, name)(*args)
+        except Exception:
+            pass
+
+    tell_monitor("bind", receipt)
 
     def stamp(name):
         # Diagnostic only: a failing wall clock never changes the journey.
@@ -3295,6 +3397,7 @@ def _drive(
         # exact stop attempt. Never delete, choose a new target, or retry stop.
         # Why it is sent is recorded first, as a closed class (never exception text).
         receipt["cancel_cause"] = cancel_cause(failure["error"])
+        tell_monitor("tail", execution_complete)
         # True once one of this driver's own cancel calls recorded the cancel at control (the
         # route did not already say stop): only then is a guardian ``control_cancel`` stop cause
         # this driver's own (see _completion_stop_cause).
@@ -3393,18 +3496,59 @@ def _drive(
             # ADR 0315: consecutive tail passes on which the runtime had failed before custody
             # and control's observe read the exact group stopped with all four counts zero.
             precustody_stopped_reads = 0
+            # ADR 0329: consecutive tail passes on which control's observe read the exact group
+            # stopped with all four counts zero (any cause), and on which the trusted server
+            # refused this driver's read before the provider call.
+            tail_stopped_reads = 0
+            tail_refused_reads = 0
+            # ADR 0329: the absolute cap of a run that did not complete.
+            tail_cap = None if execution_complete else clock() + STOP_TAIL_CAP_SECONDS
+            # ADR 0329: the last fresh tail observe, when it began, and how many fresh observes
+            # in a row read the group settled (see TAIL_STOPPED_OBSERVE_SECONDS).
+            tail_observed = {"state": None, "at": None, "stopped": 0}
+            tail_wait = {"began": clock(), "logged": clock()}
+
+            def note_wait(reason):
+                """Say why the tail still waits, at most once a minute: one stderr line of
+                closed tokens and ``stop_tail_wait`` on the receipt. Never raises."""
+                try:
+                    now = clock()
+                    if now - tail_wait["logged"] < TAIL_WAIT_LOG_SECONDS:
+                        return
+                    tail_wait["logged"] = now
+                    token = reason if reason in TAIL_WAIT_REASONS else "provider_not_stopped"
+                    seconds = int(now - tail_wait["began"])
+                    receipt["stop_tail_wait"] = {"reason": token, "seconds": seconds}
+                    _LOG.warning(
+                        "live check stop tail waiting: reason=%s seconds=%d", token, seconds
+                    )
+                except Exception:
+                    pass
+
             stop_polls = 0
             while stop_polls < max_polls:
                 stop_polls += 1
+                began = clock()
+                reused = (
+                    tail_observed["stopped"] >= TAIL_STOPPED_READS
+                    and began - tail_observed["at"] < TAIL_STOPPED_OBSERVE_SECONDS
+                )
                 try:
-                    state = dispatch("observe")
+                    if reused:
+                        state = tail_observed["state"]
+                        receipt["tail_observes_reused"] = receipt.get("tail_observes_reused", 0) + 1
+                    else:
+                        state = dispatch("observe")
                     evidence = session.evidence(route_id)
                 except Exception as error:
                     # A stalled read while confirming the stop is retried a bounded number
                     # of times in a row; anything else (or the last) leaves it unresolved.
                     note_tail_error("stop_confirm", error, stop_read_failures + 1)
                     stop_read_failures += 1
+                    tail_observed["stopped"] = 0  # a failed pass: the next one observes afresh
                     precustody_stopped_reads = 0
+                    tail_stopped_reads = 0
+                    tail_refused_reads = 0
                     transient = _is_read_stall(error) or (
                         execution_complete and _tail_transient(error)
                     )
@@ -3414,9 +3558,18 @@ def _drive(
                         or clock() >= stop_deadline
                     ):
                         raise
+                    note_wait("read_failed")
                     sleep(min(interval, max(0, stop_deadline - clock())))
                     continue
                 stop_read_failures = 0
+                if not reused:
+                    # Settled: the group reads stopped and control's observe has nothing more
+                    # to learn that this run still waits for. A completed run waits for
+                    # control's confirmed termination (its pass needs it), so it slows down only
+                    # once that is recorded; any other run only waits for the guardian's word.
+                    settled = _tail_settled(state, execution_complete)
+                    tail_observed["state"], tail_observed["at"] = state, began
+                    tail_observed["stopped"] = tail_observed["stopped"] + 1 if settled else 0
                 watch_poll(state, evidence)
                 receipt["financial"] = _financial(evidence.get("financial", {}))
                 receipt["guardian_rate_read_retries"] = evidence.get("rate_read_retries")
@@ -3485,6 +3638,7 @@ def _drive(
                             else "not_recorded"
                         )
                     elif clock() < min(stop_deadline, exit_events_deadline):
+                        note_wait("late_exit_events")
                         stop_polls -= 1
                         sleep(min(interval, max(0, stop_deadline - clock())))
                         continue
@@ -3508,6 +3662,7 @@ def _drive(
                         # the retained output. Spend is closed, so keep reading (bounded by
                         # CUSTODY_SEAL_SECONDS) until custody seals; never fail it early.
                         receipt["custody_seal_waits"] = receipt.get("custody_seal_waits", 0) + 1
+                        note_wait("custody_seal")
                         sleep(min(interval, max(0, stop_deadline - clock())))
                         continue
                     # Spend closed but custody cannot seal (an allocation change or another
@@ -3527,7 +3682,10 @@ def _drive(
                 # (the rehearsal shape: control's fence refused this driver's stop, and the
                 # guardian's control_cancel stop never reported the provider's confirmation).
                 # The executor sees control's recorded termination and classifies at once.
-                if (
+                # Only a fresh observe counts or resets (a reused state is the same read again).
+                if reused:
+                    pass
+                elif (
                     not execution_complete
                     and _counts_zero_stop(state, evidence)
                     and _runtime_failed_before_custody(evidence)
@@ -3537,6 +3695,35 @@ def _drive(
                     precustody_stopped_reads = 0
                 if precustody_stopped_reads >= FENCED_STOP_CONFIRMATIONS:
                     receipt["stop_tail_ended"] = ROUTE_ENDED_FAILED_BEFORE_CUSTODY
+                    break
+                # ADR 0329: the poll loop's ADR 0307 test, mirrored here. A run that did not
+                # complete, on a fenced lease, whose exact group control's own observe reads
+                # stopped with all four counts zero twice in a row (no output retained) can never
+                # produce output and this driver's stop can add nothing: leave now instead of at
+                # the route window. Control's recorded termination lets the executor classify at
+                # once; the guardian's own record still settles the charge.
+                if reused:
+                    pass
+                elif not execution_complete and _counts_zero_stop(state, evidence):
+                    tail_stopped_reads += 1
+                else:
+                    tail_stopped_reads = 0
+                if tail_stopped_reads >= FENCED_STOP_CONFIRMATIONS and lease_fenced():
+                    receipt["stop_tail_ended"] = ROUTE_ENDED_FENCED_STOPPED
+                    break
+                # ADR 0329: a fenced driver whose reads are refused before the provider call
+                # cannot confirm anything from here. It never spins on them: it leaves with
+                # ``stop_tail_bounded`` so the executor holds the outcome for the guardian's
+                # confirmed stop of the exact group (ADR 0266), never an early release.
+                if reused:
+                    pass
+                elif not execution_complete and _read_refused_before_call(state):
+                    tail_refused_reads += 1
+                else:
+                    tail_refused_reads = 0
+                if tail_refused_reads >= FENCED_REFUSED_READS and lease_fenced():
+                    receipt["stop_tail_ended"] = TAIL_ENDED_FENCED_READS_REFUSED
+                    receipt["stop_tail_bounded"] = True
                     break
                 # The shorter bound needs the guardian's own stop of the exact group, not just
                 # the cause: a guardian whose stop is failing keeps the route-window bound.
@@ -3556,13 +3743,20 @@ def _drive(
                 tail_deadline = (
                     min(stop_deadline, exit_stop_deadline) if guardian_stopped else stop_deadline
                 )
+                capped = tail_cap is not None and tail_cap < tail_deadline
+                if capped:
+                    tail_deadline = tail_cap
                 if clock() >= tail_deadline:
-                    if guardian_stopped and tail_deadline < stop_deadline:
+                    if capped or (guardian_stopped and tail_deadline < stop_deadline):
                         # Left before the route window without control's confirmation: the
                         # executor holds the outcome for the guardian's confirmed stop of the
                         # exact group (ADR 0266 item 5, widened by ADR 0270), whatever the reason.
                         receipt["stop_tail_bounded"] = True
+                    if capped:
+                        # ADR 0329: nothing confirmed the stop within the absolute cap.
+                        receipt["stop_tail_ended"] = TAIL_ENDED_CAP
                     break
+                note_wait(_tail_wait_reason(state, evidence))
                 sleep(min(interval, max(0, tail_deadline - clock())))
         except Exception:
             if not _final_reason(receipt["reason"]) and (
@@ -3714,6 +3908,124 @@ def _running_cancel(receipt):
     )
 
 
+def _hard_stop_receipt(receipt, cause):
+    """The receipt a hard stop writes: a copy of the live one (or a bare one when it cannot be
+    copied), never passed unless the journey already was, never a confirmation nobody saw, with
+    ``stop_tail_bounded`` so the executor holds the outcome for the guardian's confirmed stop
+    (ADR 0266) and ``hard_stop`` naming the closed cause."""
+    snapshot = None
+    for _ in range(5):  # the main thread may be changing it: copy again
+        try:
+            snapshot = json.loads(json.dumps(receipt, allow_nan=False))
+            break
+        except Exception:
+            continue
+    if type(snapshot) is not dict or snapshot.get("schema") != "tessera.salad.live-check.v1":
+        snapshot = {
+            "schema": "tessera.salad.live-check.v1",
+            "status": "inconclusive",
+            "reason": "stop_unresolved",
+            "stop_confirmed": False,
+            "provider_stop_confirmed": False,
+        }
+    snapshot["hard_stop"] = cause if cause in HARD_STOP_CAUSES else None
+    if snapshot.get("status") == "passed":
+        return snapshot  # the journey was verified: only the cause is added
+    snapshot["status"] = "inconclusive"
+    snapshot["stop_tail_bounded"] = True
+    if not _final_reason(snapshot.get("reason")) and snapshot.get("reason") not in {
+        PRECUSTODY_REALLOCATION,
+        CANCEL_UNRECORDED_REASON,
+        "provider_stopped_custody_unsealed",
+    }:
+        snapshot["reason"] = "stop_unresolved"
+    return snapshot
+
+
+class HardStop:
+    """The live check's own hard watchdog (ADR 0329): the receipt is always written.
+
+    Two daemon timers: one for the whole run (``max_seconds + RUN_HARD_GRACE_SECONDS``), one armed
+    when the stop tail of a run that did not complete begins (``STOP_TAIL_CAP_SECONDS +
+    TAIL_HARD_MARGIN_SECONDS``). The executor's wind-up signal calls ``fire`` too. ``fire``
+    writes the live receipt as it stands (``_hard_stop_receipt``) and ends the process; it sends
+    nothing to the provider, control or the guardian, whose own silence, deadline and budget
+    authority stop the group as for a killed driver. ``finish`` is called by the normal path
+    before its own receipt write: exactly one of the two writes the receipt."""
+
+    def __init__(self, receipt_directory, max_seconds, *, timer=threading.Timer, leave=os._exit):
+        self._directory, self._timer, self._leave = receipt_directory, timer, leave
+        self._lock = threading.RLock()
+        self._done = False
+        self._receipt = None
+        self._timers = []
+        self._tail_armed = False
+        self._arm(max_seconds + RUN_HARD_GRACE_SECONDS, HARD_STOP_RUN)
+
+    def _arm(self, seconds, cause):
+        timer = self._timer(seconds, self.fire, (cause,))
+        timer.daemon = True
+        self._timers.append(timer)
+        timer.start()
+
+    def bind(self, receipt):
+        self._receipt = receipt
+
+    def tail(self, complete):
+        if complete or self._tail_armed:
+            return
+        self._tail_armed = True
+        self._arm(STOP_TAIL_CAP_SECONDS + TAIL_HARD_MARGIN_SECONDS, HARD_STOP_TAIL)
+
+    def finish(self):
+        """True when the caller may write the receipt (no hard stop has begun)."""
+        with self._lock:
+            if self._done:
+                return False
+            self._done = True
+            for timer in self._timers:
+                timer.cancel()
+            return True
+
+    def fire(self, cause):
+        with self._lock:
+            if self._done:
+                return
+            self._done = True
+            # The receipt first, the log line apart: a raising log (for example a reentrant
+            # stderr write when the wind-up signal lands mid-write) never costs the receipt.
+            try:
+                _write_receipt(self._directory, _hard_stop_receipt(self._receipt, cause))
+            except Exception:
+                pass
+            try:
+                _LOG.warning("live check hard stop: cause=%s", _closed_token(cause))
+            except Exception:
+                pass
+            self._leave(2)
+
+
+def _ignore_windup():
+    """Until ``run`` installs its handler a wind-up signal is ignored (its default action would
+    end the process with no receipt); the executor's SIGKILL still follows."""
+    try:
+        signal.signal(WINDUP_SIGNAL, signal.SIG_IGN)
+    except (ValueError, OSError):
+        pass
+
+
+def _on_windup(hard_stop):
+    """The executor's wind-up signal writes the receipt and leaves (``HardStop.fire``)."""
+
+    def windup(*_):
+        hard_stop.fire(HARD_STOP_WINDUP)
+
+    try:
+        signal.signal(WINDUP_SIGNAL, windup)
+    except (ValueError, OSError):
+        pass
+
+
 # SIGTERMs the child received while it ran (see ``_defer_sigterm``).
 _SIGTERMS = {"received": 0}
 
@@ -3787,18 +4099,26 @@ def run(session, *, route_id, source_revision, receipt_directory, max_seconds=30
         },
         name="salad-live-started.json",
     )
-    receipt = _drive(
-        session,
-        route_id=route_id,
-        source_revision=source_revision,
-        max_seconds=max_seconds,
-        max_polls=max_polls,
-        sleep=time.sleep,
-        clock=time.monotonic,
-        watch_signals_file=session.config.get(WATCH_SIGNALS_KEY),
-        route_window=session.config.get(ROUTE_WINDOW_KEY),
-        running_observe_seconds=running_observe_interval(session.config.get(RUNNING_OBSERVE_KEY)),
-    )
+    hard_stop = HardStop(receipt_directory, max_seconds)
+    _on_windup(hard_stop)
+    observe_seconds = running_observe_interval(session.config.get(RUNNING_OBSERVE_KEY))
+    try:
+        receipt = _drive(
+            session,
+            route_id=route_id,
+            source_revision=source_revision,
+            max_seconds=max_seconds,
+            max_polls=max_polls,
+            sleep=time.sleep,
+            clock=time.monotonic,
+            watch_signals_file=session.config.get(WATCH_SIGNALS_KEY),
+            route_window=session.config.get(ROUTE_WINDOW_KEY),
+            running_observe_seconds=observe_seconds,
+            monitor=hard_stop,
+        )
+    except BaseException:
+        hard_stop.finish()  # no receipt to write: only its timers are cancelled
+        raise
     try:
         # Beats the guardian took and the largest gap between two of them (ADR 0075).
         receipt["guardian_beats"] = session.beat_record(route_id)
@@ -3806,7 +4126,8 @@ def run(session, *, route_id, source_revision, receipt_directory, max_seconds=30
         receipt["guardian_beats"] = None
     if _SIGTERMS["received"]:
         receipt["sigterm_deferred"] = _SIGTERMS["received"]
-    _write_receipt(receipt_directory, receipt)
+    if hard_stop.finish():
+        _write_receipt(receipt_directory, receipt)
     return receipt
 
 
@@ -3823,6 +4144,7 @@ def main(argv=None):
         else:
             session = None
             _defer_sigterm()
+            _ignore_windup()
             try:
                 session = SaladLiveSession(options.server_config)
                 report = run(

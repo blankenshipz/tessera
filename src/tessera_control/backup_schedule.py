@@ -37,8 +37,17 @@ from . import (
     storage_retention_pacing,
 )
 from .storage_retention_backups import (
+    MAIN_SERIES,
+    SNAPSHOT_DEFERRED_LIVE,
+    SNAPSHOT_DEFERRED_LIVE_REASON,
     _tree_bytes,
+    is_current_bundle,
+    list_backups,
     newest_verified_current,
+    series_of,
+    snapshot_kept,
+    snapshot_released,
+    transition_blocked,
 )
 from .storage_retention_models import (
     AUTO_PREFIX,
@@ -78,6 +87,9 @@ REASON_DEFERRED = "control_db_errors_recent"
 # ADR 0313: the newest verified backup (a deploy's or a scheduled one) is recent enough that a
 # timer pass does not take another. Counted as an up-to-date check, never as a failure.
 REASON_RECENT = "recent_verified_backup"
+# The room prune deferred releasing the pre-migration snapshot because work is live: the backup
+# is refused for that reason (retried like any refusal), not as a bare disk_insufficient.
+REASON_ROOM_DEFERRED_LIVE = "room_prune_deferred_live"
 _UP_TO_DATE = frozenset({"up_to_date", REASON_RECENT})
 # A backup stamped later than this ahead of the pass clock is not trusted as recent.
 _CLOCK_SKEW = timedelta(minutes=5)
@@ -196,9 +208,29 @@ def last_attempt(state_dir: Path) -> dict[str, Any] | None:
     return None
 
 
+def _no_current_backup(policy: RetentionPolicy) -> bool:
+    """True when no control database bundle on disk is at this release's schema (manifests
+    only, nothing hashed): right after a migrating deploy every backup is a schema behind.
+    False when the backup root cannot be read (the normal schedule then applies)."""
+    if policy.backup_root is None:
+        return False
+    try:
+        entries, skipped = list_backups(Path(policy.backup_root), verify=False)
+        if any(item.get("path") == "." for item in skipped):
+            return False
+        root = Path(policy.backup_root)
+        return not any(
+            series_of(c.path) == MAIN_SERIES and is_current_bundle(root, c) for c in entries
+        )
+    except Exception:  # noqa: BLE001 - a scheduling hint only: never raises
+        return False
+
+
 def due(state_dir: Path, policy: RetentionPolicy, now: datetime) -> tuple[bool, str]:
     """``(True, "due")`` once the interval has passed since the last attempt, ``(True, "retry")``
-    an hour after a failure or refusal, else ``(False, "not_due")``."""
+    an hour after a failure or refusal, ``(True, "no_current_backup")`` an hour after any other
+    attempt while no current-schema backup exists (after a migrating deploy the first one is
+    not left waiting a whole interval), else ``(False, "not_due")``."""
     last = last_attempt(state_dir)
     if last is None:
         return True, "due"
@@ -217,6 +249,13 @@ def due(state_dir: Path, policy: RetentionPolicy, now: datetime) -> tuple[bool, 
     )
     if failed and elapsed >= RETRY_AFTER:
         return True, "retry"
+    if (
+        not failed
+        and last.get("reason") != "over_cap"
+        and elapsed >= RETRY_AFTER
+        and _no_current_backup(policy)
+    ):
+        return True, "no_current_backup"
     if not failed and elapsed >= timedelta(hours=policy.scheduled_backup_interval_hours):
         return True, "due"
     return False, "not_due"
@@ -318,14 +357,61 @@ def _prune(
     run: _Pass,
     *,
     apply: bool,
+    transition_free_bytes: Callable[[], int] | None = None,
+    release_room_pin: bool = False,
 ) -> dict[str, Any]:
-    """Prune backups under the retention floor; a refusal is reported, never raised."""
+    """Prune backups under the retention floor; a refusal is reported, never raised.
+
+    ``transition_free_bytes`` replaces the free-space reading the plan's disk-pressure rule
+    compares with ``disk_free_min_bytes``, only when the plan is a migration transition plan
+    (the room prune passes one that reads "below" until the new backup fits); any other plan
+    reads real free space as before. ``release_room_pin`` is set by the room prune of a timer
+    pass alone (a manual pass never releases): a transition plan may then release the pin of an
+    older full bundle older than the floor and, as a last resort for room while nothing is
+    live (``Deps.live``), the newest pre-migration snapshot; after the transition the
+    older-schema full bundles kept as rollback points and, oldest first, current-schema
+    backups older than the strict floor (ADR 0311 amendment; two verified full bundles always
+    stay). While work is live a plan that releases the snapshot is refused here, before any
+    retention receipt is written (``snapshot_release_deferred``).
+
+    The summary carries ``transition_blocked`` whenever the plan noted it, including a plan
+    that deletes nothing."""
     minimum = policy.backup_min_restorable
+    release_room_pin = release_room_pin and run.receipt["trigger"] == "timer"
+    live = run.deps.live or (lambda: storage_retention_pacing.live_work(state_dir))
     try:
         plan = storage_retention.build_plan(
-            state_dir, policy, now=run.now, backups_only=True, min_current_main=minimum
+            state_dir,
+            policy,
+            now=run.now,
+            backups_only=True,
+            min_current_main=minimum,
+            transition_free_bytes=transition_free_bytes,
+            release_room_pin=release_room_pin,
         )
         count = len(plan.deletions())
+        blocked = transition_blocked(plan.skipped)
+        extra: dict[str, Any] = {"transition_blocked": blocked} if blocked else {}
+        kept = snapshot_kept(plan.skipped)
+        if kept and release_room_pin:
+            extra["snapshot_release_refused"] = kept
+        if apply and release_room_pin and snapshot_released(plan.candidates) is not None:
+            try:
+                busy = bool(live())
+            except Exception:  # noqa: BLE001 - unreadable counts as live
+                busy = True
+            if busy:
+                # The apply would refuse for the same reason before deleting anything; deciding
+                # here writes no retention receipt on every hourly retry (n11).
+                return {
+                    "run_id": None,
+                    "status": "refused",
+                    "deleted": 0,
+                    "bytes_freed": 0,
+                    "reason": SNAPSHOT_DEFERRED_LIVE,
+                    "snapshot_release_deferred": SNAPSHOT_DEFERRED_LIVE_REASON,
+                    **extra,
+                }
         if not apply:
             return {
                 "run_id": None,
@@ -334,6 +420,7 @@ def _prune(
                 "bytes_freed": 0,
                 "reason": None,
                 "would_delete": count,
+                **extra,
             }
         if count == 0:
             return {
@@ -342,6 +429,7 @@ def _prune(
                 "deleted": 0,
                 "bytes_freed": 0,
                 "reason": None,
+                **extra,
             }
         result = storage_retention.run(
             state_dir,
@@ -354,22 +442,72 @@ def _prune(
             backups_only=True,
             min_current_main=minimum,
             holding_pass_lock=True,  # an applying pass holds it for its whole writing part
+            transition_free_bytes=transition_free_bytes,
+            release_room_pin=release_room_pin,
+            live=live,
         )
     except Exception as error:  # noqa: BLE001 - a refused or failed prune must not end the pass
-        return {
+        refused: dict[str, Any] = {
             "run_id": None,
             "status": "refused",
             "deleted": 0,
             "bytes_freed": 0,
             "reason": storage_retention._reason(error),
         }
-    return {
+        if refused["reason"] == SNAPSHOT_DEFERRED_LIVE:
+            refused["snapshot_release_deferred"] = SNAPSHOT_DEFERRED_LIVE_REASON
+        return refused
+    summary = {
         "run_id": result.get("run_id"),
         "status": result.get("status"),
         "deleted": len(result.get("deleted", [])),
         "bytes_freed": result.get("bytes_freed", 0),
         "reason": result.get("reason"),
     }
+    if result.get("floor_mode") == "transition":
+        summary["floor_mode"] = "transition"
+        summary["transition_floor"] = result.get("transition_floor")
+        if result.get("transition_unchecked"):
+            summary["transition_unchecked"] = result["transition_unchecked"]
+    if result.get("pin_released"):
+        summary["pin_released"] = result["pin_released"]
+        summary["pin_released_reason"] = result.get("pin_released_reason")
+    for key in (
+        "kept_full",
+        "released_snapshot",
+        "released_current",
+        "snapshot_release_refused",
+        "kept_with_deferred_snapshot",
+    ):
+        if result.get(key):
+            summary[key] = result[key]
+    failed = [f for f in result.get("failed", []) if f.get("reason") == SNAPSHOT_DEFERRED_LIVE]
+    if failed:
+        summary["snapshot_release_deferred"] = SNAPSHOT_DEFERRED_LIVE_REASON
+    if result.get("transition_blocked"):
+        summary["transition_blocked"] = result["transition_blocked"]
+    return summary
+
+
+def _room_reader(
+    policy: RetentionPolicy, root: Path, required: Any, usage: disk_guard.Usage
+) -> Callable[[], int] | None:
+    """For the room prune: free space as the disk-pressure rule should see it, below
+    ``disk_free_min_bytes`` exactly while the new backup's ``required`` bytes do not fit. The
+    plan reads it when it is a migration transition plan (``transition_free_bytes``) and for
+    the room prune's releases (the snapshot, older full bundles, current-schema backups older
+    than the strict floor), and then selects the oldest removable bundles until there is room,
+    and no more; ordinary disk pressure in a strict plan reads real free space. ``None``
+    without a threshold or a known requirement (the plan's own rules then apply, as before)."""
+    threshold = policy.disk_free_min_bytes
+    if threshold is None or type(required) is not int or required <= 0:
+        return None
+
+    def reader() -> int:
+        free = int(disk_guard._measure(root, usage)[1])
+        return min(free, free - required + threshold)
+
+    return reader
 
 
 def _quarantine_step(
@@ -977,11 +1115,32 @@ def _locked_pass(
             if not room.get("ok") and apply and prune_enabled(policy):
                 # Recorded apart from ``retention`` (the post-backup prune), which still runs
                 # once a backup is written: this prune's floor counted only the old backups.
-                run.receipt["room_prune"] = _prune(state_dir, policy, run, apply=True)
+                # In the migration transition (after a migrating deploy, until the strict floor
+                # of current-schema backups is met) the prune selects the oldest removable
+                # bundles until the new backup fits: the transition floor keeps the newest
+                # verified ones, and once a current-schema backup and the pre-migration snapshot
+                # verify, this prune alone may also take the newest older full bundle (ADR 0311
+                # amendment). As a last resort, only when nothing else makes room, it may also
+                # release the newest pre-migration snapshot (two verified full bundles stay,
+                # nothing live) and, once the strict floor holds, older-schema full bundles
+                # and then current-schema backups older than that floor, oldest first.
+                # The reader is read by a transition plan and by those releases.
+                reader = _room_reader(policy, root, room.get("required_bytes"), usage)
+                run.receipt["room_prune"] = _prune(
+                    state_dir,
+                    policy,
+                    run,
+                    apply=True,
+                    transition_free_bytes=reader,
+                    release_room_pin=True,
+                )
                 room = disk_guard.check_backup_room(root, estimate, thresholds, usage=usage)
                 run.receipt["disk"]["required_bytes"] = room.get("required_bytes")
             if not room.get("ok"):
-                status, reason, attempt_backup = "refused", str(room.get("reason")), False
+                reason = str(room.get("reason"))
+                if (run.receipt["room_prune"] or {}).get("snapshot_release_deferred"):
+                    reason = REASON_ROOM_DEFERRED_LIVE  # the real cause, not the bare shortfall
+                status, attempt_backup = "refused", False
             else:
                 run.receipt["pre_prune"] = _pre_prune(
                     state_dir, policy, run, root, estimate, thresholds, usage, apply=apply
@@ -1077,6 +1236,7 @@ __all__ = [
     "Deps",
     "REASON_DEFERRED",
     "REASON_RECENT",
+    "REASON_ROOM_DEFERRED_LIVE",
     "RETRY_AFTER",
     "SCHEDULE_KEEP",
     "SCHEDULE_SUFFIX",

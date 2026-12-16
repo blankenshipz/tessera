@@ -34,6 +34,12 @@ CHILD_DIR_SUFFIX = "-child"
 # before SIGKILL (the live check defers SIGTERM, so this is only a short courtesy).
 POLL_SECONDS = 1.0
 TERMINATE_GRACE_SECONDS = 5.0
+# ADR 0329: before that, a child past its deadline is first asked to wind up: the live check
+# answers this signal by writing its receipt as it stands and leaving (its ``HardStop``; the
+# same number as ``salad_live_check.WINDUP_SIGNAL``). Sent to the leader only. A child that does
+# not handle it (an older live check) ends at once or ignores it; SIGTERM and SIGKILL follow.
+WINDUP_SIGNAL = signal.SIGUSR1
+WINDUP_GRACE_SECONDS = 20.0
 REAP_SECONDS = 5.0
 _MARKER_CAP = 65536
 _TAIL_CAP = 65536
@@ -65,6 +71,33 @@ def _proc_stat(pid: int) -> tuple[str, int, int] | None:
         return fields[0].decode("ascii"), int(fields[2]), int(fields[19])
     except (IndexError, ValueError, UnicodeDecodeError):
         return None
+
+
+def _group_has_members(group: int) -> bool:
+    """Whether any process is still in process group and session ``group`` (``/proc`` scan).
+
+    While one is, the kernel cannot hand ``group`` out as a new process id, so the group can
+    be signalled even after its leader has gone without ever reaching a reused id."""
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return False
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as handle:
+                raw = handle.read(4096)
+            fields = raw[raw.rfind(b")") + 2 :].split()
+            if (
+                int(fields[2]) == group
+                and int(fields[3]) == group
+                and fields[0] not in (b"Z", b"X")
+            ):
+                return True
+        except (OSError, IndexError, ValueError):
+            continue
+    return False
 
 
 def _cmdline(pid: int) -> list[str] | None:
@@ -242,15 +275,46 @@ class LiveChild:
             return False
         return True
 
+    def _windup(self, seconds: float, poll_seconds: float) -> bool:
+        """Ask the leader to write its receipt and leave; True when it is gone within
+        ``seconds``. Signalled only while it is still the same process."""
+        if not self.same_process():
+            return not self.alive()
+        try:
+            os.kill(self.pid, WINDUP_SIGNAL)
+        except (ProcessLookupError, PermissionError):
+            return not self.alive()
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if not self.alive():
+                return True
+            time.sleep(min(poll_seconds, 0.1))
+        return not self.alive()
+
     def terminate(
         self,
         *,
         grace_seconds: float | None = None,
         poll_seconds: float = POLL_SECONDS,
+        windup_seconds: float | None = None,
     ) -> None:
-        """SIGTERM the child's process group, then SIGKILL after a short grace; bounded."""
+        """Ask the child to wind up (it writes its receipt), then SIGTERM its process group,
+        then SIGKILL after a short grace; bounded."""
         if grace_seconds is None:
             grace_seconds = TERMINATE_GRACE_SECONDS
+        if windup_seconds is None:
+            windup_seconds = WINDUP_GRACE_SECONDS
+        if windup_seconds > 0 and self._windup(windup_seconds, poll_seconds):
+            # The leader left on the wind-up; anything it started is still ended with it.
+            if _group_has_members(self.pid):
+                try:
+                    os.killpg(self.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                end = time.monotonic() + REAP_SECONDS
+                while _group_has_members(self.pid) and time.monotonic() < end:
+                    time.sleep(0.05)
+            return
         if not self._signal_group(signal.SIGTERM):
             self.alive()  # reap, if it is ours
             return

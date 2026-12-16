@@ -503,24 +503,91 @@ _STDERR_CLASS = re.compile(r"(?:[a-z_][a-z0-9_]*\.)*([A-Z][A-Za-z0-9_]{0,63})(?:
 LIVE_CHECK_STDERR_UNCLASSIFIED = "stderr_unclassified"
 
 
+# ADR 0329: the live check's own fixed-shape stderr lines, reduced to closed tokens. Each
+# captured field must be in its closed vocabulary; anything else is not classified.
+_STDERR_REFUSED = re.compile(
+    r"salad request refused before the provider call: operation=([a-z_]{1,32}) "
+    r"detail=([a-z0-9_]{1,48}) error_type=[A-Za-z_][A-Za-z0-9_]{0,63}(?: cause=([a-z_]{1,48}))?"
+)
+_STDERR_TAIL_WAIT = re.compile(
+    r"live check stop tail waiting: reason=([a-z_]{1,48}) seconds=[0-9]{1,7}"
+)
+_STDERR_HARD_STOP = re.compile(r"live check hard stop: cause=([a-z_]{1,32})")
+_STDERR_SLOW_WRITE = re.compile(r"slow_write_transaction op=[a-z_]{1,48} held_ms=[0-9]{1,9}")
+_STDERR_OPERATIONS = frozenset(
+    {"create_stopped", "start", "stop", "delete", "read_group", "read_instance"}
+)
+LIVE_CHECK_STDERR_SLOW_WRITE = "slow_write_transaction"
+_CAUSES = frozenset({"preflight_stale", "claim_conflict", "claim_conflict_after_reread"})
+_STDERR_TOKEN_KINDS_CAP = 24
+
+
+def _stderr_line_token(line: str) -> str | None:
+    """The closed token of one fixed-shape live check stderr line, else None.
+
+    ``refused_before_call.<operation>.<detail>`` (the trusted server refused a claimed request
+    before the provider call: ``salad_presend.SERVER_PRESEND``), ``stop_tail_waiting.<reason>``
+    (``salad_live_check.TAIL_WAIT_REASONS``), ``hard_stop.<cause>`` (``HARD_STOP_CAUSES``) and
+    ``slow_write_transaction``. Only vocabulary members are ever returned, never line text."""
+    from . import salad_presend
+    from .salad_live_check import HARD_STOP_CAUSES, TAIL_WAIT_REASONS
+
+    match = _STDERR_REFUSED.fullmatch(line)
+    if match:
+        operation, detail, cause = match.groups()
+        if operation not in _STDERR_OPERATIONS or detail not in salad_presend.SERVER_PRESEND:
+            return None
+        if cause is None:
+            return f"refused_before_call.{operation}.{detail}"
+        # ADR 0330: which recheck refused (``salad_server.RECHECK_CAUSES``).
+        return f"refused_before_call.{operation}.{detail}.{cause}" if cause in _CAUSES else None
+    match = _STDERR_TAIL_WAIT.fullmatch(line)
+    if match:
+        return (
+            f"stop_tail_waiting.{match.group(1)}" if match.group(1) in TAIL_WAIT_REASONS else None
+        )
+    match = _STDERR_HARD_STOP.fullmatch(line)
+    if match:
+        return f"hard_stop.{match.group(1)}" if match.group(1) in HARD_STOP_CAUSES else None
+    if _STDERR_SLOW_WRITE.match(line):
+        return LIVE_CHECK_STDERR_SLOW_WRITE
+    return None
+
+
+def _stderr_lines(stderr: bytes | None) -> list[str]:
+    tail = (stderr or b"")[-_REPORT_SCAN_BYTES:]
+    return [
+        line
+        for line in (raw.decode("ascii", "replace").strip() for raw in tail.splitlines())
+        if line
+    ]
+
+
 def live_check_stderr_class(stderr: bytes | None) -> str | None:
     """The exception class name the live check's stderr ended with, else a fixed code.
 
-    None for empty stderr. Only a class-name token is ever taken (the last line shaped like
-    ``module.ClassName: ...`` or ``ClassName``); its message, other lines and any value are
-    dropped, so nothing the child printed is echoed."""
-    tail = (stderr or b"")[-_REPORT_SCAN_BYTES:]
-    if not tail.strip():
+    None for empty stderr. Only a closed token is ever taken from the last line: a class name
+    (a line shaped like ``module.ClassName: ...`` or ``ClassName``) or the token of one of the
+    live check's own fixed-shape lines (``_stderr_line_token``). Its message, other lines and
+    any value are dropped, so nothing the child printed is echoed."""
+    lines = _stderr_lines(stderr)
+    if not lines:
         return None
-    for raw in reversed(tail.splitlines()):
-        line = raw.decode("ascii", "replace").strip()
-        if not line:
-            continue
-        match = _STDERR_CLASS.fullmatch(line)
-        if match:
-            return match.group(1)
-        break
-    return LIVE_CHECK_STDERR_UNCLASSIFIED
+    match = _STDERR_CLASS.fullmatch(lines[-1])
+    if match:
+        return match.group(1)
+    return _stderr_line_token(lines[-1]) or LIVE_CHECK_STDERR_UNCLASSIFIED
+
+
+def live_check_stderr_tokens(stderr: bytes | None) -> dict[str, int]:
+    """How often each closed token (``_stderr_line_token``) appears in the scanned stderr tail,
+    with every other line counted under ``stderr_unclassified``. Bounded kinds; never text."""
+    counts: dict[str, int] = {}
+    for line in _stderr_lines(stderr):
+        token = _stderr_line_token(line) or LIVE_CHECK_STDERR_UNCLASSIFIED
+        if token in counts or len(counts) < _STDERR_TOKEN_KINDS_CAP:
+            counts[token] = counts.get(token, 0) + 1
+    return counts
 
 
 LIVE_CHECK_MODULE = "tessera_control.salad_live_check"
@@ -578,11 +645,16 @@ class LiveCheckRunner:
     def wait(self, child, receipt_dir: Path):
         """Wait for a started or adopted child; then the receipt exactly as a finish reads it.
 
-        Past its deadline the child's process group is terminated and ``RouteTimeout`` raised."""
+        Past its deadline the child is asked to wind up (it writes its receipt as it stands,
+        ADR 0329) and its process group is terminated. A receipt it left is finished like any
+        other (it is never ``passed`` and is held for the guardian's confirmed stop); with no
+        receipt ``RouteTimeout`` is raised as before."""
         from . import salad_live_child
 
         if not child.wait(poll_seconds=self.poll_seconds):
-            raise RouteTimeout
+            if read_receipt(receipt_dir) is None:
+                raise RouteTimeout
+            _LOG.warning("live check terminated at its bound: receipt_preserved")
         return live_check_result(
             receipt_dir,
             salad_live_child.read_tail(child.stdout_path, _REPORT_SCAN_BYTES),
@@ -597,6 +669,14 @@ def live_check_result(receipt_dir: Path, stdout: bytes | None, stderr: bytes | N
         # The child's stderr is otherwise discarded; keep only its closed class so a failed
         # cancel or an unexpected exit is diagnosable without echoing any text.
         _LOG.warning("live check stderr: %s", stderr_class)
+        tokens = live_check_stderr_tokens(stderr)
+        if set(tokens) - {LIVE_CHECK_STDERR_UNCLASSIFIED}:
+            # ADR 0329: the live check's own fixed-shape lines as closed tokens with counts, so
+            # a refused request or a waiting tail is named instead of ``stderr_unclassified``.
+            _LOG.warning(
+                "live check stderr tokens: %s",
+                " ".join(f"{token}={count}" for token, count in sorted(tokens.items())),
+            )
     receipt = read_receipt(receipt_dir)
     if receipt is None:
         detail = live_check_exit_detail(stdout)
