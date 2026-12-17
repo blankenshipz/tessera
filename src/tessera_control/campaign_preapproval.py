@@ -589,14 +589,65 @@ def evaluate(
         cents = _stage_exposure(connection, campaign, stage_key, attempt["provider_id"]) or 0
         if cents < 1 or cents > pre["max_attempt_cents"]:
             return Verdict(ATTEMPT_CAP, pre, digest, cents, attempt["attempt"])
-        used = connection.execute(
-            "SELECT COALESCE(SUM(cents),0) AS c FROM campaign_review_preapproval_uses "
-            "WHERE preapproval_id=? AND kind='plan'",
-            (pre["id"],),
-        ).fetchone()["c"]
+        used, _released = plan_cents_counted(connection, pre["id"])
         if used + cents > pre["max_total_cents"]:
             return Verdict(TOTAL_CAP, pre, digest, cents, attempt["attempt"])
     return Verdict(None, pre, digest, cents, attempt["attempt"])
+
+
+# ADR 0044 amendment (2026-12-16): attempt statuses after which an attempt's money is final.
+# Mirrors ``campaign_runner.TERMINAL_ATTEMPT`` (imported there would be circular).
+_FINAL_ATTEMPT = frozenset(
+    {"succeeded", "failed_transient", "failed_permanent", "unknown", "refused_budget", "cancelled"}
+)
+
+
+def plan_use_released(attempt: Any) -> bool:
+    """Whether a prior plan use's approved cents no longer count against ``max_total_cents``:
+    only when its attempt is terminal and settled exactly 0 on a basis that proves nothing was
+    spent (``ZERO_ONLY_BASES``). No attempt row, a non-final status, a held or provisional
+    amount, any non-zero settlement, or a zero on any other basis keeps the full cents."""
+    from .campaign_settlement import ZERO_ONLY_BASES
+
+    if attempt is None:
+        return False
+    return (
+        attempt["status"] in _FINAL_ATTEMPT
+        and attempt["settled_cents"] is not None
+        and int(attempt["settled_cents"]) == 0
+        and attempt["settlement_basis"] in ZERO_ONLY_BASES
+    )
+
+
+def _plan_uses(connection: sqlite3.Connection, preapproval_id: str) -> list[Any]:
+    """Each plan use of a pre-approval with its own attempt's money state (None when absent)."""
+    return connection.execute(
+        """SELECT u.id AS use_id, u.cents AS cents, a.id AS attempt_row,
+        a.status AS status, a.settled_cents AS settled_cents,
+        a.settlement_basis AS settlement_basis
+        FROM campaign_review_preapproval_uses u
+        LEFT JOIN campaign_stage_attempts a ON a.campaign_id = u.campaign_id
+            AND a.stage_key = u.stage_key AND a.attempt = u.attempt
+        WHERE u.preapproval_id=? AND u.kind='plan' ORDER BY u.created_at, u.id""",
+        (preapproval_id,),
+    ).fetchall()
+
+
+def plan_cents_counted(connection: sqlite3.Connection, preapproval_id: str) -> tuple[int, int]:
+    """(counted, released) plan cents of a pre-approval, read in the caller's transaction.
+
+    ``counted`` is what ``max_total_cents`` is checked against: the approved cents of every
+    prior plan use, except a use whose attempt ended proven to have spent nothing
+    (``plan_use_released``), which counts 0; ``released`` is the sum of those. Fail closed: a
+    use whose attempt cannot be read counts in full."""
+    counted = released = 0
+    for row in _plan_uses(connection, preapproval_id):
+        cents = int(row["cents"])
+        if row["attempt_row"] is not None and plan_use_released(row):
+            released += cents
+        else:
+            counted += cents
+    return counted, released
 
 
 # -- review pre-approval under an owner-signed delegation (ADR 0150) -------------------
@@ -1021,6 +1072,13 @@ def authorize_delegated(
 # -- reads for receipts and the approve event ---------------------------------------
 
 
+def _resolution(use: Any, released: dict[str, int]) -> dict[str, Any]:
+    entry = {k: use[k] for k in use.keys() if k != "id"}
+    if use["id"] in released:
+        entry["released_cents"] = released[use["id"]]
+    return entry
+
+
 def preapproval_summary(connection: sqlite3.Connection, campaign_id: str) -> list[dict[str, Any]]:
     rows = connection.execute(
         "SELECT * FROM campaign_review_preapprovals WHERE campaign_id=? ORDER BY created_at, id",
@@ -1029,10 +1087,18 @@ def preapproval_summary(connection: sqlite3.Connection, campaign_id: str) -> lis
     result = []
     for row in rows:
         uses = connection.execute(
-            """SELECT kind, subject_id, attempt, review_digest, cents, decision_class
+            """SELECT id, kind, subject_id, attempt, review_digest, cents, decision_class
             FROM campaign_review_preapproval_uses WHERE preapproval_id=? ORDER BY created_at, id""",
             (row["id"],),
         ).fetchall()
+        # ADR 0044 amendment (2026-12-16): a plan use whose attempt ended proven to have spent
+        # nothing no longer counts against the total. Shown only where it applies, so every
+        # other receipt keeps its shape.
+        released = {
+            u["use_id"]: int(u["cents"])
+            for u in _plan_uses(connection, row["id"])
+            if u["attempt_row"] is not None and plan_use_released(u) and int(u["cents"]) > 0
+        }
         # ADR 0150: a pre-approval the platform recorded under an owner-signed delegation names
         # that delegation and its terms digest (never the person who signed it).
         approval = connection.execute(
@@ -1067,7 +1133,8 @@ def preapproval_summary(connection: sqlite3.Connection, campaign_id: str) -> lis
                 "max_attempt_cents": row["max_attempt_cents"],
                 "max_total_cents": row["max_total_cents"],
                 "expires_at": row["expires_at"],
-                "resolutions": [dict(u) for u in uses],
+                "resolutions": [_resolution(u, released) for u in uses],
+                **({"released_cents": sum(released.values())} if released else {}),
             }
         )
     return result

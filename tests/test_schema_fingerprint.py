@@ -44,6 +44,7 @@ FRESH_SCHEMA_FINGERPRINTS: dict[int, str] = {
     # triggers on campaign_salad_stages (its migration re-runs the clock schema, so upgraded
     # databases converge). No release ever carried the earlier value e44b91d3...
     97: "ec2ef1cb101ffafbd757e3c41bed355ded5cc16c9dd182eeacd7b28e2089d41a",
+    98: "8c1693ec980a2a28898ca88f5219d1f295ee831834dad6d33d21ab53e852e32a",
 }
 
 

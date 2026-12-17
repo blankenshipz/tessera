@@ -5,6 +5,14 @@ does not create release tags, a supported binary release or compatibility promis
 
 ## Unreleased
 
+## 0.150.2 (2026-12-17)
+
+- Review pre-approval total (ADR 0044 amendment 2026-12-16): an earlier plan use counts 0 against `max_total_cents` only when its attempt is terminal and settled exactly 0 on `local_zero`, `unclaimed_zero` or `provider_absent_zero`; every other case still counts in full. No cap is raised. Receipts show `released_cents` only where a release applies.
+- Late charge on a zero-only settlement (ADR 0044 amendment 2026-12-16): `apply_late_charge` still records any real charge, and now relabels a `local_zero`, `unclaimed_zero` or `provider_absent_zero` basis `human_charge` in the same write, so an attempt that carried a charge is never again counted as proven zero against a pre-approval total. The amendment states the residual: a charge recorded after a later attempt was approved can put real settled money above `max_total_cents` once; the campaign cap, per-attempt cap and project limit still bind.
+- Schema 98: partial index `events_salad_proxy_claim_by_nonce`, so the Salad claim and use-time recheck lookups seek instead of scanning every claim. The runner's silent-clock, hung-end and lease-lapse reason reads use `+project_id` (same rows; type index instead of the whole project log). Needs the usual pre-deploy backup.
+- Slow `command_write` / `command_write_held` lines carry `wait_ms`, `body_ms`, `commit_ms` and `site=`; the executor stderr classifier still reads them as `slow_write_transaction`.
+- `campaign failure-table` totals add `charged_attempts`, `charged_failed` and `charged_failure_rate` (the go rule's numbers); existing fields unchanged.
+
 ## 0.150.1 (2026-12-15)
 
 - The live check's stop tail ends on a fenced lease plus control's own confirmed stop (ADR 0329; no schema, migration, setting or guardian change). A run that did not complete, whose lease control fenced and whose exact group control's observe reads stopped with all four counts zero twice in a row, used to hold its route until the route window when the guardian's confirmation did not arrive; it now leaves in two passes with `stop_tail_ended: lease_fenced_provider_stopped`. A fenced driver whose own reads the trusted server refuses three times in a row leaves with `lease_fenced_reads_refused` and `stop_tail_bounded`, so the executor holds the outcome for the guardian's confirmed stop. Retained output and completed runs are never cut short. Restart the executor.

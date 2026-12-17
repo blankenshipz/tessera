@@ -146,3 +146,56 @@ def test_cli_errors(owner_header, capsys):
     assert code == 2 and "campaign-id" in out.err
     code, out = _run(["--project-id", "p", "--since", "bad", *header], FakeTransport({}), capsys)
     assert code == 2
+
+
+# -- the reliability go rule's own numbers (charged attempts) ---------------------------------
+
+
+def test_dec16_campaign_has_no_charged_attempt():
+    """Create refused before the call (0 c), then a delegation decline (0 c): the old rate reads
+    1.0, the go rule's numbers read zero charged and no rate."""
+    payload = _campaign(
+        _attempt("g1", "failed_transient", "infra_salad_create_not_sent", cents=0),
+        _attempt("g1", "failed_permanent", "review_declined_by_delegation", cents=0, attempt=2),
+    )
+    totals = build_failure_table([payload])["totals"]
+    assert totals["failure_rate"] == 1.0  # unchanged
+    assert totals["charged_attempts"] == 0 and totals["charged_failed"] == 0
+    assert totals["charged_failure_rate"] is None
+    assert "charged failure rate: n/a" in render_text(build_failure_table([payload]))
+
+
+def test_smoke149_five_campaigns_yield_five_charged_and_two_charged_failed():
+    def campaign(cid, *attempts):
+        return {"id": cid, "status": "done", "attempts": list(attempts)}
+
+    payloads = [
+        campaign("c00", _attempt("g1", "succeeded", cents=13)),
+        campaign("c01", _attempt("g1", "succeeded", cents=13)),
+        campaign("c02", _attempt("g1", "succeeded", cents=13)),
+        campaign(
+            "c03",
+            _attempt("g1", "failed_transient", "infra_salad_create_not_sent", cents=0),
+            _attempt("g1", "failed_transient", "infra_salad_create_not_sent", cents=0, attempt=2),
+            _attempt("g1", "cancelled", "cancelled", cents=13, attempt=3),
+        ),
+        campaign("c04", _attempt("g1", "failed_permanent", "salad_not_passed", cents=13)),
+    ]
+    table = build_failure_table(payloads)
+    totals = table["totals"]
+    assert totals["charged_attempts"] == 5 and totals["charged_failed"] == 2
+    assert totals["charged_failure_rate"] == 0.4
+    # The existing fields keep their meaning: the cancelled attempt is not a failure there.
+    assert totals["failed_attempts"] == 3 and totals["cancelled_attempts"] == 1
+    assert "charged attempts: 5  charged failed: 2  charged failure rate: 40.0%" in render_text(
+        table
+    )
+
+
+def test_an_unsettled_or_boolean_amount_is_not_charged():
+    payload = _campaign(
+        _attempt("g1", "running", cents=None),
+        _attempt("g1", "failed_transient", cents=True, attempt=2),
+    )
+    totals = build_failure_table([payload])["totals"]
+    assert totals["charged_attempts"] == 0

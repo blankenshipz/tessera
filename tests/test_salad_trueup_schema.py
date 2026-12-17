@@ -29,9 +29,9 @@ def _objects(connection: sqlite3.Connection) -> dict[str, str]:
     }
 
 
-def test_latest_schema_version_is_the_salad_trueup_step():
-    assert LATEST_SCHEMA_VERSION == 97
-    assert SALAD_TRUEUP_SCHEMA_VERSION == LATEST_SCHEMA_VERSION
+def test_the_salad_trueup_step_is_schema_97():
+    assert SALAD_TRUEUP_SCHEMA_VERSION == 97
+    assert LATEST_SCHEMA_VERSION >= SALAD_TRUEUP_SCHEMA_VERSION
 
 
 def test_fresh_database_has_the_four_tables_and_they_are_empty(tmp_path):
@@ -39,7 +39,8 @@ def test_fresh_database_has_the_four_tables_and_they_are_empty(tmp_path):
     initialize_state(state)
     connection = _connect(state / "tessera.sqlite3")
     try:
-        assert connection.execute("SELECT schema_version FROM schema_meta").fetchone()[0] == 97
+        version = connection.execute("SELECT schema_version FROM schema_meta").fetchone()[0]
+        assert version == LATEST_SCHEMA_VERSION
         for table in TABLES:
             assert connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0  # noqa: S608
         triggers = {name for name, sql in _objects(connection).items() if sql and "TRIGGER" in sql}
@@ -71,8 +72,8 @@ def test_schema_96_database_migrates_to_97_with_fresh_parity_and_no_other_change
         before = _table_shapes(connection)
     finally:
         connection.close()
-    assert migrate_database(path, _connect) == 97
-    assert migrate_database(path, _connect) == 97  # a second run is a no-op
+    assert migrate_database(path, _connect) == LATEST_SCHEMA_VERSION
+    assert migrate_database(path, _connect) == LATEST_SCHEMA_VERSION  # a second run is a no-op
     fresh = sqlite3.connect(":memory:")
     try:
         _create_schema(fresh)

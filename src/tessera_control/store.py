@@ -30,7 +30,12 @@ from .approval_trust import (
     require_decision_actor,
 )
 from .migrations import LATEST_SCHEMA_VERSION, migrate_database, plan_digest
-from .sqlite_diagnostics import log_connection_pragmas_once, log_if_slow, log_wal_size_if_large
+from .sqlite_diagnostics import (
+    caller_site,
+    log_connection_pragmas_once,
+    log_if_slow,
+    log_wal_size_if_large,
+)
 
 SCHEMA_VERSION = LATEST_SCHEMA_VERSION
 DATABASE_NAME = "tessera.sqlite3"
@@ -244,7 +249,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
             schema_version INTEGER NOT NULL
         );
-        INSERT INTO schema_meta (singleton, schema_version) VALUES (1, 97);
+        INSERT INTO schema_meta (singleton, schema_version) VALUES (1, 98);
 
         CREATE TABLE organizations (
             id TEXT PRIMARY KEY,
@@ -539,6 +544,34 @@ def _create_schema(connection: sqlite3.Connection) -> None:
     from .salad_trueup_schema import create_salad_trueup_schema
 
     create_salad_trueup_schema(connection)
+    from .salad_claim_lookup import create_salad_claim_nonce_indexes
+
+    create_salad_claim_nonce_indexes(connection)
+
+
+def command_write_detail(
+    started: float,
+    locked: float | None,
+    commit_started: float | None,
+    committed: float | None,
+    ended: float,
+) -> str:
+    """``wait_ms body_ms commit_ms site`` of a slow ``_mutate``: timings and a code location
+    only, never SQL, the request path or data. ``-`` marks a phase that never ran (no lock was
+    taken, or the command failed before its COMMIT); a COMMIT that raised ends at ``ended``.
+    The three fields need not sum to ``held_ms``: ``ended`` is taken before the connection
+    closes, and a failed command's ``body_ms`` includes its rollback and denial record."""
+
+    def ms(start: float | None, end: float | None) -> str:
+        return "-" if start is None or end is None else f"{max(end - start, 0) * 1000:.0f}"
+
+    body_end = commit_started if commit_started is not None else ended
+    commit_end = committed if committed is not None else ended
+    return (
+        f"wait_ms={ms(started, locked if locked is not None else ended)} "
+        f"body_ms={ms(locked, body_end)} commit_ms={ms(commit_started, commit_end)} "
+        f"site={caller_site(('store.py',))}"
+    )
 
 
 def _lock_wait_ran_out(error: sqlite3.Error) -> bool:
@@ -1661,6 +1694,8 @@ class Store:
         recovery_state: str | None = None
         write_started = time.monotonic()
         write_locked: float | None = None
+        commit_started: float | None = None
+        committed: float | None = None
         try:
             connection.execute("BEGIN IMMEDIATE")
             write_locked = time.monotonic()
@@ -1735,7 +1770,9 @@ class Store:
                     utc_now(),
                 ),
             )
+            commit_started = time.monotonic()
             connection.execute("COMMIT")
+            committed = time.monotonic()
             return status, response
         except Exception as error:
             if connection.in_transaction:
@@ -1760,16 +1797,25 @@ class Store:
                 _LOG.warning("Denial record failed; the refusal is still raised.", exc_info=True)
             raise
         finally:
+            ended = time.monotonic()
             if lineage_token is not None:
                 _EVENT_LINEAGE.reset(lineage_token)
             connection.close()
-            log_if_slow("command_write", write_started)
+
+            # Where a slow write spent its time: the wait for the lock, the command body, the
+            # COMMIT, and the code site that issued it (never the path, which names resources).
+            def timings() -> str:
+                return command_write_detail(
+                    write_started, write_locked, commit_started, committed, ended
+                )
+
+            log_if_slow("command_write", write_started, detail=timings)
             # Waiting for and holding the write lock both age leases and heartbeats (item 2).
             control_stall.note_monotonic(write_started)
             # ``command_write`` includes the wait for the lock; this one starts once the write
             # owns it, so a slow line names a holder rather than a waiter (ADR 0258).
             if write_locked is not None:
-                log_if_slow("command_write_held", write_locked)
+                log_if_slow("command_write_held", write_locked, detail=timings)
 
     @staticmethod
     def _project(

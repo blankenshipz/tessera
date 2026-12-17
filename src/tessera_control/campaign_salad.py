@@ -205,6 +205,20 @@ SILENT_NEVER_SENT = "executor_silent_never_sent"
 # Events after which a campaign is forward-legal again: the silent clock restarts there, so
 # time spent blocked or paused (when the executor was not allowed to report) never counts.
 RESUME_EVENTS = ("campaign.unblocked", "campaign.approved")
+# Per-tick runner reads of a campaign's own events. ``+project_id`` keeps the project filter
+# but stops SQLite from choosing ``events_by_project_cursor`` (every event of the project) over
+# ``events_by_type_cursor`` (only the named event types): same rows, a seek instead of a
+# project-wide scan on every tick of an executing attempt.
+SILENT_CLOCK_RESUMES_SQL = (
+    "SELECT created_at, json_extract(payload_json,'$.at') AS at FROM events "
+    f"WHERE +project_id=? AND event_type IN ({','.join('?' for _ in RESUME_EVENTS)}) "
+    "AND json_extract(payload_json,'$.campaign_id')=?"
+)
+HUNG_END_REQUESTED_SQL = (
+    "SELECT 1 AS one FROM events WHERE +project_id=? AND event_type=? "
+    "AND json_extract(payload_json,'$.campaign_id')=? "
+    "AND json_extract(payload_json,'$.attempt_id')=? LIMIT 1"
+)
 # One event per attempt whose route already shows provider-confirmed termination when the
 # silent window passed: the attempt waits for the executor's import instead of going unknown.
 IMPORT_AWAITED_EVENT = "campaign.salad_import_awaited"
@@ -2961,9 +2975,7 @@ class SaladStageDriver:
 
         return (
             self.runner._one(
-                """SELECT 1 AS one FROM events WHERE project_id=? AND event_type=?
-                AND json_extract(payload_json,'$.campaign_id')=?
-                AND json_extract(payload_json,'$.attempt_id')=? LIMIT 1""",
+                HUNG_END_REQUESTED_SQL,
                 (ctx.campaign["project_id"], HUNG_END_EVENT, ctx.campaign["id"], attempt["id"]),
             )
             is not None
@@ -2992,11 +3004,8 @@ class SaladStageDriver:
         last return to a forward-legal state if later. While blocked or paused the executor may
         not report forward progress, so that time is never counted (v0.104.0)."""
         start = _parse_utc(row["updated_at"])
-        marks = ",".join("?" for _ in RESUME_EVENTS)
         for event in self.runner._rows(
-            f"""SELECT created_at, json_extract(payload_json,'$.at') AS at FROM events
-            WHERE project_id=? AND event_type IN ({marks})
-            AND json_extract(payload_json,'$.campaign_id')=?""",
+            SILENT_CLOCK_RESUMES_SQL,
             (ctx.campaign["project_id"], *RESUME_EVENTS, ctx.campaign["id"]),
         ):
             try:

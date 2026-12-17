@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from .execution_targets import require_admission_hook
 from .remote_execution_hooks import RouteHooks
 from .remote_execution_models import derived_salad_argv
+from .salad_claim_lookup import SALAD_CLAIM_NONCE_SQL
 from .salad_workload_contract import capability_network_matches
 from .store import Conflict, Forbidden, _parse_utc, canonical_digest
 
@@ -198,11 +199,8 @@ class SaladRouteHooks(RouteHooks):
             or preflight_refusal(preflight, action, state["provider_id"]) is not None
         ):
             raise Conflict("Fresh exact Salad target preflight required.")
-        claimed = db.execute(
-            "SELECT 1 FROM events WHERE event_type='salad_proxy.claim' "
-            "AND json_extract(payload_json,'$.nonce')=?",
-            (effect_id,),
-        ).fetchone()
+        # Served by the schema 98 partial index on the claim nonce (a seek, not a scan).
+        claimed = db.execute(SALAD_CLAIM_NONCE_SQL, (effect_id,)).fetchone()
         if recheck:
             if not claimed:
                 raise Conflict("Salad proxy has no committed claim.")

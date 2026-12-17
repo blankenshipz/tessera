@@ -133,6 +133,29 @@ def test_a_late_charge_attaches_without_reopening(db):
         apply_late_charge(db, "a1", delta_cents=0, charged_total=70, now=NOW)
 
 
+@pytest.mark.parametrize("basis", ["local_zero", "unclaimed_zero", "provider_absent_zero"])
+def test_a_late_charge_on_a_zero_only_basis_is_recorded_and_relabelled(db, basis):
+    """Real money is always recordable; the zero-only label it contradicts becomes
+    ``human_charge`` in the same write, so the attempt is never again read as proven zero."""
+    db.execute(
+        """UPDATE campaign_stage_attempts SET settled_cents=0, settlement_basis=?,
+        settlement_request_digest='d' WHERE id='a1'""",
+        (basis,),
+    )
+    db.execute("UPDATE campaigns SET held_cents=0 WHERE id='c1'")
+    apply_late_charge(db, "a1", delta_cents=13, charged_total=13, now=NOW)
+    attempt, campaign = _state(db)
+    assert (attempt["settled_cents"], attempt["settlement_basis"]) == (13, "human_charge")
+    assert attempt["settlement_request_digest"] == "d"  # never reopened
+    assert campaign["settled_cents"] == 13
+
+
+def test_a_late_charge_keeps_a_final_non_zero_basis(db):
+    _settle(db, cents=50, basis="provider_billed")
+    apply_late_charge(db, "a1", delta_cents=5, charged_total=55, now=NOW)
+    assert _state(db)[0]["settlement_basis"] == "provider_billed"
+
+
 def test_a_late_charge_needs_a_settlement(db):
     with pytest.raises(Conflict):
         apply_late_charge(db, "a1", delta_cents=5, charged_total=5, now=NOW)

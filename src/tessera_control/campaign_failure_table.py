@@ -16,6 +16,10 @@ Definitions:
   unparseable or run backwards counts as unknown minutes, shown apart from the sum.
 * Cents spent is the sum of `settled_cents` on failed attempts. A failed attempt with no settled
   amount yet is counted as unsettled, not as zero.
+* Charged attempts are those with a settled amount above 0 cents, whatever their status; a
+  charged failure is a charged attempt whose status is not `succeeded` (a charged cancelled
+  attempt counts). These are the reliability go rule's own numbers; 0-cent attempts are in
+  neither. They sit beside the failure rate above and change none of its fields.
 """
 
 from __future__ import annotations
@@ -82,9 +86,14 @@ def _finish(bucket: dict[str, Any]) -> dict[str, Any]:
     return bucket
 
 
+def _charged(attempt: dict) -> bool:
+    cents = attempt.get("settled_cents")
+    return isinstance(cents, int) and not isinstance(cents, bool) and cents > 0
+
+
 def build_failure_table(campaign_payloads: list[dict]) -> dict:
     """Aggregate the `attempts` of campaign reads (the `GET /campaigns/{id}` shape)."""
-    total = succeeded = cancelled = 0
+    total = succeeded = cancelled = charged = charged_failed = 0
     failed_total = _new_bucket()
     by_row: dict[tuple[str, str], dict[str, Any]] = {}
     by_class: dict[str, dict[str, Any]] = {}
@@ -98,6 +107,9 @@ def build_failure_table(campaign_payloads: list[dict]) -> dict:
                 continue
             total += 1
             status = attempt.get("status")
+            if _charged(attempt):
+                charged += 1
+                charged_failed += status != "succeeded"
             if status == "succeeded":
                 succeeded += 1
             elif status == "cancelled":
@@ -125,6 +137,9 @@ def build_failure_table(campaign_payloads: list[dict]) -> dict:
             "cancelled_attempts": cancelled,
             "failed_attempts": failed,
             "failure_rate": round(failed / total, 4) if total else None,
+            "charged_attempts": charged,
+            "charged_failed": charged_failed,
+            "charged_failure_rate": round(charged_failed / charged, 4) if charged else None,
             **{k: v for k, v in _finish(failed_total).items() if k != "attempts"},
         },
         "classes": classes,
@@ -132,6 +147,7 @@ def build_failure_table(campaign_payloads: list[dict]) -> dict:
         "definitions": {
             "failed_statuses": sorted(FAILED_STATUSES),
             "minutes_lost": "created_at to updated_at of each failed attempt",
+            "charged": "settled_cents > 0; a charged failure is charged and not succeeded",
         },
     }
 
@@ -163,10 +179,17 @@ def render_text(table: dict) -> str:
     """The table as plain text: totals, then the per-class summary, then class and stage rows."""
     totals = table["totals"]
     rate = "n/a" if totals["failure_rate"] is None else f"{totals['failure_rate'] * 100:.1f}%"
+    charged_rate = (
+        "n/a"
+        if totals["charged_failure_rate"] is None
+        else f"{totals['charged_failure_rate'] * 100:.1f}%"
+    )
     lines = [
         f"campaigns: {totals['campaigns']}  attempts: {totals['attempts']}  "
         f"succeeded: {totals['succeeded_attempts']}  cancelled: {totals['cancelled_attempts']}",
         f"failed attempts: {totals['failed_attempts']}  failure rate: {rate}",
+        f"charged attempts: {totals['charged_attempts']}  "
+        f"charged failed: {totals['charged_failed']}  charged failure rate: {charged_rate}",
         f"minutes lost: {totals['minutes_lost']:.2f} "
         f"(plus {totals['unknown_minutes_attempts']} attempt(s) with unknown time)  "
         f"cents spent on failed attempts: {totals['cents_spent']} "

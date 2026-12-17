@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Any
 
 CAMPAIGN_SUBMISSIONS_SCHEMA_VERSION = 76
-# Literal: must equal the highest registered constant (SALAD_TRUEUP_SCHEMA_VERSION, below).
-LATEST_SCHEMA_VERSION = 97
+# Literal: must equal the highest registered constant (SALAD_CLAIM_NONCE_INDEX_SCHEMA_VERSION,
+# below).
+LATEST_SCHEMA_VERSION = 98
 LOCAL_ORG_ID = "org_local"
 
 
@@ -2324,3 +2325,32 @@ def migrate_salad_trueup_schema(connection: sqlite3.Connection) -> None:
 
 
 MIGRATIONS.setdefault(SALAD_TRUEUP_SCHEMA_VERSION - 1, migrate_salad_trueup_schema)
+
+
+# Indexed lookup of a Salad proxy claim by nonce (schema 98): a partial index on
+# json_extract(payload_json,'$.nonce') for event_type='salad_proxy.claim', so every claim and
+# use-time recheck in claim_proxy (run inside control's write lock) is a seek, not a scan of
+# every claim ever written. Additive and idempotent; no row changes. The next contiguous
+# version after the Salad true-up (97); if another change owns it when branches merge, raise
+# SALAD_CLAIM_NONCE_INDEX_SCHEMA_VERSION, LATEST_SCHEMA_VERSION (the literal near the top) and
+# the fresh-database INSERT in store.py.
+SALAD_CLAIM_NONCE_INDEX_SCHEMA_VERSION = 98
+
+
+def migrate_salad_claim_nonce_index(connection: sqlite3.Connection) -> None:
+    from .salad_claim_lookup import create_salad_claim_nonce_indexes
+
+    create_salad_claim_nonce_indexes(connection)
+    connection.execute(
+        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
+        WHERE singleton=1 AND EXISTS (
+            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
+        )"""
+    )
+    connection.execute(
+        "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
+        (SALAD_CLAIM_NONCE_INDEX_SCHEMA_VERSION,),
+    )
+
+
+MIGRATIONS.setdefault(SALAD_CLAIM_NONCE_INDEX_SCHEMA_VERSION - 1, migrate_salad_claim_nonce_index)

@@ -138,7 +138,8 @@ naming the pre-approval id and digest. `resolve_decision` still runs
   pre-approval, plus this attempt's, `<= max_total_cents`, read in the same transaction as
   the resolve. This is a ceiling on approved exposure, not on actual spend: a charge above
   a hold is not counted here, and is handled by the existing overrun block and the
-  campaign cap, which still bind.
+  campaign cap, which still bind. *Amended 2026-12-16 (see "Amendment (2026-12-16)" below):*
+  an earlier attempt proven to have spent nothing no longer counts.
 
 ### 5. Fail closed to the human path
 
@@ -215,7 +216,9 @@ The human reconcile path is unchanged.
    `_await_review` still require a current, effective review; a stale one is abandoned as
    today.
 6. **Retries.** Each attempt needs its own match and consumes `max_total_cents`; caps are
-   read and written with the resolve, so concurrent attempts cannot both fit.
+   read and written with the resolve, so concurrent attempts cannot both fit. *Amended
+   2026-12-16:* an attempt that ended proven to have spent nothing gives its share back (see
+   "Amendment (2026-12-16)").
 7. **Lapse.** Cancel, supersession, lapse of the approval or approver credential, or
    pre-approval expiry stops delegation at the next admit.
 8. **Malicious spec author.** It can choose content the human then sees in the helper; it
@@ -247,3 +250,49 @@ Besides an explicit `preapprovals` entry, the approving human may instead name o
 owner-signed delegations with a review rule (`review_delegation_id`); the runner then records the
 same exact-digest row at the stage's first review stop and resolves under it (ADR 0150 amendment
 2026-11-25). The two cannot be combined in one approve body.
+
+## Amendment (2026-12-16): attempts proven to have spent nothing do not fill the total
+
+**Problem.** Section 4 counted every plan use's approved `max_exposure_cents` against
+`max_total_cents` for ever. Under a review delegation the total is
+`min(campaign budget cap, delegation per-run cap)`, which can equal one hold. An attempt whose
+create was refused before any provider call (settled 0 on `unclaimed_zero`) then filled the
+whole allowance, so the infrastructure retry the runner had just allowed was declined
+`total_cap` although the campaign held and settled nothing (Dec 16 smoke, attempt 2).
+
+**Decision.** In the resolving transaction, each earlier plan use of the pre-approval is
+joined to its own attempt (`campaign_stage_attempts` on campaign, stage key and attempt
+number). It counts **0** only when that attempt is terminal (`succeeded`, `failed_transient`,
+`failed_permanent`, `unknown`, `refused_budget`, `cancelled`), its `settled_cents` is exactly
+0, and its `settlement_basis` is in `ZERO_ONLY_BASES` (`local_zero`, `unclaimed_zero`,
+`provider_absent_zero`: bases that settle zero because they prove nothing was spent). It
+counts its **full approved cents** in every other case: no attempt row, not yet
+terminal, unsettled (held), any non-zero settlement, `guardian_bounded_hold`, or a zero on any
+other basis (`human_reconcile`, `human_charge`, `provider_billed`). Fail closed: anything not
+proven zero counts in full.
+
+**What does not change.** No cap value is raised. `max_attempt_cents`, the campaign cap
+(`held + settled + hold <= budget_cap_cents`, checked at reservation), project limits and
+delegation budgets are untouched and still bind. Use rows stay append-only and keep the
+cents approved at the time; nothing is rewritten. The sum is read in the same transaction as
+the resolve and its use-row insert, as before (invariant 6).
+
+**Residual: a later human charge on a released attempt.** A zero-only settlement is not
+locked: `apply_late_charge` never refuses real money, so a person can later record a charge
+against an attempt that was released (for example a compute charge reconciled after an
+`unclaimed_zero` settle). The charge relabels the attempt's basis `human_charge` in the same
+write, so from then on its use counts its full approved cents again. But a later attempt
+approved while it was released stays approved, so the pre-approval's real settled money can
+exceed `max_total_cents` once, by at most that attempt's approved cents; the campaign cap,
+`max_attempt_cents` and the project limit still bind (a charge past the campaign cap is
+`budget_overrun` or `campaign.late_overrun`, as for any late charge). Outside that window the
+counted sum is at or above the real held plus settled money of the attempts that have use
+rows. Approvals carried over by `campaign_review_carryover.authorize` write no use row, so
+those attempts never counted against the total; that predates this amendment.
+
+**Receipt.** Additive only: a plan resolution whose attempt is released this way carries
+`released_cents` (its approved cents), and the pre-approval entry carries `released_cents`
+(their sum). Both keys are absent when nothing was released, so every other receipt keeps its
+shape and digest inputs; stored receipts are never rebuilt. The agent receipt view passes
+them through (they are amounts, not identities).
+

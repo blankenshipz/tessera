@@ -166,6 +166,11 @@ def _settle_attempt(
     return _stored(attempt_id, _attempt(connection, attempt_id), replayed=False)
 
 
+# Bases a late charge relabels ``human_charge``: the provisional hold, and every zero-only
+# basis (a charge contradicts its proof of zero). Sorted for a stable statement.
+_LATE_CHARGE_RELABEL = tuple(sorted(NON_FINAL_BASES | ZERO_ONLY_BASES))
+
+
 def apply_late_charge(
     connection: sqlite3.Connection,
     attempt_id: str,
@@ -177,18 +182,22 @@ def apply_late_charge(
     """Add a charge beyond the settled amount to an existing settlement.
 
     The settlement is never reopened: its request digest and the hold already moved stay as
-    they are, and a provisional bounded-hold basis becomes ``human_charge``."""
+    they are, and a provisional bounded-hold basis becomes ``human_charge``. A charge is never
+    refused for its basis (real money must always be recordable): a zero-only basis
+    (``ZERO_ONLY_BASES``) is relabelled ``human_charge`` in the same write, so an attempt
+    that carried a charge is never again read as proven zero (ADR 0044 amendment)."""
     if delta_cents <= 0 or charged_total < delta_cents:
         raise SettlementRefused("a late charge must be positive and within the charged total")
     attempt = _attempt(connection, attempt_id)
     if attempt["settled_cents"] is None:
         raise Conflict("a late charge needs a settled attempt")
+    relabel = ",".join("?" * len(_LATE_CHARGE_RELABEL))
     connection.execute(
-        """UPDATE campaign_stage_attempts SET settled_cents=settled_cents+?,
-        settlement_basis=CASE WHEN settlement_basis='guardian_bounded_hold'
+        f"""UPDATE campaign_stage_attempts SET settled_cents=settled_cents+?,
+        settlement_basis=CASE WHEN settlement_basis IN ({relabel})
         THEN 'human_charge' ELSE settlement_basis END,
         revision=revision+1, updated_at=? WHERE id=?""",
-        (delta_cents, now, attempt_id),
+        (delta_cents, *_LATE_CHARGE_RELABEL, now, attempt_id),
     )
     connection.execute(
         "UPDATE campaigns SET settled_cents=settled_cents+? WHERE id=?",

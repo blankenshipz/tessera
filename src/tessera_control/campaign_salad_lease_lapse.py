@@ -439,13 +439,20 @@ def worker_problem(driver: SaladStageDriver, grant: dict[str, Any], now: datetim
     return None
 
 
+# ``+project_id``: same rows, but SQLite seeks ``events_by_type_cursor`` (this event type only)
+# instead of scanning every event of the project through ``events_by_project_cursor``.
+RECORDED_REASON_SQL = (
+    "SELECT json_extract(payload_json,'$.reason') AS reason FROM events "
+    "WHERE +project_id=? AND event_type=? "
+    "AND json_extract(payload_json,'$.campaign_id')=? "
+    "AND json_extract(payload_json,'$.attempt_id')=? LIMIT 1"
+)
+
+
 def recorded_reason(driver: SaladStageDriver, ctx: _Ctx, attempt: dict[str, Any]) -> str | None:
     """The reason this attempt was already taken off its route for, if it was."""
     event = driver.runner._one(
-        """SELECT json_extract(payload_json,'$.reason') AS reason FROM events
-        WHERE project_id=? AND event_type=?
-        AND json_extract(payload_json,'$.campaign_id')=?
-        AND json_extract(payload_json,'$.attempt_id')=? LIMIT 1""",
+        RECORDED_REASON_SQL,
         (ctx.campaign["project_id"], REQUEUE_EVENT, ctx.campaign["id"], attempt["id"]),
     )
     return None if event is None else str(event["reason"])
