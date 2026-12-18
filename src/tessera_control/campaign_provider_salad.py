@@ -652,6 +652,12 @@ def _reported_custody_failure(final: Any, receipt: Any) -> str | None:
       mid-write (``workload_connections.input_cut_off``; cut-offs on other paths, e.g. an output
       chunk earlier in the run, are not counted, and an older guardian without the count gives
       no evidence): a stall on its side of the pull;
+    - ``heartbeat_stale`` (``input_fetch`` only, ADR 0315 amendment): the pull is short as for
+      ``incomplete_pull`` below (``0 <= served < planned``, so the entry never started) and the
+      guardian refused at least one of the run's authenticated input calls only because the
+      platform's own controller heartbeat was stale (``input_heartbeat_refusals``, answered
+      503). It only names the likely cause of a failure ``incomplete_pull`` already proves
+      transient; a complete pull is never made retryable by it;
     - ``incomplete_pull`` (``input_fetch`` only, ADR 0317): the guardian recorded the pull
       (``input_pull``) with fewer ranges served than planned (``0 <= served < planned``). The
       entry starts only after a complete pull, so the guardian's own count proves the stage's
@@ -683,6 +689,7 @@ def _reported_custody_failure(final: Any, receipt: Any) -> str | None:
     connections = final.get("workload_connections")
     cut_off = connections.get("input_cut_off") if type(connections) is dict else None
     read_lead = final.get("read_failure_lead_seconds")
+    heartbeat_refusals = final.get("input_heartbeat_refusals")
     stall = final.get("output_stall")
     stall = stall if type(stall) is dict else {}
     stall_late, stall_cut = stall.get("late"), stall.get("cut_off")
@@ -734,6 +741,18 @@ def _reported_custody_failure(final: Any, receipt: Any) -> str | None:
         evidence = (
             f"input_cut_off ({served} of {planned} input ranges served, {cut_off} input "
             "repl(ies) cut off mid-write)"
+        )
+    elif (
+        reason == "input_fetch"
+        and type(heartbeat_refusals) is int
+        and 1 <= heartbeat_refusals <= 1_000_000
+        and type(served) is int
+        and type(planned) is int
+        and 0 <= served < planned
+    ):
+        evidence = (
+            f"heartbeat_stale ({served} of {planned} input ranges served, {heartbeat_refusals} "
+            "input call(s) refused on the platform's stale controller heartbeat)"
         )
     elif (
         reason == "input_fetch"

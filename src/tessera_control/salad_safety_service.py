@@ -517,8 +517,10 @@ def custody_refusal_status(error, status):
     guardian's own fresh provider read failed or timed out, after its token was verified for the
     bound machine (``custody_transient``, set by ``_bound_workload``), is 503: the runtime retries
     it as transient. So is an input call refused because the guardian's own control fetch failed
-    (``salad_input_delivery``, ADR 0317). Every other refusal keeps ``status`` (401 for identity
-    and scope)."""
+    (``salad_input_delivery``, ADR 0317), and an input call refused only because the platform's
+    own controller heartbeat was stale (ADR 0315 amendment, ``_bound_workload``). Every other
+    refusal keeps ``status`` (401 for identity and scope, and for a stale heartbeat on any other
+    path)."""
     if status == 401 and getattr(error, "custody_transient", False) is True:
         return 503
     return status
@@ -666,10 +668,12 @@ UNCONFIRMED_HELD_REASONS = frozenset(
 )
 # ADR 0238: IPC (heartbeat, ready, status, ...) on the unix admin socket is drained between
 # frames of a pass and after it, not one call per pass. The first call of a pass is always
-# served (the old one-call slot); a further call starts only while the pass's IPC time is under
-# this budget, so a flood of calls can never starve frame work. Worst case per pass: the budget
-# plus one more call (ADMIN_ACCEPT_WINDOW_SECONDS), which is the old slot plus the one-frame
-# gap's slack, so the admitted unseen-run gap (and the cost it charges) is unchanged.
+# served (the old one-call slot); a further call starts only while the pass's IPC time, both
+# channels', is under this budget, or while its unix time alone is under the guarantee
+# UNIX_PASS_DRAIN_SECONDS that HTTPS cannot spend (``ipc_may_start``). Either way the pass's
+# unix calls stop at IPC_PASS_CALL_LIMIT, so a flood of calls can never starve frame work. The
+# pass's whole IPC time stays within the bound proved at HTTPS_PASS_DRAIN_SECONDS, so the
+# admitted unseen-run gap (and the cost it charges) is unchanged.
 IPC_PASS_DRAIN_SECONDS = UNSEEN_RUN_GAP_SECONDS - (
     UNIX_ADMIN_FRAME_SECONDS
     + UNIX_ADMIN_BUDGET_SECONDS
@@ -686,8 +690,11 @@ assert (
 )
 # A bound workload call (token bind, input, output) is refused once the last control heartbeat
 # is this old. It is a refusal, not a stop, and stays stricter than the liveness stop clocks
-# below (ADR 0238): heartbeats are now answered between frames, so a live controller's last
-# heartbeat is never this old at the pass end where workload requests are served.
+# below (ADR 0238): heartbeats are answered between frames and between the HTTPS requests of a
+# drain, on a unix budget HTTPS time cannot spend (UNIX_PASS_DRAIN_SECONDS), so a live
+# controller's last heartbeat is not this old while workload requests are served. An input call
+# refused only on a stale heartbeat is still answered 503 (transient), so a rare stretch past
+# this bound costs the runtime a retry, not the pull (``_bound_workload``).
 WORKLOAD_HEARTBEAT_FRESH_SECONDS = 30
 # v0.150.0 lane 7: the oldest provider observation (seconds, both clocks) that may answer an
 # input piece, the output plan or a non-final output chunk without a fresh provider read
@@ -711,28 +718,49 @@ LATE_RECORDED_PATHS = frozenset({"/v1/workload/begin-once", "/v1/workload/output
 # ADR 0293: a begin-once idempotency key (the runtime's per-process random token): a replay of
 # the same key on an already begun frame is answered granted again, never applied twice.
 BEGIN_ONCE_KEY_PATTERN = re.compile(r"[0-9a-f]{32}")
-# At most this many IPC calls in one pass, whatever their speed.
+# At most this many IPC calls in one pass, whatever their speed: unix calls and HTTPS requests
+# each count against their own limit, so neither channel's flood can close the other's door.
 IPC_PASS_CALL_LIMIT = 64
 # HTTPS requests (workload custody calls and the HTTPS admin channel) are drained between frames
 # of a pass and after it too, on the loop thread, not one request per pass. Each pass's IPC time
-# stays within IPC_PASS_DRAIN_SECONDS + ADMIN_ACCEPT_WINDOW_SECONDS + CHUNK_REQUEST_SECONDS, the
-# IPC part of the gap asserted above, so the admitted unseen-run gap (and what it charges) is
-# unchanged:
-#   * The first HTTPS request of a pass is always served: the old one-request slot, the
-#     CHUNK_REQUEST_SECONDS term. Its own time is recorded (T, at most CHUNK_REQUEST_SECONDS:
-#     the request alarm runs from accept, TLS handshake included).
-#   * The first unix call of a pass is always served (ADR 0238), a further one only while the
-#     charged IPC time S is under IPC_PASS_DRAIN_SECONDS; each ends within
-#     ADMIN_ACCEPT_WINDOW_SECONDS, so unix alone keeps S under IPC_PASS_DRAIN_SECONDS +
-#     ADMIN_ACCEPT_WINDOW_SECONDS (= HTTPS_PASS_DRAIN_SECONDS).
-#   * A further HTTPS request is charged to S and the pass's call count (IPC_PASS_CALL_LIMIT)
-#     and starts only while S + T is under HTTPS_PASS_DRAIN_SECONDS, less one unix call
-#     (ADMIN_ACCEPT_WINDOW_SECONDS) while the pass's guaranteed unix call is still unused. It
-#     ends within CHUNK_REQUEST_SECONDS, so S + T never passes HTTPS_PASS_DRAIN_SECONDS +
-#     CHUNK_REQUEST_SECONDS, whichever channel started last.
-# Unix calls are drained first at every point, so heartbeats and ready are not starved by HTTPS.
+# (unix time U plus HTTPS time H, the slot's T included) stays within HTTPS_PASS_DRAIN_SECONDS +
+# CHUNK_REQUEST_SECONDS (= IPC_PASS_DRAIN_SECONDS + ADMIN_ACCEPT_WINDOW_SECONDS +
+# CHUNK_REQUEST_SECONDS, 16 + 12 + 20 = 48 s), the IPC part of the gap asserted above, so the
+# admitted unseen-run gap (and what it charges) is unchanged. HTTPS time can never close the unix
+# door (heartbeats, ready): unix has a guaranteed share, UNIX_PASS_DRAIN_SECONDS, judged on unix
+# time only, which HTTPS keeps reserved while it is open.
+#   * The first unix call of a pass is always served (ADR 0238). A further one starts while U is
+#     under UNIX_PASS_DRAIN_SECONDS (guaranteed: HTTPS cannot spend it) or the pass's charged
+#     IPC time U + H is under IPC_PASS_DRAIN_SECONDS (shared, the old rule). Each ends within
+#     ADMIN_ACCEPT_WINDOW_SECONDS.
+#   * The first HTTPS request of a pass is always served: the old one-request slot (T, at most
+#     CHUNK_REQUEST_SECONDS: the request alarm runs from accept, TLS handshake included).
+#   * A further HTTPS request starts, while the unix guarantee is open (U under
+#     UNIX_PASS_DRAIN_SECONDS), only while H + T is under HTTPS_OWN_DRAIN_SECONDS (=
+#     HTTPS_PASS_DRAIN_SECONDS - UNIX_PASS_DRAIN_SECONDS - ADMIN_ACCEPT_WINDOW_SECONDS: the
+#     guarantee plus one unix call stay reserved); once it is spent, while U + H + T is under
+#     HTTPS_PASS_DRAIN_SECONDS. It ends within CHUNK_REQUEST_SECONDS.
+#   * Bound, by the last call to start. A guaranteed unix call: U ends under
+#     UNIX_PASS_DRAIN_SECONDS + ADMIN_ACCEPT_WINDOW_SECONDS and every HTTPS request started with
+#     the guarantee open, so H + T ends under HTTPS_OWN_DRAIN_SECONDS + CHUNK_REQUEST_SECONDS.
+#     A shared unix call: U + H ends under HTTPS_PASS_DRAIN_SECONDS, T within the chunk bound.
+#     An HTTPS request: it started with U + H + T under HTTPS_PASS_DRAIN_SECONDS (with the
+#     guarantee open, U is under UNIX_PASS_DRAIN_SECONDS and H + T under
+#     HTTPS_OWN_DRAIN_SECONDS). Each case ends within HTTPS_PASS_DRAIN_SECONDS +
+#     CHUNK_REQUEST_SECONDS.
+# Unix calls are drained first at every drain point and again after every HTTPS request a drain
+# serves, so a stream of input requests never holds a heartbeat back for more than one request.
 HTTPS_PASS_DRAIN_SECONDS = IPC_PASS_DRAIN_SECONDS + ADMIN_ACCEPT_WINDOW_SECONDS
+# The unix guarantee: a heartbeat is one row write and at most one rate read (2 s), so 4 s of
+# unix time a pass, plus the call started under it, is several controllers' beats even on a slow
+# provider; HTTPS keeps HTTPS_PASS_DRAIN_SECONDS - 4 - 12 = 12 s a pass, its slot included.
+UNIX_PASS_DRAIN_SECONDS = 4
+HTTPS_OWN_DRAIN_SECONDS = (
+    HTTPS_PASS_DRAIN_SECONDS - UNIX_PASS_DRAIN_SECONDS - ADMIN_ACCEPT_WINDOW_SECONDS
+)
 assert ADMIN_ACCEPT_WINDOW_SECONDS < HTTPS_PASS_DRAIN_SECONDS
+assert 0 < UNIX_PASS_DRAIN_SECONDS <= IPC_PASS_DRAIN_SECONDS
+assert HTTPS_OWN_DRAIN_SECONDS > 0
 assert (
     HTTPS_PASS_DRAIN_SECONDS + CHUNK_REQUEST_SECONDS + LOOP_PASS_ALLOWANCE_SECONDS
     <= UNSEEN_RUN_GAP_SECONDS
@@ -1500,14 +1528,32 @@ class SaladSafetyService(ContainerExitWatch):
         # ADR 0238: bound frames seen final (guardian ``stopped``/``reconciled``, never re-armed):
         # their frozen accrual is summed without accounting or a guardian read (``_committed``).
         self._final_bound = set()
+        # Settled never-bound (lost-create-closed) frames, in memory, each kept with the
+        # resolution record it was judged on: a frame whose row no longer carries that exact
+        # unbound resolution (voided, re-resolved, bound) drops out at the next cheap check.
+        #   * ``_writers_closed``: custody writers closed by this process (a closed scope never
+        #     reopens: ``SaladCustody.register`` refuses it), so ``close_writers`` is not redone.
+        #   * ``_idle_never_bound``: when the loop next has work on the frame (its watch read
+        #     due; ``math.inf`` once the watch has ended). Passes before then skip it.
+        #   * ``_final_never_bound``: ``_committed``'s cached term, ``(resolution, hold, until)``:
+        #     the frame's frozen accrual (read from the summing query itself) or, while the watch
+        #     holds its cap, ``max(accrued, hold)``, until ``until`` (the watch's end,
+        #     ``math.inf`` for a hold floor or once the hold has ended). No row read, no
+        #     accounting, no write while that exact resolution stands.
+        self._writers_closed = {}
+        self._idle_never_bound = {}
+        self._final_never_bound = {}
+        self._pass_idle = {}
         # ADR 0238: IPC drained between frames. ``ipc_drain`` is installed by ``serve`` (None:
         # no listener, nothing to drain); the pass's IPC time and calls bound the drain.
         self.ipc_drain = None
         self._pass_ipc_seconds = 0.0
         self._pass_ipc_calls = 0
-        # Unix calls served in this pass, and the time of its first HTTPS request (the old
-        # one-request slot, recorded but not charged; None while unused).
+        # Unix calls served in this pass and their time (the unix share, judged on its own), and
+        # the time of its first HTTPS request (the old one-request slot, recorded but not
+        # charged; None while unused). The pass's IPC time and calls cover both channels.
         self._pass_unix_calls = 0
+        self._pass_unix_seconds = 0.0
         self._pass_https_slot_seconds = None
         # ADR 0238: pass-time metrics for guardian health (seconds; None before a pass).
         self.last_pass_seconds = None
@@ -1603,6 +1649,9 @@ class SaladSafetyService(ContainerExitWatch):
             # Authenticated staged-input calls refused because this service's own fresh
             # provider read failed or timed out (``_workload``); only ever increases.
             "workload_read_failures": "INTEGER DEFAULT 0",
+            # ADR 0315 amendment: authenticated input calls refused only because the platform's
+            # own controller heartbeat was stale (answered 503); only ever increases (capped).
+            "input_heartbeat_refusals": "INTEGER DEFAULT 0",
             # Whether the last refused bound-workload call (its binding matched this frame)
             # was such an input read failure: 1, or 0 for a refusal for any other reason;
             # NULL before any refusal. A later refusal for another reason resets it to 0.
@@ -2386,7 +2435,7 @@ class SaladSafetyService(ContainerExitWatch):
         other frame reads for itself."""
         done = set()
         for (name,) in self.db.execute("SELECT reservation FROM reservations").fetchall():
-            if name in self._closed_frames:
+            if name in self._closed_frames or name in self._pass_idle:
                 continue
             try:
                 row = self._row(name)
@@ -2530,7 +2579,14 @@ class SaladSafetyService(ContainerExitWatch):
         return "zero_cost_refused" in record or "settle_floor" in record
 
     def _late_watch_held(self, row):
-        """True while a lost-create-closed frame still holds its per-run cap in the total.
+        """True while a lost-create-closed frame still holds its per-run cap in the total
+        (``_late_watch_held_until``)."""
+        until = self._late_watch_held_until(row)
+        return until is not None and self.clock() < until
+
+    def _late_watch_held_until(self, row):
+        """Until when a lost-create-closed frame holds its per-run cap in the total: ``None``
+        when it never does, ``math.inf`` when it always does, else the watch's end.
 
         The 24 h late-resource watch can reopen such a frame (a late group under its reserved
         name), which then counts ``max(accrued, hold)`` again. Keeping that hold committed for
@@ -2541,19 +2597,22 @@ class SaladSafetyService(ContainerExitWatch):
         An ``automatic`` resolution keeps the hold, since a create may have been sent.
         An unreadable resolution record holds (fails closed)."""
         if not self._lost_create_closed(row):
-            return False
+            return None
         try:
             record = json.loads(row["lost_create_resolution"])
             if record["kind"] in {"create_rejected", "never_ready"}:
-                return False
+                return None
             if self._hold_floor(record):
                 # ADR 0238 (sent-create rule): a partial-list attestation after a ``ready``
                 # never proves the create did not bill. The hold is its settled bound and stays
                 # committed past the watch.
-                return True
-            return self.clock() - float(record["resolved_at"]) < LOST_CREATE_WATCH_SECONDS
+                return math.inf
+            until = float(record["resolved_at"]) + LOST_CREATE_WATCH_SECONDS
+            if math.isnan(until):
+                return math.inf
+            return until
         except Exception:
-            return True
+            return math.inf
 
     def _committed(self, *, exclude=None, account=True):
         """Estimated spend plus still-possible per-run exposure over all reservations.
@@ -2568,33 +2627,61 @@ class SaladSafetyService(ContainerExitWatch):
         stored accrual without accounting it or reading its guardian status again, so the cost
         of a status or a reserve grows with the open frames, not with every frame ever seen."""
         total = Decimal(0)
-        for name, accrued_text in self.db.execute(
-            "SELECT reservation,accrued_cents FROM reservations"
+        for name, accrued_text, provider_id, resolution in self.db.execute(
+            "SELECT reservation,accrued_cents,provider_id,lost_create_resolution FROM reservations"
         ).fetchall():
             if name == exclude:
                 continue
             if name in self._final_bound:
                 total += Decimal(accrued_text)
                 continue
+            cached = self._final_never_bound.get(name)
+            if cached is not None:
+                judged, hold, until = cached
+                if not provider_id and resolution and judged == resolution and self.clock() < until:
+                    # A never-bound frame accrues nothing: its stored accrual (this query's own
+                    # column), or ``max(accrued, hold)`` while the watch holds its cap. No row
+                    # read, no accounting, no write while the same resolution stands.
+                    accrued = Decimal(accrued_text)
+                    total += accrued if hold is None else max(accrued, hold)
+                    continue
+                del self._final_never_bound[name]
             row = self._row(name)
-            if account:  # never inside a caller's write transaction (it commits)
+            never_bound = self._lost_create_closed(row)
+            if account and not never_bound:  # never inside a caller's write transaction
+                # A lost-create-closed frame is skipped: it never ran (``first_running_at`` is
+                # NULL), so accounting would only rewrite ``accounted_at``.
                 self._account(row)
                 row = self._row(name)
             accrued = Decimal(row["accrued_cents"])
-            if self._settled(row) and not self._late_watch_held(row):
+            if never_bound:
+                until = self._late_watch_held_until(row)
+                hold = None
+                if until is not None and self.clock() < until:
+                    hold = Decimal(self._reserved_cap(row))
+                else:
+                    until = math.inf  # the hold has ended (or never applied): accrual for good
+                total += accrued if hold is None else max(accrued, hold)
+                self._final_never_bound[name] = (row["lost_create_resolution"], hold, until)
+                continue
+            if self._settled(row):
                 total += accrued
-                if row["provider_id"] and not self._lost_create_closed(row):
+                if row["provider_id"]:
                     # Final (stopped/reconciled) bound frame: from now on its stored accrual.
                     self._final_bound.add(name)
                 continue
-            cap = row["cost_cap"]
-            if cap is None:
-                # No recorded cap yet: count the approved per-run cap from the
-                # retained proposal, never ~0 for a reserved-but-unbilled run.
-                proposal = RemoteProposal.model_validate_json(row["proposal"])
-                cap = proposal.selection.salad.execution.max_cost_cents
-            total += max(accrued, Decimal(cap))
+            total += max(accrued, Decimal(self._reserved_cap(row)))
         return total
+
+    @staticmethod
+    def _reserved_cap(row):
+        """The frame's per-run cap: the recorded one, else the approved cap from the retained
+        proposal (never ~0 for a reserved-but-unbilled run)."""
+        cap = row["cost_cap"]
+        if cap is None:
+            proposal = RemoteProposal.model_validate_json(row["proposal"])
+            cap = proposal.selection.salad.execution.max_cost_cents
+        return cap
 
     def _already_stopping(self, row):
         """True when the frame is already stopping: stop-only recovery is set, or its guardian
@@ -2983,6 +3070,8 @@ class SaladSafetyService(ContainerExitWatch):
             rate_read_retries=row["rate_read_retries"] or 0,
             provider_read_retries=row["provider_read_retries"] or 0,
             workload_read_failures=row["workload_read_failures"] or 0,
+            # ADR 0315 amendment: input calls refused (503) on the platform's stale heartbeat.
+            input_heartbeat_refusals=row["input_heartbeat_refusals"] or 0,
             last_refusal_read_failure=(
                 None
                 if row["last_refusal_read_failure"] is None
@@ -5129,6 +5218,8 @@ class SaladSafetyService(ContainerExitWatch):
                 expected_files=1 if declared is None else len(declared),
                 outputs=declared,
             )
+        # Any admin call on a frame puts it back on every pass until the loop has judged it again.
+        self._idle_never_bound.pop(reservation, None)
         row = self._row(reservation)
         if action == "input_ticket" and body["input_ticket"] is None:
             # Dropping is always allowed: no readiness, budget or stop_only check may keep a
@@ -5560,19 +5651,22 @@ class SaladSafetyService(ContainerExitWatch):
         return due
 
     def ipc_may_start(self):
-        """ADR 0238: whether one more IPC call may start in this pass. The first always may (the
-        old one-call slot); a further one only while the pass's IPC time is under
-        IPC_PASS_DRAIN_SECONDS and its calls under IPC_PASS_CALL_LIMIT."""
+        """ADR 0238: whether one more unix IPC call may start in this pass. The first always may
+        (the old one-call slot); a further one only while the pass's unix calls are under
+        IPC_PASS_CALL_LIMIT and either its unix time is under UNIX_PASS_DRAIN_SECONDS (the
+        guarantee HTTPS keeps reserved, so HTTPS traffic can never close this door) or its
+        charged IPC time, both channels', is under IPC_PASS_DRAIN_SECONDS (the shared rule)."""
         if self._pass_unix_calls == 0:
             return True
-        return (
-            self._pass_ipc_calls < IPC_PASS_CALL_LIMIT
-            and self._pass_ipc_seconds < IPC_PASS_DRAIN_SECONDS
+        return self._pass_unix_calls < IPC_PASS_CALL_LIMIT and (
+            self._pass_unix_seconds < UNIX_PASS_DRAIN_SECONDS
+            or self._pass_ipc_seconds < IPC_PASS_DRAIN_SECONDS
         )
 
     def note_ipc(self, seconds):
-        """Charge one served IPC call to the pass's IPC budget."""
+        """Charge one served unix IPC call to the pass's unix share and IPC totals."""
         self._pass_unix_calls += 1
+        self._pass_unix_seconds += max(0.0, float(seconds))
         self._charge_ipc(seconds)
 
     def _charge_ipc(self, seconds):
@@ -5581,18 +5675,19 @@ class SaladSafetyService(ContainerExitWatch):
 
     def https_may_start(self):
         """Whether one more HTTPS request may start in this pass. The first always may (the old
-        one-request slot); a further one only while the pass's calls are under
-        IPC_PASS_CALL_LIMIT and its IPC time, the slot's included, is under
-        HTTPS_PASS_DRAIN_SECONDS, less one unix call while the pass's first unix call (always
-        served) is still to come. See HTTPS_PASS_DRAIN_SECONDS for the bound this keeps."""
+        one-request slot); a further one only while the pass's charged HTTPS requests are under
+        IPC_PASS_CALL_LIMIT and, while the unix guarantee is open, its HTTPS time (the slot's
+        included) is under HTTPS_OWN_DRAIN_SECONDS, or, once it is spent, its whole IPC time is
+        under HTTPS_PASS_DRAIN_SECONDS. See HTTPS_PASS_DRAIN_SECONDS for the bound this keeps."""
         slot = self._pass_https_slot_seconds
         if slot is None:
             return True
-        reserved = 0 if self._pass_unix_calls else ADMIN_ACCEPT_WINDOW_SECONDS
-        return (
-            self._pass_ipc_calls < IPC_PASS_CALL_LIMIT
-            and self._pass_ipc_seconds + slot + reserved < HTTPS_PASS_DRAIN_SECONDS
-        )
+        if self._pass_ipc_calls - self._pass_unix_calls >= IPC_PASS_CALL_LIMIT:
+            return False
+        if self._pass_unix_seconds < UNIX_PASS_DRAIN_SECONDS:
+            https = self._pass_ipc_seconds - self._pass_unix_seconds
+            return https + slot < HTTPS_OWN_DRAIN_SECONDS
+        return self._pass_ipc_seconds + slot < HTTPS_PASS_DRAIN_SECONDS
 
     def note_https(self, seconds):
         """Record one served HTTPS request: the pass's first is the slot (its time recorded, not
@@ -5646,6 +5741,8 @@ class SaladSafetyService(ContainerExitWatch):
             admitted_pass_gap_seconds=self.unseen_run_gap_seconds,
             passes_over_gap=self.passes_over_gap,
             last_over_gap=self.last_over_gap,
+            # Both channels' charged calls (the HTTPS slot aside): each channel has its own
+            # IPC_PASS_CALL_LIMIT, so this can reach about twice that limit.
             last_pass_ipc_calls=self._pass_ipc_calls,
             # Per frame: the longest interval between two ticks of one frame, and the bound
             # (the guardian's missed-poll clock) it is judged against.
@@ -5704,6 +5801,8 @@ class SaladSafetyService(ContainerExitWatch):
         self._pass_started = self.clock()
         self._pass_ipc_calls, self._pass_ipc_seconds = 0, 0.0
         self._pass_unix_calls, self._pass_https_slot_seconds = 0, None
+        self._pass_unix_seconds = 0.0
+        self._pass_idle = self._idle_never_bound_frames(self._pass_started)
         self._note_pass_start(self._pass_started)
         self.flush_workload_connections()
         self._drain_start_events()
@@ -5719,7 +5818,7 @@ class SaladSafetyService(ContainerExitWatch):
         frames = [
             r
             for (r,) in self.db.execute("SELECT reservation FROM reservations").fetchall()
-            if r not in self._closed_frames
+            if r not in self._closed_frames and r not in self._pass_idle
         ]
         if frames:
             # Start each pass one frame later, so the per-pass absence read slot goes round
@@ -5762,7 +5861,7 @@ class SaladSafetyService(ContainerExitWatch):
             try:
                 self.last_pass_open_frames = sum(
                     1 for reservation in frames if self._counts_open(self._row(reservation))
-                )
+                ) + sum(1 for needs_operator in self._pass_idle.values() if needs_operator)
             except Exception:  # noqa: BLE001 - a metric never fails the pass
                 self.last_pass_open_frames = None
         if busy is not None:
@@ -5770,6 +5869,35 @@ class SaladSafetyService(ContainerExitWatch):
         self.loop_at = self.clock()
         self.last_pass_seconds = max(0.0, self.loop_at - self._pass_started)
         self._note_alive(self.loop_at)
+
+    def _idle_never_bound_frames(self, now):
+        """Settled never-bound frames this pass skips: closed by an earlier pass of this process
+        with no watch read due before ``now`` (``_idle_never_bound``), and still carrying the
+        exact unbound resolution they were judged on. One narrow read of the reservations table,
+        never a full row. Returns {reservation: watch_needs_operator} (the frame still counts
+        open in the pass metrics while it needs an operator, as ``_counts_open``)."""
+        if not self._idle_never_bound:
+            return {}
+        idle, kept = {}, {}
+        for name, provider_id, resolution, needs_operator in self.db.execute(
+            "SELECT reservation,provider_id,lost_create_resolution,watch_needs_operator "
+            "FROM reservations"
+        ).fetchall():
+            entry = self._idle_never_bound.get(name)
+            # A changed row (voided, re-resolved, bound) or a due watch read: visited by this
+            # pass and judged again there. A frame no longer in the table is forgotten.
+            if (
+                entry is None
+                or provider_id
+                or not resolution
+                or entry[0] != resolution
+                or now >= entry[1]
+            ):
+                continue
+            kept[name] = entry
+            idle[name] = bool(needs_operator)
+        self._idle_never_bound = kept
+        return idle
 
     def _loop_frame_failed(self, reservation, error):
         """Fail one frame closed after its pass raised, and record only the error's type name.
@@ -5887,10 +6015,14 @@ class SaladSafetyService(ContainerExitWatch):
             except Exception as error:
                 close_error = error
             try:
-                # Idempotent: an interrupted resolution never leaves writers open.
-                self.custody.close_writers(CustodyBinding(**json.loads(row["binding"])))
+                # Idempotent: an interrupted resolution never leaves writers open. Once closed
+                # by this process it is not redone (a closed scope never reopens).
+                if self._writers_closed.get(reservation) != row["binding"]:
+                    self.custody.close_writers(CustodyBinding(**json.loads(row["binding"])))
+                    self._writers_closed[reservation] = row["binding"]
             except Exception as error:
                 close_error = close_error or error
+            watching = None
             try:
                 resolved_at = json.loads(row["lost_create_resolution"])["resolved_at"]
                 # A needs-operator frame keeps being read past the 24 h window, so a provider
@@ -5905,6 +6037,14 @@ class SaladSafetyService(ContainerExitWatch):
                 close_error = close_error or error
             if close_error is not None:
                 self._loop_frame_failed(reservation, close_error)
+            elif watching is not None:
+                # Nothing more to do on this frame until its next watch read is due (never,
+                # once the watch has ended): later passes skip it until then
+                # (``_idle_never_bound_frames``).
+                self._idle_never_bound[reservation] = (
+                    row["lost_create_resolution"],
+                    self.next_absence.get(reservation, now) if watching else math.inf,
+                )
             return
         self._account(row)
         if self.inputs and row["recovery"]:
@@ -6292,6 +6432,20 @@ class SaladSafetyService(ContainerExitWatch):
                     + ("" if stopped else ",workload_read_failure_at=?")
                     + " WHERE reservation=?",
                     (row["reservation"],) if stopped else (self.clock(), row["reservation"]),
+                )
+        except Exception:  # noqa: BLE001 - a diagnostic write never masks the refusal
+            self.diagnostic_write_failures += 1
+
+    def _note_input_heartbeat_refusal(self, row):
+        """Count one bound input call refused only on the platform's stale controller heartbeat
+        (``input_heartbeat_refusals``), so control can name a short pull it ended. Never
+        raises."""
+        try:
+            with self.db:
+                self.db.execute(
+                    "UPDATE reservations SET input_heartbeat_refusals="
+                    "MIN(COALESCE(input_heartbeat_refusals,0)+1,1000000) WHERE reservation=?",
+                    (row["reservation"],),
                 )
         except Exception:  # noqa: BLE001 - a diagnostic write never masks the refusal
             self.diagnostic_write_failures += 1
@@ -6731,11 +6885,20 @@ class SaladSafetyService(ContainerExitWatch):
             if self.clock() - row["heartbeat"] >= WORKLOAD_HEARTBEAT_FRESH_SECONDS
             else self._https_served_late(),
         )
-        if (
-            self.clock() >= self._stop_deadline(row)
-            or self.clock() - row["heartbeat"] >= WORKLOAD_HEARTBEAT_FRESH_SECONDS
-        ):
+        if self.clock() >= self._stop_deadline(row):
             raise ValueError("workload_rejected")
+        if self.clock() - row["heartbeat"] >= WORKLOAD_HEARTBEAT_FRESH_SECONDS:
+            error = ValueError("workload_rejected")
+            if path == INPUT_PATH:
+                # ADR 0315 amendment (stale heartbeat): an input call authenticated and bound to
+                # this frame, refused only because the platform's own heartbeat is stale (the
+                # deadline was checked above), is counted on the frame and answered 503
+                # (``custody_transient``): the read-only input path is retried by the runtime's
+                # transient backoff, so a guardian that answered a heartbeat late costs a retry,
+                # not the pull. The refusal code and every other path's 401 are unchanged.
+                self._note_input_heartbeat_refusal(row)
+                error.custody_transient = True
+            raise error
         if row.get("allocation_pending") and path not in {INPUT_PATH, FAILED_PATH}:
             # ADR 0226 (review B2): while a change of identity is unconfirmed only the read-only
             # input path (and the workload's own failure report) is served. A write fails the
@@ -7526,7 +7689,7 @@ def drain_unix_ipc(service, unix_listener, proxy_uid, prepare=None):
     return served
 
 
-def drain_https(service, server, prepare=None, wait=0.0):
+def drain_https(service, server, prepare=None, wait=0.0, unix=None):
     """Answer every pending HTTPS request the pass's budget admits (https_may_start).
 
     Runs on the loop thread only, between frames of a pass (``prepare`` given) and after it.
@@ -7534,7 +7697,10 @@ def drain_https(service, server, prepare=None, wait=0.0):
     alarm from accept. Only the first readiness check may wait (``wait``, the idle pacing of the
     old ``handle_request``); later ones never block, so an idle listener costs no loop time.
     ``prepare`` runs once before the first request served here, and the loop tick is stamped
-    before each request, since the loop is live and between frames. Returns the number served."""
+    before each request, since the loop is live and between frames. ``unix`` (the unix IPC
+    drain) runs after every request served here, so pending heartbeats are answered between
+    back-to-back HTTPS requests on the unix share HTTPS cannot spend (``ipc_may_start``), never
+    held back until the drain ends. Returns the number of HTTPS requests served."""
     served = 0
     clock = getattr(service, "clock", time.monotonic)
     # ADR 0293: the drain is attended listener time; only the stretch before it can be late.
@@ -7563,6 +7729,11 @@ def drain_https(service, server, prepare=None, wait=0.0):
             if answered is False:
                 break  # The ready connection was gone by accept: nothing is pending.
             served += 1
+            if unix is not None:
+                try:
+                    unix()
+                except Exception as error:  # noqa: BLE001 - IPC never ends the HTTPS drain
+                    log_unclosed_refusal(error, "admin")
     finally:
         if end is not None:
             end()
@@ -7604,7 +7775,14 @@ def serve(
             if unix_listener is not None:
                 drain_unix_ipc(service, unix_listener, proxy_uid, once)
             if https:
-                drain_https(service, server, once)
+                drain_https(
+                    service,
+                    server,
+                    once,
+                    unix=None
+                    if unix_listener is None
+                    else lambda: drain_unix_ipc(service, unix_listener, proxy_uid, once),
+                )
 
         service.ipc_drain = between_frames
     metrics = getattr(service, "pass_metrics", None)
@@ -7627,7 +7805,14 @@ def serve(
             if unix_listener is not None:
                 drain_unix_ipc(service, unix_listener, proxy_uid)
             if https:
-                drain_https(service, server, wait=server.timeout)
+                drain_https(
+                    service,
+                    server,
+                    wait=server.timeout,
+                    unix=None
+                    if unix_listener is None
+                    else lambda: drain_unix_ipc(service, unix_listener, proxy_uid),
+                )
             else:
                 server.handle_request()
     finally:

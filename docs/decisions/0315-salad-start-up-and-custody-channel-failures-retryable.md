@@ -304,6 +304,44 @@ built, pinned and rehearsed image:
   report, whatever evidence decision 4 finds. An older image's `input` report after such a
   failure is therefore permanent even with `read` evidence.
 
+## Amendment (Unreleased, 2026-12-18): a stale-heartbeat refusal of an input call answers 503
+
+Three parallel Salad pulls ended `incomplete_pull (X of 29 inputs)`. The guardian served input
+calls back to back on its one thread and left control's heartbeats unanswered
+([ADR 0286](0286-guardian-https-drain-between-frames.md) amendment of the same date). Once the
+platform's heartbeat was `WORKLOAD_HEARTBEAT_FRESH_SECONDS` (30 s) old, an input call was refused
+401. The runtime treats 401 as definite, so the pull ended on the first refusal with no retry.
+
+- **503 for this one refusal.** Decision 6 is widened by exactly one case. An input call
+  (`/v1/workload/input`) can be authenticated and bound to the frame, before its stop deadline,
+  and still be refused only because the platform's own controller heartbeat is stale. That
+  refusal is marked `custody_transient` and answered 503. The runtime already in the images
+  backs off and retries it inside its 120 s transient budget, so no image rebuild is needed. The
+  input path is read-only and already charged per request, so a retry gains no authority. The
+  refusal code (`workload_rejected`) does not change. These all stay 401: a stale-heartbeat
+  refusal on any other path (begin-once, output plan, output chunk, retain, failure report,
+  claim), a refusal at the stop deadline, the first-bind refusal of an unbound frame, and every
+  identity or scope refusal.
+- **Counted on the frame (guardian, executor, control).** Each such refusal adds 1 to
+  `input_heartbeat_refusals` on the reservation (capped at 1,000,000). Guardian `status()`
+  reports it. The executor projects it onto the stored guardian final only when it is 1 to
+  1,000,000. The stored shape of a run without it is unchanged.
+- **Named only on a short pull.** For an `input_fetch` report, decision 4 accepts
+  `heartbeat_stale` as evidence only when the guardian's pull record is short
+  (`0 <= served < planned`): "S of P input ranges served, N input call(s) refused on the
+  platform's stale controller heartbeat". This is the case ADR 0317 already proves transient
+  (the entry starts only after a complete pull), so the count names the likely cause and never
+  widens what is retryable. The count carries no time: a refusal the runtime retried through
+  early in the pull is still named if the pull later ends short for another reason, which is
+  why it is not trusted on its own. A complete pull, or a run without a pull record, gets no
+  evidence from it. It is checked after `input_cut_off` and before the generic
+  `incomplete_pull`. An `input` report is never made retryable by it, because it may be a
+  corrupt chunk the runtime caught itself.
+- **Schema.** There is one new `reservations` column, `input_heartbeat_refusals INTEGER
+  DEFAULT 0`, in the guardian's own `service.db`, added in place by the existing column
+  migration. Reads treat a missing value as 0, and an older binary ignores the column. There
+  is no control-plane schema change.
+
 ## Other follow-ups (not in this change)
 
 - Expose the guardian-wide connection counters (accepted, handshake failures, header-alarm drops,

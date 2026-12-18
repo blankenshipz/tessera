@@ -245,6 +245,9 @@ class _GuardianFinal(BaseModel):
     # Present (True) only when the last bound-workload call the guardian refused was such an
     # input read failure (a later refusal for any other reason clears it).
     last_refusal_read_failure: Literal[True] | None = None
+    # ADR 0315 amendment: present only when the guardian refused at least one authenticated input
+    # call only because the platform's own controller heartbeat was stale (answered 503).
+    input_heartbeat_refusals: Annotated[int, Field(strict=True, ge=1, le=1_000_000)] | None = None
     # ADR 0293: present only when the guardian recorded that it answered at least one
     # authenticated bound-workload call of this frame late (``workload_late``).
     workload_late: Annotated[int, Field(strict=True, ge=1, le=1_000_000)] | None = None
@@ -333,6 +336,7 @@ def _stored_final(final: _GuardianFinal) -> str:
                 "container_log",
                 "workload_read_failures",
                 "last_refusal_read_failure",
+                "input_heartbeat_refusals",
                 "workload_late",
                 "workload_late_lead_seconds",
                 "stop_cause",

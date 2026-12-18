@@ -3737,6 +3737,11 @@ def project_guardian_final(
         if status.get("last_refusal_read_failure") is True:
             # Additive: the last refused call was one of them (nothing refused it since).
             projected["last_refusal_read_failure"] = True
+    heartbeat_refusals = status.get("input_heartbeat_refusals")
+    if type(heartbeat_refusals) is int and 1 <= heartbeat_refusals <= 1_000_000:
+        # Additive (ADR 0315 amendment): input calls the guardian refused (503) only because
+        # the platform's own controller heartbeat was stale.
+        projected["input_heartbeat_refusals"] = heartbeat_refusals
     late = status.get("workload_late")
     if type(late) is int and 1 <= late <= 1_000_000:
         # Additive (ADR 0293): workload calls the platform itself answered late.

@@ -32,10 +32,12 @@ from tessera_control.salad_safety_service import (
     ADMIN_ACCEPT_WINDOW_SECONDS,
     ADMIN_LOOP_FRESH_SECONDS,
     CHUNK_REQUEST_SECONDS,
+    HTTPS_OWN_DRAIN_SECONDS,
     HTTPS_PASS_DRAIN_SECONDS,
     IPC_PASS_CALL_LIMIT,
     IPC_PASS_DRAIN_SECONDS,
     LOOP_PASS_ALLOWANCE_SECONDS,
+    UNIX_PASS_DRAIN_SECONDS,
     UNSEEN_RUN_GAP_SECONDS,
     SafetyHTTPSClient,
     SafetyHTTPServer,
@@ -190,19 +192,24 @@ def test_the_pass_budget_stops_a_flood_of_slow_https_requests(tmp_path):
         log = []
         _watch(service, None, log)
         server = FakeHTTPSServer(service, clock, log)
-        flood, cost = 200, 5.0
+        flood, cost = 200, 2.5
         for index in range(flood):
             server.put(_heartbeat(bodies[index % 4]), cost=cost)
         serve(service, server, shutdown=_one_iteration())
         served = len(server.served)
-        # The slot plus the charged requests that started under the budget (less the unix call
-        # still reserved); the rest wait for the next pass, and every frame was still polled.
+        # The slot plus the charged requests that started under HTTPS's own share (the unix
+        # guarantee and one unix call stay reserved); the rest wait for the next pass, and every
+        # frame was still polled.
         assert 2 < served < flood
         assert service._pass_https_slot_seconds == cost
         assert service._pass_ipc_seconds == (served - 1) * cost
         last_start = _ipc_time(service) - cost
-        assert last_start + ADMIN_ACCEPT_WINDOW_SECONDS < HTTPS_PASS_DRAIN_SECONDS
-        assert _ipc_time(service) + ADMIN_ACCEPT_WINDOW_SECONDS >= HTTPS_PASS_DRAIN_SECONDS
+        assert last_start < HTTPS_OWN_DRAIN_SECONDS
+        assert _ipc_time(service) >= HTTPS_OWN_DRAIN_SECONDS
+        assert (
+            HTTPS_OWN_DRAIN_SECONDS + UNIX_PASS_DRAIN_SECONDS + ADMIN_ACCEPT_WINDOW_SECONDS
+            == HTTPS_PASS_DRAIN_SECONDS
+        )
         assert len(server.queue) == flood - served
         assert log.count("frame") == 4
         assert service.pass_metrics()["last_pass_ipc_calls"] == served - 1
@@ -353,9 +360,7 @@ def test_real_tls_clients_waiting_together_are_all_answered_in_one_pass(tmp_path
         except Exception as error:  # noqa: BLE001 - reported by the assertions below
             errors[index] = type(error).__name__
 
-    threads = [
-        threading.Thread(target=call, args=(i, body)) for i, body in enumerate(bodies)
-    ]
+    threads = [threading.Thread(target=call, args=(i, body)) for i, body in enumerate(bodies)]
     try:
         for thread in threads:
             thread.start()
@@ -372,9 +377,7 @@ def test_real_tls_clients_waiting_together_are_all_answered_in_one_pass(tmp_path
     assert all("error" not in reply for reply in replies.values())
 
 
-def test_an_idle_tls_client_cannot_stall_the_loop_past_the_header_bound(
-    tmp_path, tls, monkeypatch
-):
+def test_an_idle_tls_client_cannot_stall_the_loop_past_the_header_bound(tmp_path, tls, monkeypatch):
     root, pin, context = tls
     monkeypatch.setattr(svc, "HEADER_READ_SECONDS", 0.4)
     service, clock, provider, bodies = _running_frames(tmp_path, latency=0.0)
