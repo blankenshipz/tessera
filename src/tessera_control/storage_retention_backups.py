@@ -57,10 +57,25 @@ verified current-schema bundle: the floor's two full bundles, current plus one o
 second current), remain and apply re-hashes them. Never a floor bundle, so never below two
 verified full bundles, and never to keep a snapshot in its place.
 
-That room prune alone may also release, only as a last resort (nothing else it may take makes
-room, and taking it does), the newest pre-migration snapshot (``SNAPSHOT_RELEASED``): only in
-the transition with at least two distinct verified full bundles in the floor and every
-current-schema bundle on disk verifying, and only while nothing is live. Apply re-hashes the
+Before any current-schema backup exists (a second migrating deploy arrived before the first
+transition ended), that room prune alone may also take, oldest first and only when it makes
+room, an older full bundle that is superseded (``SUPERSEDED_RELEASED``): pinned only as the
+newest full bundle of its schema, strictly older than every floor bundle, and of a schema older
+than every floor bundle's, so at least two verified full bundles of a newer schema (newer
+rollback points) remain. It is selected before the pre-migration snapshot and, being another
+deletion, keeps the snapshot out of that pass. Apply re-hashes the floor and refuses unless
+both hold.
+
+That room prune alone may also release, only as a last resort, the newest pre-migration
+snapshot (``SNAPSHOT_RELEASED``), the current release's rollback point, which is kept whenever
+possible: only in a plan that deletes nothing else (no other room release is on offer and no
+other deletion is planned; when there is one, it goes this pass and the snapshot stays, see
+``_snapshot_alone``), only when taking it alone makes room for the backup (its requirement plus
+the room prune's headroom), only in the transition with at least two distinct verified full
+bundles in the floor, one of them a verified full bundle of this release's schema (GB-74
+round 3: never before a current-schema backup verifies), every current-schema bundle on disk
+verifying, and only while nothing is live. Should a plan ever list it beside other
+deletions, apply deletes it last and skips it when any other deletion failed. Apply re-hashes the
 floor and every current-schema bundle (never from the cache) and reads live work again right
 before the snapshot goes (``SNAPSHOT_DEFERRED_LIVE`` otherwise). Once the strict floor holds
 (``min_current_main`` current-schema bundles verify), it may take for room, oldest first and
@@ -158,6 +173,15 @@ PIN_RELEASED_STRICT_REASON = (  # after the transition: the strict floor holds
     "current-schema backup; the strict floor holds: at least two verified current-schema "
     "backups remain"
 )
+# The scheduled room prune's release, in the transition before any current-schema backup, of an
+# older full bundle whose schema is older than every floor bundle's (receipt value, and the
+# extra reason on the deletion that used it).
+SUPERSEDED_RELEASED = "superseded_rollback_for_room"
+SUPERSEDED_RELEASED_REASON = (
+    "an older-schema full backup kept as the rollback point of an earlier release was removed "
+    "to make room for a current-schema backup: at least two verified full backups of a newer "
+    "schema remain, and it was older than all of them"
+)
 # The scheduled room prune's release, once the strict floor holds, of current-schema backups
 # older than that floor (receipt value, and the extra reason on each deletion that used it).
 CURRENT_RELEASED = "current_beyond_floor_for_room"
@@ -182,6 +206,10 @@ SNAPSHOT_DEFERRED_LIVE_REASON = (
 SNAPSHOT_KEPT = "snapshot_release_refused"
 SNAPSHOT_KEPT_REASON = (
     "the pre-migration snapshot is kept: fewer than two verified full backups would remain"
+)
+SNAPSHOT_KEPT_NO_CURRENT_REASON = (
+    "the pre-migration snapshot is kept: no verified full backup of this release's schema "
+    "exists yet"
 )
 
 
@@ -778,6 +806,10 @@ def select_backups(
                 picks.append(index)
                 extra += ordered[index].size_bytes
         if picks and room + freed + extra >= threshold:  # never released when it cannot help
+            tokens = [room_releasable[ordered[i].path] for i in picks]
+            planned = any(d == "delete" for d, _ in decisions)  # by count, not bytes
+            taken = _snapshot_alone(tokens, planned)
+            picks = [i for i, keep in zip(picks, taken, strict=True) if keep]
             for index in picks:
                 token = room_releasable[ordered[index].path]
                 decisions[index] = ("delete", ["disk_pressure", token])
@@ -785,6 +817,16 @@ def select_backups(
         replace(entry, decision=decision, reasons=reasons)  # type: ignore[arg-type]
         for entry, (decision, reasons) in zip(ordered, decisions, strict=True)
     ]
+
+
+def _snapshot_alone(tokens: list[str], others: bool) -> list[bool]:
+    """Which room picks (their release tokens, oldest first) are taken. The current release's
+    rollback point is kept whenever possible: the pre-migration snapshot is never released in
+    a pass that deletes anything else (``others``: the plan already deletes something; or
+    another room pick). Those deletions go this tick; a later tick may take the snapshot only
+    if it alone is still needed and nothing else is releasable (GB-74 review S2)."""
+    alone = not others and all(token == SNAPSHOT_RELEASED for token in tokens)
+    return [alone or token != SNAPSHOT_RELEASED for token in tokens]
 
 
 def delete_backup(root: Path, candidate: Candidate, *, rollback: bool = False) -> dict[str, Any]:
@@ -1235,11 +1277,16 @@ def _plan_transition(
 
     With ``release`` (the scheduled room prune), when the floor holds a verified current-schema
     bundle, the pins of older full bundles strictly older than the floor are released (returned
-    as the fourth item); the floor's full bundles always remain. Also with ``release``, the
+    as the fourth item); the floor's full bundles always remain. Also with ``release``, a
+    pinned full bundle strictly older than the floor and of a schema older than every floor
+    bundle's is returned as a room release (``SUPERSEDED_RELEASED``, fifth item; taken oldest
+    first, so before the snapshot). Also with ``release``, the
     newest pre-migration snapshot kept as a rollback point is returned as a last-resort room
     release (``SNAPSHOT_RELEASED``, fifth item) when the floor holds at least ``need`` (2)
     distinct verified full bundles and every current-schema bundle on disk verified; with
-    fewer verified full bundles ``SNAPSHOT_KEPT`` is noted instead.
+    fewer verified full bundles ``SNAPSHOT_KEPT`` is noted instead. The snapshot is offered only
+    while the floor holds a verified current-schema full bundle; without one
+    ``SNAPSHOT_KEPT_NO_CURRENT_REASON`` is noted and it is never released.
 
     A current-schema bundle whose files are incomplete or whose database file is missing or
     unreadable counts as corrupt here (it blocks), like a ``content`` failure.
@@ -1289,12 +1336,21 @@ def _plan_transition(
             }
             pins -= released
         room: dict[str, str] = {}
+        if release:
+            # A full bundle pinned only as the newest of a schema older than every floor
+            # bundle's is superseded: two verified full bundles of a newer schema remain. It
+            # stays pinned (kept as a rollback point) unless the room needs it.
+            room.update(_superseded(older, floor, info, pins))
         if release and not unchecked:
             # The newest verified snapshot (the deploy's rollback point) may go for room as a
-            # last resort: the floor's verified full bundles stay (ADR 0311 amendment).
+            # last resort: the floor's verified full bundles stay (ADR 0311 amendment). Only
+            # once the floor holds a verified full bundle of this release's schema (the gate
+            # ``PIN_RELEASED`` uses; GB-74 round 3): before that it is never released.
             snapshot = next((e for e in older if e.path in pins and info[e.path][1]), None)
-            if snapshot is not None:
+            if snapshot is not None and any(e in current for e in floor):
                 room[snapshot.path] = SNAPSHOT_RELEASED
+            elif snapshot is not None:
+                notes.append({"path": snapshot.path, "reason": SNAPSHOT_KEPT_NO_CURRENT_REASON})
         notes += [{"path": path, "reason": TRANSITION_UNCHECKED} for path in unchecked]
         verified |= ok
         failed |= bad
@@ -1311,6 +1367,35 @@ def _plan_transition(
         if snapshot is not None:
             skipped.append({"path": snapshot.path, "reason": SNAPSHOT_KEPT_REASON})
     return None
+
+
+def _superseded(
+    older: list[Candidate],
+    floor: list[Candidate],
+    info: dict[str, tuple[int | None, bool]],
+    pins: set[str],
+) -> dict[str, str]:
+    """The pinned older full bundles the room prune may take as superseded rollback points,
+    each mapped to ``SUPERSEDED_RELEASED``: never a snapshot, strictly older than every floor
+    bundle, and of a schema older than every floor bundle's (so the floor's verified full
+    bundles are all newer rollback points). Empty when any floor schema is unknown."""
+    schemas = [info[e.path][0] for e in floor]
+    if not floor or any(schema is None for schema in schemas):
+        return {}
+    lowest = min(schema for schema in schemas if schema is not None)
+    oldest = min(_parse_time(e.created_at) for e in floor)
+    out: dict[str, str] = {}
+    for entry in older:
+        schema, snapshot = info[entry.path]
+        if (
+            entry.path in pins
+            and not snapshot
+            and schema is not None
+            and schema < lowest
+            and _older_than_floor(entry.created_at, oldest)
+        ):
+            out[entry.path] = SUPERSEDED_RELEASED
+    return out
 
 
 def _incomplete(directory: Path) -> bool:
@@ -1765,18 +1850,20 @@ def transition_floor(root: Path, candidates: list[Candidate]) -> list[dict[str, 
 
 def pin_released(candidates: list[Candidate]) -> str | None:
     """``PIN_RELEASED`` when a plan deletes a bundle whose rollback pin the scheduled room prune
-    released (module docstring), else ``CURRENT_RELEASED`` when it releases current-schema
-    backups older than the strict floor, else ``None``."""
+    released (module docstring), else ``SUPERSEDED_RELEASED`` when it deletes a superseded
+    older full bundle, else ``CURRENT_RELEASED`` when it releases current-schema backups older
+    than the strict floor, else ``None``."""
     tokens = {
         token
         for entry in candidates
         if entry.kind == "backup" and entry.decision == "delete"
-        for token in (PIN_RELEASED, CURRENT_RELEASED)
+        for token in (PIN_RELEASED, SUPERSEDED_RELEASED, CURRENT_RELEASED)
         if token in entry.reasons
     }
-    if PIN_RELEASED in tokens:
-        return PIN_RELEASED
-    return CURRENT_RELEASED if tokens else None
+    for token in (PIN_RELEASED, SUPERSEDED_RELEASED, CURRENT_RELEASED):
+        if token in tokens:
+            return token
+    return None
 
 
 def floor_full(root: Path, floor: list[Candidate]) -> list[dict[str, Any]]:
@@ -1804,10 +1891,11 @@ def snapshot_released(candidates: list[Candidate]) -> Candidate | None:
 
 
 def snapshot_kept(skipped: list[dict[str, Any]]) -> str | None:
-    """The plain reason a room prune kept the snapshot for want of two verified full backups."""
+    """The plain reason a room prune kept the snapshot: fewer than two verified full backups, or
+    no verified full backup of this release's schema yet."""
     for note in skipped:
-        if note.get("reason") == SNAPSHOT_KEPT_REASON:
-            return SNAPSHOT_KEPT_REASON
+        if note.get("reason") in {SNAPSHOT_KEPT_REASON, SNAPSHOT_KEPT_NO_CURRENT_REASON}:
+            return str(note["reason"])
     return None
 
 
@@ -1828,10 +1916,14 @@ def require_transition_floor(root: Path, candidates: list[Candidate], minimum: i
     a newer schema; a pre-migration snapshot never counts), every control database deletion is
     older than all of them, and none is of a schema newer than every verified survivor. When the
     plan released an older full bundle's pin (``pin_released``) the verified floor must also
-    hold a current-schema bundle. When it releases the pre-migration snapshot for room
+    hold a current-schema bundle. A superseded older full bundle (``SUPERSEDED_RELEASED``) must
+    be a full bundle of a schema older than every verified floor bundle's (and, like every
+    deletion, strictly older than all of them). When it releases the pre-migration snapshot for
+    room
     (``SNAPSHOT_RELEASED``), that deletion must be a snapshot of a schema not newer than this
     release, it need not be older than the floor (it is newer than an older-schema floor by
-    nature), and every current-schema control database bundle on disk must verify too.
+    nature), the verified floor must hold a current-schema full bundle (as for ``PIN_RELEASED``),
+    and every current-schema control database bundle on disk must verify too.
     Returns how many distinct full backups were confirmed."""
     floor = [
         c
@@ -1864,12 +1956,14 @@ def require_transition_floor(root: Path, candidates: list[Candidate], minimum: i
             "backups would remain (a pre-migration snapshot does not count); nothing is removed "
             "until a fresh backup verifies"
         )
-    if pin_released(candidates) and not current:
+    if pin_released(candidates) == PIN_RELEASED and not current:
         raise BackupRetentionError(
             "the older full backup is kept: a verified current-schema backup must remain beside "
             "another verified full backup"
         )
     released = snapshot_released(candidates)
+    if released is not None and not current:
+        raise BackupRetentionError(SNAPSHOT_KEPT_NO_CURRENT_REASON)
     if released is not None:
         _require_snapshot_release(root, released, set(passed))
     oldest = min(_parse_time(c.created_at) for c in passed.values())
@@ -1890,6 +1984,13 @@ def require_transition_floor(root: Path, candidates: list[Candidate], minimum: i
             schema = None
         if type(schema) is not int or schema > max(schemas):
             raise BackupRetentionError("a backup of a newer schema than every kept one would go")
+        if SUPERSEDED_RELEASED in doomed.reasons and (
+            schema >= min(schemas) or not _older_full(root, doomed)
+        ):
+            raise BackupRetentionError(
+                "the older full backup is kept: it is superseded only while every kept verified "
+                "full backup is of a newer schema"
+            )
     return len(passed)
 
 

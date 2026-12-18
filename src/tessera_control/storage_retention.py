@@ -310,7 +310,8 @@ def run(
     trigger): in a migration transition plan it may release the pin of an older full bundle
     older than the floor, and as a last resort for room the newest pre-migration snapshot;
     after the transition the older-schema full bundles kept as rollback points (ADR 0311
-    amendment; two verified full bundles always stay). A snapshot is released only while
+    amendment; two verified full bundles always stay). A snapshot is released only once the
+    floor holds a verified current-schema full bundle (re-checked at apply) and only while
     ``live`` (default: ``storage_retention_pacing.live_work``; an error counts as live) reads
     nothing live, checked before the first deletion and again right before the snapshot's.
     """
@@ -427,6 +428,8 @@ def _run(
             CURRENT_RELEASED_REASON,
             PIN_RELEASED_REASON,
             PIN_RELEASED_STRICT_REASON,
+            SUPERSEDED_RELEASED,
+            SUPERSEDED_RELEASED_REASON,
             is_transition_plan,
             pin_released,
             snapshot_kept,
@@ -461,6 +464,8 @@ def _run(
             receipt["pin_released_reason"] = (
                 CURRENT_RELEASED_REASON
                 if released == CURRENT_RELEASED
+                else SUPERSEDED_RELEASED_REASON
+                if released == SUPERSEDED_RELEASED
                 else PIN_RELEASED_REASON
                 if transition
                 else PIN_RELEASED_STRICT_REASON
@@ -621,13 +626,14 @@ def _run(
                 raise RetentionError(reason) from None
         deletions = plan.deletions()
         if snapshot is not None:
-            # The snapshot goes first: if it is deferred for live work, the other deletions
-            # made for room alone would not make room, so they are kept too (n13).
-            deletions = [snapshot, *(c for c in deletions if c is not snapshot)]
-        room_deferred = False
+            # The snapshot goes last, and only when every other deletion succeeded: a failed
+            # co-deletion must not leave the current rollback point gone with no room made
+            # (GB-74 review S1). The plan never pairs it with another deletion (S2); this keeps
+            # the order safe should one appear.
+            deletions = [*(c for c in deletions if c is not snapshot), snapshot]
         for candidate in deletions:
-            if room_deferred and "disk_pressure" in candidate.reasons:
-                receipt.setdefault("kept_with_deferred_snapshot", []).append(candidate.path)
+            if candidate is snapshot and receipt["failed"]:
+                receipt.setdefault("kept_snapshot_after_failure", candidate.path)
                 _write_receipt(directory, name, receipt)
                 continue
             try:
@@ -635,8 +641,16 @@ def _run(
                     # Checked again right before the snapshot goes: kept while anything is live.
                     from .storage_retention_backups import SNAPSHOT_DEFERRED_LIVE
 
-                    room_deferred = True
                     raise RetentionError(SNAPSHOT_DEFERRED_LIVE)
+                if candidate is snapshot and len(deletions) > 1 and delete_backup is None:
+                    # Other deletions went first: the floor (with its verified current-schema
+                    # full bundle, GB-74 round 3) is re-hashed again right before the snapshot.
+                    from .storage_retention_backups import require_transition_floor
+
+                    assert policy is not None and policy.backup_root is not None
+                    require_transition_floor(
+                        Path(policy.backup_root), plan.candidates, min_current_main
+                    )
                 if candidate.kind == "backup":
                     assert policy is not None and policy.backup_root is not None
                     removed = remove_backup(Path(policy.backup_root), candidate)
@@ -682,8 +696,20 @@ def _run(
                     }
                 )
                 receipt["bytes_freed"] += int(receipt["deleted"][-1]["size_bytes"])
-                from .storage_retention_backups import CURRENT_RELEASED
+                from .storage_retention_backups import CURRENT_RELEASED, SUPERSEDED_RELEASED
 
+                if SUPERSEDED_RELEASED in candidate.reasons:
+                    # Recorded only once each is really gone, with the floor that remains.
+                    from .storage_retention_backups import kept_full as floor_kept
+
+                    assert policy is not None and policy.backup_root is not None
+                    receipt["kept_full"] = floor_kept(Path(policy.backup_root), plan.candidates)
+                    receipt.setdefault("released_superseded", []).append(
+                        {
+                            "name": candidate.path,
+                            "size_bytes": receipt["deleted"][-1]["size_bytes"],
+                        }
+                    )
                 if CURRENT_RELEASED in candidate.reasons:
                     # Recorded only once each is really gone.
                     receipt.setdefault("released_current", []).append(

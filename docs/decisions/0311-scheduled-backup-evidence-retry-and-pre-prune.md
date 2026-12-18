@@ -210,15 +210,17 @@ before the snapshot's; otherwise the apply is refused (or the snapshot's deletio
 releases it. The scheduled pass decides the first check itself before the apply, so a deferred
 hourly retry writes no retention receipt, and the backup is refused with reason
 `room_prune_deferred_live` (retried like any refusal), not a bare `disk_insufficient` (review
-n11). The snapshot is deleted first among the plan's deletions; if the second check defers it,
-the plan's other deletions made for room (`disk_pressure`) are kept too, since without the
-snapshot they would not make room (receipt `kept_with_deferred_snapshot`; review n13). A small
+n11). (Superseded by the GB-74 amendment below: the snapshot is now released only in a plan
+that deletes nothing else, and apply deletes it last, skipping it when any other deletion
+failed; the earlier snapshot-first order and `kept_with_deferred_snapshot`, review n13, are
+gone.) A small
 window remains after the second check: `delete_backup` re-verifies (re-hashes) the snapshot
 before hiding it, so work that starts during that hash is not seen; no lock closes this window
 today;
 (d) the room needs it: the plan selects it only after everything else that may go (older
 bundles below the floor, unpinned extras), and only when taking it then makes room; it is never
-taken when the other deletions already make room, nor when even it would not.
+taken when the other deletions already make room, nor when even it would not (narrowed by the
+GB-74 amendment below: never together with any other deletion).
 With fewer than two verified full bundles (one full bundle, a corrupt one, a newer-schema or
 unknown-format one) the transition does not apply, nothing is deleted and `room_prune` carries
 `snapshot_release_refused` with a plain reason. A rotted snapshot is never released or counted
@@ -293,6 +295,133 @@ it a `rollback`-tagged entry would read as a strict verification in planning and
 mismatch of the incident could recur until the cache entry ages out or the file is removed
 (`tessera retention verify` re-hashes); it is never a deletion risk, since apply never reads the
 cache. Tests: `tests/test_storage_retention_transition.py`.
+
+### Amendment (Unreleased, GB-74): a superseded rollback point is released for room
+
+Live, 17 December (v0.150.2, schema 98; 232 GiB disk, 6.3 GB free, `backup_keep_last` 2,
+`backup_keep_daily` 7, `disk_free_min_bytes` 32 GiB): the 97 -> 98 deploy arrived before the
+96 -> 97 transition had ended. On disk: the deploy's pre-migration snapshot (schema 97,
+16.2 GB), two schema-97 full bundles (17.4 GB each, the transition floor), and a schema-96 full
+bundle (17.4 GB) pinned as the newest full bundle of its schema. The plan freed nothing, the
+pressure pass refused (`nothing_removable_above_floor`, 12 repeats) and the scheduled backup was
+refused (`disk_insufficient`: 22.8 GB needed). No schema-98 backup could ever be taken, so the
+transition could never end and nothing could ever be freed.
+
+Two causes, both fixed here; no policy value, cap or floor is changed.
+
+1. The pin of an older schema's newest full bundle ended only once a current-schema backup
+   existed, which is exactly what could not be made. Now the scheduled pass's room prune (a
+   timer pass only, under the same `release_room_pin` restrictions as the other releases: never
+   the pressure pass, a manual pass, a manual apply or the CLI) may also take a superseded older
+   full bundle: a full `tessera backup` bundle, kept only by that pin, strictly older than every
+   floor bundle and of a schema older than every floor bundle's. The floor's two verified full
+   bundles are then both newer rollback points than it. It stays pinned (`rollback_point`) in
+   every plan and is taken only when the room needs it and taking it helps, oldest first, so
+   it is selected before the pre-migration snapshot (which then stays, below). Right before deleting, apply re-hashes the floor (never
+   from the cache) and refuses unless at least two distinct full bundles verify, the deletion is
+   strictly older than all of them, and it is a full bundle of a schema older than every one of
+   theirs. The deletion carries the reasons `disk_pressure` and `superseded_rollback_for_room`;
+   the receipts (retention run, `room_prune`) carry `pin_released:
+   "superseded_rollback_for_room"` with a plain, path-free reason, `kept_full` (the floor) and,
+   once each is gone, `released_superseded` (names and sizes).
+2. The room prune's free-space reader read real free space whenever `disk_free_min_bytes` was
+   larger than the new backup's requirement (32 GiB against 22.8 GB here). The room prune then
+   aimed at the whole threshold instead of the backup's room: it took more than the backup
+   needed (on this disk the snapshot as well as the schema-96 bundle) and, because a room
+   release is never taken when it cannot reach the target, released nothing when its releases
+   could not reach 32 GiB (the snapshot alone before this change; the last schema-97 bundle two
+   backups later). While the backup does not fit the reader now reads real free space shifted so
+   that it reaches the threshold exactly when the requirement is free, as the amendment above
+   already described ("until there is room and no more"). Relieving real disk pressure beyond
+   that stays with the post-backup prune and the disk-pressure pass, which read real free space.
+   The room prune's target is the requirement plus a fixed 512 MiB headroom
+   (`ROOM_HEADROOM_BYTES`), since a deletion may free slightly less than its recorded size, and
+   the reader returns that shifted value at every free space (no jump back to real free space
+   when free space rises between the room check and the plan). The backup's own admission
+   requirement is unchanged: the estimate plus the larger of 10 % + the backup margin and
+   `disk_warn_free_bytes`.
+3. The pre-migration snapshot is never released in the same pass as any other deletion (owner
+   rule: the current release's rollback point is kept whenever possible). When a room plan
+   would need other releases and the snapshot together, it takes only the others in that pass
+   (even though they alone do not make room; the backup is then refused `disk_insufficient`)
+   and the snapshot stays. Should a plan ever list the snapshot beside other deletions, apply
+   deletes it last and skips it when any other deletion failed (receipt
+   `kept_snapshot_after_failure`): a held or rotted co-deletion no longer leaves the rollback
+   point gone with no room made.
+4. Round 3 (owner decision on the confirmation's S1): the snapshot is released for room only
+   while the verified transition floor holds a full bundle of this release's schema, the
+   condition the older-full release (`older_full_for_room`) already requires. Before that the
+   plan never offers it (the plan notes "the pre-migration snapshot is kept: no verified full
+   backup of this release's schema exists yet", receipt `snapshot_release_refused`); when the
+   other room releases fall short the pass deletes nothing further and the backup is refused
+   `disk_insufficient` on every tick until the operator frees room. Apply re-hashes the floor
+   and refuses the snapshot without a verified current-schema full bundle, before the first
+   deletion and again right before the snapshot when other deletions went first.
+
+Floor bundles of an older schema are rollback points for the previous release: they count
+toward the transition floor after the rollback integrity check, but this release's restore
+rejects them and `retention verify` lists them as schema mismatch.
+
+When the snapshot can still be released, all of: a timer pass's room prune (never a manual
+pass, the pressure pass, a manual apply or the CLI); the migration transition (no strict floor
+of `min_current_main` verified current-schema bundles yet), with at least two distinct verified
+full bundles in the floor, one of them of this release's schema (item 4), and every
+current-schema bundle verifying; nothing live; the backup
+does not fit; the plan deletes nothing else (no superseded bundle, older full bundle below the
+floor, older snapshot or other deletion is available); and the snapshot alone brings free
+space to the requirement plus the headroom. Once the strict floor holds it is never released.
+
+Considered and not done:
+- Counting the deploy's services-stopped pre-migration backup toward the floor. It is a
+  database-only snapshot, so two snapshots-or-bundles would not be two restorable full backups
+  (owner decision B-S2 stands). When a deploy's backup is a full bundle it already is the
+  newest floor member. The snapshot stays what it was: an extra rollback point kept beside the
+  floor.
+- Ending the older schema's pin in every plan. The pressure pass would then delete the bundle
+  under pressure even when that makes no room for a backup. The release stays with the one pass
+  that needs the room.
+- Lowering the backup's requirement or any threshold.
+
+What holds: at least two distinct verified full bundles remain after every deletion (the floor
+is never a candidate and is re-hashed before the first deletion); the newest backup is never
+taken by this release (a superseded bundle is strictly older than the whole floor); a bundle a
+restore holds is not removed (`bundle_hold`, unchanged); the plan/apply digest check is
+unchanged; the release is not available to a manual plan, a manual pass or the pressure pass.
+The deploy's pre-migration snapshot is not taken on this disk at any step at the live sizes.
+The earlier last-resort release of that snapshot (owner decision diskfix-1215, above) still
+exists, narrowed by items 3 and 4: it never shares a pass with another deletion and never goes
+before a current-schema full backup verifies.
+
+How close the garage is to that last resort (tested): on tick 1 the schema-96 bundle alone
+makes room while free space is at least the requirement + 512 MiB - 17.36 GB, about 5.97 GB
+(live: 6.29 GB). Below that, tick 1 deletes nothing and the backup is refused
+`disk_insufficient`; so does every later tick (item 4: no schema-98 backup exists, so the
+snapshot is never offered) until the operator frees room (tested at 1 byte short of the
+requirement and at 0.9 GB less free, three ticks). On day
+2 the state is still the transition (snapshot, A, the newer schema-97 bundle, which is a floor
+member); B fits while the estimate grows by at most about 0.85 GB. Above that the snapshot is
+the only release on offer and is released alone, then B is written (tested at +0.9 GB). From
+day 3 the strict floor holds and the snapshot is never released.
+
+On the garage disk (tested with the live plan's six backups, their sizes and the live free
+space, `tests/test_storage_retention_superseded.py`; a tick is the scheduled pass followed by
+the pressure pass): tick 1 releases the schema-96 bundle only (23.65 GB free), writes the first
+schema-98 backup, and its post-backup prune removes the older schema-97 bundle under ordinary
+disk pressure (older than the new floor of the schema-98 backup and the newer schema-97
+bundle). Hours 2-24 do nothing. A day later the second schema-98 backup fits without a release
+and the strict floor holds. On day 3 the last schema-97 bundle goes for room
+(`older_full_for_room`); from then on each daily backup is followed by the removal of the
+oldest schema-98 backup beyond the floor of two. Steady state: the snapshot plus the two newest
+schema-98 backups, about 23.6 GB free.
+
+Limits that remain (capacity, not changed here): with the snapshot and two backups on disk the
+32 GiB `disk_free_min_bytes` cannot be reached, so the pressure pass keeps reporting
+`nothing_removable_above_floor`; and the steady state leaves about 0.8 GB more than the next
+backup needs, a margin that shrinks by three times any growth of the database. Once the strict
+floor holds (day 3 on), past that margin the scheduled backup is refused `disk_insufficient` and
+nothing is deleted, until the operator frees room or changes the policy; a tick-1 shortfall
+does the same (item 4); only on day 2 (a schema-98 backup in the floor) can a shortfall
+release the snapshot alone as described above.
 
 ## Consequences
 

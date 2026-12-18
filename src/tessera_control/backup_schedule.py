@@ -367,12 +367,13 @@ def _prune(
     (the room prune passes one that reads "below" until the new backup fits); any other plan
     reads real free space as before. ``release_room_pin`` is set by the room prune of a timer
     pass alone (a manual pass never releases): a transition plan may then release the pin of an
-    older full bundle older than the floor and, as a last resort for room while nothing is
-    live (``Deps.live``), the newest pre-migration snapshot; after the transition the
-    older-schema full bundles kept as rollback points and, oldest first, current-schema
-    backups older than the strict floor (ADR 0311 amendment; two verified full bundles always
-    stay). While work is live a plan that releases the snapshot is refused here, before any
-    retention receipt is written (``snapshot_release_deferred``).
+    older full bundle older than the floor, before any current-schema backup exists a
+    superseded older full bundle (a schema older than every floor bundle's) and, as a last
+    resort for room while nothing is live (``Deps.live``), the newest pre-migration snapshot;
+    after the transition the older-schema full bundles kept as rollback points and, oldest
+    first, current-schema backups older than the strict floor (ADR 0311 amendment; two
+    verified full bundles always stay). While work is live a plan that releases the snapshot
+    is refused here, before any retention receipt is written (``snapshot_release_deferred``).
 
     The summary carries ``transition_blocked`` whenever the plan noted it, including a plan
     that deletes nothing."""
@@ -476,8 +477,9 @@ def _prune(
         "kept_full",
         "released_snapshot",
         "released_current",
+        "released_superseded",
         "snapshot_release_refused",
-        "kept_with_deferred_snapshot",
+        "kept_snapshot_after_failure",
     ):
         if result.get(key):
             summary[key] = result[key]
@@ -489,6 +491,10 @@ def _prune(
     return summary
 
 
+# Fixed slack the room prune aims for beyond the backup's requirement (GB-74 review N1).
+ROOM_HEADROOM_BYTES = 512 * 1024 * 1024
+
+
 def _room_reader(
     policy: RetentionPolicy, root: Path, required: Any, usage: disk_guard.Usage
 ) -> Callable[[], int] | None:
@@ -498,14 +504,27 @@ def _room_reader(
     the room prune's releases (the snapshot, older full bundles, current-schema backups older
     than the strict floor), and then selects the oldest removable bundles until there is room,
     and no more; ordinary disk pressure in a strict plan reads real free space. ``None``
-    without a threshold or a known requirement (the plan's own rules then apply, as before)."""
+    without a threshold or a known requirement (the plan's own rules then apply, as before).
+
+    While the backup does not fit, the reading is real free space shifted so that it reaches
+    the threshold exactly when ``required`` bytes are free, also when ``disk_free_min_bytes``
+    is larger than ``required`` (GB-74: it used to read real free space then, so the room
+    prune aimed at the whole threshold, took more than the backup needed and released nothing
+    when its releases could not reach it). Relieving real disk pressure beyond the backup's
+    room stays with the post-backup prune and the disk-pressure pass.
+
+    The target carries ``ROOM_HEADROOM_BYTES`` on top of ``required`` (a deletion may free a
+    little less than its recorded size), and the reading is the shifted value at every free
+    space, so a plan built after free space rose between the room check and the plan aims at
+    the same target (GB-74 review N1, N2)."""
     threshold = policy.disk_free_min_bytes
     if threshold is None or type(required) is not int or required <= 0:
         return None
+    target = required + ROOM_HEADROOM_BYTES
 
     def reader() -> int:
         free = int(disk_guard._measure(root, usage)[1])
-        return min(free, free - required + threshold)
+        return free - target + threshold
 
     return reader
 

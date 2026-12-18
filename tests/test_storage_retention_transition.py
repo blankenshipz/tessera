@@ -765,17 +765,23 @@ def garage_pass(state: Path, at: datetime, mark: int, **deps):
 GARAGE_CAPACITY = 2 * SIZES["full"] + SIZES["snapshot"] + 3 * SIZES["extra"] + 7.5
 
 
+# The garage disk once the operator has freed the snapshot's size (16 GiB): 23.5 GiB free.
+FREED_CAPACITY = GARAGE_CAPACITY + SIZES["snapshot"]
+
+
 @pytest.mark.parametrize(
     "knobs", [{}, {"backup_keep_last": 2, "backup_keep_daily": 7}], ids=["default", "garage"]
 )
-def test_the_garage_disk_releases_the_snapshot_then_reaches_the_strict_floor(
+def test_the_garage_disk_keeps_the_snapshot_until_a_current_backup_then_reaches_the_strict_floor(
     tmp_path, monkeypatch, knobs
 ):
-    """Owner decision (diskfix-1215): two older full bundles + the 16 GiB snapshot, room for
-    one bundle. Pass 1 releases the snapshot (the floor is the two full bundles, it never
-    counts) and writes A; pass 2 removes the oldest full bundle (older than the floor A + the
-    newest older full) and writes B; pass 3 (A, B: strict floor) may take the last older full
-    bundle for room and writes C. At least two verified full bundles remain after every pass."""
+    """GB-74 round 3 gate (supersedes the diskfix-1215 tick 1): two older full bundles + the
+    16 GiB snapshot, room for no backup. Pass 1 refuses (``disk_insufficient``) and deletes
+    nothing: the snapshot is never released before a verified current-schema full backup
+    exists. Once the operator frees room, pass 2 writes A (the snapshot stays); pass 3 removes
+    the oldest full bundle (older than the floor A + the newest older full) and writes B; pass
+    4 (A, B: strict floor) may take the last older full bundle for room and writes C. At least
+    two verified full bundles remain after every pass."""
     state, root = schedule_setup(tmp_path, **knobs)
     now = datetime.now(NOW.tzinfo).replace(microsecond=0)
     snapshot = garage(root, now).name
@@ -783,42 +789,39 @@ def test_the_garage_disk_releases_the_snapshot_then_reaches_the_strict_floor(
     usage = garage_usage(root, snapshot, GARAGE_CAPACITY)
     mark = backup_schedule.live_watermark(state)
     assert len(verified_full(root)) == 2
+    before = set(names(root))
 
     first = garage_pass(state, now, mark + 1, usage=usage, live=lambda: False)
-    assert first["status"] == "complete", first
-    prune = first["room_prune"]
-    assert prune["deleted"] == 1 and prune["floor_mode"] == "transition"
-    assert prune["pin_released"] == sb.SNAPSHOT_RELEASED
-    assert prune["pin_released_reason"] == sb.SNAPSHOT_RELEASED_REASON
-    assert prune["kept_full"] == [
-        {"name": "backup-old-1", "schema_version": OLD},
-        {"name": "backup-old-0", "schema_version": OLD},
-    ]
-    assert prune["released_snapshot"] == {
-        "name": snapshot,
-        "size_bytes": int(SIZES["snapshot"] * GIB),
-    }
-    assert str(tmp_path) not in json.dumps(prune)
-    assert snapshot not in names(root)
-    assert {"backup-old-0", "backup-old-1"} <= set(names(root))
-    (a,) = autos(root)
-    assert len(verified_full(root)) == 3
+    assert (first["status"], first["reason"]) == ("refused", "disk_insufficient"), first
+    prune = first["room_prune"] or {}
+    assert prune.get("deleted", 0) == 0 and "pin_released" not in prune
+    assert set(names(root)) == before and autos(root) == []
+    assert snapshot in names(root)  # no current-schema full backup exists: the snapshot stays
 
-    second = garage_pass(
-        state, now + timedelta(hours=25), mark + 2, usage=usage, live=lambda: False
-    )
+    usage = garage_usage(root, snapshot, FREED_CAPACITY)  # the operator freed room
+    at = now + timedelta(hours=25)
+    second = garage_pass(state, at, mark + 2, usage=usage, live=lambda: False)
     assert second["status"] == "complete", second
-    prune = second["room_prune"]
+    assert (second["room_prune"] or {}).get("deleted", 0) == 0
+    (a,) = autos(root)
+    assert snapshot in names(root) and len(verified_full(root)) == 3
+
+    at += timedelta(hours=25)
+    third = garage_pass(state, at, mark + 3, usage=usage, live=lambda: False)
+    assert third["status"] == "complete", third
+    prune = third["room_prune"]
     assert prune["deleted"] == 1 and prune["floor_mode"] == "transition"
     assert "pin_released" not in prune  # the oldest full bundle is older than the floor
     assert {k["name"] for k in prune["transition_floor"]} == {a, "backup-old-1"}
     assert "backup-old-0" not in names(root) and "backup-old-1" in names(root)
+    assert snapshot in names(root)  # older full bundles make room first
     assert len(autos(root)) == 2 and len(verified_full(root)) == 3
 
     two = autos(root)
-    third = garage_pass(state, now + timedelta(hours=50), mark + 3, usage=usage, live=lambda: False)
-    assert third["status"] == "complete", third
-    prune = third["room_prune"]
+    at += timedelta(hours=25)
+    fourth = garage_pass(state, at, mark + 4, usage=usage, live=lambda: False)
+    assert fourth["status"] == "complete", fourth
+    prune = fourth["room_prune"]
     assert "floor_mode" not in prune  # two current-schema backups: the strict floor
     assert prune["deleted"] == 1 and prune["pin_released"] == sb.PIN_RELEASED
     assert prune["pin_released_reason"] == sb.PIN_RELEASED_STRICT_REASON
@@ -826,7 +829,7 @@ def test_the_garage_disk_releases_the_snapshot_then_reaches_the_strict_floor(
     assert [k["name"] for k in prune["kept_full"]] == list(reversed(two))
     assert {k["schema_version"] for k in prune["kept_full"]} == {LATEST_SCHEMA_VERSION}
     assert not any(n.startswith("backup-old-") for n in names(root))
-    assert third["backup"]["verified"] is True and third["backup"]["name"] in autos(root)
+    assert fourth["backup"]["verified"] is True and fourth["backup"]["name"] in autos(root)
     # the strict floor: at least the two newest current backups stay (keep-daily may thin A,
     # whose test stamp shares a day with the others)
     assert len(autos(root)) >= 2 and len(verified_full(root)) >= 2
@@ -982,6 +985,8 @@ def test_a_rotted_snapshot_does_not_change_the_release(tmp_path):
 
 
 def test_the_pin_is_kept_when_no_current_backup_verifies(tmp_path):
+    # No room to be made here (LOW). When removing it makes room it is now released as a
+    # superseded rollback point: tests/test_storage_retention_superseded.py (GB-74).
     state, root = setup(tmp_path)
     garage(root, NOW)
     make_old(root, "backup-old-95", 95, NOW - timedelta(days=6), schema=OLDER)
@@ -1189,15 +1194,21 @@ def test_a_content_failure_of_a_current_backup_blocks(tmp_path, monkeypatch):
 
 def test_keep_last_three_pins_every_main_bundle_of_the_garage_disk(tmp_path, monkeypatch):
     """n3: with backup_keep_last >= 3 keep-last holds every full bundle of the garage disk;
-    only the snapshot's last-resort release for room (diskfix-1215) can make room."""
+    only the snapshot's last-resort release for room (diskfix-1215) can make room, and only
+    once a verified current-schema full bundle is in the floor (GB-74 round 3)."""
     state, root = setup(tmp_path, backup_keep_last=3, disk_free_min_bytes=GIB)
     snapshot = garage(root, NOW).name
     assert _room_plan(state, release_room_pin=True).deletions() == []  # nothing can make room
     scaled(monkeypatch, snapshot)
     plan = _room_plan(state, release_room_pin=True, transition_free_bytes=lambda: 0)
+    assert plan.deletions() == []  # no current-schema full backup yet: the snapshot stays
+    make_bundle(root, 1, 0.1)  # A: the oldest full bundle is now older than the floor
+    plan = _room_plan(state, release_room_pin=True, transition_free_bytes=lambda: 0)
+    assert [c.path for c in plan.deletions()] == ["backup-old-0"]
+    shutil.rmtree(root / "backup-old-0")  # A, the snapshot and backup-old-1 in keep-last
+    plan = _room_plan(state, release_room_pin=True, transition_free_bytes=lambda: 0)
     assert [c.path for c in plan.deletions()] == [snapshot]
-    shutil.rmtree(root / snapshot)  # pass 2's shape: A and both older full bundles in keep-last
-    make_bundle(root, 1, 0.1)
+    shutil.rmtree(root / snapshot)
     plan = _room_plan(state, release_room_pin=True, transition_free_bytes=lambda: 0)
     assert plan.deletions() == []
 
@@ -1223,18 +1234,46 @@ def _garage_room(state: Path, monkeypatch, root: Path, snapshot: str, short_gib:
     return plan, reader
 
 
-def _garage_state(tmp_path: Path) -> tuple[Path, Path, str]:
+def _garage_state(tmp_path: Path, *, current: bool = False) -> tuple[Path, Path, str]:
+    """The garage disk. With ``current`` it is pass 2's shape: a verified current-schema full
+    bundle (``backup-1``) has been written and the older full bundle beyond the floor is gone,
+    so the floor is ``backup-1`` + ``backup-old-1`` and the snapshot is the last resort."""
     state, root = setup(tmp_path, disk_free_min_bytes=GIB, auto_apply=True)
-    return state, root, garage(root, NOW).name
+    snapshot = garage(root, NOW).name
+    if current:
+        shutil.rmtree(root / "backup-old-0")
+        make_bundle(root, 1, 0.1)
+    return state, root, snapshot
 
 
 def test_the_snapshot_is_released_only_with_two_verified_full_bundles(tmp_path, monkeypatch):
-    state, root, snapshot = _garage_state(tmp_path)
+    state, root, snapshot = _garage_state(tmp_path, current=True)
     plan, _ = _garage_room(state, monkeypatch, root, snapshot, 15)
     (doomed,) = plan.deletions()
     assert doomed.path == snapshot and sb.SNAPSHOT_RELEASED in doomed.reasons
     floor = {c.path for c in plan.candidates if sb.TRANSITION in c.reasons}
-    assert floor == {"backup-old-0", "backup-old-1"}
+    assert floor == {"backup-1", "backup-old-1"}
+
+
+def test_the_snapshot_is_never_released_before_a_current_schema_full_backup(tmp_path, monkeypatch):
+    """GB-74 round 3 gate: two verified older-schema full bundles are not enough; the snapshot
+    stays (noted) until a verified full backup of this release's schema is in the floor, and
+    apply refuses a plan that would release it without one."""
+    from dataclasses import replace
+
+    state, root, snapshot = _garage_state(tmp_path)
+    plan, _ = _garage_room(state, monkeypatch, root, snapshot, 15)
+    assert plan.deletions() == [] and sb.snapshot_released(plan.candidates) is None
+    assert sb.snapshot_kept(plan.skipped) == sb.SNAPSHOT_KEPT_NO_CURRENT_REASON
+    forced = [
+        replace(c, decision="delete", reasons=["disk_pressure", sb.SNAPSHOT_RELEASED])
+        if c.path == snapshot
+        else c
+        for c in plan.candidates
+    ]
+    with pytest.raises(sb.BackupRetentionError, match="this release's schema"):
+        sb.require_transition_floor(root, forced, 2)
+    assert snapshot in names(root)
 
 
 def test_one_full_bundle_and_the_snapshot_keep_the_snapshot(tmp_path, monkeypatch):
@@ -1264,14 +1303,16 @@ def test_a_damaged_or_unknown_full_bundle_keeps_the_snapshot(tmp_path, monkeypat
 
 def test_the_snapshot_is_not_released_when_other_deletions_make_room(tmp_path, monkeypatch):
     """n7: an older full bundle (older than the floor) or an older snapshot goes first; the
-    newest snapshot is released only when they do not make room."""
+    newest snapshot is released only alone (GB-74 review S2): when the other releases do not
+    make room they go this tick and the snapshot stays."""
     state, root, snapshot = _garage_state(tmp_path)
     make_old(root, "backup-old-00", 99, NOW - timedelta(days=6))  # older than the floor
     plan, _ = _garage_room(state, monkeypatch, root, snapshot, 10)  # one full bundle is enough
     assert [c.path for c in plan.deletions()] == ["backup-old-00"]
     assert sb.snapshot_released(plan.candidates) is None
     plan, _ = _garage_room(state, monkeypatch, root, snapshot, 20)  # it is not
-    assert sorted(c.path for c in plan.deletions()) == sorted(["backup-old-00", snapshot])
+    assert [c.path for c in plan.deletions()] == ["backup-old-00"]
+    assert sb.snapshot_released(plan.candidates) is None
     # nothing helps enough: the snapshot is never released for nothing
     plan, _ = _garage_room(state, monkeypatch, root, snapshot, 40)
     assert [c.path for c in plan.deletions()] == ["backup-old-00"]
@@ -1286,7 +1327,7 @@ def test_a_rotted_snapshot_is_never_released_or_counted(tmp_path, monkeypatch):
 
 
 def test_plan_and_apply_agree_on_the_snapshot_release(tmp_path, monkeypatch):
-    state, root, snapshot = _garage_state(tmp_path)
+    state, root, snapshot = _garage_state(tmp_path, current=True)
     plan, reader = _garage_room(state, monkeypatch, root, snapshot, 15)
     result = storage_retention.run(
         state,
@@ -1304,12 +1345,12 @@ def test_plan_and_apply_agree_on_the_snapshot_release(tmp_path, monkeypatch):
     assert [d["path"] for d in result["deleted"]] == [c.path for c in plan.deletions()]
     assert result["pin_released"] == sb.SNAPSHOT_RELEASED
     assert result["released_snapshot"]["name"] == snapshot
-    assert {k["name"] for k in result["kept_full"]} == {"backup-old-0", "backup-old-1"}
+    assert {k["name"] for k in result["kept_full"]} == {"backup-1", "backup-old-1"}
     assert len(verified_full(root)) == 2
 
 
 def test_a_snapshot_gone_before_its_deletion_is_not_recorded_as_released(tmp_path, monkeypatch):
-    state, root, snapshot = _garage_state(tmp_path)
+    state, root, snapshot = _garage_state(tmp_path, current=True)
     plan, reader = _garage_room(state, monkeypatch, root, snapshot, 15)
     real = sb.delete_backup
 
@@ -1336,7 +1377,7 @@ def test_a_snapshot_gone_before_its_deletion_is_not_recorded_as_released(tmp_pat
 
 @pytest.mark.parametrize("live", [lambda: True, lambda: 1 / 0], ids=["live", "unreadable"])
 def test_the_snapshot_is_kept_while_work_is_live(tmp_path, monkeypatch, live):
-    state, root, snapshot = _garage_state(tmp_path)
+    state, root, snapshot = _garage_state(tmp_path, current=True)
     plan, reader = _garage_room(state, monkeypatch, root, snapshot, 15)
     before = names(root)
     with pytest.raises(storage_retention.RetentionError, match=sb.SNAPSHOT_DEFERRED_LIVE):
@@ -1357,13 +1398,22 @@ def test_the_snapshot_is_kept_while_work_is_live(tmp_path, monkeypatch, live):
 
 def test_a_live_pass_keeps_the_snapshot_and_a_later_quiet_pass_releases_it(tmp_path, monkeypatch):
     """The timer pass runs while live work never ends its deferral (bound 0): the room prune
-    keeps the snapshot (``snapshot_release_deferred_live``); the next quiet pass releases it."""
-    state, root = schedule_setup(tmp_path, scheduled_backup_defer_live_hours=0)
+    keeps the snapshot (``snapshot_release_deferred_live``); the next quiet pass releases it.
+    The shape is the garage disk after A was written and the oldest full bundle removed (the
+    snapshot is released only once a current-schema full backup is in the floor)."""
+    state, root = schedule_setup(
+        tmp_path, scheduled_backup_defer_live_hours=0, scheduled_backup_recent_hours=0
+    )
     now = datetime.now(NOW.tzinfo).replace(microsecond=0)
     snapshot = garage(root, now).name
     scaled(monkeypatch, snapshot)
-    usage = garage_usage(root, snapshot, GARAGE_CAPACITY)
     mark = backup_schedule.live_watermark(state)
+    freed = garage_usage(root, snapshot, FREED_CAPACITY + SIZES["full"])
+    made = forced_pass(state, now - timedelta(hours=48), mark + 1, freed)
+    assert made["status"] == "complete" and len(autos(root)) == 1, made
+    shutil.rmtree(root / "backup-old-0")
+    mark += 1
+    usage = garage_usage(root, snapshot, GARAGE_CAPACITY)
     before = set(names(root))
     busy = garage_pass(state, now, mark + 1, usage=usage, live=lambda: True)
     # n11: the refusal names the real cause, and no retention receipt is written for it
@@ -1402,16 +1452,16 @@ def retention_receipts(state: Path) -> list[str]:
 def test_the_apply_guard_keeps_the_snapshot_while_a_current_backup_fails(tmp_path, monkeypatch):
     from dataclasses import replace
 
-    state, root, snapshot = _garage_state(tmp_path)
+    state, root, snapshot = _garage_state(tmp_path, current=True)
     plan, _ = _garage_room(state, monkeypatch, root, snapshot, 15)
     assert sb.require_transition_floor(root, plan.candidates, 2) == 2
-    rot(make_bundle(root, 1, 0.01))  # a current-schema backup appears, and is corrupt
+    rot(make_bundle(root, 2, 0.01))  # another current-schema backup appears, and is corrupt
     with pytest.raises(sb.BackupRetentionError, match="snapshot is kept"):
         sb.require_transition_floor(root, plan.candidates, 2)
-    shutil.rmtree(root / "backup-1")
+    shutil.rmtree(root / "backup-2")
     # a floor of one full bundle never lets the snapshot go
     thin = [
-        replace(c, reasons=["rollback_point"]) if c.path == "backup-old-0" else c
+        replace(c, reasons=["rollback_point"]) if c.path == "backup-old-1" else c
         for c in plan.candidates
     ]
     with pytest.raises(sb.BackupRetentionError, match="fewer than 2 verified full"):
@@ -1419,7 +1469,7 @@ def test_the_apply_guard_keeps_the_snapshot_while_a_current_backup_fails(tmp_pat
     # a full bundle marked as the released snapshot is refused
     fake = [
         replace(c, decision="delete", reasons=["disk_pressure", sb.SNAPSHOT_RELEASED])
-        if c.path == "backup-old-0"
+        if c.path == "backup-old-1"
         else replace(c, decision="keep", reasons=[])
         if c.path == snapshot
         else c
@@ -1471,13 +1521,14 @@ def forced_pass(state: Path, at: datetime, mark: int, usage, *, estimate=GARAGE_
 
 
 def strict_garage(tmp_path: Path, monkeypatch, knobs: dict, step: timedelta):
-    """The garage disk after passes 1-3 (snapshot, then both older full bundles released):
-    three current backups A, B, C fill it again, 6.5 GiB free."""
+    """The garage disk, room freed for the first backup, after three passes (A written, then
+    both older full bundles released; the snapshot stays a rollback point): three current
+    backups A, B, C fill it again, 6.5 GiB free."""
     state, root = schedule_setup(tmp_path, **knobs)
     now = datetime.now(NOW.tzinfo).replace(microsecond=0)
     snapshot = garage(root, now).name
     scaled(monkeypatch, snapshot)
-    usage = garage_usage(root, snapshot, GARAGE_CAPACITY)
+    usage = garage_usage(root, snapshot, FREED_CAPACITY)
     mark = backup_schedule.live_watermark(state)
     for n in range(3):
         result = forced_pass(state, now + n * step, mark + 1 + n, usage)
@@ -1677,12 +1728,14 @@ def test_the_apply_guard_refuses_a_current_release_not_older_than_the_floor(tmp_
         sb.current_floor(root, fake, 2)
 
 
-def test_a_snapshot_deferred_between_the_checks_keeps_the_older_full_bundle(tmp_path, monkeypatch):
-    """n13: the plan takes an older full bundle and the snapshot; work goes live after the
-    first check. The snapshot is tried first and deferred, so the older full bundle (taken
-    only for room, which the snapshot was needed for) is kept too."""
-    state, root, snapshot = _garage_state(tmp_path)
+def test_a_snapshot_deferred_between_the_checks_goes_last(tmp_path, monkeypatch):
+    """n13 / GB-74 review S1: with the S2 rule switched off the plan pairs an older full
+    bundle with the snapshot; work goes live after the first check. The snapshot goes last
+    (a failed co-deletion must not leave it gone with no room made), so the older full bundle
+    is removed and the snapshot is deferred and kept. The real planner never pairs them."""
+    state, root, snapshot = _garage_state(tmp_path, current=True)
     make_old(root, "backup-old-00", 99, NOW - timedelta(days=6))  # older than the floor
+    monkeypatch.setattr(sb, "_snapshot_alone", lambda tokens, _others: [True] * len(tokens))
     plan, reader = _garage_room(state, monkeypatch, root, snapshot, 20)
     assert sorted(c.path for c in plan.deletions()) == sorted(["backup-old-00", snapshot])
     calls = iter([False, True])
@@ -1699,7 +1752,9 @@ def test_a_snapshot_deferred_between_the_checks_keeps_the_older_full_bundle(tmp_
         release_room_pin=True,
         live=lambda: next(calls),
     )
-    assert result["status"] == "failed" and result["deleted"] == []
+    assert result["status"] == "failed"
+    assert [d["path"] for d in result["deleted"]] == ["backup-old-00"]
     assert [f["reason"] for f in result["failed"]] == [sb.SNAPSHOT_DEFERRED_LIVE]
-    assert result["kept_with_deferred_snapshot"] == ["backup-old-00"]
-    assert names(root) == before
+    assert "released_snapshot" not in result
+    assert names(root) == [n for n in before if n != "backup-old-00"]
+    assert snapshot in names(root)
