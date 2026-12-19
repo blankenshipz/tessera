@@ -131,6 +131,62 @@ def _unrecorded_refusal(
     return len(effects) == 1 and unrecorded_refusal_unsent(state, effects[0])
 
 
+def start_refused_unsent(
+    connection: sqlite3.Connection, org_id: str, state: dict[str, Any], effect: dict[str, Any]
+) -> bool:
+    """True when start ``effect`` of the route ``state`` was provably never sent (ADR 0331).
+
+    Both halves of control's one "never sent" reading (ADR 0205 amendment, ADR 0235): its
+    receipts have exactly the trusted server's post-claim refusal shape
+    (``salad_precreate.server_refused_start``), and the same organization holds the server's
+    ``salad_proxy.claim_refused`` record for this nonce, route and ``start`` action, naming
+    the same closed window and no provider call. Fail closed otherwise (a missing record, any
+    exchange field, another window)."""
+    from .salad_precreate import server_refused_start
+
+    window = server_refused_start(state, effect)
+    if window is None or not effect.get("id") or not state.get("id"):
+        return False
+    row = connection.execute(
+        """SELECT payload_json FROM events WHERE org_id=?
+        AND event_type='salad_proxy.claim_refused'
+        AND json_extract(payload_json,'$.nonce')=?
+        AND json_extract(payload_json,'$.route_id')=?""",
+        (org_id, effect["id"], state["id"]),
+    ).fetchone()
+    if row is None:
+        return False
+    refused = json.loads(row[0])
+    return (
+        refused.get("action") == "start"
+        and refused.get("provider_call_made") is False
+        and refused.get("detail") == window
+    )
+
+
+def prior_starts_unsent(connection: sqlite3.Connection, org_id: str, state: dict[str, Any]) -> bool:
+    """True when the route holds at least one start effect, fewer than
+    ``salad_precreate.START_EFFECT_LIMIT``, and every one is provably unsent
+    (``start_refused_unsent``): the only case in which control admits another start (ADR 0331)."""
+    from .salad_precreate import START_EFFECT_LIMIT
+
+    starts = [e for e in state.get("effects") or [] if e.get("action") == "start"]
+    return 0 < len(starts) < START_EFFECT_LIMIT and all(
+        start_refused_unsent(connection, org_id, state, e) for e in starts
+    )
+
+
+def sent_starts(
+    connection: sqlite3.Connection, org_id: str, state: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """The route's start effects that are not provably unsent (``start_refused_unsent``)."""
+    return [
+        e
+        for e in state.get("effects") or []
+        if e.get("action") == "start" and not start_refused_unsent(connection, org_id, state, e)
+    ]
+
+
 def unclaimed_proof(
     connection: sqlite3.Connection, org_id: str, grant_id: str
 ) -> tuple[str | None, dict[str, Any]]:

@@ -799,6 +799,102 @@ def _runtime_exit_after_safety_stop(final: Any) -> str | None:
     )[:500]
 
 
+# ADR 0335: the guardian's first stop causes a runtime exit at its begin-once claim may carry:
+# the container's own exit, or control's lease fence racing it (one machine only). A Salad
+# restart (``allocation_changed``) is excluded: a second run of the container hides the first.
+CLAIM_STEP_EXIT_STOP_CAUSES = frozenset({"container_exited_nonzero", "control_cancel"})
+# Non-zero exit codes the events record may carry: the runtime's own 1, then at most the
+# platform's SIGTERM after the guardian's stop. A later 1 (a restarted container) is excluded.
+_CLAIM_STEP_EXIT_CODES = ([1], [1, 143])
+CLAIM_STEP_EXIT_SIGNAL = "claim_step_exit"
+# ADR 0335: the guardian's last workload refusal codes that can only mean "the claim was not
+# granted for reasons on the guardian's side": a binding/identity/heartbeat/deadline refusal
+# (``workload_rejected``), a transient custody refusal (``custody_transient``), and begin-once's
+# own transient provider read failure or timeout (ADR 0336: ``provider_unknown``,
+# ``service_deadline``). Anything else keeps the exit permanent, in particular
+# ``operation_consumed`` (a second begin: the first may have run the stage), ``internal``,
+# ``exposure_fenced``, ``provider_identity_changed``, ``assignment_missing`` and
+# ``invalid_code``.
+CLAIM_STEP_EXIT_REFUSALS = frozenset(
+    {"workload_rejected", "custody_transient", "provider_unknown", "service_deadline"}
+)
+
+
+def _runtime_exit_at_claim(final: Any, receipt: Any) -> str | None:
+    """ADR 0335: ``infra_salad_custody_unavailable`` detail for a recorded exit of the GPU
+    runtime at its begin-once claim, before any stage code ran; else None (the exit keeps its
+    class, ``salad_container_exited_nonzero``, permanent).
+
+    The runtime runs the stage only after a successful claim (``_run_claimed``), and a failed
+    claim is raised outside the reporting ``try``, so it prints ``failed / custody / step claim``
+    and exits 1 without a report. The guardian may already have committed ``begun`` (a lost reply
+    followed by a refused keyed replay), so ``custody_work_begun`` is True and ADR 0300 misses it.
+
+    All of, from the guardian's own records:
+
+    * the frame is closed (``stopped``/``reconciled``), its first stop cause is
+      ``container_exited_nonzero`` or ``control_cancel``, and the final is not the guardian's own
+      move record;
+    * the closed events record was read, names exactly one machine, and its non-zero exit codes
+      are exactly ``[1]`` or ``[1, 143]``;
+    * the guardian refused at least one workload call, and its last refusal is one of
+      CLAIM_STEP_EXIT_REFUSALS (the receipt's ``guardian_last_workload_refusal``);
+    * nothing past the claim: no workload exit code (no failure report), no output retained, no
+      ``retained_before_move``, no start-failure loop, no ``output_stall`` record (no output call
+      answered late, cut off or refused), no input range served, no input verification failure;
+      no receipt output, zero output bytes.
+
+    The tail is untrusted and only narrows: it must hold at least one runtime status line and
+    every one of them must be ``failed`` / ``custody`` / step ``claim`` with no ``exit_code``
+    (so no ``entry``/``entry_timeout``, no other step, no ``retained`` line). Any other step
+    (``output_plan``, ``manifest``, ``chunk``, ``upload``), any other reason, or an unread tail
+    keeps the exit permanent."""
+    from .salad_container_log import runtime_status_lines
+    from .salad_events import closed_record
+
+    if type(final) is not dict or type(receipt) is not dict or _input_verification_failed(final):
+        return None
+    if final.get("status") not in ("stopped", "reconciled"):
+        return None
+    cause = final.get("stop_cause") or final.get("reason")
+    if cause not in CLAIM_STEP_EXIT_STOP_CAUSES or _move_evidence(final) == "move_record":
+        return None
+    events = closed_record(final.get("start_events"))
+    if events is None or events["outcome"] != "read" or events["machines"] != 1:
+        return None
+    if [code for code in events["exit_codes"] if code != 0] not in _CLAIM_STEP_EXIT_CODES:
+        return None
+    refusal = receipt.get("guardian_last_workload_refusal")
+    if type(refusal) is not str or refusal not in CLAIM_STEP_EXIT_REFUSALS:
+        return None
+    if final.get("workload_exit_code") is not None or final.get("output_retained") is True:
+        return None
+    if final.get("retained_before_move") is not None or final.get("start_failure") is not None:
+        return None
+    if final.get("output_stall") is not None:
+        return None
+    pull = final.get("input_pull")
+    if pull is not None and (type(pull) is not dict or pull.get("served") != 0):
+        return None
+    if _receipt_kept_output(receipt) or receipt.get("output_bytes") not in (None, 0):
+        return None
+    lines = runtime_status_lines(final.get("container_log"))
+    if not lines or any(
+        line.get("status") != "failed"
+        or line.get("reason") != "custody"
+        or line.get("step") != "claim"
+        or "exit_code" in line
+        for line in lines
+    ):
+        return None
+    return (
+        f"{INFRA_SALAD_CUSTODY_UNAVAILABLE}: signal={CLAIM_STEP_EXIT_SIGNAL}; the runtime exited "
+        f"with code 1 at its begin-once claim (custody, step claim) after the guardian refused a "
+        f"workload call ({refusal}); guardian stop {cause}, one machine, no stage entry, no "
+        "output; the stage's own code did not run"
+    )[:500]
+
+
 def route_slot_params() -> tuple[str, ...]:
     """Bind values for ``ROUTE_SLOT_SQL``, in order."""
     return (*_TERMINAL, PROVIDER_ID, *ROUTE_SLOT_PHASES)
@@ -1798,6 +1894,20 @@ class SaladRouteProvider:
                 "failed_transient",
                 failure_class=INFRA_SALAD_GUARDIAN_LATE,
                 detail=late,
+                evidence_kind="salad_live_receipt",
+                evidence_digest=evidence,
+                manifest_id=attempt.get("manifest_id"),
+            )
+        claim = None if exited is None else _runtime_exit_at_claim(final, receipt)
+        if claim is not None:
+            # ADR 0335: the runtime exited at its begin-once claim, before the stage could run,
+            # after the guardian refused a workload call; nothing past the claim was recorded.
+            # Custody-channel infrastructure, retried within ``retry.infra_retries``; settlement
+            # is unchanged. Every rule above is more specific and decides first.
+            return Observation(
+                "failed_transient",
+                failure_class=INFRA_SALAD_CUSTODY_UNAVAILABLE,
+                detail=claim,
                 evidence_kind="salad_live_receipt",
                 evidence_digest=evidence,
                 manifest_id=attempt.get("manifest_id"),

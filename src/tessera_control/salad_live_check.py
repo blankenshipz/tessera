@@ -208,6 +208,26 @@ def _counts_zero_stop(state, evidence):
     )
 
 
+def _start_refused_before_call(state):
+    """The trusted server's closed pre-call window (``SERVER_PRESEND``) when the route's newest
+    effect is a start it refused before its provider call (ADR 0331), else None.
+
+    The same reading control's store uses before it admits another start
+    (``salad_precreate.server_refused_start``): the unsent receipt shape with the server's own
+    window, which it names on the result only after recording ``salad_proxy.claim_refused``
+    for the nonce. Any other start result (accepted, unknown after send, a transport refusal)
+    reads None and the start is never repeated."""
+    from .salad_precreate import server_refused_start
+
+    try:
+        effect = state["effects"][-1]
+        if effect.get("action") != "start" or state["receipts"][-1]["effect_id"] != effect["id"]:
+            return None
+        return server_refused_start(state, effect)
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return None
+
+
 def _read_refused_before_call(state):
     """True when the route's newest effect is an observe whose recorded readback says the trusted
     server refused the read before any provider call (a closed ``SERVER_PRESEND`` token, e.g.
@@ -1774,6 +1794,10 @@ MAX_TRANSIENT_OBSERVE_FAILURES = 3
 # after a read observed the group) and the pauses between them.
 START_PREFLIGHT_ATTEMPTS = 4
 START_PREFLIGHT_BACKOFF_SECONDS = (2, 4, 8)
+# ADR 0331: before a start refused by the trusted server before its provider call is sent
+# again, the route (left ``unknown`` by that receipt) is read stopped and settled again by at
+# most this many exact observes; anything else ends the run with the refusal named.
+RESTART_SETTLE_READS = 3
 # One pre-start settle read (an exact observe of the new group) is retried while it fails
 # transiently, inside a time window measured from its first attempt. Salad's first GET of a
 # freshly created group can lag the create by longer than one 2 s read deadline, so a fixed
@@ -2496,14 +2520,14 @@ def _drive(
                 pause = TAIL_BACKOFF_SECONDS[min(attempt - 1, len(TAIL_BACKOFF_SECONDS) - 1)]
                 sleep(min(pause, max(0, until - clock())))
 
-    def dispatch_start():
+    def dispatch_start_once():
         """dispatch("start"), retrying a failed fresh read of the start preflight.
 
         The start preflight is a read: when it fails nothing was sent or claimed, so a
         transient failure (timeout, provider_unknown) is retried a few times within the
         run bound, keeping the guardian heartbeat alive between attempts. A deterministic
         failure (identity mismatch, group gone) is not retried; the last failure
-        propagates unchanged. The one start POST itself is never repeated."""
+        propagates unchanged."""
         from .salad_guardian import is_deterministic_read_failure
         from .salad_server import ProviderReadUnavailable
 
@@ -2520,6 +2544,52 @@ def _drive(
                 receipt["start_preflight_retries"] += 1
                 heartbeat()
                 sleep(min(START_PREFLIGHT_BACKOFF_SECONDS[attempt], max(0, deadline - clock())))
+
+    def restart_settled():
+        """True once an exact observe reads the group stopped and settled again after an unsent
+        start (at most RESTART_SETTLE_READS reads, never past the deadline, beating first)."""
+        for read in range(RESTART_SETTLE_READS):
+            if read:
+                sleep(min(interval, max(0, deadline - clock())))
+            if clock() >= deadline:
+                return False
+            settle_beat()
+            control_check()
+            state = settle_read()
+            if (
+                state.get("provider_status") == "stopped"
+                and state.get("termination_confirmed", True) is True
+            ):
+                return True
+        return False
+
+    def dispatch_start():
+        """The start dispatch (``dispatch_start_once``), sent again only while the trusted server
+        refused it before its provider call (ADR 0331).
+
+        A start the server provably refused before sending (``_start_refused_before_call``)
+        started nothing: it is retried at most START_PREFLIGHT_ATTEMPTS dispatches in all, never
+        past the deadline, beating the guardian between attempts, each after the group reads
+        stopped and settled again. Each retry counts ``start_refused_retries``; giving up records
+        the last window as ``start_refused_before_call`` and raises (the run then falls through
+        to the exact cancel/stop). Both fields are absent unless a refusal happened, so other
+        receipts keep their digests. Any other start result is returned as is and never
+        repeated: that start may have reached Salad."""
+        for attempt in range(START_PREFLIGHT_ATTEMPTS):
+            started = dispatch_start_once()
+            window = _start_refused_before_call(started)
+            if window is None:
+                receipt.pop("start_refused_before_call", None)  # this start may have been sent
+                return started
+            # Named before anything else can fail: a raise below leaves it on the receipt.
+            receipt["start_refused_before_call"] = window
+            if attempt == START_PREFLIGHT_ATTEMPTS - 1 or clock() >= deadline:
+                raise ValueError("start refused before the provider call")
+            heartbeat()
+            sleep(min(START_PREFLIGHT_BACKOFF_SECONDS[attempt], max(0, deadline - clock())))
+            if not restart_settled():
+                raise ValueError("start refused before the provider call")
+            receipt["start_refused_retries"] = receipt.get("start_refused_retries", 0) + 1
 
     beats = {"ok_at": None, "transient": 0, "stalls": 0, "undecided": 0}
     observes = {"failed": 0}
@@ -3201,7 +3271,7 @@ def _drive(
                 stamp("deliver_inputs")
             step["name"] = "start_failed"
             stamp("start_preflight")  # the start dispatch begins with its fresh provider read
-            dispatch_start()
+            dispatch_start()  # raises unless a start may have been sent (ADR 0331)
             latch.note_start()  # the start effect is recorded: protect provisioning as well
             note_latch()
             stamp("start")

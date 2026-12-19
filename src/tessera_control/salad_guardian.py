@@ -725,6 +725,14 @@ class SaladGuardian:
                 (operation, self.clock(), RECONCILE_REASONS[reason]),
             )
 
+    def assigned(self, operation: str) -> bool:
+        """True once ``arm`` has written this operation's assignment row (ADR 0333). ``status``
+        raises ``assignment_missing`` before that; this is the non-raising question."""
+        return (
+            self.db.execute("SELECT 1 FROM assignments WHERE operation=?", (operation,)).fetchone()
+            is not None
+        )
+
     def status(self, operation: str) -> dict:
         row = self.db.execute(
             "SELECT status,reason,orphan,allocation_uncertain,manifest "

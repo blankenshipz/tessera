@@ -191,8 +191,9 @@ def test_a_deterministic_rate_failure_on_a_running_frame_still_fences_at_once(lo
     assert row["budget_fenced"] and row["rate_unknown"] and row["recovery"]
 
 
-def test_a_rate_outage_before_running_still_fences(tmp_path):
-    """Pre-start (no billing yet, no last running rate) keeps the fail-closed rule."""
+def test_a_rate_outage_before_running_is_tolerated_only_within_the_stale_window(tmp_path):
+    """ADR 0332 (amending this file's old pre-start rule): a bound frame still deploying keeps
+    its last good rate for RATE_STALE_WINDOW_SECONDS of that observation, then fences."""
     tmp_path.chmod(0o700)
     clock = [100.0]
     provider = Provider()
@@ -211,9 +212,15 @@ def test_a_rate_outage_before_running_still_fences(tmp_path):
             )
         )
         provider.state, provider.instance_state = "deploying", "creating"
+        last_good = _row(s, body)["rate_at"]
         provider.rate_failures = OUTAGE
-        clock[0] += 5
-        s.loop()
+        while clock[0] + 5 - last_good < RATE_STALE_WINDOW_SECONDS:
+            assert _pass(s, body, clock) is None
+            row = _row(s, body)
+            assert row["first_running_at"] is None
+            assert not row["budget_fenced"] and not row["rate_unknown"]
+            assert row["rate_at"] == last_good  # a tolerated read never extends the window
+        assert _pass(s, body, clock) in {"rate_unknown", "stop_only"}
         row = _row(s, body)
         assert row["first_running_at"] is None
         assert row["budget_fenced"] and row["rate_unknown"]

@@ -7,7 +7,8 @@ to back, charged to the same pass budget that closes the unix door, so heartbeat
 until an input call was refused definitely (401) on a stale heartbeat and the pull ended.
 
 (a) unix calls are drained between HTTPS requests, on a unix share HTTPS time cannot spend;
-(b) an input call refused only on a stale heartbeat is answered 503 (every other path stays 401);
+(b) an input call refused only on a stale heartbeat is answered 503 (as is begin-once since
+    ADR 0336; every other path stays 401);
 (c) that refusal is counted on the frame and named by control (``heartbeat_stale``);
 (d) settled never-bound frames are not re-walked (``close_writers``, row reads) every pass.
 
@@ -216,9 +217,10 @@ def test_a_stale_heartbeat_refuses_an_input_call_503_and_other_paths_401(case):
         ask(case)
     assert getattr(raised.value, "custody_transient", False) is True
     assert custody_refusal_status(raised.value, 401) == 503
-    # Any other bound path refused on the same stale heartbeat stays a definite 401.
+    # A write path refused on the same stale heartbeat stays a definite 401 (begin-once is
+    # answered 503 there too, ADR 0336: tests/test_guardian_begin_once_transient.py).
     with pytest.raises(ValueError, match="workload_rejected") as raised:
-        case.service.workload("/v1/workload/begin-once", {"binding": case.request}, case.token)
+        case.service.workload("/v1/workload/output", {"binding": case.request}, case.token)
     assert getattr(raised.value, "custody_transient", False) is False
     assert custody_refusal_status(raised.value, 401) == 401
     # Only the input call is counted.

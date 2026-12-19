@@ -261,6 +261,9 @@ assert POSTSTART_READ_WINDOW_SECONDS == UNSEEN_RUN_GAP_SECONDS
 # credential refusal, any other error) still fence at once. Same bound as the guardian's
 # post-start read window, so one brief provider outage is tolerated for one charged gap.
 RATE_STALE_WINDOW_SECONDS = POSTSTART_READ_WINDOW_SECONDS
+# ADR 0333: the frame branch (and the ``reserved`` status reason) of a frame whose group is
+# recorded but whose guardian assignment is not armed yet.
+BIND_PENDING = "bind_pending"
 assert RATE_STALE_WINDOW_SECONDS <= UNSEEN_RUN_GAP_SECONDS
 # One published-price read per GPU class, shared by every caller (memory only). A successful
 # read is reused by any frame with the same organization, GPU class, priority and resources
@@ -516,11 +519,15 @@ def custody_refusal_status(error, status):
     """ADR 0315: the HTTPS status of a refused workload call. A call refused only because the
     guardian's own fresh provider read failed or timed out, after its token was verified for the
     bound machine (``custody_transient``, set by ``_bound_workload``), is 503: the runtime retries
-    it as transient. So is an input call refused because the guardian's own control fetch failed
-    (``salad_input_delivery``, ADR 0317), and an input call refused only because the platform's
-    own controller heartbeat was stale (ADR 0315 amendment, ``_bound_workload``). Every other
-    refusal keeps ``status`` (401 for identity and scope, and for a stale heartbeat on any other
-    path)."""
+    it as transient. Begin-once joins this (ADR 0336) for its own transient fresh provider read
+    failure, after ``_begin_once_transient`` verified the token for the bound machine (a
+    transient rate-read failure is tolerated by ``_budget`` within the stale-rate window and is
+    fenced and refused 401 past it). So is an input call refused because the guardian's own
+    control fetch failed (``salad_input_delivery``, ADR 0317), and an input or begin-once call
+    refused only because the platform's own controller heartbeat was stale, after its token
+    verified, its binding matched and its deadline was checked (ADR 0315 amendment, ADR 0336,
+    ``_bound_workload``). Every other refusal keeps ``status`` (401 for identity and scope, for
+    a stale guardian loop, and for a stale heartbeat on any other path)."""
     if status == 401 and getattr(error, "custody_transient", False) is True:
         return 503
     return status
@@ -873,6 +880,10 @@ FAILED_PATH = "/v1/workload/failed"
 # Bound-workload calls whose token the guardian verifies (and charges) before its fresh provider
 # read, so a refusal on a failed read is counted (``workload_read_failures``) and answered 503.
 PROVIDER_READ_COUNTED_PATHS = frozenset({INPUT_PATH, OUTPUT_PLAN_PATH, OUTPUT_CHUNK_PATH})
+# ADR 0336: begin-once verifies its token only after its fresh provider read (the read may bind
+# the machine), so it is not in the set above; a transient read failure on it is answered 503
+# only after ``_begin_once_transient`` verified the token for the already-bound machine.
+BEGIN_ONCE_PATH = "/v1/workload/begin-once"
 # ADR 0328: the output calls whose trouble on the guardian's side is recorded per frame
 # (``output_late``, ``output_cut_off``), and the closed refusal codes that mean the workload's
 # own output content was refused (a spec or workload fault, never the custody channel's).
@@ -2697,12 +2708,21 @@ class SaladSafetyService(ContainerExitWatch):
         return state["status"] != "armed" or state["reason"] != "armed"
 
     def _stale_rate_tolerated(self, row, error):
-        """ADR 0204: a transient rate-read failure on a running frame whose last good rate
-        observation is within RATE_STALE_WINDOW_SECONDS keeps the last known rate."""
+        """ADR 0204: a transient rate-read failure on a bound frame whose last good rate
+        observation is within RATE_STALE_WINDOW_SECONDS keeps the last known rate.
+
+        ADR 0332: this holds before first running too (a group ``deploying`` its image pull),
+        under exactly the same bound. Money-safety invariant: a tolerated read never extends
+        the window (``rate_at`` stays the last GOOD observation, so at most
+        RATE_STALE_WINDOW_SECONDS pass on a stale rate, running or not); a frame with no
+        recorded group (``provider_id``), no good rate ever observed, a rate already marked
+        unknown, or a budget fence fails closed at once; the per-run cap check still runs at
+        the last known rate; and a deterministic failure still fences. Salad bills nothing
+        before an instance runs, so the pre-running case is the cheaper one."""
         if not getattr(error, "transient_read", False):
             return False
-        if not row["provider_id"] or row["first_running_at"] is None:
-            return False  # not running (billing not begun): fail closed as before
+        if not row["provider_id"]:
+            return False  # not bound: no group to keep, fail closed as before
         if row["rate"] is None or row["rate_at"] is None or row["rate_unknown"]:
             return False
         if row["budget_fenced"]:
@@ -2716,7 +2736,8 @@ class SaladSafetyService(ContainerExitWatch):
         ``tolerate`` (the guardian loop and the driver heartbeat on a bound frame, ADR 0204):
         a frame that is already stopping is neither refreshed nor fenced (accrual at the last
         rate continues), and a transient rate-read failure on a running frame keeps the last
-        known rate within RATE_STALE_WINDOW_SECONDS of its observation."""
+        known rate within RATE_STALE_WINDOW_SECONDS of its observation (running or, ADR 0332,
+        not yet running)."""
         self._account(row)
         row = self._row(row["reservation"])
         if tolerate and self._already_stopping(row):
@@ -2876,6 +2897,8 @@ class SaladSafetyService(ContainerExitWatch):
             if branch == "lost_create_closed":
                 # Only counted while its late-group watch could not read (ADR 0228).
                 return "reconciled", "watch_needs_operator"
+            if branch == BIND_PENDING:
+                return "reserved", BIND_PENDING
             if branch == "bound":
                 state = self.guardian.status(row["operation"])
                 reason = state.get("reason")
@@ -2945,14 +2968,28 @@ class SaladSafetyService(ContainerExitWatch):
                     pass
 
     def _frame_branch(self, row):
-        """Which source gives this frame's status: ``bound`` (the guardian), ``lost_create_closed``
-        (proven absent) or ``reserved``. The one place both ``_status`` and ``_frame_verdict``
-        decide it, so they cannot drift."""
+        """Which source gives this frame's status: ``bound`` (the guardian), ``bind_pending``,
+        ``lost_create_closed`` (proven absent) or ``reserved``. The one place ``_status``,
+        ``_frame_verdict`` and ``_blocker_state`` decide it, so they cannot drift.
+
+        ADR 0333: ``bind_pending`` is a frame whose group the guardian's own provider read has
+        recorded (``provider_id``) but whose assignment is not armed yet: a ``bind`` between
+        that write and ``guardian.arm`` (or one that failed in between). It reads ``reserved``
+        (never armed, never final), still counts as an open billable frame, and keeps every
+        stop path: the next loop pass arms it (stop-only under recovery) and a retried ``bind``
+        arms it after re-reading the same group."""
         if row["provider_id"]:
-            return "bound"
+            return "bound" if self.guardian.assigned(row["operation"]) else BIND_PENDING
         if self._lost_create_closed(row):
             return "lost_create_closed"
         return "reserved"
+
+    def _refuse_bind_pending(self, row):
+        """ADR 0333: a call that needs the armed guardian's word (``import``, ``import_chunk``)
+        on a ``bind_pending`` frame is refused ``guardian_unready`` (as ``ready``, ``reserve``
+        and ``input_ticket`` are), not ``assignment_missing``: nothing is sealed or served."""
+        if row["provider_id"] and not self.guardian.assigned(row["operation"]):
+            raise ValueError("guardian_unready")
 
     def _frame_verdict(self, row):
         """Only the ``status`` string of ``_status(row)`` (``row`` already accounted): no cost,
@@ -2979,7 +3016,11 @@ class SaladSafetyService(ContainerExitWatch):
         self._account(row)
         row = self._row(row["reservation"])
         branch = self._frame_branch(row)
-        if branch == "bound":
+        if branch == BIND_PENDING:
+            # ADR 0333: the group is recorded but the guardian has not armed it yet. Not armed,
+            # not final: control keeps holding (and beating) until a pass or a bind arms it.
+            status = dict(status="reserved", reason=BIND_PENDING, quarantine=True)
+        elif branch == "bound":
             status = self.guardian.status(row["operation"])
             if status.get("never_allocated") and self._sighted(row):
                 # ADR 0225: the reservation's own record shows a placement, a machine or a run
@@ -3756,11 +3797,22 @@ class SaladSafetyService(ContainerExitWatch):
         guardian and tries ``_close_uncertain_stopped``. A group not read as exactly stopped
         leaves the frame open and fenced, with the refusal receipted once. It never releases a
         frame with a live or unconfirmed resource. A never-bound frame is refused (use
-        ``release_unclaimed``). Idempotent: a closed frame answers with its status."""
+        ``release_unclaimed``). Idempotent: a closed frame answers with its status.
+
+        ADR 0333: a ``bind_pending`` frame (group recorded, assignment not armed yet) is fenced
+        the same way (first cause ``control_cancel``, recovery, writers closed, inputs dropped)
+        and answers its ``reserved`` / ``bind_pending`` status; there is no guardian to tick
+        yet. The next loop pass arms it stop-only under recovery and stops the exact group, and
+        a later ``close_frame`` takes the bound path."""
         if self._lost_create_closed(row):
             return self._status(row)
         if self._never_bound(row) or not row["provider_id"]:
             raise ValueError("close_frame_not_applicable")
+        if self._frame_branch(row) == BIND_PENDING:
+            with self.db:
+                self._first_recovery_cause(row["reservation"], "control_cancel")
+            self._fence(row)
+            return self._status(self._row(row["reservation"]))
         if self.guardian.status(row["operation"])["status"] in {"stopped", "reconciled"}:
             return self._status(row)
         with self.db:
@@ -5248,7 +5300,7 @@ class SaladSafetyService(ContainerExitWatch):
         elif action in {"heartbeat", "ready"}:
             if row["recovery"] or now >= self._stop_deadline(row):
                 raise ValueError("stop_only")
-            # A running route's heartbeat keeps the ADR 0204 tolerance; ready stays strict.
+            # A bound route's heartbeat keeps the ADR 0204/0332 tolerance; ready stays strict.
             self._budget(row, refresh=True, tolerate=action == "heartbeat")
             if action == "heartbeat":
                 with self.db:
@@ -5309,6 +5361,7 @@ class SaladSafetyService(ContainerExitWatch):
             # A cancelled/unknown guardian is not a terminal provider readback.
             # Sealing here would otherwise close writers and expose retained bytes
             # while the GPU could still be running (or its allocation uncertain).
+            self._refuse_bind_pending(row)
             if (
                 not row["provider_id"]
                 or self.guardian.status(row["operation"])["status"] != "stopped"
@@ -5330,6 +5383,7 @@ class SaladSafetyService(ContainerExitWatch):
             # importer pulls each file with import_chunk and verifies it.
             return dict(manifest=manifest, chunk_bytes=OUTPUT_CHUNK_BYTES)
         elif action == "import_chunk":
+            self._refuse_bind_pending(row)
             if (
                 not row["provider_id"]
                 or self.guardian.status(row["operation"])["status"] != "stopped"
@@ -5369,7 +5423,14 @@ class SaladSafetyService(ContainerExitWatch):
             ).fetchone()
             if not inventory or inventory[0] or row["recovery"]:
                 raise ValueError("custody_unready")
-            if row["provider_id"]:
+            if row["provider_id"] and not self.guardian.assigned(row["operation"]):
+                # ADR 0333: recorded but not yet armed (``bind_pending``). A bind re-reads the
+                # group and arms it; a heartbeat is recorded on the reservation (the loop's
+                # silence clock) and the guardian's own beat starts when it arms. Anything that
+                # admits an effect or delivers input waits for the armed guardian.
+                if action not in {"bind", "heartbeat"}:
+                    raise ValueError("guardian_unready")
+            elif row["provider_id"]:
                 state = self.guardian.status(row["operation"])
                 if state["status"] != "armed" or state["allocation_uncertain"]:
                     raise ValueError("guardian_unready")
@@ -6418,6 +6479,52 @@ class SaladSafetyService(ContainerExitWatch):
             self._record_workload_refusal(body, refusal_code(error))
             raise
 
+    def _begin_once_transient(self, row, proposal, token, error):
+        """ADR 0336: True when a begin-once refusal is only the guardian's own transient read
+        trouble, so it may be answered 503 (``custody_transient``) instead of 401.
+
+        Called only for the fresh provider read (a rate-read failure never reaches here:
+        ``_budget`` tolerates it within the stale-rate window, then fences). All of these must
+        hold, else the refusal keeps its 401: ``error`` is a transient provider read failure or
+        timeout (``is_transient_read_failure``: a ``provider_unknown`` that is not
+        deterministic, or a ``TimeoutError`` such as the request alarm firing during the
+        read); the frame, re-read now, is
+        still the same unfenced frame (no recovery, no budget fence, same group, inside its stop
+        deadline), with a bound machine and no uncertain allocation; the guardian's assignment
+        is still armed; and the token verifies for exactly that organization, project, group and
+        bound machine. A frame whose machine is not bound yet cannot be proven to be this
+        caller's, so it stays 401. Never raises."""
+        try:
+            if not is_transient_read_failure(error):
+                return False
+            current = self._row(row["reservation"])
+            if (
+                current["recovery"]
+                or current["budget_fenced"]
+                or not current["provider_id"]
+                or current["provider_id"] != row["provider_id"]
+                or not current["machine"]
+                or current["allocation_uncertain"]
+                or self.clock() >= self._stop_deadline(current)
+            ):
+                return False
+            state = self.guardian.status(current["operation"])
+            if state["status"] != "armed" or state["allocation_uncertain"]:
+                return False
+            salad = proposal.selection.salad
+            self.jwt.verify(
+                token,
+                organization_id=self.organization_ids[salad.organization],
+                organization_name=salad.organization,
+                project_name=salad.project,
+                group_id=current["provider_id"],
+                group_name=salad.group,
+                machine_id=current["machine"],
+            )
+            return True
+        except Exception:  # noqa: BLE001 - any doubt keeps the definite 401
+            return False
+
     def _note_workload_read_failure(self, row):
         """Count one bound-workload call refused on a failed provider read. A read failure
         after the frame's first recorded stop counts but never moves the time (ADR 0328, as
@@ -6801,7 +6908,15 @@ class SaladSafetyService(ContainerExitWatch):
                     else self._provider(row)
                 )
         except (ValueError, TimeoutError) as error:
-            if path in PROVIDER_READ_COUNTED_PATHS and is_transient_read_failure(error):
+            if path == BEGIN_ONCE_PATH and self._begin_once_transient(row, proposal, token, error):
+                # ADR 0336: begin-once refused only because the guardian's own fresh provider
+                # read failed or timed out, on an unfenced armed frame whose token verifies for
+                # its bound group and machine: counted like the other custody paths and
+                # answered 503, so the runtime's keyed begin-once retry rides it out.
+                mark["read_failure"] = True
+                self._note_workload_read_failure(row)
+                error.custody_transient = True
+            elif path in PROVIDER_READ_COUNTED_PATHS and is_transient_read_failure(error):
                 # An input read, output plan or output chunk (its token already verified for the
                 # bound machine by the charge above) refused because the provider could not be
                 # read, not because anything about the frame changed: recorded so control can
@@ -6898,6 +7013,15 @@ class SaladSafetyService(ContainerExitWatch):
                 # not the pull. The refusal code and every other path's 401 are unchanged.
                 self._note_input_heartbeat_refusal(row)
                 error.custody_transient = True
+            elif path == BEGIN_ONCE_PATH:
+                # ADR 0336 (stale heartbeat): a begin-once whose token verified for this frame's
+                # bound machine, whose binding matched and whose stop deadline was checked
+                # above, refused only because the platform's controller heartbeat is stale, is
+                # answered 503 (``custody_transient``) as the input path is. A 503 grants
+                # nothing: ``begun`` is not written, and the runtime's keyed retry (bounded at
+                # 90 s) is granted only once a fresh heartbeat lets it through every check
+                # again. Its late timing is already recorded above (ADR 0293).
+                error.custody_transient = True
             raise error
         if row.get("allocation_pending") and path not in {INPUT_PATH, FAILED_PATH}:
             # ADR 0226 (review B2): while a change of identity is unconfirmed only the read-only
@@ -6910,8 +7034,13 @@ class SaladSafetyService(ContainerExitWatch):
             return self._input(row, body)
         if path == FAILED_PATH:
             return self._failed(row, request, body)
-        if path == "/v1/workload/begin-once":
-            self._budget(row, refresh=True)
+        if path == BEGIN_ONCE_PATH:
+            # ADR 0336: the bound-frame stale-rate tolerance (ADR 0204/0332) applies here as on
+            # a heartbeat: a transient rate-read failure keeps the last good rate only while it
+            # is within RATE_STALE_WINDOW_SECONDS, so the call goes on; past it (or on any
+            # deterministic failure) ``_budget`` fences the frame and raises a fresh
+            # ``rate_unknown``, which stays a definite 401.
+            self._budget(row, refresh=True, tolerate=True)
             key = body.get("key")
             if set(body) - {"key"} != {"binding"} or (
                 "key" in body

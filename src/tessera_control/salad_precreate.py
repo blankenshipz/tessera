@@ -172,6 +172,49 @@ def unrecorded_refusal_unsent(state: dict[str, Any], effect: dict[str, Any]) -> 
     )
 
 
+# ADR 0331: the most start effects one route may hold. A second and later start is admitted
+# only while every earlier one is a provably unsent server refusal (``salad_unclaimed.
+# prior_starts_unsent``), so at most START_EFFECT_LIMIT - 1 unsent starts are ever retried.
+# Equal to the live check's START_PREFLIGHT_ATTEMPTS (its refused-start bound).
+START_EFFECT_LIMIT = 4
+# Exchange fields the trusted server's own post-claim refusal may carry: its closed window
+# (``proxy_presend``, echoed as ``proxy_detail``) and the exception's type name.
+_SERVER_REFUSAL_FIELDS = frozenset({"proxy_presend", "proxy_detail", "proxy_error_type"})
+
+
+def server_refused_start(state: dict[str, Any], effect: dict[str, Any]) -> str | None:
+    """The trusted server's closed pre-call window (``salad_presend.SERVER_PRESEND``) when the
+    receipts of start ``effect`` have exactly the shape of its own post-claim refusal before the
+    provider call (ADR 0235, ADR 0331), else None.
+
+    The shape alone is the receipt half of the proof: ``effect_unsent`` holds, every receipt
+    names the same SERVER_PRESEND window, ``proxy_detail`` is empty or that window, and no
+    other exchange field or evidence is set. The trusted server names a window on the result
+    only after it recorded ``salad_proxy.claim_refused`` for the nonce; a store decision must
+    still read that record (``salad_unclaimed.start_refused_unsent``)."""
+    from .salad_presend import SERVER_PRESEND
+
+    if effect.get("action") != "start" or not effect_unsent(state, effect):
+        return None
+    own = [r for r in state.get("receipts") or [] if r.get("effect_id") == effect.get("id")]
+    window = own[-1].get("proxy_presend")
+    if window not in SERVER_PRESEND:
+        return None
+    for r in own:
+        if (
+            r.get("proxy_presend") != window
+            or r.get("proxy_detail") not in {None, window}
+            or r.get("evidence")
+            or any(
+                r.get(name) is not None
+                for name in EXCHANGE_FIELDS
+                if name not in _SERVER_REFUSAL_FIELDS
+            )
+        ):
+            return None
+    return window
+
+
 def sent_launch_effects(state: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Create/start effects that are not provably unsent (see ``effect_unsent``)."""
     return [e for e in launch_effects(state) if not effect_unsent(state or {}, e)]

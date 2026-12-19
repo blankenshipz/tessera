@@ -825,7 +825,11 @@ class TrustedSaladExecutionStore(RemoteExecutionStore):
             ):
                 raise Forbidden("Authenticated exact Salad route required.")
             if action in {"create", "start"}:
-                launched = any(e["action"] == "start" for e in state["effects"])
+                # ADR 0331: a start the trusted server provably refused before its provider call
+                # launched nothing, so a re-start after it keeps full use-time admission.
+                from .salad_unclaimed import sent_starts
+
+                launched = bool(sent_starts(db, live["org_id"], state))
                 # A launched route's heartbeat: a soft lease that lapsed because renewals
                 # stalled is not a revocation (the guardian's 30 s silence bound is its
                 # liveness); everything else in use-time authority still refuses.

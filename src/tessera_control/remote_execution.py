@@ -630,7 +630,14 @@ class RemoteExecutionStore(CapabilityStore):
                     "Remote observation budget exhausted; manual reconciliation required."
                 )
             if action != "observe" and any(e["action"] == action for e in state["effects"]):
-                raise Conflict("Effect already attempted; read-only reconciliation required.")
+                # ADR 0331: the one exception is a start whose every earlier start the trusted
+                # server provably refused before its provider call (its own claim_refused
+                # record for the nonce plus the unsent receipt shape), read in this
+                # transaction under the caller's org. Create, stop and delete never repeat.
+                from .salad_unclaimed import prior_starts_unsent
+
+                if action != "start" or not prior_starts_unsent(db, live["org_id"], state):
+                    raise Conflict("Effect already attempted; read-only reconciliation required.")
             if action in {"create", "start"}:
                 self._current(db, live, state)
                 spec = get_target(state["proposal"]["selection"]["target"])

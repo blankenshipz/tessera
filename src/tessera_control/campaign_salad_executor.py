@@ -755,6 +755,19 @@ MAX_TERMINATION_OBSERVE_FAILURES = 3
 
 
 GROUP_STOP_MARKER = "group-stop.json"
+# ADR 0334: a route with a sent create but no recorded group (control's bind never completed) is
+# confirmed stopped by the guardian's read of the reservation's deterministic group name
+# (``salad_group_state``) instead of holding on ``group_identity_unrecorded`` until the finish
+# bound runs out. The first terminal reading (confirmed, or a deterministic refusal) is kept in
+# this private marker, never rewritten, and carried on the outcome's receipt under
+# GROUP_STOP_BY_NAME_RECEIPT_KEY (descriptive only: control infers no status from it).
+GROUP_STOP_BY_NAME_MARKER = "group-stop-by-name.json"
+GROUP_STOP_BY_NAME_RECEIPT_KEY = "executor_group_stop_by_name"
+# Refusals of the name read that no later pass can change: the guardian holds no reservation
+# for the route, refuses the read action (an older guardian), or none is composed here.
+GROUP_NAME_READ_FINAL = frozenset(
+    {"reservation_missing", "invalid_admin_request", "guardian_unconfigured"}
+)
 # A receipt whose reduce-only cancel was never recorded at control is held (the attempt stays
 # executing) until the guardian confirms the exact group stopped and that stop is reported, for
 # at most this long; then the outcome is recorded with the failure visible.
@@ -836,6 +849,41 @@ def group_stop_hold_reason(stop: Any, provider_id: str) -> str | None:
     if stop.get("status") == "reconciled" and stop.get("reason") == RECONCILE_PROVIDER:
         return None
     return "guardian_not_stopped"
+
+
+def group_name_stop_hold_reason(reply: Any) -> str | None:
+    """ADR 0334: None when the guardian's ``group_state`` read of the reservation's group proves
+    it stopped with nothing running, else a closed reason it holds.
+
+    Only two readings confirm: ``stopped`` with the provider status ``stopped`` and a complete
+    instance count of exactly zero, or ``absent`` (the guardian's proof: an exact-name 404 and a
+    complete project list without the name). ``exists`` (running, deploying, pending, failed,
+    or any state the read could not get), ``unreadable``, incomplete or non-zero counts and
+    anything malformed hold."""
+    if type(reply) is not dict:
+        return "reserved_name_unreadable"
+    outcome, count = reply.get("outcome"), reply.get("instance_count")
+    if outcome == "absent":
+        if reply.get("detail") == "name_404_list_complete" and count == 0 and type(count) is int:
+            return None
+        return "reserved_name_unreadable"
+    if outcome == "stopped":
+        if reply.get("provider_status") != "stopped" or type(count) is not int:
+            return "reserved_name_unreadable"
+        if count != 0:
+            return "reserved_name_instances_present"
+        if reply.get("instance_counts_complete") is not True:
+            return "reserved_name_counts_incomplete"
+        return None
+    if outcome == "exists":
+        return "reserved_name_not_stopped"
+    return "reserved_name_unreadable"
+
+
+def _group_read_refusal(error: BaseException) -> str | None:
+    """The guardian's closed refusal code of a failed name read, when it gave one."""
+    code = getattr(error, "code", None)
+    return code if type(code) is str and len(code) <= 64 else None
 
 
 def _read_private_json(path: Path) -> dict[str, Any] | None:
@@ -2579,7 +2627,12 @@ class SaladCampaignExecutor:
             self._group_stop_next[attempt] = now + GROUP_STOP_RECHECK_SECONDS
             provider_id = self.control.route(route_id).get("provider_id")
             if not provider_id:
-                self._note("group_stop_held", attempt, "group_identity_unrecorded")
+                # ADR 0334: the by-name reading shortens the hold only while the route records
+                # no group. Once a terminal reading (or a final refusal) is kept it is not read
+                # again; but a group recorded later still takes the exact-id path above, so the
+                # marker never suppresses control's termination evidence.
+                if _read_private_json(directory / GROUP_STOP_BY_NAME_MARKER) is None:
+                    self._group_stop_by_name(item, directory)
                 return
             try:
                 stop = read(route_id)
@@ -2620,6 +2673,85 @@ class SaladCampaignExecutor:
         # journal action and the feed line are written together when control accepts the outcome.
         self._note("group_stop_reported", attempt, recorded["guardian_status"])
 
+    def _group_stop_by_name(self, item: dict[str, Any], directory: Path) -> None:
+        """ADR 0334: the route recorded no provider group (control's bind never completed),
+        so read the reservation's group by its deterministic name through the guardian's
+        read-only ``group_state`` action (provider GETs only; nothing is stopped or written).
+
+        A stopped group with a complete zero instance count, or a proven-absent name, is kept
+        as the hold's confirmation in a private marker. A refusal no later pass can change
+        (GROUP_NAME_READ_FINAL) is kept the same way and ends the hold, so the outcome is
+        recorded at once with that reason instead of after the finish bound. Anything else
+        (running, deploying, unknown, unreadable, a failed read) holds and is noted. Nothing
+        here is reported to control as termination evidence: control accepts a group stop only
+        for the group it recorded on the route."""
+        attempt, route_id = item["attempt_id"], item["route_id"]
+        read = getattr(self.control, "guardian_group_state", None)
+        if read is None:
+            self._note("group_stop_held", attempt, "group_identity_unrecorded")
+            return
+        try:
+            reply = read(route_id)
+        except Exception as error:  # noqa: BLE001 - a failed read never confirms
+            code = _group_read_refusal(error)
+            if code in GROUP_NAME_READ_FINAL:
+                self._group_stop_unresolvable(attempt, directory, code)
+            else:
+                self._note("group_stop_held", attempt, "reserved_name_" + type(error).__name__)
+            return
+        if reply is None:
+            self._group_stop_unresolvable(attempt, directory, "guardian_unconfigured")
+            return
+        reason = group_name_stop_hold_reason(reply)
+        if reason is not None:
+            self._note("group_stop_held", attempt, reason)
+            return
+        _write_private_json(
+            directory / GROUP_STOP_BY_NAME_MARKER,
+            {
+                "confirmed": True,
+                "outcome": reply["outcome"],
+                "provider_status": reply.get("provider_status"),
+                "instance_count": reply["instance_count"],
+                "identity_used": str(reply.get("identity_used") or "")[:20],
+                "read_at": reply.get("read_at"),
+                "observed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            },
+        )
+        self._note("group_stop_confirmed_by_name", attempt, reply["outcome"])
+
+    def _group_stop_unresolvable(self, attempt: str, directory: Path, code: str) -> None:
+        """Nothing can change between passes: end the hold with a closed reason (kept in the
+        marker, so a restart does not spin through the bound again). Not a confirmation, and
+        not a give-up of the exact-id report: a group control records later is still read and
+        reported (``_report_group_stop``)."""
+        _write_private_json(
+            directory / GROUP_STOP_BY_NAME_MARKER, {"confirmed": False, "unresolvable": code}
+        )
+        self._note("group_stop_unresolvable", attempt, code)
+
+    def _group_stop_settled(self, item: dict[str, Any]) -> bool:
+        """The hold for the group's confirmed stop is over: the guardian's stop of the recorded
+        group was reported, the reservation's group read terminal by name (or never can), or
+        the report was given up."""
+        directory = self._route_dir(item["route_id"])
+        marker = _read_private_json(directory / GROUP_STOP_MARKER)
+        if marker is not None and marker.get("reported") is True:
+            return True
+        if item["attempt_id"] in self._group_stop_given_up:
+            return True
+        return _read_private_json(directory / GROUP_STOP_BY_NAME_MARKER) is not None
+
+    def _with_group_stop_by_name(self, route_id: str, receipt: dict[str, Any]) -> dict[str, Any]:
+        """The receipt with the executor's reserved-name reading (ADR 0334), when there is one."""
+        try:
+            reading = _read_private_json(self._route_dir(route_id) / GROUP_STOP_BY_NAME_MARKER)
+        except ValueError:
+            return receipt
+        if not reading or GROUP_STOP_BY_NAME_RECEIPT_KEY in receipt:
+            return receipt
+        return {**receipt, GROUP_STOP_BY_NAME_RECEIPT_KEY: reading}
+
     # -- step 5: custody import, upload, observation, outcome -------------------------------
 
     def _cancel_unrecorded_held(self, item: dict[str, Any], receipt: dict[str, Any]) -> bool:
@@ -2644,14 +2776,8 @@ class SaladCampaignExecutor:
             self._report_group_stop(item)
         except Exception as error:  # noqa: BLE001 - a failed check holds, bounded below
             self._note("group_stop_held", attempt, type(error).__name__)
-        marker = _read_private_json(self._route_dir(item["route_id"]) / GROUP_STOP_MARKER)
-        reported = marker is not None and marker.get("reported") is True
         since = self._cancel_unrecorded_since.setdefault(attempt, self.clock())
-        if (
-            reported
-            or attempt in self._group_stop_given_up
-            or self.clock() - since >= CANCEL_UNRECORDED_HOLD_SECONDS
-        ):
+        if self._group_stop_settled(item) or self.clock() - since >= CANCEL_UNRECORDED_HOLD_SECONDS:
             self._cancel_unrecorded_since.pop(attempt, None)
             return False
         self._note("cancel_unrecorded_held", attempt)
@@ -2771,7 +2897,7 @@ class SaladCampaignExecutor:
             attempt,
             dict(
                 route_id=route_id,
-                live_receipt=receipt,
+                live_receipt=self._with_group_stop_by_name(route_id, receipt),
                 manifest_id=manifest_id,
                 provider_id=provider_id,
                 estimated_exposure=financial if isinstance(financial, dict) else None,
@@ -2875,10 +3001,7 @@ class SaladCampaignExecutor:
             self._report_group_stop(item)
         except Exception as error:  # noqa: BLE001 - a failed check holds, bounded below
             self._note("group_stop_held", attempt, type(error).__name__)
-        marker = _read_private_json(self._route_dir(item["route_id"]) / GROUP_STOP_MARKER)
-        if (marker is not None and marker.get("reported") is True) or (
-            attempt in self._group_stop_given_up
-        ):
+        if self._group_stop_settled(item):
             return False
         return self._defer_finish(attempt, ["group_stop"])
 
@@ -3025,6 +3148,7 @@ class StoreControl:
         worker: dict[str, Any],
         guardian_status: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         guardian_open_frames: Callable[[dict[str, Any]], tuple[int, int]] | None = None,
+        guardian_group_state: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         from .campaign_store import CampaignStore
         from .execution import ExecutionStore
@@ -3037,6 +3161,7 @@ class StoreControl:
         self.state_dir, self.worker = Path(state_dir), worker
         self.guardian_status = guardian_status
         self.guardian_open_frames = guardian_open_frames
+        self.guardian_group_state_reader = guardian_group_state
         self.route_capacity: dict[str, Any] | None = None
         # Set by the executor: receives (action, detail) for every retried or abandoned write.
         self.on_write_event: Callable[[str, str], None] | None = None
@@ -3379,6 +3504,14 @@ class StoreControl:
         if type(status) is not dict:
             return None
         return {key: status.get(key) for key in ("status", "reason", "provider_id")}
+
+    def guardian_group_state(self, route_id):
+        """ADR 0334: the guardian's read-only ``group_state`` answer for the route's reservation
+        (validated, closed shape), or None with no guardian client composed. Raises when the
+        read fails, is refused or is malformed."""
+        if self.guardian_group_state_reader is None:
+            return None
+        return self.guardian_group_state_reader(self.routes.get(self.worker, route_id))
 
     def guardian_capacity(self, route_id):
         """``(open frames, max_open_billable_frames)`` from the guardian's read-only answer, or
@@ -3941,6 +4074,20 @@ def build_executor(config: ExecutorConfig) -> SaladCampaignExecutor:
 
         return SaladSafetyHTTPSClient(**config.custody.client_fields()).open_frames(state)
 
+    def guardian_group_state(state):
+        # ADR 0334: the read-only ``group_state`` admin action (salad_group_state) for the
+        # route's reservation; the reply is checked against the closed reply shape.
+        from .guardian_record_reader import validate_group_state_reply
+        from .salad_server import SaladSafetyHTTPSClient
+
+        client = SaladSafetyHTTPSClient(**config.custody.client_fields())
+        reservation = client._reservation(state)
+        reply = client._call({"operation": "group_state", "reservation": reservation})
+        valid = validate_group_state_reply(reply, reservation)
+        if valid is None:
+            raise ValueError("group_state_reply_malformed")
+        return valid
+
     stage_watch = None
     watcher_block = effective_stage_watcher(config.stage_watcher, state_dir)
     if watcher_block is not None:
@@ -3957,7 +4104,9 @@ def build_executor(config: ExecutorConfig) -> SaladCampaignExecutor:
     return SaladCampaignExecutor(
         config,
         profiles,
-        StoreControl(state_dir, worker, guardian_status, guardian_open_frames),
+        StoreControl(
+            state_dir, worker, guardian_status, guardian_open_frames, guardian_group_state
+        ),
         worker_principal_id=worker["id"],
         importer=trusted_importer(config, worker, state_dir),
         stage_watch=stage_watch,
