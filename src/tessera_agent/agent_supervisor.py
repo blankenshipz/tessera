@@ -38,7 +38,12 @@ says; the run log here is the record.
 Model calls. The service runs the real Anthropic loop provider (``agent_loop_anthropic``) only
 when the profile sets ``live_model`` and the recorded admission marker and model tier admit it;
 the API key is read only from ``$CREDENTIALS_DIRECTORY`` at call time, and start-up refuses any
-API-key environment variable. ``run_once`` / the test harness take any provider.
+API-key environment variable. A profile may instead name ``"provider": "scripted"`` with a
+``script_path`` (ADR 0338): a root-owned JSON script played by ``agent_eval.ScriptedProvider``
+(``$from`` references resolved against the run's own conversation) at zero model spend, with no
+API key, model credential or admission marker; it is refused alongside ``live_model``. The run
+is flagged ``synthetic``; every guardrail is the same, only the model call is scripted.
+``run_once`` / the test harness take any provider.
 """
 
 from __future__ import annotations
@@ -104,6 +109,14 @@ _ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 # Never in an agent's own toolset: approving is the owner's, or a separate decider's under an
 # owner delegation (the self-approval guard); owner-tier tools are refused by the registry.
 FORBIDDEN_TOOLS = frozenset({"tessera_delegated_approve_campaign"})
+# ``provider`` in a profile (absent: ``live_model`` alone decides, as before ADR 0338).
+PROVIDERS = frozenset({"anthropic", "disabled", "scripted"})
+MAX_SCRIPT_BYTES = 256 * 1024
+# Profiles and scripts are read at most this far; the platform's agent-view manifest (481,777
+# bytes with the ``mcp`` extra's input schemas) gets its own, larger ceiling (ADR 0338).
+MAX_OWNER_FILE_BYTES = 256 * 1024
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+MAX_SCRIPT_DEPTH = 4
 WAKE_REASONS = ("owner_message", "owner_answer", "campaign_finished", "campaign_failed", "schedule")
 
 DATA_FRAMING = (
@@ -131,6 +144,9 @@ class AgentProfile:
     schedule_seconds: int = DEFAULT_SCHEDULE_SECONDS
     live_model: bool = False
     model: Mapping[str, Any] = field(default_factory=dict)
+    # ADR 0338: ``None`` keeps the pre-0338 choice (``live_model`` decides).
+    provider: str | None = None
+    script_path: str | None = None
 
     @classmethod
     def from_dict(cls, raw: Any) -> AgentProfile:
@@ -148,6 +164,8 @@ class AgentProfile:
             "schedule_hours",
             "live_model",
             "model",
+            "provider",
+            "script_path",
         }
         if set(raw) - known:
             raise ProfileError("unknown agent profile fields")
@@ -188,6 +206,25 @@ class AgentProfile:
         model = raw.get("model") or {}
         if not isinstance(model, Mapping) or (live and not model):
             raise ProfileError("a live agent names its model profile")
+        provider = raw.get("provider")
+        if provider is not None and provider not in PROVIDERS:
+            raise ProfileError("unknown_provider")
+        if provider == "scripted" and live:
+            # Fail closed: a scripted run never sits beside a live model.
+            raise ProfileError("scripted_provider_with_live_model")
+        if (provider == "anthropic" and not live) or (provider == "disabled" and live):
+            raise ProfileError("provider_disagrees_with_live_model")
+        script_path = raw.get("script_path")
+        if provider == "scripted":
+            if (
+                not isinstance(script_path, str)
+                or not script_path
+                or not os.path.isabs(script_path)
+                or "\x00" in script_path
+            ):
+                raise ProfileError("scripted_provider_needs_absolute_script_path")
+        elif "script_path" in raw:
+            raise ProfileError("script_path_without_scripted_provider")
         return cls(
             agent=agent,
             project_id=project,
@@ -197,28 +234,145 @@ class AgentProfile:
             schedule_seconds=hours * 3600,
             live_model=live,
             model=dict(model),
+            provider=provider,
+            script_path=script_path if provider == "scripted" else None,
         )
 
 
-def _owner_only_file(path: Path, trusted: frozenset[int]) -> bytes:
+def _owner_only_file(
+    path: Path,
+    trusted: frozenset[int],
+    what: str = "agent profile",
+    *,
+    max_bytes: int = MAX_OWNER_FILE_BYTES,
+) -> bytes:
+    """The file's bytes, refused (never truncated) when it is larger than ``max_bytes``."""
     try:
         parent = os.stat(path.parent)
         info = os.lstat(path)
     except OSError as error:
-        raise ProfileError("the agent profile cannot be read") from error
+        raise ProfileError(f"the {what} cannot be read") from error
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise ProfileError("the agent profile must be a regular file, not a link")
+        raise ProfileError(f"the {what} must be a regular file, not a link")
     for found in (parent, info):
         if found.st_mode & 0o022 or found.st_uid not in trusted:
-            raise ProfileError(
-                "the agent profile must be owned by a trusted operator, 0644 or less"
-            )
+            raise ProfileError(f"the {what} must be owned by a trusted operator, 0644 or less")
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as handle:
-            return handle.read(256 * 1024)
+            data = handle.read(max_bytes + 1)
     except OSError as error:
-        raise ProfileError("the agent profile cannot be read") from error
+        raise ProfileError(f"the {what} cannot be read") from error
+    if len(data) > max_bytes:
+        raise ProfileError(f"the {what} is larger than {max_bytes} bytes")
+    return data
+
+
+# -- the scripted provider (ADR 0338) ---------------------------------------------------------
+
+
+def _check_value(value: Any) -> None:
+    """Script arguments may name only ``{"$from": tool, "path": "a.b"}``: the host has no eval
+    world, so ``$seed``, ``$result`` and every other ``$`` key are refused at load."""
+    if isinstance(value, list):
+        for item in value:
+            _check_value(item)
+    elif isinstance(value, Mapping):
+        marked = [key for key in value if isinstance(key, str) and key.startswith("$")]
+        if marked:
+            if (
+                marked != ["$from"]
+                or set(value) - {"$from", "path"}
+                or not isinstance(value["$from"], str)
+                or not _TOOL.fullmatch(value["$from"])
+                or not isinstance(value.get("path", ""), str)
+            ):
+                raise ProfileError("script_reference_unsupported")
+            return
+        for item in value.values():
+            _check_value(item)
+
+
+def _check_entries(entries: Any) -> list[dict]:
+    if not isinstance(entries, list) or not entries:
+        raise ProfileError("script_empty")
+    checked = []
+    for entry in entries:
+        if not isinstance(entry, Mapping) or set(entry) - {
+            "text",
+            "tool_calls",
+            "cost_cents",
+            "worst_case_cents",
+        }:
+            raise ProfileError("script_entry_invalid")
+        text, calls = entry.get("text"), entry.get("tool_calls")
+        if (text is None) == (calls is None) or (text is not None and not isinstance(text, str)):
+            raise ProfileError("script_entry_invalid")
+        if calls is not None:
+            if not isinstance(calls, list) or not calls:
+                raise ProfileError("script_entry_invalid")
+            for call in calls:
+                if (
+                    not isinstance(call, Mapping)
+                    or set(call) - {"id", "name", "arguments"}
+                    or not isinstance(call.get("name"), str)
+                    or not _TOOL.fullmatch(call["name"])
+                    or not isinstance(call.get("arguments", {}), Mapping)
+                    or ("id" in call and not isinstance(call["id"], str))
+                ):
+                    raise ProfileError("script_entry_invalid")
+                arguments = call.get("arguments", {})
+                if any(isinstance(key, str) and key.startswith("$") for key in arguments):
+                    # Arguments are an object of named values, never one whole reference.
+                    raise ProfileError("script_reference_unsupported")
+                _check_value(call.get("arguments", {}))
+        # Zero model spend: a scripted step never costs or reserves anything.
+        if any(entry.get(key, 0) != 0 for key in ("cost_cents", "worst_case_cents")):
+            raise ProfileError("script_spend_must_be_zero")
+        checked.append({**entry, "cost_cents": 0, "worst_case_cents": 0})
+    return checked
+
+
+def _check_script(document: Any, depth: int = 0) -> dict:
+    """A script is a list of entries, or ``{"script"|"responses": [...], "subtasks": {goal:
+    script}}`` (``agent_eval``'s scenario and ``FakeProvider.from_file`` forms)."""
+    if depth > MAX_SCRIPT_DEPTH:
+        raise ProfileError("script_too_deep")
+    if isinstance(document, list):
+        return {"responses": _check_entries(document), "subtasks": {}}
+    if not isinstance(document, Mapping) or set(document) - {"script", "responses", "subtasks"}:
+        raise ProfileError("script_invalid")
+    if ("script" in document) == ("responses" in document):
+        raise ProfileError("script_invalid")
+    entries = _check_entries(document.get("script", document.get("responses")))
+    subtasks = document.get("subtasks") or {}
+    if not isinstance(subtasks, Mapping) or not all(isinstance(g, str) for g in subtasks):
+        raise ProfileError("script_invalid")
+    return {
+        "responses": entries,
+        "subtasks": {goal: _check_script(sub, depth + 1) for goal, sub in subtasks.items()},
+    }
+
+
+def load_script(profile: AgentProfile, *, trusted_uids: Iterable[int] = (0,)) -> dict:
+    """The scripted profile's script, owner-only like the profile itself, checked whole."""
+    if profile.provider != "scripted" or not profile.script_path:
+        raise ProfileError("not_a_scripted_profile")
+    if profile.live_model:
+        raise ProfileError("scripted_provider_with_live_model")
+    raw = _owner_only_file(Path(profile.script_path), frozenset(trusted_uids), "agent script")
+    if len(raw) >= MAX_SCRIPT_BYTES:
+        raise ProfileError("script_too_large")
+    try:
+        document = json.loads(raw)
+    except ValueError:
+        raise ProfileError("script_not_json") from None
+    except RecursionError:
+        raise ProfileError("script_too_deep") from None
+    try:
+        return _check_script(document)
+    except RecursionError:
+        raise ProfileError("script_too_deep") from None
 
 
 def load_agent(
@@ -237,6 +391,8 @@ def load_agent(
         if isinstance(error, ProfileError):
             raise
         raise ProfileError("the agent profile is not JSON") from None
+    if profile.provider == "scripted":
+        load_script(profile, trusted_uids=trusted)  # a bad script refuses the agent at load
     policy = load_policy(directory / f"{agent}.policy.json", trusted_uids=trusted)
     if (profile.agent, profile.project_id) != (agent, policy.project_id) or policy.agent != agent:
         raise ProfileError("the profile and the policy must name the same agent and project")
@@ -1075,11 +1231,20 @@ def check_toolset(transport: Any, registry: Any, tools: Iterable[str]) -> None:
         raise ProfileError("catalog_digest_mismatch")
 
 
+def read_platform_manifest(path: Path, *, trusted_uids: Iterable[int] = (0,)) -> Any:
+    """The operator's agent-view manifest (``tessera mcp manifest --agent-view``), owner-only
+    like a profile but up to ``MAX_MANIFEST_BYTES``: a larger file is refused, never cut."""
+    raw = _owner_only_file(
+        path, frozenset(trusted_uids), "platform manifest", max_bytes=MAX_MANIFEST_BYTES
+    )
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise ProfileError("the platform manifest is not JSON") from None
+
+
 def _service_main(argv=None) -> int:
     from .agent_credential_guard import check_agent_credential
-    from .agent_loop_anthropic import AnthropicLoopProvider
-    from .model_spend_client import SpendLedger
-    from .remote_reasoning_runtime import JsonEndpoint
     from .service_startup import (
         ADMISSION_FILE,
         StartupBlocked,
@@ -1109,14 +1274,21 @@ def _service_main(argv=None) -> int:
         token = token_reference(root, "agent-token")
         transport = HttpControlTransport(args.control_url, token, args.destination)
         check_agent_credential(transport)  # an owner or person credential stops the start
-        document = json.loads(_owner_only_file(args.manifest, frozenset({0})))
-        registry = registry_from_manifest(document)
+        registry = registry_from_manifest(read_platform_manifest(args.manifest))
         store = ReasoningStore(args.state_dir)
         hosted = []
         for name in agents_in(args.agents_dir):
             profile, policy = load_agent(args.agents_dir, name)
             check_toolset(transport, registry, profile.tools)
-            if profile.live_model:
+            if profile.provider == "scripted":
+                # No API key, model credential or admission marker is read on this path.
+                provider, spend = scripted_provider(profile)
+            elif profile.live_model:
+                # The live model stack is imported only on the live path.
+                from .agent_loop_anthropic import AnthropicLoopProvider
+                from .model_spend_client import SpendLedger
+                from .remote_reasoning_runtime import JsonEndpoint
+
                 model = dict(profile.model)
                 require_model_credential(root, model)
                 require_api_key_file(root)
@@ -1193,6 +1365,58 @@ def _disabled_provider(profile: AgentProfile):
     return _Disabled(), ledger
 
 
+def scripted_provider(profile: AgentProfile, *, trusted_uids: Iterable[int] = (0,)):
+    """``provider: scripted`` (ADR 0338): ``agent_eval.ScriptedProvider`` over the profile's
+    script, at zero spend on a synthetic ledger. Refused again here beside ``live_model``."""
+    from .agent_eval import EvalContext, ScriptedProvider
+    from .agent_loop import FakeProvider, ProviderError, SyntheticSpendControl
+    from .model_spend_client import SpendLedger
+
+    if profile.provider != "scripted":
+        raise ProfileError("not_a_scripted_profile")
+    if profile.live_model:
+        raise ProfileError("scripted_provider_with_live_model")
+    script = load_script(profile, trusted_uids=trusted_uids)
+
+    class _Context(EvalContext):
+        """``$from`` resolves against the conversation the step was asked about; there are no
+        hooks, seeds or results on the host (refused at load)."""
+
+        def __init__(self):
+            super().__init__(scenario=None, world=None)
+            self.current: list[dict] = []
+
+        def messages(self) -> list[dict]:
+            return self.current
+
+        def fire(self, when: str, **match: Any) -> None:
+            return None
+
+    class _Scripted(ScriptedProvider):
+        provider_id = "scripted"
+        model = "scripted"
+        synthetic = True
+
+        def step(self, messages, tools):
+            self.context.current = list(messages)
+            try:
+                return super().step(messages, tools)
+            except ProviderError:
+                raise  # ScriptExhausted and every provider refusal, unchanged
+            except (ValueError, KeyError, IndexError, TypeError):
+                # A ``$from`` with no output yet (its call was refused) or a bad path: end the
+                # run failed, nothing sent, rather than leave it running and the agent stuck.
+                raise ProviderError("script_reference_unresolved", sent=False) from None
+
+        def for_child(self, child_run_id, goal):
+            found = FakeProvider.for_child(self, child_run_id, goal)
+            return _Scripted(found.script, found.subtasks, _Context(), child=child_run_id)
+
+    provider = _Scripted(script["responses"], script["subtasks"], _Context())
+    ledger = SpendLedger(SyntheticSpendControl(), profile.project_id, "scripted", "scripted")
+    return provider, ledger
+
+
 def main(argv=None) -> int:
     return _service_main(argv)
 
@@ -1209,7 +1433,10 @@ __all__ = [
     "build_hosted_agent",
     "compose_goal",
     "load_agent",
+    "load_script",
+    "read_platform_manifest",
     "registry_from_manifest",
+    "scripted_provider",
 ]
 
 

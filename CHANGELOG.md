@@ -3,7 +3,11 @@
 Tessera remains a developer alpha. Git history records source changes; this page
 does not create release tags, a supported binary release or compatibility promises.
 
-## Unreleased
+## 0.150.6 (2026-12-19)
+
+- Host-bound agent credential renewal (ADR 0337; no schema change). The owner-only `POST /credentials/{id}/renew` now also renews an agent credential whose principal is the owner's current binding of a live agent's name in the credential's project (`tessera agent host`): same principal, credential and token, at most 24 hours ahead per call, never past seven days after issue or its parent's expiry, never a revoked or expired credential. An unbound, released or reassigned principal is refused 403; a person's or the owner's credential stays 404. Recorded like a worker renewal (`worker_credential_renewals`, `credential.renewed` operator audit with `kind: agent`). The renewed host keeps operating the campaigns it submitted. New `tessera agent renew-host AGENT` and example `deploy/systemd/tessera-renew-agents.{service,timer}` (every 8 h; prints ids and the expiry only).
+- Scripted zero-spend provider for hosted agents (ADR 0338; no schema change). A hosted agent profile may name `"provider": "scripted"` with an absolute, owner-only `script_path` (at most 256 KiB, zero cost per entry, `$from` references only); its runs are synthetic at 0 cents and its start reads no API key, model credential or admission marker. Refused beside `live_model: true`. A `$from` that cannot be resolved ends the run `failed` (`script_reference_unresolved`) instead of leaving the agent stuck.
+- The agent host now reads its `--manifest` up to 4 MiB (ADR 0338). The 256 KiB owner-only read silently cut the real agent-view manifest (481,777 bytes with the `mcp` extra), so `tessera-agents.service` exited 78; any owner-only file over its limit is now refused with "the <file> is larger than N bytes" instead of truncated. Profiles and scripts keep 256 KiB.
 
 ## 0.150.5 (2026-12-18)
 

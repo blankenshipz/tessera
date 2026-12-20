@@ -351,6 +351,15 @@ the project can report for it or read its inbox: `tessera agent host chem-resear
 token rotation that gives the host a new principal, bind the new id (this reassigns the name);
 `--release` frees it.
 
+**Keep the host's credential alive** ([ADR 0337](../../docs/decisions/0337-host-bound-agent-credential-renewal.md)).
+An agent credential is issued for at most 24 hours. The owner renews the bound host's credential
+in place, so it keeps its principal (and so its own campaigns) and its token:
+`tessera agent renew-host chem-researcher --owner-header FILE --project-id ID` (at most 24 hours
+ahead per call). Control refuses an unbound or released name, a revoked or already-expired
+credential, and any expiry past seven days after issue; then enroll a new credential and bind its
+principal. `deploy/systemd/tessera-renew-agents.timer` runs it every 8 hours with the owner
+header passed through `LoadCredential=`; it prints ids and the new expiry only.
+
 **Enable only in a drain window** (no running campaigns, executor drained), after the files
 above are reviewed: `sudo systemctl enable --now tessera-agents.service`. Installing the unit
 file alone starts nothing.

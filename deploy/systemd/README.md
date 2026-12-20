@@ -17,6 +17,7 @@ generic placeholder: `/etc/tessera` (configuration), `/var/lib/tessera` (state),
 | `tessera-salad-executor@.service`, `tessera-salad-guardian@.service` | one more executor/guardian pair per instance (see "Several executor/guardian pairs") |
 | `tessera.target` | groups the four services |
 | `tessera-health-check@.service` + `tessera-health-check-*.timer` | optional freshness probes |
+| `tessera-renew-agents.service` + `tessera-renew-agents.timer` | `tessera agent renew-host AGENT`: every 8 h, renews the agent credential of the principal bound to a live agent's name in place, at most 24 h ahead and never past seven days after issue ([ADR 0337](../../docs/decisions/0337-host-bound-agent-credential-renewal.md)); owner header via `LoadCredential=`, prints ids and the expiry only; references in `/etc/tessera/renew-agents.env` |
 
 The executor and guardian are also installed as the console scripts
 `tessera-salad-executor` and `tessera-salad-guardian` (the guardian still needs

@@ -1,0 +1,36 @@
+# Example unit; every path is a generic placeholder (see README.md).
+# Renews, in place, the agent credential of the principal the owner bound to a live agent's
+# name (ADR 0337): same principal, credential and token, at most 24 hours from now. Control
+# refuses an unbound or released name, a revoked or already-expired credential, and any
+# expiry past seven days after issue (then enroll a new agent credential and rebind).
+# Contains no secret. The owner header is an owner-only file passed with LoadCredential=; the
+# command reads it from $CREDENTIALS_DIRECTORY (%d), never sends or prints the agent's token,
+# and prints the agent name, principal and credential ids and the new expiry only.
+# Started by tessera-renew-agents.timer; no [Install] section, not in tessera.target.
+[Unit]
+Description=Tessera: renew the host-bound live agent credential in place (ADR 0337)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=tessera
+Group=tessera
+UMask=0077
+# The local owner's "Authorization: Bearer ..." header file (renewal is an owner-only route).
+LoadCredential=owner-header:/etc/tessera/credentials/owner.header
+# Non-secret references only: TESSERA_CONTROL_URL (the same control plane the agents service
+# uses), TESSERA_PROJECT_ID and TESSERA_AGENT (the bound agent name, e.g. chem-researcher).
+EnvironmentFile=/etc/tessera/renew-agents.env
+ExecStart=/opt/tessera/.venv/bin/python -m tessera_control.cli agent renew-host ${TESSERA_AGENT} --owner-header %d/owner-header --control-url ${TESSERA_CONTROL_URL} --project-id ${TESSERA_PROJECT_ID} --automation-label tessera-renew-agents --hours 24
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

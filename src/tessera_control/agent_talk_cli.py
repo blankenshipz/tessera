@@ -15,6 +15,9 @@ own header file; an agent credential is refused ``owner_route_denied`` by the co
 * ``pause|resume|stop AGENT [--reason R]``: the per-agent pause flag; stop ends its open runs.
 * ``host AGENT (--principal-id ID | --release) [--reason R]``: bind the agent's name to one
   agent-host principal (reassigning it), or release it.
+* ``renew-host AGENT [--hours H]``: renew, in place, the agent credential of the principal bound
+  to the name (ADR 0337): same principal, credential and token, at most 24 hours from now. It
+  prints ids and the new expiry only; no token is read, sent or printed.
 """
 
 from __future__ import annotations
@@ -109,6 +112,17 @@ def add_parser(subcommands) -> None:
     which.add_argument("--principal-id", help="the agent-host principal that holds the name")
     which.add_argument("--release", action="store_true", help="free the name")
     host.add_argument("--reason", default="owner host binding")
+    renew = common(
+        actions.add_parser(
+            "renew-host",
+            help="renew the bound host's agent credential in place (<=24 h, ADR 0337)",
+        ),
+        mutating=True,
+    )
+    renew.add_argument("agent")
+    renew.add_argument(
+        "--hours", type=float, default=24.0, help="new expiry from now, 0 < H <= 24 (default 24)"
+    )
 
 
 def _line(entry: dict) -> str:
@@ -206,6 +220,8 @@ def run(arguments: argparse.Namespace, transport_factory=None, out=print, sleep=
             return _log(arguments, transport, base, agent, out, sleep)
         if action == "approve":
             return _approve(arguments, transport, base, key, out)
+        if action == "renew-host":
+            return _renew_host(arguments, transport, base, agent, key, out)
         if action == "list":
             call = ("GET", f"{base}/agents", None, None)
         elif action == "status":
@@ -303,4 +319,63 @@ def _approve(arguments, transport, base, key, out) -> int:
         print(json.dumps({"status": status, "body": answer}, sort_keys=True), file=sys.stderr)
         return 1
     out(json.dumps({"proposal_id": arguments.proposal_id, "approval": answer}, sort_keys=True))
+    return 0
+
+
+def _renew_host(arguments, transport, base, agent, key, out) -> int:
+    """Renew the bound host's own agent credential in place (ADR 0337). The control plane
+    re-checks the binding, revocation, expiry, the 24-hour cap and the seven-day bound."""
+    from datetime import UTC, datetime, timedelta
+
+    def refuse(payload) -> int:
+        print(json.dumps(payload, sort_keys=True), file=sys.stderr)
+        return 1
+
+    if not 0 < arguments.hours <= 24:
+        return refuse({"error": "--hours must be above 0 and at most 24."})
+    status, found = transport("GET", f"{base}/agents/{agent}", None, None)
+    if not 200 <= status < 300 or not isinstance(found, dict):
+        return refuse({"status": status, "body": found})
+    principal_id = found.get("bound_host_principal_id")
+    if not isinstance(principal_id, str):
+        return refuse({"error": "The agent's name is not bound to a host principal."})
+    credential = None
+    offset = 0
+    while credential is None:
+        status, listed = transport("GET", f"/credentials?offset={offset}&limit=200", None, None)
+        page = listed.get("credentials") if isinstance(listed, dict) else None
+        if not 200 <= status < 300 or not isinstance(page, list):
+            return refuse({"status": status, "body": listed})
+        credential = next(
+            (
+                item
+                for item in page
+                if item.get("principal_id") == principal_id
+                and item.get("kind") == "agent"
+                and item.get("revoked_at") is None
+            ),
+            None,
+        )
+        if len(page) < 200:
+            break
+        offset += len(page)
+    if credential is None:
+        return refuse({"error": "No unrevoked agent credential for the bound host principal."})
+    expires_at = datetime.now(UTC) + timedelta(hours=arguments.hours)
+    path = f"/credentials/{quote(credential['credential_id'], safe='')}/renew"
+    body = {"expires_at": expires_at.isoformat()}
+    status, renewed = transport("POST", path, body, key)
+    if not 200 <= status < 300 or not isinstance(renewed, dict):
+        return refuse({"status": status, "body": renewed})
+    out(
+        json.dumps(
+            {
+                "agent": arguments.agent,
+                "principal_id": principal_id,
+                "credential_id": credential["credential_id"],
+                "expires_at": renewed.get("expires_at"),
+            },
+            sort_keys=True,
+        )
+    )
     return 0

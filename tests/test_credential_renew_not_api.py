@@ -48,7 +48,7 @@ DAY_SECONDS = 24 * 3600
 # Every route whose path says "renew". Each renews something other than a provider management
 # credential; adding one here is a deliberate review that it cannot reach the private store.
 KNOWN_RENEW_ROUTES = {
-    "/credentials/{credential_id}/renew",  # a Tessera-issued worker bearer credential (database)
+    "/credentials/{credential_id}/renew",  # a worker or host-bound agent credential (database)
     "/people/{principal_id}/renew",  # a person's enrollment
     "/worker/leases/renew",  # a worker's execution lease
     "/credential-access-leases/{lease_id}/renew",  # a metadata-only access lease record

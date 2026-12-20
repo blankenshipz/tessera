@@ -81,6 +81,29 @@ def _utc_string(value: datetime) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
+# The owner's bind/release of a live agent's name (``agent_talk.HOST_EVENT``, ADR 0256).
+AGENT_HOST_BOUND_EVENT = "agent.host_bound"
+
+
+def _bound_agent_host(connection: sqlite3.Connection, agent: dict[str, Any]) -> bool:
+    """True when the owner's latest bind or release of some agent name in the agent
+    credential's own project names this principal (ADR 0337): renewable in place."""
+    return (
+        connection.execute(
+            """SELECT 1 FROM events e WHERE e.org_id=? AND e.project_id=? AND e.event_type=?
+            AND json_extract(e.payload_json,'$.host_principal_id')=?
+            AND NOT EXISTS (SELECT 1 FROM events later WHERE later.org_id=e.org_id
+                AND later.project_id=e.project_id AND later.event_type=e.event_type
+                AND json_extract(later.payload_json,'$.agent')
+                    =json_extract(e.payload_json,'$.agent')
+                AND later.cursor>e.cursor)
+            LIMIT 1""",
+            (agent["org_id"], agent["project_id"], AGENT_HOST_BOUND_EVENT, agent["id"]),
+        ).fetchone()
+        is not None
+    )
+
+
 def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
@@ -841,9 +864,10 @@ class Store:
                 created_at = _parse_utc(credential["created_at"])
             except ValueError as error:
                 raise Forbidden("Unauthorized") from error
-            if credential["kind"] == "worker":
+            if credential["kind"] in ("worker", "agent"):
                 # Use-time total lifetime, independent of how expires_at was written:
-                # a worker credential never authenticates past issue + seven days.
+                # a worker or (renewed, ADR 0337) agent credential never authenticates past
+                # issue + seven days.
                 issued_bound = created_at + MAX_WORKER_CREDENTIAL_LIFETIME
                 if datetime.now(UTC) > issued_bound or (
                     credential["expires_at"] is not None
@@ -856,7 +880,9 @@ class Store:
                     expiry = _parse_utc(expires_at)
                 except ValueError as error:
                     raise Forbidden("Unauthorized") from error
-                if credential["kind"] == "worker":
+                if credential["kind"] in ("worker", "agent"):
+                    # An owner renewal (worker, or a host-bound agent: ADR 0337) moves the
+                    # 24-hour window's start to the renewal and must match the expiry.
                     renewal = connection.execute(
                         """SELECT renewed_at,expires_at FROM worker_credential_renewals
                         WHERE credential_id=? ORDER BY renewed_at DESC,id DESC LIMIT 1""",
@@ -1306,20 +1332,32 @@ class Store:
         digest: str,
         payload: dict[str, Any],
     ) -> tuple[int, dict[str, Any]]:
-        """Human renewal retains worker principal, token and operation-journal identity."""
+        """Human renewal retains the principal, token and operation-journal identity.
+
+        A worker credential, or (ADR 0337) an agent credential whose principal is the bound
+        host of a live agent's name in the credential's project at renewal time."""
 
         def eligible(connection, actor):
             if not self._is_root_owner(actor):
                 raise Forbidden("Only a local owner can renew worker credentials.")
             row = connection.execute(
-                """SELECT p.id,p.org_id FROM credentials c JOIN principals p ON p.id=c.principal_id
-                WHERE c.id=? AND p.org_id=? AND c.kind='worker'""",
+                """SELECT p.id,p.org_id,c.kind FROM credentials c
+                JOIN principals p ON p.id=c.principal_id
+                WHERE c.id=? AND p.org_id=? AND c.kind IN ('worker','agent')""",
                 (credential_id, actor["org_id"]),
             ).fetchone()
             if row is None:
                 raise NotFound("Worker credential was not found.")
             # Expired/revoked credentials are never revived by renewal.
-            return self._live_principal(connection, dict(row), audience="worker")
+            if row["kind"] == "worker":
+                return self._live_principal(connection, dict(row), audience="worker")
+            agent = self._live_principal(connection, dict(row), external_allowed=True)
+            if agent["credential_id"] != credential_id or not _bound_agent_host(connection, agent):
+                raise Forbidden(
+                    "Only an agent credential bound as a live agent's host can be renewed "
+                    "(tessera agent host AGENT --principal-id ID)."
+                )
+            return agent
 
         def command(connection, actor):
             worker = eligible(connection, actor)
@@ -1339,6 +1377,11 @@ class Store:
                 "SELECT created_at FROM credentials WHERE id=?", (credential_id,)
             ).fetchone()
             if expiry > _parse_utc(issued["created_at"]) + MAX_WORKER_CREDENTIAL_LIFETIME:
+                if worker["kind"] == "agent":
+                    raise Conflict(
+                        "Agent host credential renewal cannot pass seven days after issue; "
+                        "enroll a new agent credential."
+                    )
                 raise Conflict(
                     "Worker credential renewal cannot pass seven days after issue; "
                     "enroll a new worker credential."
@@ -1362,7 +1405,11 @@ class Store:
                 actor,
                 "credential.renewed",
                 "allowed",
-                {"credential_id": credential_id, "expires_at": _utc_string(expiry)},
+                {
+                    "credential_id": credential_id,
+                    "expires_at": _utc_string(expiry),
+                    **({"kind": "agent"} if worker["kind"] == "agent" else {}),
+                },
                 project_id=worker["project_id"],
             )
             worker["expires_at"] = _utc_string(expiry)
