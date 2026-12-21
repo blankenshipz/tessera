@@ -17,9 +17,11 @@ import tessera_connector_edgar  # noqa: E402
 from tessera_connector_edgar import (  # noqa: E402
     EdgarCompanyFactsConnector,
     EdgarSubmissionsConnector,
+    acceptance_instant,
     filing_known_at,
 )
 from tessera_connector_edgar.filings import (  # noqa: E402
+    MAX_OLDER_PAGES_LIMIT,
     MAX_PAGES_PER_CIK,
     SubmissionsReader,
     filing_items,
@@ -87,11 +89,11 @@ class Server:
         return httpx.Response(200, content=json.dumps(body).encode())
 
 
-def _connector(bodies):
+def _connector(bodies, **options):
     server = Server(bodies)
     client = httpx.Client(transport=httpx.MockTransport(server))
     connector = EdgarSubmissionsConnector(
-        user_agent=UA, client=client, sleep=lambda _: None, monotonic=lambda: 0.0
+        user_agent=UA, client=client, sleep=lambda _: None, monotonic=lambda: 0.0, **options
     )
     return connector, server
 
@@ -117,7 +119,7 @@ def test_every_filing_and_every_8k_item_becomes_a_public_row(tmp_path):
         f"{BASE}/CIK0000000100.json",
         f"{BASE}/CIK0000000100-submissions-001.json",
     ]
-    rows = {r.dimension: r for r in log.rows()}
+    rows = {r.dimension: r for r in log.rows() if r.field != "edgar.filing_pages"}
     assert set(rows) == {r[0] for r in RECENT + OLDER}
     assert {r.field for r in rows.values()} == {"edgar.filing"}
     assert {r.entity for r in rows.values()} == {"sec-cik:0000000100"}
@@ -158,7 +160,7 @@ def test_a_form_list_narrows_the_rows_and_older_pages_can_be_skipped(tmp_path):
     )
     assert report.status == "appended", report.error
     assert len(server.requests) == 1
-    assert sorted(r.dimension for r in log.rows()) == [
+    assert sorted(r.dimension for r in log.rows() if r.field == "edgar.filing") == [
         "0000000100-24-000001",
         "0000000100-24-000002",
     ]
@@ -215,23 +217,306 @@ def test_the_generic_helpers():
     assert list(iter_filings([dropped], keep=lambda form, items: False)) == []
 
 
-def test_the_reader_caps_older_pages_per_cik():
+def _many_pages(count):
     main = _main()
     main["filings"]["files"] = [
-        {"name": f"CIK0000000100-submissions-{n:03d}.json"} for n in range(1, 30)
+        {"name": f"CIK0000000100-submissions-{n:03d}.json"} for n in range(1, count + 1)
     ]
+    bodies = {f"{BASE}/CIK0000000100.json": main}
+    for n in range(1, count + 1):
+        bodies[f"{BASE}/CIK0000000100-submissions-{n:03d}.json"] = _table(
+            [(f"0000000100-{n % 100:02d}-{n:06d}", "2001-01-02", "8-K", "8.01", "p.htm")]
+        )
+    return main, bodies
+
+
+def test_the_reader_never_drops_older_pages_silently():
+    main, _ = _many_pages(MAX_PAGES_PER_CIK + 9)
     urls: list[str] = []
 
     def get(url):
         urls.append(url)
         return json.dumps(main if url.endswith("CIK0000000100.json") else _table([])).encode()
 
-    pages = list(SubmissionsReader("https://data.sec.gov/", get).pages(100))
+    # More listed pages than allowed: halt before reading any older page.
+    with pytest.raises(ConnectorError, match="lists 29 older submissions pages"):
+        list(SubmissionsReader("https://data.sec.gov/", get).pages(100))
+    assert urls == ["https://data.sec.gov/submissions/CIK0000000100.json"]
+
+    # A larger explicit bound reads every page.
+    urls.clear()
+    reader = SubmissionsReader("https://data.sec.gov/", get)
+    pages = list(reader.pages(100, max_older_pages=29))
+    assert len(pages) == 30 == len(urls)
+    assert (reader.older_pages_listed, reader.older_pages_read) == (29, 29)
+
+    # Truncation only on the caller's explicit request (the security master records
+    # pages_expected and so marks the span incomplete).
+    urls.clear()
+    reader = SubmissionsReader("https://data.sec.gov/", get)
+    pages = list(reader.pages(100, truncate=True))
     assert len(pages) == 1 + MAX_PAGES_PER_CIK == len(urls)
+    assert (reader.older_pages_listed, reader.older_pages_read) == (29, MAX_PAGES_PER_CIK)
+
+    # Skipping older pages altogether is not a truncation.
+    assert (
+        len(
+            list(
+                SubmissionsReader("https://data.sec.gov", get).pages(100, include_older_pages=False)
+            )
+        )
+        == 1
+    )
+
+    with pytest.raises(ConnectorError, match="max_older_pages"):
+        list(SubmissionsReader("https://data.sec.gov", get).pages(100, max_older_pages=-1))
+    with pytest.raises(ConnectorError, match="max_older_pages"):
+        list(
+            SubmissionsReader("https://data.sec.gov", get).pages(
+                100, max_older_pages=MAX_OLDER_PAGES_LIMIT + 1
+            )
+        )
 
     main["filings"]["files"] = [{"name": "../escape.json"}]
     with pytest.raises(ConnectorError, match="page name"):
         list(SubmissionsReader("https://data.sec.gov", get).pages(100))
+
+
+def test_more_than_twenty_older_pages_halt_the_connector_with_no_rows(tmp_path):
+    _, bodies = _many_pages(21)
+    connector, server = _connector(bodies)
+    report, log = _ingest(tmp_path / "a", connector, {"ciks": [100]})
+    assert report.status == "halted"
+    assert "21 older submissions pages" in report.error and "max_older_pages" in report.error
+    assert len(log) == 0
+    assert len(server.requests) == 1  # no older page was fetched and then dropped
+
+    # Asking for enough pages reads them all and says so.
+    connector, server = _connector(bodies)
+    report, log = _ingest(tmp_path / "b", connector, {"ciks": [100], "max_older_pages": 21})
+    assert report.status == "appended", report.error
+    assert len(server.requests) == 22
+    pages = [r for r in log.rows() if r.field == "edgar.filing_pages"]
+    assert [(p.value, p.known_at) for p in pages] == [
+        ('{"expected":21,"read":21}', "2043-03-20T12:00:00Z")
+    ]
+    filings = [r for r in log.rows() if r.field == "edgar.filing"]
+    assert len(filings) == len(RECENT) + 21
+
+    for bad in (-1, MAX_OLDER_PAGES_LIMIT + 1, True):
+        connector, server = _connector(bodies)
+        report, _ = _ingest(
+            tmp_path / f"c{bad}", connector, {"ciks": [100], "max_older_pages": bad}
+        )
+        assert report.status == "halted" and server.requests == []
+
+
+def test_the_filing_pages_row_is_known_at_download(tmp_path):
+    connector, _ = _connector(_bodies())
+    report, log = _ingest(tmp_path / "a", connector, {"ciks": [100]})
+    assert report.status == "appended", report.error
+    (pages,) = [r for r in log.rows() if r.field == "edgar.filing_pages"]
+    assert pages.entity == "sec-cik:0000000100"
+    assert json.loads(pages.value) == {"expected": 1, "read": 1}
+    assert pages.known_at == "2043-03-20T12:00:00Z"
+
+    connector, _ = _connector(_bodies())
+    report, log = _ingest(
+        tmp_path / "b", connector, {"ciks": [100], "forms": ["8-K"], "include_older_pages": False}
+    )
+    (pages,) = [r for r in log.rows() if r.field == "edgar.filing_pages"]
+    assert json.loads(pages.value) == {"expected": 1, "read": 0}
+
+    # A main-file payload stored before the count existed still normalizes, with no count row.
+    legacy = RawPayload(
+        f"{BASE}/CIK0000000100.json",
+        json.dumps(_main()).encode(),
+        "2043-03-20T12:00:00Z",
+        "application/json",
+    )
+    rows = list(connector.normalize(legacy))
+    assert {r.field for r in rows} == {"edgar.filing"}
+
+
+# -- acceptance timestamps (E-3 / E-4) ---------------------------------------------------
+
+
+def _accepted_table(rows):
+    """``_table`` plus acceptanceDateTime and reportDate columns."""
+    table = _table([r[:5] for r in rows])
+    table["acceptanceDateTime"] = [r[5] for r in rows]
+    table["reportDate"] = [r[6] for r in rows]
+    return table
+
+
+def _page_payload(table, retrieved="2043-03-20T12:00:00Z"):
+    return RawPayload(
+        f"{BASE}/CIK0000000100-submissions-001.json",
+        json.dumps(table).encode(),
+        retrieved,
+        "application/json",
+    )
+
+
+def test_acceptance_and_report_date_are_kept_without_changing_the_default_known_at():
+    connector, _ = _connector({})
+    table = _accepted_table(
+        [
+            (
+                "0000000100-24-000001",
+                "2024-05-02",
+                "8-K",
+                "2.02",
+                "a.htm",
+                "2024-05-02T07:00:00.000Z",
+                "2024-05-01",
+            ),
+            ("0000000100-24-000002", "2024-05-03", "10-Q", "", "q.htm", "", ""),
+        ]
+    )
+    first, second = connector.normalize(_page_payload(table))
+    attributes = dict(first.attributes)
+    assert attributes["acceptance_datetime"] == "2024-05-02T07:00:00.000Z"
+    assert attributes["report_date"] == "2024-05-01"
+    # Default policy: still the end of the New York filing day.
+    assert first.source_known_at == "2024-05-03T04:00:00Z"
+    assert "acceptance_datetime" not in dict(second.attributes)
+    assert "report_date" not in dict(second.attributes)
+    assert second.source_known_at == "2024-05-04T04:00:00Z"
+    config = connector.public_config()
+    assert config["known_at_policy"] == "filing_day_end"
+    assert config["acceptance_lag_seconds"] == 60
+    assert EdgarSubmissionsConnector.connector_version == "2"
+
+
+def test_an_acceptance_after_the_filing_day_moves_the_default_bound_later():
+    # A date adjustment: filingDate 2024-05-02 but accepted the next morning (E-4).
+    late = "2024-05-03T09:30:00.000Z"
+    assert filing_known_at("2024-05-02", "2043-01-01T00:00:00Z", acceptance=late) == (
+        "2024-05-03T13:31:00Z"  # 09:30 New York (EDT) is 13:30Z, plus 60 s
+    )
+    # ... capped at the download.
+    assert filing_known_at("2024-05-02", "2024-05-03T10:00:00Z", acceptance=late) == (
+        "2024-05-03T10:00:00Z"
+    )
+    # An acceptance within the filing day leaves the default unchanged.
+    assert filing_known_at(
+        "2024-05-02", "2043-01-01T00:00:00Z", acceptance="2024-05-02T21:59:00.000Z"
+    ) == ("2024-05-03T04:00:00Z")
+
+
+def test_the_acceptance_policy_reads_the_later_of_new_york_and_utc():
+    connector, _ = _connector({}, known_at_policy="acceptance", acceptance_lag_seconds=30)
+    table = _accepted_table(
+        [
+            # Labelled Z, but the clock is Eastern: New York 07:00 EDT = 11:00Z is the later.
+            (
+                "0000000100-24-000001",
+                "2024-05-02",
+                "8-K",
+                "8.01",
+                "a.htm",
+                "2024-05-02T07:00:00.000Z",
+                "",
+            ),
+            # No zone suffix, winter: New York 16:05 EST = 21:05Z.
+            (
+                "0000000100-24-000002",
+                "2024-01-10",
+                "8-K",
+                "8.01",
+                "b.htm",
+                "2024-01-10T16:05:12",
+                "",
+            ),
+            # Missing and unparseable acceptances fall back to the day-end rule.
+            ("0000000100-24-000003", "2024-05-02", "8-K", "8.01", "c.htm", "", ""),
+            ("0000000100-24-000004", "2024-05-02", "8-K", "8.01", "d.htm", "yesterday", ""),
+            # Accepted after hours, disseminated on the next filing day: never before it.
+            (
+                "0000000100-24-000005",
+                "2024-05-03",
+                "8-K",
+                "8.01",
+                "e.htm",
+                "2024-05-02T18:00:00.000Z",
+                "",
+            ),
+        ]
+    )
+    rows = {r.dimension: r.source_known_at for r in connector.normalize(_page_payload(table))}
+    assert rows == {
+        "0000000100-24-000001": "2024-05-02T11:00:30Z",
+        "0000000100-24-000002": "2024-01-10T21:05:42Z",
+        "0000000100-24-000003": "2024-05-03T04:00:00Z",
+        "0000000100-24-000004": "2024-05-03T04:00:00Z",
+        "0000000100-24-000005": "2024-05-03T04:00:00Z",
+    }
+    # Capped at the download time.
+    (row, *_) = connector.normalize(_page_payload(table, retrieved="2024-05-02T09:00:00Z"))
+    assert row.source_known_at == "2024-05-02T09:00:00Z"
+    assert connector.public_config()["known_at_policy"] == "acceptance"
+
+
+def test_acceptance_instant_and_policy_settings_are_validated():
+    # UTC reading later than New York's never happens in practice, but the rule is symmetric:
+    # both readings are computed and the later wins.
+    instant = acceptance_instant("2024-05-02T07:00:00.000Z")
+    assert instant is not None and instant.isoformat() == "2024-05-02T11:00:00+00:00"
+    assert acceptance_instant("2024-05-02T07:00:00.000Z", 60).isoformat() == (
+        "2024-05-02T11:01:00+00:00"
+    )
+    # DST: 2024-11-03 01:30 is ambiguous in New York (EDT 05:30Z or EST 06:30Z): the later.
+    assert acceptance_instant("2024-11-03T01:30:00") >= acceptance_instant("2024-11-03T01:30:00Z")
+    assert acceptance_instant("2024-11-03T01:30:00").isoformat() == "2024-11-03T06:30:00+00:00"
+    # The spring gap (02:30 does not exist) also takes the later reading.
+    assert acceptance_instant("2024-03-10T02:30:00").isoformat() == "2024-03-10T07:30:00+00:00"
+    for bad in (None, "", "2024-13-40T00:00:00Z", "2024-05-02", "2024-05-02T07:00:00+05:00", 7):
+        assert acceptance_instant(bad) is None
+    with pytest.raises(ConnectorError, match="known_at_policy"):
+        EdgarSubmissionsConnector(user_agent=UA, known_at_policy="acceptance_time")
+    for lag in (-1, 86401, True, "60"):
+        with pytest.raises(ConnectorError, match="acceptance_lag_seconds"):
+            EdgarSubmissionsConnector(user_agent=UA, acceptance_lag_seconds=lag)
+    with pytest.raises(ConnectorError, match="known_at_policy"):
+        filing_known_at("2024-05-02", "2043-01-01T00:00:00Z", policy="other")
+    configured = EdgarSubmissionsConnector.from_operator(
+        {"user_agent": UA, "known_at_policy": "acceptance", "acceptance_lag_seconds": 5}, {}
+    )
+    assert (configured.known_at_policy, configured.acceptance_lag_seconds) == ("acceptance", 5.0)
+    # The policy is part of the connector's provenance digest.
+    default = provenance_of(EdgarSubmissionsConnector(user_agent=UA))
+    assert provenance_of(configured).config_digest != default.config_digest
+
+
+def test_an_implausibly_early_acceptance_falls_back_to_the_day_end_rule():
+    now = "2043-01-01T00:00:00Z"
+    day_end = "2024-05-04T04:00:00Z"
+    for acceptance in ("1990-01-01T00:00:00.000Z", "2024-04-20T10:00:00.000Z"):
+        assert filing_known_at("2024-05-03", now, acceptance=acceptance, policy="acceptance") == (
+            day_end
+        )
+    # A plausible after-hours acceptance (the evening before) still opens the filing day.
+    assert filing_known_at(
+        "2024-05-03", now, acceptance="2024-05-02T18:00:00.000Z", policy="acceptance"
+    ) == ("2024-05-03T04:00:00Z")
+    # Within the five-day lead the acceptance (never before the filing day's start) holds.
+    assert filing_known_at(
+        "2024-05-03", now, acceptance="2024-04-29T10:00:00.000Z", policy="acceptance"
+    ) == ("2024-05-03T04:00:00Z")
+    assert filing_known_at(
+        "2024-05-03", now, acceptance="2024-05-03T07:00:00.000Z", policy="acceptance"
+    ) == ("2024-05-03T11:01:00Z")
+
+
+def test_a_ragged_acceptance_column_halts():
+    connector, _ = _connector({})
+    table = _accepted_table(
+        [("0000000100-24-000001", "2024-05-02", "8-K", "8.01", "a.htm", "", "")]
+    )
+    table["acceptanceDateTime"].append("2024-05-02T07:00:00.000Z")
+    with pytest.raises(ConnectorError, match="ragged"):
+        list(connector.normalize(_page_payload(table)))
 
 
 def test_the_public_names_stay_backward_compatible():

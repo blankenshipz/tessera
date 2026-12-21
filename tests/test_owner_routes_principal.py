@@ -158,6 +158,13 @@ def test_known_owner_decisions_are_owner_routes(world):
         assert table[key] == "owner", key
     # Approve stays reachable by a smoke approver (decided in the module), never by an agent.
     assert table[("POST", "/campaigns/{campaign_id}/approve")] == "decide_delegated"
+    # The fold-cut builder (ADR 0342): agents propose and read; the owner still executes.
+    assert table[("POST", "/data/fold-cuts")] == "propose"
+    assert table[("POST", "/data/fold-cuts/plan")] == "read"
+    assert table[("GET", "/data/fold-cuts/{plan_digest}")] == "read"
+    assert table[("POST", "/data/cuts/{request_id}/execute")] == "owner"
+    # Sealed windows by date (ADR 0345): a read.
+    assert table[("GET", "/data/sealed-windows")] == "read"
 
 
 def test_a_route_added_without_a_declaration_fails_the_sweep_and_is_owner_only(world):

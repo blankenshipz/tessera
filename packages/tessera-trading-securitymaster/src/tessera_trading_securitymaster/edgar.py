@@ -167,7 +167,12 @@ class EdgarFilingsConnector(EdgarCompanyFactsConnector):
             for raw_cik in dict.fromkeys(parsed.ciks):
                 number = _cik(raw_cik)
                 tables: list[Mapping[str, Any]] = []
-                pages = reader.pages(number, include_older_pages=parsed.include_older_pages)
+                # The builder reads at most MAX_PAGES_PER_CIK older pages and records the
+                # listed count as ``pages_expected``, so a cut span is marked incomplete
+                # (identity.filer_span) rather than lost silently.
+                pages = reader.pages(
+                    number, include_older_pages=parsed.include_older_pages, truncate=True
+                )
                 for url, content, table in pages:
                     yield RawPayload(url, content, context.now(), "application/json")
                     tables.append(table)

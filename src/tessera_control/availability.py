@@ -850,27 +850,20 @@ def _partition_keys(value: Any) -> list[str]:
     return [key for key in value or () if isinstance(key, str)]
 
 
-def _check_plan_window(connection, spec: Any, as_of: str) -> tuple[str | None, str | None]:
-    """H-2: a locked plan bound through the module's instance config bounds ``as_of``.
-
-    With a declared split policy, ``as_of`` may reach the first day of its sealed window (plus
-    the test-input tail the plan itself declares, if any), and the plan's first
-    test day (``YYYY-MM-DD``) is returned as the cap for stages with no fold
-    bound, with the sealed window's first day. Without one, ``as_of`` may not pass the first
-    test day and ``(None, None)`` is returned (no cap)."""
+def _bound_plan_test_days(connection, module_id: str) -> list[str] | None:
+    """The test days (``dates.test_dates``) of the locked plan the module's instance config
+    binds (``experiment_ref``), or None when the config binds no plan. A bound plan that
+    cannot be read is refused (``plan_unresolvable``)."""
     import json
 
     from .research_experiments import check_experiment_binding
     from .research_module_state import get_state
 
-    module_id = getattr(spec, "module_id", None)
-    if module_id is None:
-        return None, None
     state = get_state(connection, module_id)
     config = (state or {}).get("config") or {}
     ref = config.get("experiment_ref") if isinstance(config, Mapping) else None
     if not isinstance(ref, str) or "@" not in ref:
-        return None, None
+        return None
     experiment_id, digest = ref.split("@", 1)
     try:
         version = check_experiment_binding(connection, experiment_id, digest)
@@ -879,12 +872,50 @@ def _check_plan_window(connection, spec: Any, as_of: str) -> tuple[str | None, s
         raise AvailabilityRefused(
             PLAN_UNRESOLVABLE, f"the module's bound plan cannot be read: {error}"
         ) from None
-    days = [str(day) for day in dates.get("test_dates") or []]
+    return [str(day) for day in dates.get("test_dates") or []]
+
+
+def _first_test_day(days: list[str], policy: Mapping) -> str:
+    """The cap for stages with no fold bound: the earliest of the plan's test days and
+    January 1 of the policy's first test year."""
+    return min([*days, f"{min(policy['test_years']):04d}-01-01"])
+
+
+def plan_first_test_day(connection, module_id: str) -> str:
+    """The plan's first test day (``YYYY-MM-DD``): the cap ``_check_plan_window`` returns for
+    stages with no fold bound. Fails closed with ``plan_unresolvable`` when no plan is bound,
+    the plan cannot be read or the module declares no split policy (ADR 0342)."""
+    days = _bound_plan_test_days(connection, module_id)
+    if days is None:
+        raise AvailabilityRefused(
+            PLAN_UNRESOLVABLE, f"module {module_id!r} binds no locked plan (experiment_ref)"
+        )
+    policy = _declared_policy(connection, module_id, gated=True)
+    if policy is None:
+        raise AvailabilityRefused(
+            PLAN_UNRESOLVABLE, f"module {module_id!r} declares no split policy"
+        )
+    return _first_test_day(days, policy)
+
+
+def _check_plan_window(connection, spec: Any, as_of: str) -> tuple[str | None, str | None]:
+    """H-2: a locked plan bound through the module's instance config bounds ``as_of``.
+
+    With a declared split policy, ``as_of`` may reach the first day of its sealed window (plus
+    the test-input tail the plan itself declares, if any), and the plan's first
+    test day (``YYYY-MM-DD``) is returned as the cap for stages with no fold
+    bound, with the sealed window's first day. Without one, ``as_of`` may not pass the first
+    test day and ``(None, None)`` is returned (no cap)."""
+    module_id = getattr(spec, "module_id", None)
+    if module_id is None:
+        return None, None
+    days = _bound_plan_test_days(connection, module_id)
+    if days is None:
+        return None, None
     gated = any(getattr(stage, "gate_evidence", None) for stage in getattr(spec, "stages", ()))
     policy = _declared_policy(connection, module_id, gated=gated)
     if policy is not None:
-        days.append(f"{min(policy['test_years']):04d}-01-01")
-        first_day = min(days)
+        first_day = _first_test_day(days, policy)
         sealed = _sealed_window_start(policy)
         if _instant(as_of) > _instant(f"{sealed}T00:00:00Z") and not _within_tail(
             connection, spec, as_of, sealed

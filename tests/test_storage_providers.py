@@ -149,6 +149,14 @@ def test_core_never_imports_a_remote_storage_provider():
         if banned.search(path.read_text(encoding="utf-8"))
     ]
     assert offenders == []
+    # The S3/R2 storage modules are core: they must be scanned and stay plugin-free.
+    scanned = {path.name for path in (ROOT / "src" / "tessera_control").rglob("*.py")}
+    assert {
+        "s3_errors.py",
+        "s3_sigv4.py",
+        "stage_output_storage.py",
+        "storage_preflight.py",
+    } <= scanned
 
 
 def test_core_works_without_the_r2_plugin_installed(tmp_path):

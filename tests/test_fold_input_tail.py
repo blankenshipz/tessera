@@ -16,7 +16,7 @@ import json
 import pytest
 from campaign_runner_harness import World
 from tessera_trading_historicaldata import HistoricalDataArchiveConnector
-from tessera_trading_historicaldata.hdnet import DAY_COLUMNS
+from tessera_trading_historicaldata.hdnet import DAY_COLUMNS, opaque_lifecycle_id
 from test_availability_inputs import _db, _fold_lock, _test_input_spec
 from test_campaign_code_receipts import _grants_to
 from test_trading_historicaldata import (
@@ -40,7 +40,9 @@ from tessera_control.dated_rows import CUT_MANIFEST, CUT_ROWS, DatedRowLog, writ
 from tessera_control.fold_input_tail import label_limit, policy_tail_days
 from tessera_control.split_policy import purged_walk_forward, verify_policy_partitions
 
-SYNA = "historicaldata.net:SYNA"
+# The archive writes a per-security file to its opaque lifecycle entity (connector v3), named
+# after the file's symbol and first row date.
+SYNA = "SYNA"
 DOWNLOADED = "2027-03-01T12:00:00Z"
 
 
@@ -76,11 +78,12 @@ def _cut(tmp_path, log, as_of, name, event_bound=None):
     }
 
 
-def _closes(log, as_of):
+def _closes(log, as_of, first_day):
+    entity = opaque_lifecycle_id(SYNA, first_day)
     return {
         view.row.event_time[:10]
         for view in log.as_of(as_of)
-        if view.row.entity == SYNA and view.row.field == "close"
+        if view.row.entity == entity and view.row.field == "close"
     }
 
 
@@ -103,8 +106,8 @@ def test_last_test_session_bar_is_refused_at_a_standard_time_fold_end(env, tmp_p
 
     december = _ingested(tmp_path / "dec", ["2026-12-29", "2026-12-30", "2026-12-31"])
     test_end, holds_bar = "2027-01-01T00:00:00Z", "2027-01-01T01:00:00Z"
-    assert _closes(december, test_end) == {"2026-12-29", "2026-12-30"}
-    assert _closes(december, holds_bar) == {"2026-12-29", "2026-12-30", "2026-12-31"}
+    assert _closes(december, test_end, "2026-12-29") == {"2026-12-29", "2026-12-30"}
+    assert _closes(december, holds_bar, "2026-12-29") == {"2026-12-29", "2026-12-30", "2026-12-31"}
     folds = {"test_start": "2026-12-29", "test_last": "2026-12-31", "train_last": "2026-12-24"}
     # The cut at the test end is admitted but is missing the last test session's bar.
     at_end = _fold_db(env, _cut(tmp_path, december, test_end, "dec_end"), **folds)
@@ -118,7 +121,7 @@ def test_last_test_session_bar_is_refused_at_a_standard_time_fold_end(env, tmp_p
 
     june = _ingested(tmp_path / "jun", ["2026-06-26", "2026-06-29", "2026-06-30"])
     june_end = "2026-07-01T00:00:00Z"
-    assert _closes(june, june_end) == {"2026-06-26", "2026-06-29", "2026-06-30"}
+    assert _closes(june, june_end, "2026-06-26") == {"2026-06-26", "2026-06-29", "2026-06-30"}
     folds = {"test_start": "2026-06-26", "test_last": "2026-06-30", "train_last": "2026-06-19"}
     check_spec_availability(_fold_db(env, _cut(tmp_path, june, june_end, "jun_end"), **folds), spec)
 

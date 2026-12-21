@@ -61,7 +61,12 @@ from .research_experiments import (
     judge_experiment,
     validate_experiment_content,
 )
-from .research_module_commands import _audit, _owner_rooted, owner_decision_label
+from .research_module_commands import (
+    _audit,
+    _owner_rooted,
+    owner_decision_label,
+    owner_reader,
+)
 from .research_module_state import enabled_rows, impact_counts, module_campaign_impact
 from .research_modules import reconcile_enabled_modules
 from .store import (
@@ -118,6 +123,19 @@ def _planned_ledger_writes(connection, version) -> list[dict[str, Any]]:
     except ImportError:
         return []
     return planned_lock_entries(connection, version)
+
+
+def _unreadable_windows(version, content: dict[str, Any]) -> str | None:
+    """Why the sealed windows of ``content`` could not be read once locked, or None (ADR 0345
+    section 1). A locked version is permanent and an unreadable window refuses every cut and
+    export on the instance, so the lock refuses such a version instead."""
+    from .plan_seals import PlanSealRefused, candidate_sealed_windows
+
+    try:
+        candidate_sealed_windows(version["experiment_id"], content)
+    except PlanSealRefused as refusal:
+        return refusal.detail
+    return None
 
 
 def _version(row: Any) -> dict[str, Any]:
@@ -270,12 +288,7 @@ class ResearchExperimentStore(ExternalAgentStore):
 
     def _is_owner(self, connection, live) -> bool:
         """The instance owner (root owner credential or an owner-rooted human_session)."""
-        return (
-            live["role"] == "human"
-            and live.get("kind") in {"local_owner", "human_session"}
-            and live["org_id"] == LOCAL_ORG_ID
-            and _owner_rooted(connection, live.get("credential_id"))
-        )
+        return owner_reader(connection, live)
 
     def _may_read(self, connection, live, experiment, *, owner: bool | None = None) -> bool:
         """D-6 (review 2, M-14): an experiment carrying a module extension (for Trading, the
@@ -814,12 +827,14 @@ class ResearchExperimentStore(ExternalAgentStore):
             blockers.append("experiment_current_changed")
         else:
             try:
-                _, digest = validate_experiment_content(json.loads(version["content_json"]))
+                content, digest = validate_experiment_content(json.loads(version["content_json"]))
             except ValueError:
                 blockers.append("experiment_content_invalid")
             else:
                 if digest != version["content_digest"]:
                     blockers.append("experiment_content_digest_changed")
+                elif _unreadable_windows(version, content) is not None:
+                    blockers.append("experiment_content_invalid")
         stopping, stops = _lock_impact(connection, version)
         modules, campaigns, standing = [], [], []
         for ref in stopping:
@@ -1000,7 +1015,7 @@ class ResearchExperimentStore(ExternalAgentStore):
             )
         if status == "locked":
             try:
-                _, digest = validate_experiment_content(json.loads(version["content_json"]))
+                content, digest = validate_experiment_content(json.loads(version["content_json"]))
             except ValueError as error:
                 raise Conflict(
                     f"experiment_content_invalid: Experiment content no longer validates: {error}"
@@ -1009,6 +1024,12 @@ class ResearchExperimentStore(ExternalAgentStore):
                 raise Conflict(
                     "experiment_content_digest_changed: Experiment content no longer matches its "
                     "digest."
+                )
+            unreadable = _unreadable_windows(version, content)
+            if unreadable is not None:
+                raise Conflict(
+                    "experiment_content_invalid: Experiment content declares sealed windows "
+                    f"that could not be read once locked (ADR 0345): {unreadable}"
                 )
             stopping, stops = _lock_impact(connection, version)
             if stops and not body.get("accept_impact"):
@@ -1066,7 +1087,7 @@ class ResearchExperimentStore(ExternalAgentStore):
             now,
         )
         if status == "locked":
-            # ADR 0201: no-op unless this experiment is enrolled in an attempt program. The
+            # ADR 0341: no-op unless this experiment is enrolled in an attempt program. The
             # lock is already authorized here (owner, delegation or a two-step lock commit), so
             # an agent's lock is recorded too; the entry never counts toward N.
             from .attempt_ledger import record_enrolled_experiment_lock

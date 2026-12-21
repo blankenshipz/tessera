@@ -712,6 +712,7 @@ def write_cut(
     fields: Iterable[str] | None = None,
     entities: Iterable[str] | None = None,
     event_bound: str | None = None,
+    event_floor: str | None = None,
 ) -> dict[str, Any]:
     """Write ``dated-rows.jsonl`` and ``dated-rows.json`` for the view at ``as_of``.
 
@@ -720,8 +721,16 @@ def write_cut(
 
     ``event_bound`` (a UTC day ``YYYY-MM-DD`` or a ``...Z`` instant) further excludes every
     row whose ``event_time`` is after it, whatever ``as_of`` is; the manifest then records the
-    bound and the cut's ``row_date_coverage``. Without it the manifest is unchanged."""
+    bound and the cut's ``row_date_coverage``. Without it the manifest is unchanged.
+
+    ``event_floor`` (same forms; needs ``event_bound`` and must not pass it) also excludes
+    every row dated before it and is recorded as the manifest key ``event_floor``. Without
+    it nothing about the cut changes (ADR 0342)."""
     within = None if event_bound is None else _event_bound_test(event_bound)
+    above = None
+    if event_floor is not None:
+        check_event_floor(event_floor, event_bound)
+        above = _event_floor_test(event_floor)
     if not isinstance(as_of, str) or not _AS_OF_RE.match(as_of):
         raise DatedRowError("as_of must be a UTC time like 2026-12-01T09:00:00Z")
     parse_available_at(as_of)
@@ -733,6 +742,8 @@ def write_cut(
         raise DatedRowError("mode must be latest or vintages")
     if within is not None:
         views = [view for view in views if within(view.row.event_time)]
+    if above is not None:
+        views = [view for view in views if above(view.row.event_time)]
     manifest = _manifest(
         "as_of_cut",
         views,
@@ -742,6 +753,7 @@ def write_cut(
         recorded_by=recorded_by,
         sources=sources,
         event_bound=event_bound,
+        event_floor=event_floor,
     )
     return _write(directory, views, manifest)
 
@@ -768,6 +780,7 @@ def _manifest(
     recorded_by: str | None = None,
     sources: Iterable[CutSource],
     event_bound: str | None = None,
+    event_floor: str | None = None,
 ) -> dict[str, Any]:
     rows = cut_rows_bytes(views)
     through = _known_through(views)
@@ -794,6 +807,8 @@ def _manifest(
         manifest["row_date_coverage"] = _row_date_coverage(
             views, by_source=bool(manifest["sources"])
         )
+    if event_floor is not None:
+        manifest["event_floor"] = event_floor
     return manifest
 
 
@@ -822,6 +837,49 @@ def check_event_bound(event_bound: Any) -> str:
     return event_bound
 
 
+def _event_floor_test(event_floor: Any):
+    """A predicate on ``event_time`` text: is the row's event date on or after the floor?
+    A day keeps rows dated on or after it; an instant keeps rows at or after it."""
+    if isinstance(event_floor, str) and _DAY_BOUND_RE.match(event_floor):
+        try:
+            day = datetime.strptime(event_floor, "%Y-%m-%d").date()
+        except ValueError:
+            raise DatedRowError("event_floor must be a real UTC day") from None
+        return lambda text: parse_utc(text).date() >= day
+    if isinstance(event_floor, str) and _AS_OF_RE.match(event_floor):
+        instant = parse_utc(event_floor, name="event_floor")
+        return lambda text: parse_utc(text) >= instant
+    raise DatedRowError(
+        "event_floor must be a UTC day like 2026-12-01 or a time like 2026-12-01T21:00:00Z"
+    )
+
+
+def _first_instant(value: str) -> datetime:
+    if _DAY_BOUND_RE.match(value):
+        return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC)
+    return parse_utc(value)
+
+
+def _last_instant(value: str) -> datetime:
+    if _DAY_BOUND_RE.match(value):
+        day = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC)
+        return day + timedelta(days=1) - timedelta(microseconds=1)
+    return parse_utc(value)
+
+
+def check_event_floor(event_floor: Any, event_bound: Any) -> str:
+    """Return ``event_floor`` if it is a real UTC day or ``...Z`` instant, ``event_bound`` is
+    set and well formed, and the floor's first instant is not after the bound's last
+    instant; else raise ``DatedRowError``."""
+    _event_floor_test(event_floor)
+    if event_bound is None:
+        raise DatedRowError("event_floor needs an event_bound")
+    _event_bound_test(event_bound)
+    if _first_instant(event_floor) > _last_instant(event_bound):
+        raise DatedRowError("event_floor is after event_bound")
+    return event_floor
+
+
 def _coverage(views: list[DatedRowView]) -> dict[str, Any]:
     times = sorted((view.row.event_time for view in views), key=parse_utc)
     return {
@@ -841,19 +899,29 @@ def _row_date_coverage(views: list[DatedRowView], *, by_source: bool) -> dict[st
     return coverage
 
 
-def cut_event_coverage(manifest_bytes: bytes) -> tuple[str, dict[str, Any]] | None:
-    """``(event_bound, row_date_coverage)`` from a cut manifest, or None for an unbounded cut.
+_EVENT_KEYS = ("event_bound", "row_date_coverage", "event_floor")
 
-    Fail-closed: a manifest that carries either key must carry both, well formed, on an
-    ``as_of_cut``; anything else raises ``DatedRowError``. This reads the claim only;
-    ``cut_available_at`` checks it against the rows."""
+
+def _manifest_object(manifest_bytes: bytes) -> dict[str, Any]:
     try:
         manifest = json.loads(manifest_bytes)
     except (TypeError, ValueError):
         raise DatedRowError("dated-rows manifest is not JSON") from None
     if not isinstance(manifest, dict):
         raise DatedRowError("dated-rows manifest is not an object")
-    if "event_bound" not in manifest and "row_date_coverage" not in manifest:
+    return manifest
+
+
+def cut_event_coverage(manifest_bytes: bytes) -> tuple[str, dict[str, Any]] | None:
+    """``(event_bound, row_date_coverage)`` from a cut manifest, or None for an unbounded cut.
+
+    Fail-closed: a manifest that carries any of ``event_bound``, ``row_date_coverage`` and
+    ``event_floor`` must carry a well-formed bound and coverage on an ``as_of_cut`` (and a
+    floor, when present, that does not pass the bound); anything else raises
+    ``DatedRowError``. This reads the claim only; ``cut_available_at`` checks it against the
+    rows. ``cut_event_floor`` reads the floor."""
+    manifest = _manifest_object(manifest_bytes)
+    if not any(key in manifest for key in _EVENT_KEYS):
         return None
     if manifest.get("kind") != "as_of_cut":
         raise DatedRowError("only an as_of_cut can carry an event_bound")
@@ -861,7 +929,30 @@ def cut_event_coverage(manifest_bytes: bytes) -> tuple[str, dict[str, Any]] | No
     _event_bound_test(bound)
     coverage = manifest.get("row_date_coverage")
     _check_coverage(coverage, allow_by_source=True)
+    if "event_floor" in manifest:
+        check_event_floor(manifest["event_floor"], bound)
     return bound, coverage
+
+
+def cut_event_floor(manifest_bytes: bytes) -> str | None:
+    """The verified ``event_floor`` of a cut manifest, or None when it carries none. Raises
+    ``DatedRowError`` exactly as ``cut_event_coverage`` does for a malformed claim."""
+    cut_event_coverage(manifest_bytes)
+    return _manifest_object(manifest_bytes).get("event_floor")
+
+
+def field_last_event_dates(rows_bytes: bytes) -> dict[str, str]:
+    """The latest UTC event date (``YYYY-MM-DD``) of each field in a cut's rows file."""
+    latest: dict[str, str] = {}
+    for number, raw in enumerate(rows_bytes.splitlines(), start=1):
+        try:
+            payload = json.loads(raw)
+            name, day = payload["field"], parse_utc(payload["event_time"]).date().isoformat()
+        except (ValueError, TypeError, KeyError):
+            raise DatedRowError(f"dated-rows line {number} has no field and event_time") from None
+        if name not in latest or day > latest[name]:
+            latest[name] = day
+    return dict(sorted(latest.items()))
 
 
 def _check_coverage(coverage: Any, *, allow_by_source: bool) -> None:
@@ -968,6 +1059,11 @@ def cut_available_at(manifest_bytes: bytes, rows_bytes: bytes | None) -> str | N
         within = _event_bound_test(bound)
         if not all(within(view.row.event_time) for view in views):
             raise DatedRowError("dated-rows cut contains rows dated after its event_bound")
+        floor = manifest.get("event_floor")
+        if floor is not None:
+            above = _event_floor_test(floor)
+            if not all(above(view.row.event_time) for view in views):
+                raise DatedRowError("dated-rows cut contains rows dated before its event_floor")
         expected = _row_date_coverage(views, by_source=bool(manifest.get("sources")))
         if coverage != expected:
             raise DatedRowError("dated-rows row_date_coverage does not match its rows")

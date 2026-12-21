@@ -19,8 +19,10 @@ from tessera_control.dated_rows import (
     DatedRowError,
     DatedRowLog,
     NewObservation,
+    check_event_floor,
     cut_available_at,
     cut_event_coverage,
+    cut_event_floor,
     write_cut,
 )
 
@@ -330,3 +332,146 @@ def test_the_mcp_propose_cut_tool_lists_and_forwards_an_optional_event_bound(tmp
     )
     proposed = result[1] if isinstance(result, tuple) else result
     assert proposed["request"]["event_bound"] == "2026-01-03"
+
+
+# -- event_floor (ADR 0342): an optional lower event bound, written only when set ------------
+
+
+def test_cut_without_floor_is_byte_identical(tmp_path, data_world):
+    """A cut and a cut request without ``event_floor`` (or ``fold_cut``) keep their bytes:
+    the manifest, the rows, the stored request and its digest."""
+    log = _closes(tmp_path)
+    for name, extra in (("a", {}), ("b", {"event_floor": None})):
+        write_cut(
+            log,
+            tmp_path / name,
+            as_of="2027-06-01T00:00:00Z",
+            sources=[SOURCE],
+            event_bound="2026-12-31",
+            **extra,
+        )
+    assert _read(tmp_path / "a") == _read(tmp_path / "b")
+    assert "event_floor" not in json.loads(_read(tmp_path / "a")[0])
+    # Through the API: the same body twice gives the same stored request and digest input.
+    _env, client, owner, api_tests = data_world
+    body = {
+        "connector_id": "local.files",
+        "as_of": "2099-01-01T00:00:00Z",
+        "event_bound": "2026-01-03",
+    }
+    first = api_tests._post(client, "/data/cuts", body, owner, "nf1").json()
+    second = api_tests._post(
+        client, "/data/cuts", body | {"event_floor": None}, owner, "nf2"
+    ).json()
+    assert first["request"] == second["request"] == {**body, "kind": "as_of_cut"}
+    from tessera_control.store import canonical_digest
+
+    for row in (first, second):
+        expected = canonical_digest({"id": row["id"], "kind": "cut", "request": first["request"]})
+        assert row["request_digest"] == expected
+
+
+def test_rows_before_the_event_floor_are_excluded(tmp_path):
+    log = _closes(tmp_path)
+    manifest = write_cut(
+        log,
+        tmp_path / "floored",
+        as_of="2027-06-01T00:00:00Z",
+        event_bound="2027-01-04",
+        event_floor="2026-12-31",
+    )
+    raw, rows = _read(tmp_path / "floored")
+    assert _event_times(rows) == ["2026-12-31T21:00:00Z", "2027-01-04T21:00:00Z"]
+    assert manifest["event_floor"] == "2026-12-31"
+    assert manifest["row_date_coverage"]["first"] == "2026-12-31T21:00:00Z"
+    assert cut_available_at(raw, rows) == "2027-06-01T00:00:00Z"
+    assert cut_event_floor(raw) == "2026-12-31"
+    # An instant floor is inclusive at the instant.
+    write_cut(
+        log,
+        tmp_path / "instant",
+        as_of="2027-06-01T00:00:00Z",
+        event_bound="2027-01-04",
+        event_floor="2026-12-31T21:00:00Z",
+    )
+    assert _event_times(_read(tmp_path / "instant")[1])[0] == "2026-12-31T21:00:00Z"
+
+
+def test_floor_needs_a_bound_and_must_not_pass_it(tmp_path):
+    log = _closes(tmp_path)
+    for index, (floor, bound) in enumerate(
+        (("2026-12-31", None), ("2027-01-05", "2027-01-04"), ("2026-02-30", "2027-01-04"))
+    ):
+        with pytest.raises(DatedRowError):
+            write_cut(
+                log,
+                tmp_path / f"bad{index}",
+                as_of="2027-06-01T00:00:00Z",
+                event_bound=bound,
+                event_floor=floor,
+            )
+    assert check_event_floor("2027-01-04", "2027-01-04") == "2027-01-04"
+    assert check_event_floor("2027-01-04T23:00:00Z", "2027-01-04") == "2027-01-04T23:00:00Z"
+
+
+def test_cut_available_at_refuses_rows_before_the_floor(tmp_path):
+    log = _closes(tmp_path)
+    write_cut(
+        log,
+        tmp_path / "cut",
+        as_of="2027-06-01T00:00:00Z",
+        event_bound="2027-01-04",
+        event_floor="2026-12-31",
+    )
+    raw, rows = _read(tmp_path / "cut")
+    manifest = json.loads(raw)
+    manifest["event_floor"] = "2027-01-01"  # a claim the rows do not satisfy
+    forged = (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    with pytest.raises(DatedRowError, match="before its event_floor"):
+        cut_available_at(forged, rows)
+    manifest["event_floor"] = "2027-02-01"  # after the bound
+    with pytest.raises(DatedRowError):
+        cut_event_coverage(json.dumps(manifest).encode())
+
+
+def test_a_log_export_takes_no_event_floor(tmp_path, data_world):
+    _env, client, owner, api_tests = data_world
+    body = {"connector_id": "local.files", "kind": "log_export", "event_floor": "2026-01-03"}
+    assert api_tests._post(client, "/data/cuts", body, owner, "lf").status_code == 422
+    floor_only = {"connector_id": "local.files", "as_of": "2099-01-01T00:00:00Z"}
+    response = api_tests._post(
+        client, "/data/cuts", floor_only | {"event_floor": "2026-01-03"}, owner, "fo"
+    )
+    assert response.status_code == 422
+    log_manifest = {"kind": "log", "event_floor": "2026-01-03"}
+    with pytest.raises(DatedRowError):
+        cut_event_coverage(json.dumps(log_manifest).encode())
+    # The executed floored cut records the floor in its result.
+    floored = floor_only | {"event_bound": "2026-01-05", "event_floor": "2026-01-03"}
+    _cut, executed = _execute(client, owner, api_tests, floored, "fl")
+    assert executed["status"] == "succeeded", executed
+    assert executed["result"]["event_floor"] == "2026-01-03"
+    assert executed["result"]["row_date_coverage"]["first"] == "2026-01-05T21:00:00Z"
+    assert "field_last_dates" not in executed["result"]
+
+
+def test_propose_cut_refuses_a_fold_cut_key(data_world):
+    from tessera_control.store import StoreError
+
+    env, _client, _owner, _api = data_world
+    store = research_data_commands_store(env)
+    owner = env.owner
+    payload = {
+        "connector_id": "local.files",
+        "kind": "as_of_cut",
+        "as_of": "2099-01-01T00:00:00Z",
+        "fold_cut": {"plan_digest": "0" * 64, "role": "train"},
+    }
+    with pytest.raises(StoreError, match="fold_cut"):
+        store.propose_cut(owner, "fk", payload)
+
+
+def research_data_commands_store(env):
+    from tessera_control.research_data_commands import ResearchDataStore
+
+    return ResearchDataStore(env.state)

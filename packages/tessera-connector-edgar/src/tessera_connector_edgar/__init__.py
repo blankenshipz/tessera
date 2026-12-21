@@ -34,6 +34,7 @@ __all__ = [
     "EdgarSubmissionsConnector",
     "EdgarSubmissionsRequest",
     "SubmissionsReader",
+    "acceptance_instant",
     "filing_known_at",
 ]
 
@@ -46,21 +47,94 @@ _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 NEW_YORK = ZoneInfo("America/New_York")
+KNOWN_AT_POLICIES = ("filing_day_end", "acceptance")
+DEFAULT_KNOWN_AT_POLICY = "filing_day_end"
+DEFAULT_ACCEPTANCE_LAG_SECONDS = 60
+MAX_ACCEPTANCE_LAG_SECONDS = 86400
+# An acceptance this long before the filing day is implausible (a placeholder or a bad
+# cell), so the acceptance policy falls back to the day-end rule for it.
+MAX_ACCEPTANCE_LEAD = timedelta(days=5)
+# EDGAR writes acceptanceDateTime as "2024-05-02T16:05:12.000Z"; the zone label is not
+# reliable (the clock is Eastern), so the suffix is accepted and then ignored.
+_ACCEPTANCE = re.compile(
+    r"^([0-9]{4}-[0-9]{2}-[0-9]{2})[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})?"
+    r"(?:Z|[+-]00:?00)?$"
+)
 
 
-def filing_known_at(filed: str, retrieved_at: str) -> str:
-    """Conservative ``known_at`` for a filing date: the next New York midnight in UTC.
+def acceptance_instant(text: Any, lag_seconds: float = 0) -> datetime | None:
+    """The latest instant an EDGAR ``acceptanceDateTime`` can mean, plus ``lag_seconds``.
+
+    The cell is read both as New York wall-clock time and as UTC and the later reading is
+    kept, so a mislabelled zone can never move the result early; an ambiguous New York hour
+    (the autumn DST fold) takes its later reading too. ``None`` when the cell is missing or
+    does not parse."""
+    if not isinstance(text, str):
+        return None
+    match = _ACCEPTANCE.match(text.strip())
+    if match is None:
+        return None
+    day, hour, minute, second = match.groups()
+    try:
+        naive = datetime.combine(
+            date.fromisoformat(day), dtime(int(hour), int(minute), int(second))
+        )
+    except ValueError:
+        return None
+    as_new_york = max(naive.replace(tzinfo=NEW_YORK, fold=fold).astimezone(UTC) for fold in (0, 1))
+    as_utc = naive.replace(tzinfo=UTC)
+    return max(as_new_york, as_utc) + timedelta(seconds=float(lag_seconds))
+
+
+def filing_known_at(
+    filed: str,
+    retrieved_at: str,
+    *,
+    acceptance: Any = None,
+    policy: str = DEFAULT_KNOWN_AT_POLICY,
+    acceptance_lag_seconds: float = DEFAULT_ACCEPTANCE_LAG_SECONDS,
+) -> str:
+    """Conservative ``known_at`` for a filing: by default the next New York midnight in UTC.
 
     Company facts give only the EDGAR filing date (Eastern time). Some forms accepted as late
     as 10 p.m. ET keep that date, so the end of the New York day bounds every acceptance.
     When the download happened earlier than that bound, the download time is used instead:
-    the value was demonstrably known once it was downloaded."""
+    the value was demonstrably known once it was downloaded.
+
+    ``acceptance`` (the submissions ``acceptanceDateTime`` cell, optional) is read by
+    ``acceptance_instant`` plus ``acceptance_lag_seconds``:
+
+    - ``policy="filing_day_end"`` (default): the day-end bound, moved later to the
+      acceptance when a date adjustment put the acceptance after the filing day.
+    - ``policy="acceptance"``: the acceptance, never before the start of the New York
+      filing day (a filing accepted after hours is disseminated on its filing date); a
+      missing or unparseable acceptance, or one more than five days before the filing day
+      (implausible), falls back to the day-end rule.
+
+    Either way the result is capped at the download time. Switching an existing log to
+    another policy does not restamp rows already written (an earlier ``known_at`` arrives
+    late and deduplicates as unchanged); use a fresh log for the acceptance policy."""
+    if policy not in KNOWN_AT_POLICIES:
+        raise ConnectorError(f"known_at_policy must be one of {', '.join(KNOWN_AT_POLICIES)}")
     if not _DATE.match(filed or ""):
         raise ConnectorError(f"filing date {filed!r} is not YYYY-MM-DD")
     day = date.fromisoformat(filed)
-    bound = datetime.combine(day + timedelta(days=1), dtime(0, 0), tzinfo=NEW_YORK)
+    day_end = datetime.combine(day + timedelta(days=1), dtime(0, 0), tzinfo=NEW_YORK)
+    accepted = (
+        None if acceptance is None else acceptance_instant(acceptance, acceptance_lag_seconds)
+    )
+    if accepted is None:
+        bound = day_end.astimezone(UTC)
+    elif policy == "acceptance":
+        day_start = datetime.combine(day, dtime(0, 0), tzinfo=NEW_YORK).astimezone(UTC)
+        if accepted < day_start - MAX_ACCEPTANCE_LEAD:
+            bound = max(day_end.astimezone(UTC), accepted)  # implausible: the day-end rule
+        else:
+            bound = max(accepted, day_start)
+    else:
+        bound = max(day_end.astimezone(UTC), accepted)
     retrieved = parse_utc(retrieved_at)
-    return format_utc(min(bound.astimezone(UTC), retrieved))
+    return format_utc(min(bound, retrieved))
 
 
 class EdgarRequest(BaseModel):
@@ -73,7 +147,8 @@ class EdgarRequest(BaseModel):
 
 class EdgarCompanyFactsConnector(Connector):
     connector_id = "sec.edgar.companyfacts"
-    connector_version = "1"
+    # 2: the company-facts ``frame`` tag is no longer a row attribute (it is later knowledge).
+    connector_version = "2"
     licence_label = "us-gov-public"
     known_at_basis = "source"
     request_model = EdgarRequest
@@ -207,10 +282,12 @@ def _observation(entity: str, field: str, fact: Any, retrieved_at: str) -> Obser
         raise ConnectorError(f"a fact for {field} has a bad period")
     if isinstance(value, bool) or not isinstance(value, int | float | str):
         raise ConnectorError(f"a fact for {field} has a non-scalar value")
+    # ``frame`` is deliberately not kept: SEC gives a frame to the one fact per period that
+    # was filed last, so on an early row it would carry knowledge from a later filing.
     attributes = tuple(
         sorted(
             (name, str(fact[name]))
-            for name in ("accn", "form", "fy", "fp", "frame")
+            for name in ("accn", "form", "fy", "fp")
             if fact.get(name) is not None
         )
     )

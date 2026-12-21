@@ -3,7 +3,7 @@
 ## Status
 
 Draft. The number is a placeholder and is assigned when the change lands. It builds on the
-experiments and attempt ledger ADRs (0194, 0201) and the Trading module
+experiments and attempt ledger ADRs (0194, 0341) and the Trading module
 (`docs/trading-module-v1.md`). It adds no schema migration.
 
 ## Context

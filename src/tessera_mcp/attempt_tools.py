@@ -1,8 +1,9 @@
-"""MCP tools for attempt programs, enrollments, attempts, budgets and scores (ADR 0201).
+"""MCP tools for attempt programs, enrollments, attempts, budgets and scores (ADR 0341).
 
-Agents can list and read programs, attempts, budgets, scores and enrollment
-proposals, compute a score without recording it, propose an enrollment, and record a
-score. Reads take ``as_of_cursor`` and echo ``cursor``: the same cursor gives
+Agents can list and read programs, attempts, budgets, scores, recorded gate computes and
+enrollment proposals, compute a score without recording it as a score (a gate compute
+appends one compute record, ADR 0344), propose an enrollment, and record a score. Reads
+take ``as_of_cursor`` and echo ``cursor``: the same cursor gives
 the same answer, or ``cursor_moved`` once the ledger has changed. Creating a program,
 approving an enrollment, spending a reserved test, and locking an experiment go through
 the owner; there
@@ -29,6 +30,7 @@ ATTEMPT_TOOL_SCOPES = {
     "tessera_attempt_status": "experiments:read",
     "tessera_attempt_scores_list": "experiments:read",
     "tessera_attempt_score_status": "experiments:read",
+    "tessera_attempt_score_computes_list": "experiments:read",
     "tessera_attempt_enrollment_proposals_list": "experiments:read",
     "tessera_attempt_enrollment_proposal_get": "experiments:read",
     "tessera_attempt_score_compute": "experiments:read",
@@ -112,6 +114,21 @@ def register_attempt_tools(
                 program_id, score_id, as_of_cursor=as_of_cursor
             )
 
+    if ATTEMPT_TOOL_SCOPES["tessera_attempt_score_computes_list"] in held:
+
+        @server.tool(annotations=read)
+        async def tessera_attempt_score_computes_list(
+            program_id: str, as_of_cursor: str | None = None
+        ) -> dict[str, Any]:
+            """List a program's recorded gate computes, oldest first.
+
+            Each item shows the plan digest, outcome (computed or refused, with its code),
+            result digest and its ordinal among computed gate results under that plan in any
+            program; never the result or the periods. Computes before the record existed were
+            never recorded (see ``note``). This tool changes nothing.
+            """
+            return await client.list_attempt_score_computes(program_id, as_of_cursor=as_of_cursor)
+
     if ATTEMPT_TOOL_SCOPES["tessera_attempt_enrollment_proposals_list"] in held:
 
         @server.tool(annotations=read)
@@ -157,7 +174,14 @@ def register_attempt_tools(
             evidence_series: dict[str, list[dict[str, Any]]] | None = None,
             declarations: list[dict[str, Any]] | None = None,
         ) -> dict[str, Any]:
-            """Compute a score without recording it; the same inputs give the same result.
+            """Compute a score without recording it as a score; the same inputs give the same
+            result.
+
+            A gate compute changes no research state but appends one compute record (refused
+            ones too, once the plan resolved): a retry is a second look. Computed ones count in
+            plan_compute_ordinal and in a later score's plan_computes_before. A diagnostic
+            compute writes nothing. When the plan declares scoring.prerequisites, record those
+            planned diagnostics first (score_prerequisite_missing, score_prerequisite_failed).
 
             A gate score (the default role) names its campaign_id and takes cost, kill
             threshold, evidence class and annualisation from the campaign's locked plan; omit

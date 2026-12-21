@@ -37,7 +37,7 @@ Permission = Literal["read", "propose", "decide_delegated", "owner"]
 MANIFEST_VERSION = 2
 MODULE = "tessera.research"
 # Semver (registry interface §8): minor for added tools/fields, major for removals.
-MODULE_VERSION = "0.3.0"
+MODULE_VERSION = "0.5.0"
 
 ROUTER_MODULES = (
     "tessera_control.research_module_api",
@@ -106,6 +106,7 @@ OPERATIONS: dict[tuple[str, str], Permission] = {
     ("GET", "/attempt-programs/{program_id}/enrollment-proposals/{proposal_id}"): R,
     ("GET", "/attempt-programs/{program_id}/scores"): R,
     ("GET", "/attempt-programs/{program_id}/scores/{score_id}"): R,
+    ("GET", "/attempt-programs/{program_id}/score-computes"): R,
     ("POST", "/attempt-programs/{program_id}/enrollment-proposals"): P,
     ("POST", "/attempt-programs/{program_id}/scores/compute"): R,
     ("POST", "/attempt-programs/{program_id}/scores"): P,
@@ -130,6 +131,10 @@ OPERATIONS: dict[tuple[str, str], Permission] = {
     ("POST", "/data/availability-check"): R,
     ("POST", "/data/ingests"): P,
     ("POST", "/data/cuts"): P,
+    ("POST", "/data/fold-cuts"): P,
+    ("POST", "/data/fold-cuts/plan"): R,
+    ("GET", "/data/fold-cuts/{plan_digest}"): R,
+    ("GET", "/data/sealed-windows"): R,
     ("POST", "/data/requests/{request_id}/withdraw"): P,
     ("POST", "/data/ingests/{request_id}/run"): OWN,
     ("POST", "/data/cuts/{request_id}/execute"): OWN,
@@ -185,6 +190,10 @@ TOOL_ROUTES: dict[str, tuple[str, str]] = {
     "tessera_attempt_status": ("GET", "/attempt-programs/{program_id}/attempts/{entry_id}"),
     "tessera_attempt_scores_list": ("GET", "/attempt-programs/{program_id}/scores"),
     "tessera_attempt_score_status": ("GET", "/attempt-programs/{program_id}/scores/{score_id}"),
+    "tessera_attempt_score_computes_list": (
+        "GET",
+        "/attempt-programs/{program_id}/score-computes",
+    ),
     "tessera_attempt_enrollment_proposals_list": (
         "GET",
         "/attempt-programs/{program_id}/enrollment-proposals",
@@ -218,6 +227,10 @@ TOOL_ROUTES: dict[str, tuple[str, str]] = {
     "tessera_data_availability_check": ("POST", "/data/availability-check"),
     "tessera_data_propose_ingest": ("POST", "/data/ingests"),
     "tessera_data_propose_cut": ("POST", "/data/cuts"),
+    "tessera_data_propose_fold_cuts": ("POST", "/data/fold-cuts"),
+    "tessera_data_plan_fold_cuts": ("POST", "/data/fold-cuts/plan"),
+    "tessera_data_fold_cuts": ("GET", "/data/fold-cuts/{plan_digest}"),
+    "tessera_data_sealed_windows": ("GET", "/data/sealed-windows"),
     "tessera_data_withdraw": ("POST", "/data/requests/{request_id}/withdraw"),
     "tessera_plan_seals": ("GET", "/projects/{project_id}/plan-seals"),
     "tessera_split_lock": ("GET", "/gate-evidence/split-locks/{lock_id}"),
@@ -244,6 +257,9 @@ SIDE_EFFECTS: dict[tuple[str, str], str] = {
     ("POST", "/attempt-programs/{program_id}/scores"): (
         "recomputes the score and records it; with expected_result_digest from scores/compute "
         "a different result is refused (score_result_changed)"
+    ),
+    ("POST", "/attempt-programs/{program_id}/scores/compute"): (
+        "a gate compute appends one compute record; a retry is a second look"
     ),
     ("POST", "/data/ingests/{request_id}/run"): "fetches from the connector's network source",
 }

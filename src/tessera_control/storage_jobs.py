@@ -12,15 +12,21 @@ deletes, tombstones or rewrites anything yet.
   reference or artifact placement names). It reads the backend listing only.
 * ``LicenceCancelPlan``: for a cancelled licence, which references its policy's
   ``on_cancel`` would keep or tombstone, and which are still locked (``retain_until``).
+* ``StageOutputPlacementJob``: places a bounded batch of succeeded stage outputs on the
+  ``artifact_large`` profile and reads each back hashed (``stage_output_storage``). Unplaced
+  when no profile is configured; never scheduled here (a later scheduler calls
+  ``run_batch``), and never run inside a campaign runner tick.
 """
 
 from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
 from .storage_refs import LIVE_REF_STATES, StorageRef, live_references
+from .store import LOCAL_ORG_ID
 
 MAX_FINDINGS = 1000
 
@@ -30,6 +36,36 @@ class ScrubJob(Protocol):
     deletes. ``cursor`` lets a caller continue where the last batch stopped."""
 
     def run_batch(self, *, limit: int, cursor: str | None = None) -> dict[str, Any]: ...
+
+
+class StageOutputPlacementJob:
+    """The stage-output placement job (``ScrubJob``-shaped ``run_batch``): one bounded,
+    idempotent batch per call, continuing from ``cursor`` (the report's ``next_cursor``)."""
+
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        org_id: str = LOCAL_ORG_ID,
+        registry: Any = None,
+        verify: str = "sha256",
+    ):
+        self.state_dir = Path(state_dir)
+        self.org_id = org_id
+        self.registry = registry
+        self.verify = verify
+
+    def run_batch(self, *, limit: int, cursor: str | None = None) -> dict[str, Any]:
+        from .stage_output_storage import place_stage_outputs
+
+        return place_stage_outputs(
+            self.state_dir,
+            org_id=self.org_id,
+            limit=limit,
+            verify=self.verify,
+            registry=self.registry,
+            cursor=cursor,
+        )
 
 
 class ReconcileJob(Protocol):

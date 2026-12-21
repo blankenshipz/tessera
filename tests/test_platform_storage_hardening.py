@@ -377,6 +377,8 @@ def test_settle_activates_an_upload_whose_object_did_complete(tmp_path):
         ("HTTP 500", 500, "server", True),
         ("HTTP 429", 429, "server", True),
         ("HTTP 403", 403, "client", False),
+        ("HTTP 403 (SignatureDoesNotMatch)", 403, "client", False),
+        ("HTTP 503 (SlowDown)", 503, "server", True),
         ("HTTP 400", 400, "client", False),
         ("HTTP 404", 404, "not_found", False),
         ("transport error (ConnectError)", None, "transport", True),
@@ -399,6 +401,80 @@ def test_a_client_error_aborts_the_upload_instead_of_leaving_it_open(tmp_path):
         _publish(publisher, os.urandom(6 * MIB))
     assert publisher.uploads("open") == [] and len(publisher.uploads("aborted")) == 1
     assert fake.uploads == {}
+
+
+# -- C7: a publish is confirmed by size *and* the recorded sha256 (F-C) ---------------------------
+
+
+def test_a_head_with_the_right_size_and_wrong_sha256_does_not_confirm_a_publish(tmp_path):
+    from tessera_control.storage_refs import ObjectHead
+
+    fake = FakeS3()
+    state = platform_state(tmp_path)
+    reg = registry(state, fake)
+    backend = reg.backend("b2-private-primary")
+    real_head = backend.head_ref
+    lied: list[str] = []
+
+    def wrong_digest(ref):
+        head = real_head(ref)
+        lied.append(ref.ref_id)
+        return ObjectHead(head.size, "0" * 64, head.lock_mode, head.retain_until)
+
+    backend.head_ref = wrong_digest
+    publisher = StoragePublisher(state, reg)
+    with pytest.raises(StorageRefError, match="storage_publish_unconfirmed"):
+        _publish(publisher, b"size matches, digest does not")
+    [ref] = _refs(state)
+    assert lied == [ref["ref_id"]] and ref["state"] == "aborted"
+    assert publisher.uploads("aborted") and publisher.uploads("completed") == []
+
+
+def test_settle_needs_the_recorded_sha256_to_activate(tmp_path):
+    fake = FakeS3()
+    state = platform_state(tmp_path)
+    publisher = StoragePublisher(state, registry(state, fake), stale_upload_seconds=0)
+    content = b"completed but its digest metadata is wrong"
+    real_finish = publisher._finish
+
+    def lost_finish(ref_id, upload_id, *, ok, upload_state=None):
+        if ok:
+            raise RuntimeError("process died before the commit")
+        return real_finish(ref_id, upload_id, ok=ok, upload_state=upload_state)
+
+    publisher._finish = lost_finish
+    with pytest.raises(RuntimeError):
+        _publish(publisher, content)
+    publisher._finish = real_finish
+    [upload] = publisher.uploads("open")
+    [key] = fake.keys()
+    body, meta = fake.objects[key]
+    fake.objects[key] = (body, {**meta, "x-amz-meta-tessera-sha256": "0" * 64})
+    assert publisher.settle_stale_uploads() == [
+        {"upload_id": upload["upload_id"], "outcome": "expired"}
+    ]
+    assert publisher.get(upload["ref_id"]).state == "aborted"
+
+
+def test_a_lost_put_response_is_finished_not_orphaned(tmp_path):
+    from platform_storage_fixture import R2_PROFILE, r2_state, standin_registry
+    from s3_standin import Fault, S3StandIn
+
+    with S3StandIn() as standin:
+        state = r2_state(tmp_path, standin)
+        publisher = StoragePublisher(state, standin_registry(state, standin))
+        content = b"written, but the reply never came back"
+        standin.inject(Fault("PUT", lose_response=True))
+        ref = _publish(publisher, content, profile_id=R2_PROFILE)
+        assert ref.state == "active" and ref.verify_level == "head"
+        assert publisher.uploads("completed") and publisher.uploads("aborted") == []
+        assert [obj.body for obj in standin.objects.values()] == [content]
+        # A dropped request (nothing written) is still aborted, never activated.
+        standin.inject(Fault("PUT", drop_connection=True))
+        with pytest.raises(S3BackendError) as dropped:
+            _publish(publisher, b"never written", profile_id=R2_PROFILE)
+        assert dropped.value.kind == "transport"
+        assert len(publisher.uploads("aborted")) == 1 and len(standin.objects) == 1
 
 
 # -- F9: held references are released after a verified restore -----------------------------------
@@ -550,6 +626,9 @@ def test_the_owner_cli_builds_the_revoke_call():
         "tessera_control.storage_providers",
         "tessera_control.storage_publish",
         "tessera_control.licensed_admission",
+        "tessera_control.s3_errors",
+        "tessera_control.stage_output_storage",
+        "tessera_control.storage_preflight",
     ],
 )
 def test_platform_storage_modules_import_first_in_a_fresh_interpreter(module):

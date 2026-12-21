@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Any
 
 CAMPAIGN_SUBMISSIONS_SCHEMA_VERSION = 76
-# Literal: must equal the highest registered constant (PLATFORM_STORAGE_SCHEMA_VERSION,
+# Literal: must equal the highest registered constant (GATE_COMPUTE_RECORD_SCHEMA_VERSION,
 # below).
-LATEST_SCHEMA_VERSION = 100
+LATEST_SCHEMA_VERSION = 102
 LOCAL_ORG_ID = "org_local"
 
 
@@ -2357,9 +2357,9 @@ MIGRATIONS.setdefault(SALAD_CLAIM_NONCE_INDEX_SCHEMA_VERSION - 1, migrate_salad_
 
 # Research-module instance state (ADR 0192, schema 99: renumbered at merge from 94, and again
 # from 97, which main's Salad true-up owns, so the chain stays contiguous after the Salad
-# claim nonce index at 98): enabled/disabled rows, validated config and config digest, governed change
-# proposals (kept once decided), and the append-only delegated module-decision ledger. Additive
-# and idempotent. If another change owns 99 when branches merge, raise
+# claim nonce index at 98): enabled/disabled rows, validated config and config digest,
+# governed change proposals (kept once decided), and the append-only delegated module-decision
+# ledger. Additive and idempotent. If another change owns 99 when branches merge, raise
 # RESEARCH_MODULES_SCHEMA_VERSION, LATEST_SCHEMA_VERSION (the literal near the top) and the
 # fresh-database INSERT in store.py.
 RESEARCH_MODULES_SCHEMA_VERSION = 99
@@ -2424,3 +2424,67 @@ def migrate_platform_storage_schema(connection: sqlite3.Connection) -> None:
 
 
 claim_schema_version(PLATFORM_STORAGE_SCHEMA_VERSION - 1, migrate_platform_storage_schema)
+
+# Holdout statistic typing (ADR 0343, schema 101): one nullable column, ``statistic_json``, on
+# ``campaign_holdout_claims``, the typed holdout statistic a claim opens with when its plan
+# declares ``sealed_holdout.statistic``. Added last in the fresh CREATE TABLE and by ALTER here,
+# so fresh and upgraded shapes converge; idempotent (the schema 72 migration now creates the
+# column too). No backfill: a closed claim cannot change. Renumber if another change owns 101:
+# raise HOLDOUT_STATISTIC_SCHEMA_VERSION, LATEST_SCHEMA_VERSION and the fresh-database INSERT in
+# store.py, and append (never edit) the fingerprint in tests/test_schema_fingerprint.py.
+HOLDOUT_STATISTIC_SCHEMA_VERSION = 101
+
+
+def migrate_holdout_statistic_schema(connection: sqlite3.Connection) -> None:
+    from .campaign_holdout import add_statistic_column
+
+    add_statistic_column(connection)
+    connection.execute(
+        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
+        WHERE singleton=1 AND EXISTS (
+            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
+        )"""
+    )
+    connection.execute(
+        "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
+        (HOLDOUT_STATISTIC_SCHEMA_VERSION,),
+    )
+
+
+claim_schema_version(HOLDOUT_STATISTIC_SCHEMA_VERSION - 1, migrate_holdout_statistic_schema)
+
+
+# Gate-compute record (ADR 0344, schema 102; numbered 101 on its branch and renumbered at merge
+# after holdout statistic typing's schema 101, ADR 0343): the append-only
+# research_attempt_score_computes table, its (plan_digest, id) and
+# (program_id, id) indexes and its no-update/no-delete triggers. Additive and idempotent;
+# created by create_attempt_ledger_schema, so fresh and upgraded databases converge. No
+# backfill: computes made before this version were never recorded. Renumber if another change
+# owns 102; every place that names the number:
+# - GATE_COMPUTE_RECORD_SCHEMA_VERSION here and LATEST_SCHEMA_VERSION at the top of this file;
+# - the fresh-database INSERT into schema_meta in store.py;
+# - the fingerprint in tests/test_schema_fingerprint.py (append a new entry, never edit one);
+# - the schema-version literals in tests/test_gate_compute_record.py;
+# - the table comment in attempt_ledger.py (RESEARCH_ATTEMPT_SCORE_COMPUTES_TABLE_SQL);
+# - ADR 0344 (docs/decisions/0344-*.md) and docs/trading-module-v1.md.
+# SCORE_COMPUTES_NOTE (user-visible) derives its number from this constant.
+GATE_COMPUTE_RECORD_SCHEMA_VERSION = 102
+
+
+def migrate_gate_compute_record_schema(connection: sqlite3.Connection) -> None:
+    from .attempt_ledger import create_attempt_ledger_schema
+
+    create_attempt_ledger_schema(connection)
+    connection.execute(
+        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
+        WHERE singleton=1 AND EXISTS (
+            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
+        )"""
+    )
+    connection.execute(
+        "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
+        (GATE_COMPUTE_RECORD_SCHEMA_VERSION,),
+    )
+
+
+claim_schema_version(GATE_COMPUTE_RECORD_SCHEMA_VERSION - 1, migrate_gate_compute_record_schema)

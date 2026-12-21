@@ -1,4 +1,4 @@
-"""A gate score is bound to the locked plan and a verified receipt (ADR 0201; adversarial
+"""A gate score is bound to the locked plan and a verified receipt (ADR 0341; adversarial
 review F-B1). Synthetic module and synthetic returns only."""
 
 from __future__ import annotations

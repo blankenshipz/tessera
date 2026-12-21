@@ -705,12 +705,17 @@ def create_app(
         if isinstance(error, AccessRefused):
             content["code"] = error.code
         elif getattr(error, "registry_refusal", False) and isinstance(code, str) and code:
-            # Only route-access refusals, registry refusals and refusals relayed by the
-            # registry-wrapped agent tool routes (ADR 0201) gain a stable code; every other
-            # body stays {detail}.
+            # Route-access refusals, registry refusals and refusals relayed by the
+            # registry-wrapped agent tool routes (ADR 0201) gain a stable code; apart from the
+            # coded holdout/plan-seal refusals below, every other body stays {detail}.
             content["code"] = code
             if code in ESCALATION_CODES:
                 content["escalation"] = True
+        elif getattr(error, "coded_refusal", False) and isinstance(code, str) and code:
+            # The documented holdout / plan-seal refusals of campaign submit, approval and
+            # the other admission routes running the same sealed-input check (ADR 0068,
+            # docs/trading-module-v1.md) carry their typed code; they are never escalations.
+            content["code"] = code
         return JSONResponse(status_code=status, content=content)
 
     @app.get("/me")

@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable
+from datetime import date
 from importlib.resources import files
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -35,7 +36,7 @@ from pydantic import (
     model_validator,
 )
 
-from tessera_control.campaign_models import Key, folder_path_problem
+from tessera_control.campaign_models import Key, MetricName, folder_path_problem
 from tessera_control.research_models import StrictResearchRequest
 from tessera_control.research_modules import (
     InstanceConfigRefused,
@@ -90,6 +91,13 @@ ExperimentRef = Annotated[str, StringConstraints(pattern=r"^rexp_[0-9a-f]{32}@[0
 Identifier = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
 # The core campaign ``ClaimScope`` pattern (``tessera_control.campaign_models``).
 ClaimScope = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9._:/-]{0,127}$")]
+# The core data API's connector id (``tessera_control.research_data_api.ConnectorId``).
+ConnectorId = Annotated[
+    str,
+    StringConstraints(
+        pattern=r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$", min_length=1, max_length=128
+    ),
+]
 EXPERIMENT_EXTENSION_NAMESPACE = "trading"
 
 
@@ -135,11 +143,53 @@ class DeflatedSharpe(_Card):
     non_normality: Text
 
 
+class _OmitNone(_Card):
+    """A card part whose optional keys are left out of the dump when unset, so a plan that
+    does not set them keeps the bytes (and the digest) it had before they existed."""
+
+    @model_serializer(mode="wrap")
+    def _omit_none(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return {key: value for key, value in handler(self).items() if value is not None}
+
+
 class HoldoutSnapshot(_Card):
     """A reference to the snapshot cut for the sealed window: its id and digest, never data."""
 
     snapshot_id: Annotated[str, StringConstraints(min_length=1, max_length=200)]
     digest: Sha256
+
+
+class HoldoutStatistic(_OmitNone):
+    """The holdout statistic one opening of the sealed holdout reports (ADR 0343).
+
+    ``metric`` is the one value that is the holdout statistic; ``report`` lists up to eight
+    further metrics the holdout stage may record (counts, sanity values); ``model_inputs``
+    names the one to eight stage inputs that carry the models scored, so its length is the
+    plan's limit on models per opening. Core refuses a holdout stage whose metrics are not
+    exactly ``metric`` and ``report`` (``holdout_statistic_not_planned``), or whose inputs are
+    not exactly the holdout input, ``model_inputs`` and inputs whose digest is a
+    ``pinned_inputs`` value (``holdout_inputs_not_planned``). An empty ``report`` is left out
+    of the dump, as an omitted one is."""
+
+    metric: MetricName
+    report: Annotated[list[MetricName], Field(max_length=8)] | None = None
+    model_inputs: Annotated[list[Key], Field(min_length=1, max_length=8)]
+
+    @field_validator("report")
+    @classmethod
+    def _empty_report_is_absent(cls, value: list[str] | None) -> list[str] | None:
+        return value or None
+
+    @model_validator(mode="after")
+    def _distinct(self) -> HoldoutStatistic:
+        report = self.report or []
+        if len(set(report)) != len(report):
+            raise ValueError("sealed_holdout.statistic.report repeats a metric")
+        if self.metric in report:
+            raise ValueError("sealed_holdout.statistic.report repeats the statistic's metric")
+        if len(set(self.model_inputs)) != len(self.model_inputs):
+            raise ValueError("sealed_holdout.statistic.model_inputs repeats an input")
+        return self
 
 
 class SealedHoldout(_Card):
@@ -156,7 +206,18 @@ class SealedHoldout(_Card):
 
     ``seal_waiver`` (optional, excludes ``snapshot``) states why a LOCKED plan seals nothing.
     Without it, the instance-config hook refuses a LOCKED plan whose ``snapshot`` is null; the
-    plan itself still parses. It is left out of the dump when unset."""
+    plan itself still parses. It is left out of the dump when unset.
+
+    ``connectors`` (optional, 1-16 distinct connector ids) seals the window by date (ADR
+    0345): once a version naming them is LOCKED, no cut or export of those connectors whose
+    event range can meet ``start``..``end`` (inclusive UTC days) leaves the data API, for
+    any principal, permanently. With ``connectors`` set, ``start`` and ``end`` must be
+    calendar days, ``start`` on or before ``end``. It is left out of the dump when unset, so
+    a plan without it keeps its digest and seals no window.
+
+    ``statistic`` (optional, needs ``claim_scope``) types the holdout statistic and bounds what
+    the one opening reports and reads (``HoldoutStatistic``, ADR 0343). It is left out of the
+    dump when unset, so a plan without it keeps its digest and its split policy."""
 
     description: Text
     start: Day
@@ -164,33 +225,48 @@ class SealedHoldout(_Card):
     snapshot: HoldoutSnapshot | None = None
     claim_scope: ClaimScope | None = None
     seal_waiver: Text | None = None
+    connectors: (
+        Annotated[
+            list[ConnectorId],
+            Field(min_length=1, max_length=16, examples=[["example.connector"]]),
+        ]
+        | None
+    ) = None
+    statistic: HoldoutStatistic | None = None
 
     @model_validator(mode="after")
     def _claim_needs_snapshot(self) -> SealedHoldout:
         if self.claim_scope is not None and self.snapshot is None:
             raise ValueError("sealed_holdout.claim_scope requires sealed_holdout.snapshot")
+        if self.statistic is not None and self.claim_scope is None:
+            raise ValueError("sealed_holdout.statistic requires sealed_holdout.claim_scope")
         if self.seal_waiver is not None and self.snapshot is not None:
             raise ValueError("sealed_holdout.seal_waiver excludes sealed_holdout.snapshot")
         if self.seal_waiver is not None and not self.seal_waiver.strip():
             raise ValueError("sealed_holdout.seal_waiver must state a reason, not whitespace")
+        if self.connectors is not None:
+            if len(set(self.connectors)) != len(self.connectors):
+                raise ValueError("sealed_holdout.connectors repeats a connector")
+            # ADR 0345: core reads the window as two real UTC days, so a plan naming
+            # connectors must carry them. ``Day`` itself stays a pattern: tightening it would
+            # make an already-locked plan with an impossible day unreadable.
+            try:
+                start, end = date.fromisoformat(self.start), date.fromisoformat(self.end)
+            except ValueError:
+                raise ValueError(
+                    "sealed_holdout.connectors needs start and end to be calendar days"
+                ) from None
+            if start > end:
+                raise ValueError("sealed_holdout.connectors needs start on or before end")
         return self
 
     @model_serializer(mode="wrap")
     def _omit_absent_claim(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data = handler(self)
-        for key in ("claim_scope", "seal_waiver"):
+        for key in ("claim_scope", "seal_waiver", "connectors", "statistic"):
             if data.get(key) is None:
                 data.pop(key, None)
         return data
-
-
-class _OmitNone(_Card):
-    """A card part whose optional keys are left out of the dump when unset, so a plan that
-    does not set them keeps the bytes (and the digest) it had before they existed."""
-
-    @model_serializer(mode="wrap")
-    def _omit_none(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        return {key: value for key, value in handler(self).items() if value is not None}
 
 
 class ScoringSeries(_Card):
@@ -232,6 +308,28 @@ class ScoringDiagnostic(_OmitNone):
     series: Literal["absolute", "reference_adjusted", "reference_unit_scale"] | None = None
 
 
+class ScoringPrerequisite(_OmitNone):
+    """A planned diagnostic that must be stored before a gate compute or record (core
+    ``score_terms``, ADR 0344): its ``label`` (one of ``scoring.diagnostics``), the campaign
+    stage and output path its returns must come from, and the optional pass condition on its
+    result's ``detects_edge``. Without ``detects_edge`` it only has to be stored."""
+
+    label: Identifier
+    stage: Key
+    output: Annotated[str, StringConstraints(min_length=1, max_length=4000)]
+    detects_edge: StrictBool | None = None
+
+    @field_validator("output")
+    @classmethod
+    def _relative_output(cls, value: str) -> str:
+        problem = folder_path_problem(value)
+        if problem is None and value != value.strip():
+            problem = "must not start or end with whitespace"
+        if problem is not None:
+            raise ValueError(f"scoring.prerequisites output {problem}")
+        return value
+
+
 def _unique(values: list[str], what: str) -> None:
     if len(set(values)) != len(values):
         raise ValueError(f"scoring.{what} repeats a name")
@@ -247,6 +345,7 @@ UNSCORED_EXCLUDES = (
     "criteria",
     "declarations",
     "diagnostics",
+    "prerequisites",
 )
 
 
@@ -271,6 +370,10 @@ class Scoring(_OmitNone):
     diagnostics: Annotated[list[ScoringDiagnostic], Field(min_length=1, max_length=32)] | None = (
         None
     )
+    # Planned diagnostics to store before a gate compute or record; omitted when unset.
+    prerequisites: (
+        Annotated[list[ScoringPrerequisite], Field(min_length=1, max_length=8)] | None
+    ) = None
     # The campaign stage whose output is the gate score's returns; absent means any gate stage.
     gate_stage: Key | None = None
     # The output path on the scored stage that must hold the returns; absent means any output.
@@ -316,6 +419,11 @@ class Scoring(_OmitNone):
                 f"{PLAN_GATE_OUTPUT_WITHOUT_STAGE}: scoring.gate_output requires"
                 " scoring.gate_stage, the stage whose output it names"
             )
+        # After the unscored check, so an unscored plan that sets it is refused as unscored.
+        required = [p.label for p in self.prerequisites or ()]
+        _unique(required, "prerequisites")
+        if not set(required) <= set(labels):
+            raise ValueError("scoring.prerequisites names a label not in scoring.diagnostics")
         return self
 
 
@@ -580,10 +688,13 @@ def split_policy(
     The Research base builds day-keyed folds with
     ``tessera_control.split_policy.purged_walk_forward`` from these values. A declared
     ``test_input_tail`` adds core's ``test_input_tail_days`` entry; unset, nothing is added.
+    A declared ``sealed_holdout.statistic`` adds ``holdout.statistic`` (ADR 0343); unset,
+    nothing is added.
     """
     experiment = load_experiment(config, resolve=resolve)
     walk = experiment["walk_forward"]
     tail = split_policy_entries(parse_test_input_tail(experiment.get("test_input_tail")))
+    statistic = experiment["sealed_holdout"].get("statistic")
     return {
         "kind": "purged_walk_forward",
         "key": "trading_day",
@@ -597,6 +708,7 @@ def split_policy(
             "end": experiment["sealed_holdout"]["end"],
             "snapshot": experiment["sealed_holdout"].get("snapshot"),
             "claim_scope": experiment["sealed_holdout"].get("claim_scope"),
+            **({} if statistic is None else {"statistic": statistic}),
         },
         **tail,
     }
@@ -615,4 +727,24 @@ def plan_sealed_inputs(extension: dict) -> list[dict]:
         return []
     return [
         {"name": "sealed_holdout", "snapshot_id": snapshot.snapshot_id, "digest": snapshot.digest}
+    ]
+
+
+def plan_sealed_windows(extension: dict) -> list[dict]:
+    """Core sealed-window hook (ADR 0345): the connectors one plan extension seals by date.
+
+    Pure over the extension, like ``plan_sealed_inputs``; core decides which plan versions
+    count (every LOCKED one). Returns one ``{"name": "sealed_holdout", "connector_id",
+    "start", "end"}`` per ``sealed_holdout.connectors`` entry, the window being the inclusive
+    UTC days ``sealed_holdout.start``..``end``; ``[]`` when ``connectors`` is unset. An
+    extension that is not a valid plan raises, so core fails closed."""
+    holdout = TradingExperiment.model_validate(extension).sealed_holdout
+    return [
+        {
+            "name": "sealed_holdout",
+            "connector_id": connector_id,
+            "start": holdout.start,
+            "end": holdout.end,
+        }
+        for connector_id in holdout.connectors or ()
     ]

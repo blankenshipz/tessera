@@ -13,6 +13,13 @@ read, refuses instead of skipping.
 A hook that raises or returns anything but that shape fails closed with
 ``plan_seal_unreadable``; so does stored content that cannot be read.
 Domain-neutral: core never interprets a module's extension itself.
+
+Sealed windows by date (ADR 0345): ``plan_sealed_windows`` reads each module's optional
+``plan_sealed_windows(extension) -> list[{"name", "connector_id", "start", "end"}]`` hook over
+the same locked versions. A connector named there may not hand out rows dated in the window
+through any cut or export (``sealed_windows``). It runs ``plan_seals`` first, so unreadable
+byte seals make the windows unreadable too. ``candidate_sealed_windows`` reads one version's
+content the same way before it is locked, so a lock never makes the windows unreadable.
 """
 
 from __future__ import annotations
@@ -20,7 +27,9 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 PLAN_SEAL_UNREADABLE = "plan_seal_unreadable"
@@ -82,16 +91,17 @@ def _broken_owner_may_exist(namespace: str) -> bool:
     return False
 
 
-def plan_seals(connection: sqlite3.Connection) -> list[PlanSeal]:
-    """Every seal pinned by every locked experiment version, in row order.
-
-    Raises ``PlanSealRefused(plan_seal_unreadable)`` when any locked version's seals cannot
-    be read. An instance without the experiment tables has no seals; any other database
-    error fails closed too, never as an empty list."""
+def _locked_extensions(
+    connection: sqlite3.Connection,
+) -> Iterator[tuple[str, str, Any, Any]]:
+    """``(experiment_id, module_id, hook owner, extension)`` for every namespace of every
+    locked experiment version, in row order. A namespace no registered or installed module
+    owns is skipped unless a broken installed module may own it. Raises
+    ``PlanSealRefused(plan_seal_unreadable)`` for anything it cannot read."""
     from .research_experiments import _extension_model_for_namespace, _has_table
 
     if not _has_table(connection, "experiment_definition_versions"):
-        return []
+        return
     try:
         rows = connection.execute(
             """SELECT experiment_id, content_json FROM experiment_definition_versions
@@ -99,7 +109,6 @@ def plan_seals(connection: sqlite3.Connection) -> list[PlanSeal]:
         ).fetchall()
     except sqlite3.OperationalError as error:
         raise _unreadable("the locked experiment versions are unreadable") from error
-    seals: list[PlanSeal] = []
     for experiment_id, content_json in rows:
         try:
             extensions = json.loads(content_json).get("extensions", {})
@@ -119,21 +128,32 @@ def plan_seals(connection: sqlite3.Connection) -> list[PlanSeal]:
                     )
                 continue
             module_id, target = owner
-            hook = getattr(target, "plan_sealed_inputs", None)
-            if not callable(hook):
-                # A locked version of this namespace exists, so its pins must be readable: a
-                # module version without the hook (a downgrade) refuses instead of unsealing.
-                raise _unreadable(
-                    f"module {module_id} owns a locked plan namespace but has no "
-                    "plan_sealed_inputs hook"
-                )
-            try:
-                value = hook(extension)
-            except Exception as error:
-                raise _unreadable(
-                    f"module {module_id} could not read experiment {experiment_id}"
-                ) from error
-            seals.extend(_sealed_items(module_id, experiment_id, value))
+            yield experiment_id, module_id, target, extension
+
+
+def plan_seals(connection: sqlite3.Connection) -> list[PlanSeal]:
+    """Every seal pinned by every locked experiment version, in row order.
+
+    Raises ``PlanSealRefused(plan_seal_unreadable)`` when any locked version's seals cannot
+    be read. An instance without the experiment tables has no seals; any other database
+    error fails closed too, never as an empty list."""
+    seals: list[PlanSeal] = []
+    for experiment_id, module_id, target, extension in _locked_extensions(connection):
+        hook = getattr(target, "plan_sealed_inputs", None)
+        if not callable(hook):
+            # A locked version of this namespace exists, so its pins must be readable: a
+            # module version without the hook (a downgrade) refuses instead of unsealing.
+            raise _unreadable(
+                f"module {module_id} owns a locked plan namespace but has no "
+                "plan_sealed_inputs hook"
+            )
+        try:
+            value = hook(extension)
+        except Exception as error:
+            raise _unreadable(
+                f"module {module_id} could not read experiment {experiment_id}"
+            ) from error
+        seals.extend(_sealed_items(module_id, experiment_id, value))
     return seals
 
 
@@ -145,3 +165,115 @@ def plan_sealed_digests(connection: sqlite3.Connection) -> frozenset[str]:
 def plan_sealed_snapshot_ids(connection: sqlite3.Connection) -> frozenset[str]:
     """The snapshot ids every locked plan seals."""
     return frozenset(seal.snapshot_id for seal in plan_seals(connection))
+
+
+# -- sealed windows by date (ADR 0345) -----------------------------------------------------
+
+_CONNECTOR_ID = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*")
+_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_WINDOW_KEYS = frozenset({"name", "connector_id", "start", "end"})
+
+
+@dataclass(frozen=True)
+class SealedWindow:
+    """A connector whose rows dated ``start``..``end`` (inclusive UTC days) a locked plan
+    seals: no cut or export that can meet those days leaves the data API."""
+
+    module_id: str
+    experiment_id: str
+    name: str
+    connector_id: str
+    start: str
+    end: str
+
+
+def _day(value: Any) -> date | None:
+    if not isinstance(value, str) or _DAY.fullmatch(value) is None:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _window_items(module_id: str, experiment_id: str, value: Any) -> list[SealedWindow]:
+    if not isinstance(value, list):
+        raise _unreadable(f"module {module_id} returned non-list windows for {experiment_id}")
+    windows = []
+    for item in value:
+        if not isinstance(item, dict) or set(item) != _WINDOW_KEYS:
+            raise _unreadable(f"module {module_id} returned a window of another shape")
+        name, connector_id = item["name"], item["connector_id"]
+        if not isinstance(name, str) or not name:
+            raise _unreadable(f"module {module_id} returned a window without a name")
+        if (
+            not isinstance(connector_id, str)
+            or len(connector_id) > 128
+            or _CONNECTOR_ID.fullmatch(connector_id) is None
+        ):
+            raise _unreadable(f"module {module_id} returned a window with a malformed connector")
+        start, end = _day(item["start"]), _day(item["end"])
+        if start is None or end is None:
+            raise _unreadable(f"module {module_id} returned a window that is not two UTC days")
+        if start > end:
+            raise _unreadable(f"module {module_id} returned a window that ends before it starts")
+        windows.append(
+            SealedWindow(module_id, experiment_id, name, connector_id, item["start"], item["end"])
+        )
+    return windows
+
+
+def _hook_windows(module_id: str, experiment_id: str, target: Any, extension: Any) -> list:
+    hook = getattr(target, "plan_sealed_windows", None)
+    if hook is None:
+        return []
+    if not callable(hook):
+        raise _unreadable(f"module {module_id} has a plan_sealed_windows that is not callable")
+    try:
+        value = hook(extension)
+    except Exception as error:
+        raise _unreadable(
+            f"module {module_id} could not read the windows of experiment {experiment_id}"
+        ) from error
+    return _window_items(module_id, experiment_id, value)
+
+
+def plan_sealed_windows(connection: sqlite3.Connection) -> list[SealedWindow]:
+    """Every sealed window declared by every locked experiment version, current or superseded,
+    in row order (ADR 0345). A re-lock without a window never unseals one.
+
+    Tripwire first: the byte seals (``plan_seals``) must be readable, or the windows are
+    unreadable too. So a module rolled back past ``connectors`` (whose strict plan model can
+    no longer parse a locked version naming them) still refuses. Past the tripwire, a module
+    without the ``plan_sealed_windows(extension)`` hook declares no window. A hook that raises
+    or returns another shape fails closed with ``plan_seal_unreadable``."""
+    plan_seals(connection)
+    windows: list[SealedWindow] = []
+    for experiment_id, module_id, target, extension in _locked_extensions(connection):
+        windows.extend(_hook_windows(module_id, experiment_id, target, extension))
+    return windows
+
+
+def candidate_sealed_windows(experiment_id: str, content: Any) -> list[SealedWindow]:
+    """The windows one experiment version would seal once LOCKED, read exactly as
+    ``plan_sealed_windows`` will read them (ADR 0345 section 1). The lock decision calls it
+    and refuses a version whose windows are unreadable, since locked versions are permanent
+    and unreadable windows would refuse every cut and export on the instance. A namespace no
+    registered or installed module owns contributes nothing, as in ``_locked_extensions``.
+    Raises ``PlanSealRefused(plan_seal_unreadable)``."""
+    from .research_experiments import _extension_model_for_namespace
+
+    extensions = content.get("extensions", {}) if isinstance(content, dict) else None
+    if not isinstance(extensions, dict):
+        raise _unreadable(f"experiment {experiment_id} extensions are unreadable")
+    windows: list[SealedWindow] = []
+    for namespace, extension in sorted(extensions.items()):
+        try:
+            owner = _extension_model_for_namespace(namespace)
+        except Exception as error:
+            raise _unreadable(f"the owner of namespace {namespace!r} is unreadable") from error
+        if owner is None:
+            continue
+        module_id, target = owner
+        windows.extend(_hook_windows(module_id, experiment_id, target, extension))
+    return windows

@@ -25,7 +25,7 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
-from .campaign_models import NormalSpec, normalize
+from .campaign_models import NormalSpec, normalize, required_metric_names
 from .campaign_read_scope import own_clause
 from .plan_seals import (
     PLAN_SEAL_UNREADABLE,
@@ -40,12 +40,22 @@ SEALED_PARTITION = "sealed_partition"
 PLAN_SEALED_INPUT_REFUSED = "plan_sealed_input_refused"
 HOLDOUT_CLAIM_NOT_PLANNED = "holdout_claim_not_planned"
 HOLDOUT_STAGE_IS_FOLD_STAGE = "holdout_stage_is_fold_stage"
+# ADR 0343: a plan declaring ``sealed_holdout.statistic`` bounds what one opening reports.
+HOLDOUT_STATISTIC_NOT_PLANNED = "holdout_statistic_not_planned"
+HOLDOUT_INPUTS_NOT_PLANNED = "holdout_inputs_not_planned"
+# ADR 0343: no score, of any role, of the returns a plan-sealed holdout stage wrote.
+SCORE_SOURCE_IS_HOLDOUT = "score_source_is_holdout"
 _REASON_CODES = (
     PLAN_SEALED_INPUT_REFUSED,
     HOLDOUT_CLAIM_NOT_PLANNED,
     HOLDOUT_STAGE_IS_FOLD_STAGE,
+    HOLDOUT_STATISTIC_NOT_PLANNED,
+    HOLDOUT_INPUTS_NOT_PLANNED,
     HOLDOUT_ALREADY_CLAIMED,
 )
+# The refusal codes docs/trading-module-v1.md documents on a plain-HTTP admission 409.
+# ``sealed_partition`` (ADR 0068's ordinary refusal) is not one: that 409 stays {detail}.
+HTTP_REFUSAL_CODES = frozenset((*_REASON_CODES, PLAN_SEAL_UNREADABLE))
 
 
 class SealedInputRefused(ValueError):
@@ -76,6 +86,7 @@ def create_holdout_schema(connection: sqlite3.Connection) -> None:
         close_reason TEXT,
         scored_attempt INTEGER,
         metrics_json TEXT,
+        statistic_json TEXT,
         UNIQUE(project_id, partition_digest, claim_scope),
         UNIQUE(campaign_id, stage_key))""",
         # Durable: a claim is never deleted, and a closed claim never changes again.
@@ -96,7 +107,27 @@ def create_holdout_schema(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
 
 
+def add_statistic_column(connection: sqlite3.Connection) -> None:
+    """Schema 101 (ADR 0343): the typed holdout statistic of a claim. Idempotent, so a
+    database whose claim table was created with the column (fresh, or by the schema 72
+    migration after this change) converges with one upgraded from 100. No backfill: a closed
+    claim cannot change, and a claim under a plan without ``statistic`` has none."""
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(campaign_holdout_claims)")}
+    if "statistic_json" not in columns:
+        connection.execute("ALTER TABLE campaign_holdout_claims ADD COLUMN statistic_json TEXT")
+
+
 def _claim(row: Mapping[str, Any]) -> dict[str, Any]:
+    claim = _claim_fields(row)
+    statistic = row["statistic_json"]
+    if statistic is not None:
+        # Only under a plan declaring ``sealed_holdout.statistic``: other claims (and the
+        # receipts that carry them) keep their exact bytes.
+        claim["statistic"] = json.loads(statistic)
+    return claim
+
+
+def _claim_fields(row: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "claim_id": row["id"],
         "partition_digest": row["partition_digest"],
@@ -163,8 +194,7 @@ def claim_holder_reason(claim: Mapping[str, Any], project_id: str | None) -> str
     if holder is not None:
         return f"claimed {holder}"
     return (
-        f"claimed by campaign {claim['campaign_id']} stage {claim['stage_key']} "
-        f"({claim['status']})"
+        f"claimed by campaign {claim['campaign_id']} stage {claim['stage_key']} ({claim['status']})"
     )
 
 
@@ -204,8 +234,12 @@ def plan_claim_problem(
     the module whose current plan pins exactly this ``(snapshot_id, digest)``; and that plan
     must declare ``sealed_holdout.claim_scope`` equal to the stage's. A plan marking
     ``scoring.unscored`` authorises no claim, whatever its module's model lets stand beside the
-    marker and whether or not admission checks ran. Anything unreadable refuses (fail closed).
-    Only called for a stage whose holdout is plan-sealed."""
+    marker and whether or not admission checks ran. A plan that also declares
+    ``sealed_holdout.statistic`` (ADR 0343) bounds the opening: the stage's metrics are exactly
+    the statistic and its report (``holdout_statistic_not_planned``), and its inputs exactly the
+    holdout input, the plan's model inputs and inputs the plan pins
+    (``holdout_inputs_not_planned``). Anything unreadable refuses (fail closed). Only called
+    for a stage whose holdout is plan-sealed."""
     from . import research_split_checks
     from .score_terms import plan_unscored
 
@@ -243,7 +277,186 @@ def plan_claim_problem(
         return not_planned(f"module {module_id}'s current plan declares no claim scope")
     if scope != holdout.claim_scope:
         return not_planned(f"the plan's claim scope is not {holdout.claim_scope!r}")
+    statistic = declared.get("holdout_statistic")
+    if statistic is None:
+        return None
+    return _statistic_problem(connection, module_id, stage, statistic, not_planned)
+
+
+def _statistic_problem(
+    connection: sqlite3.Connection,
+    module_id: str,
+    stage: Any,
+    statistic: Mapping[str, Any],
+    not_planned: Any,
+) -> tuple[str, str] | None:
+    """ADR 0343: why ``stage`` reports or reads more (or less) than the plan's
+    ``sealed_holdout.statistic`` allows one opening, or ``None``. The plan's reference and
+    pinned inputs must be readable (fail closed: ``holdout_claim_not_planned``)."""
+    from .score_terms import ScoreTermsRefused, plan_pinned_inputs
+
+    if _plan_ref(connection, module_id) is None:
+        return not_planned(f"module {module_id}'s locked plan reference cannot be read")
+    try:
+        pinned = frozenset(plan_pinned_inputs(connection, module_id).values())
+    except ScoreTermsRefused:
+        return not_planned(f"module {module_id}'s pinned inputs cannot be read")
+    metric, report = statistic["metric"], sorted(statistic["report"])
+    metrics = sorted({item.name for item in stage.metrics})
+    if metrics != sorted({metric, *report}):
+        return (
+            HOLDOUT_STATISTIC_NOT_PLANNED,
+            f"Stage {stage.key}: its metrics {metrics} are not exactly the plan's holdout "
+            f"statistic {metric!r} and report {report}; one opening of the sealed holdout "
+            "reports only what the plan declares",
+        )
+    optional = sorted({metric, *report} - required_metric_names(stage))
+    if optional:
+        return (
+            HOLDOUT_STATISTIC_NOT_PLANNED,
+            f"Stage {stage.key}: the plan's holdout metrics {optional} are not required "
+            "(required: false); every number the plan types for the one opening must be "
+            "recorded and finite for the stage to succeed",
+        )
+    holdout_input = stage.holdout.input
+    models = set(statistic["model_inputs"])
+    if holdout_input in models:
+        return (
+            HOLDOUT_INPUTS_NOT_PLANNED,
+            f"Stage {stage.key}: the holdout input {holdout_input!r} is named as one of the "
+            f"plan's model inputs {sorted(models)}; one opening scores a model on the holdout, "
+            "not the holdout itself",
+        )
+    names = {item.name for item in stage.inputs}
+    pinned_names = {item.name for item in stage.inputs if _pinned_by_plan(item, pinned)}
+    allowed = {holdout_input} | models | pinned_names
+    if names != allowed:
+        return (
+            HOLDOUT_INPUTS_NOT_PLANNED,
+            f"Stage {stage.key}: its inputs are not exactly the holdout input "
+            f"{holdout_input!r}, the plan's model inputs {sorted(models)} and inputs whose "
+            f"digest the plan pins (unplanned: {sorted(names - allowed)}; missing: "
+            f"{sorted(allowed - names)}); one opening reads only what the plan declares",
+        )
+    several = sorted(
+        item.name for item in stage.inputs if item.name in models and not _one_model_file(item)
+    )
+    if several:
+        return (
+            HOLDOUT_INPUTS_NOT_PLANNED,
+            f"Stage {stage.key}: the plan's model inputs {several} do not each resolve to "
+            "exactly one file (a stage input reading one output path, or a one-file "
+            "snapshot or artifact); the typed opening records one content digest per model",
+        )
     return None
+
+
+def _one_model_file(item: Any) -> bool:
+    """ADR 0343: a model input names exactly one content digest at the opening."""
+    if item.kind == "stage":
+        return len(item.paths) == 1
+    return len(_content_digests(item)) == 1
+
+
+def _content_digests(item: Any) -> tuple[str, ...]:
+    """Every content digest the spec pins for an input (none for a stage input)."""
+    from .campaign_models import input_digests
+
+    if item.kind == "public_artifact":
+        return tuple(sha for _name, _url, sha, _size in item.public_files)
+    return input_digests(item)
+
+
+def _pinned_by_plan(item: Any, pinned: frozenset[str]) -> bool:
+    digests = _content_digests(item)
+    return bool(digests) and all(digest in pinned for digest in digests)
+
+
+def _plan_ref(connection: sqlite3.Connection, module_id: str) -> tuple[str, str] | None:
+    """``(experiment_id, plan_digest)`` of the locked plan the enabled module's config names
+    (``experiment_ref``, ADR 0194), read from the same row as its split policy."""
+    from .research_module_state import enabled_rows
+
+    config = next(
+        (
+            row["config"]
+            for row in enabled_rows(connection)
+            if row["module_id"] == module_id and row["enabled"]
+        ),
+        None,
+    )
+    ref = config.get("experiment_ref") if isinstance(config, Mapping) else None
+    if not isinstance(ref, str) or ref.count("@") != 1:
+        return None
+    experiment_id, digest = ref.split("@")
+    return (experiment_id, digest) if experiment_id and digest else None
+
+
+def _statistic_record(
+    connection: sqlite3.Connection, spec: Any, stage: Any, campaign_id: str
+) -> str | None:
+    """ADR 0343: the ``statistic_json`` a claim opens with when the plan that authorised it
+    declares ``sealed_holdout.statistic``, else ``None``. Read in the claim transaction right
+    after ``plan_claim_problem`` passed on the same plan, so a later re-lock cannot retype the
+    opening. ``value`` stays ``null`` until ``score_claim`` closes the claim. A plan that
+    cannot be read here authorises nothing (``holdout_claim_not_planned``)."""
+    from . import research_split_checks
+
+    module_id = getattr(spec, "module_id", None)
+    if not module_id:
+        return None
+    unreadable = PlanSealRefused(
+        HOLDOUT_CLAIM_NOT_PLANNED,
+        f"Stage {stage.key}: module {module_id}'s plan cannot be read to type the opening",
+    )
+    try:
+        declared = research_split_checks.declared_split_policy(connection, module_id)
+    except Exception:  # noqa: BLE001 - a plan that cannot be read authorises nobody
+        raise unreadable from None
+    statistic = declared.get("holdout_statistic")
+    if statistic is None:
+        return None
+    ref = _plan_ref(connection, module_id)
+    if ref is None:
+        raise unreadable
+    by_name = {item.name: item for item in stage.inputs}
+    record = {
+        "metric": statistic["metric"],
+        "value": None,
+        "experiment_id": ref[0],
+        "plan_digest": ref[1],
+        "model_inputs": [
+            {"name": name, "digest": _model_input_digest(connection, campaign_id, by_name[name])}
+            for name in statistic["model_inputs"]
+        ],
+    }
+    return json.dumps(record, sort_keys=True)
+
+
+def _model_input_digest(connection: sqlite3.Connection, campaign_id: str, item: Any) -> str | None:
+    """The one content digest a model input carries at the opening: the pinned digest of a
+    snapshot, artifact or one-file input, or for a stage input reading one output path, the
+    sha256 the upstream stage's succeeded attempt recorded for it. ``plan_claim_problem``
+    refuses a model input holding several files (``_one_model_file``), so ``None`` means only
+    that the upstream record names no sha256 for the path."""
+    if item.kind != "stage":
+        digests = _content_digests(item)
+        return digests[0] if len(digests) == 1 else None
+    if len(item.paths) != 1:
+        return None
+    row = connection.execute(
+        """SELECT m.artifacts_json FROM campaign_stage_attempts a
+        JOIN artifact_manifests m ON m.id=a.manifest_id
+        WHERE a.campaign_id=? AND a.stage_key=? AND a.status='succeeded'
+        ORDER BY a.attempt DESC LIMIT 1""",
+        (campaign_id, item.stage),
+    ).fetchone()
+    try:
+        listed = json.loads(row[0]) if row is not None else []
+        found = next((e["sha256"] for e in listed if e["relative_path"] == item.paths[0]), None)
+    except (TypeError, ValueError, KeyError):
+        return None
+    return found if isinstance(found, str) else None
 
 
 def plan_holdout_refusal(
@@ -405,9 +618,7 @@ def sealed_input_refusal(connection: sqlite3.Connection, project_id: str, stage:
         digests = _item_digests(item)
         named = holdout is not None and holdout.input == item.name
         by_id = item.kind == "snapshot" and item.snapshot_id in plan_ids
-        by_file = bool(sealed_files) and _holds_sealed_file(
-            connection, item, digests, sealed_files
-        )
+        by_file = bool(sealed_files) and _holds_sealed_file(connection, item, digests, sealed_files)
         if not named and (by_id or by_file or any(d in plan_digests for d in digests)):
             return (
                 f"{PLAN_SEALED_INPUT_REFUSED}: Stage {stage.key}: input {item.name!r} is a "
@@ -627,6 +838,68 @@ def _route_sealed(
     return any(d in sealed for item in stage.inputs for d in input_digests(item))
 
 
+def plan_sealed_holdout_output(
+    connection: sqlite3.Connection, org_id: str, digest: str, campaign_id: str | None = None
+) -> str | None:
+    """ADR 0343: why a score may not take returns whose sha256 is ``digest``, or ``None``.
+
+    Refused when ``digest`` is recorded as an output (``campaign_stage_io``) of a stage, in any
+    campaign of ``org_id``, that declares ``evaluation.holdout`` on a plan-sealed partition
+    (``_plan_sealed_holdout``: sealed by any locked plan version), whether or not the plan
+    declares ``sealed_holdout.statistic``. A holdout on a partition no plan seals is not
+    refused here: such a stage may still be a gate stage. Fail closed: unreadable plan seals
+    refuse when the digest is an output of any holdout stage, and a stored spec that no longer
+    parses refuses (as ``_route_sealed``), since whether its stage is a holdout is unknown.
+    Matches the digest only: re-encoded returns are not caught. A ledger-honesty rule, not
+    secrecy: the output stays a readable artifact.
+
+    The reason names the matching campaign and stage only when that campaign is the request's
+    ``campaign_id``; any other is "another campaign (not described)", as
+    ``_undescribed_holder`` redacts a claim the caller may not see (the lookup is
+    organisation-wide)."""
+    from .campaign_models import parse_spec_json
+
+    rows = connection.execute(
+        """SELECT DISTINCT io.campaign_id, io.stage_key, c.spec_json FROM campaign_stage_io io
+        JOIN campaigns c ON c.id=io.campaign_id
+        WHERE io.org_id=? AND io.project_id IN (SELECT id FROM projects WHERE org_id=?)
+        AND io.sha256=? AND io.direction='output' AND c.org_id=?
+        ORDER BY io.campaign_id, io.stage_key""",
+        (org_id, org_id, digest, org_id),
+    ).fetchall()
+
+    def source(found: str, stage_key: str) -> str:
+        if campaign_id is not None and found == campaign_id:
+            return f"stage {stage_key} of campaign {found}"
+        return "a stage of another campaign (not described)"
+
+    holdouts: list[tuple[str, Any]] = []
+    for row in rows:
+        try:
+            stages = normalize(parse_spec_json(row["spec_json"])).stages
+        except ValueError:
+            return (
+                f"the returns are an output of {source(row['campaign_id'], row['stage_key'])} "
+                "whose stored spec cannot be read, so it may be a plan-sealed holdout; such "
+                "an output takes no gate or diagnostic score (fail closed)"
+            )
+        stage = next((item for item in stages if item.key == row["stage_key"]), None)
+        if stage is not None and stage.holdout is not None:
+            holdouts.append((row["campaign_id"], stage))
+    if not holdouts:
+        return None
+    seals = _seals_or_none(connection)
+    for found, stage in holdouts:
+        if seals is None or _plan_sealed_holdout(seals, stage):
+            sealed = "the plan seals cannot be read" if seals is None else "a locked plan seals"
+            return (
+                f"the returns are an output of holdout {source(found, stage.key)}, whose "
+                f"partition {sealed}; a plan-sealed holdout's output takes no gate or "
+                "diagnostic score (its statistic is the claim's)"
+            )
+    return None
+
+
 def holdout_output_source(
     connection: sqlite3.Connection, project_id: str, manifest_id: str
 ) -> tuple[str, str] | None:
@@ -758,12 +1031,15 @@ def open_claim(
         # Unreadable seals refuse before anything is said about who holds a claim.
         raise PlanSealRefused(PLAN_SEAL_UNREADABLE, "the plan seals cannot be read")
     sealed = _plan_sealed_holdout(seals, stage)
+    statistic_json: str | None = None
     if sealed:
         # Not the plan's claim: refused before any claim lookup (no hint that another scope
         # or project holds it).
         problem = plan_claim_problem(connection, spec, stage)
         if problem is not None:
             raise PlanSealRefused(*problem)
+        # ADR 0343: typed at the opening, from the plan that just authorised it.
+        statistic_json = _statistic_record(connection, spec, stage, campaign["id"])
         # A plan-sealed partition opens once in any scope and any project.
         found = existing_claim_any_scope(connection, holdout.partition_digest, campaign["id"])
         if found is not None:
@@ -791,7 +1067,7 @@ def open_claim(
             raise PlanSealRefused(*problem)
     claim_id = "holdout_claim_" + uuid.uuid4().hex
     try:
-        _insert_claim(connection, claim_id, campaign, approval, stage, now)
+        _insert_claim(connection, claim_id, campaign, approval, stage, now, statistic_json)
     except sqlite3.IntegrityError:
         # The unique keys only cover (project_id, partition_digest, claim_scope) and the
         # (campaign_id, stage_key) pair; they do not enforce the any-scope rule for a
@@ -852,12 +1128,13 @@ def _insert_claim(
     approval: Mapping[str, Any],
     stage: Any,
     now: str,
+    statistic_json: str | None = None,
 ) -> None:
     holdout = stage.holdout
     connection.execute(
         """INSERT INTO campaign_holdout_claims (id, org_id, project_id, partition_digest,
         claim_scope, campaign_id, stage_key, input_name, approval_id, spec_digest, status,
-        opened_at) VALUES (?,?,?,?,?,?,?,?,?,?,'opened',?)""",
+        opened_at, statistic_json) VALUES (?,?,?,?,?,?,?,?,?,?,'opened',?,?)""",
         (
             claim_id,
             campaign["org_id"],
@@ -870,6 +1147,7 @@ def _insert_claim(
             approval["id"],
             campaign["spec_digest"],
             now,
+            statistic_json,
         ),
     )
 
@@ -881,20 +1159,52 @@ def score_claim(
     attempt: Mapping[str, Any],
     now: str,
 ) -> None:
-    """Record the succeeded attempt's measured values on its open claim (same transaction)."""
+    """Record the succeeded attempt's measured values on its open claim (same transaction).
+
+    A claim typed at its opening (``statistic_json``, ADR 0343) gets the statistic's measured
+    ``value`` in the same ``UPDATE`` that closes it; no plan is read here. A typed claim never
+    closes ``scored`` without a finite value: when the measured value is absent or not a
+    finite number (the finite-number test of ``campaign_metric_verification``), the claim is
+    closed ``spent`` with ``close_reason='statistic_not_finite'`` and no scored values, as
+    ``spend_open_claims`` closes a claim whose stage did not succeed. The partition stays
+    claimed and the stage outcome is not rewritten (raising here would roll back the stage's
+    success and leave the runner retrying the same transaction). ``plan_claim_problem``
+    already requires the statistic's metric, so this is a backstop."""
+    from .campaign_metric_verification import _number
+
     metrics = {
         item["name"]: item.get("value")
         for item in json.loads(attempt["measurements_json"] or "[]")
         if not str(item.get("name", "")).startswith("evidence_rows.")
     }
+    row = connection.execute(
+        """SELECT statistic_json FROM campaign_holdout_claims
+        WHERE campaign_id=? AND stage_key=? AND status='opened'""",
+        (campaign_id, stage_key),
+    ).fetchone()
+    statistic_json = None if row is None else row["statistic_json"]
+    if statistic_json is not None:
+        statistic = json.loads(statistic_json)
+        value = metrics.get(statistic["metric"])
+        if _number(value) is None:
+            connection.execute(
+                """UPDATE campaign_holdout_claims SET status='spent', closed_at=?,
+                close_reason='statistic_not_finite'
+                WHERE campaign_id=? AND stage_key=? AND status='opened'""",
+                (now, campaign_id, stage_key),
+            )
+            return
+        statistic["value"] = value
+        statistic_json = json.dumps(statistic, sort_keys=True)
     connection.execute(
         """UPDATE campaign_holdout_claims SET status='scored', closed_at=?,
-        close_reason='stage_succeeded', scored_attempt=?, metrics_json=?
+        close_reason='stage_succeeded', scored_attempt=?, metrics_json=?, statistic_json=?
         WHERE campaign_id=? AND stage_key=? AND status='opened'""",
         (
             now,
             attempt["attempt"],
             json.dumps(metrics, sort_keys=True),
+            statistic_json,
             campaign_id,
             stage_key,
         ),

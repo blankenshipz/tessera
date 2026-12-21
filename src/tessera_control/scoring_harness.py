@@ -1,4 +1,4 @@
-"""Honest scoring harness for confirmatory research (ADR 0201).
+"""Honest scoring harness for confirmatory research (ADR 0341).
 
 Domain-neutral: a caller supplies period returns and turnover, a cost model
 in basis points per turn, a kill threshold and an evidence class. There is

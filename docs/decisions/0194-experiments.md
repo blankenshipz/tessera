@@ -69,9 +69,9 @@ items for `type=run` do not gain a `type` field.
 
 ### 2. Lifecycle of a plan or gate: draft, then locked; changes are new versions
 
-Three append-only tables are created with the unreleased research-module
-migration. They take no schema number of their own. Unification adds no tables
-and does not change the schema 93 fingerprint.
+Three append-only tables are created with the research-module migration
+(schema 99). They take no schema number of their own. Unification adds no tables
+and no schema change of its own.
 
 * `experiment_definitions`: id `rexp_*`, kind, first title, organization,
   creator. Immutable.
@@ -226,7 +226,7 @@ A module resolver also raises `experiment_missing`, `experiment_not_locked`,
   changed.
 * Not yet: receipt echo; a desktop view of plan or gate experiments.
 * Cross-experiment attempt counts for a family-wise correction live on optional
-  attempt programs ([ADR 0201](0201-attempt-ledger.md)) and are not yet linked
+  attempt programs ([ADR 0341](0341-attempt-ledger.md)) and are not yet linked
   into campaign specs.
 
 ## Addendum: machine-readable bars and the judged version (review 2, H-5)

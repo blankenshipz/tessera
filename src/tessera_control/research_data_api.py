@@ -1,4 +1,5 @@
-"""Control API for research data: connectors, ingests, journal, log checks, cuts (ADR 0199).
+"""Control API for research data: connectors, ingests, journal, log checks, cuts (ADR 0199)
+and the fold-cut builder (ADR 0342).
 
 Agents with ``data:read`` read; agents with ``data:propose`` propose an ingest or a cut. Only
 the instance owner runs an ingest or executes a cut (no agent route does). Every action has a
@@ -12,13 +13,21 @@ data-root files): the same cursor gives the same bytes, or ``cursor_moved``.
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    model_serializer,
+    model_validator,
+)
 
-from .dated_rows import DatedRowError, check_event_bound
+from .dated_rows import DatedRowError, check_event_bound, check_event_floor, parse_utc
 from .execution_api import Key
 from .external_agent_api import Actor
 from .licensed_admission import POLICY_CONFLICT_CODES, LicencePolicy
@@ -61,6 +70,26 @@ DATA_CONFLICT_CODES: dict[str, str] = {
     "storage_unavailable": "the configured storage provider is missing, misconfigured or "
     "failed (fails closed; never falls back to local files)",
     **POLICY_CONFLICT_CODES,  # licence policies
+    "plan_unresolvable": "the module's locked plan, split policy, test-input tail or pinned "
+    "inputs cannot be read",
+    "fold_cut_lock_not_policy_fold": "a split lock, checked on its own against the plan's "
+    "split policy, is not a valid purged walk-forward fold (or declares a different "
+    "test-input tail)",
+    "fold_cut_sessions_mismatch": "the sessions do not hold every lock key, the sealed window "
+    "or pre_test_last",
+    "fold_cut_sessions_unpinned": "the sessions' sha256 is not the plan's pin named sessions_pin",
+    "fold_cut_reaches_sealed_window": "a derived train, test or pre_test cut would reach the "
+    "sealed window",
+    "fold_cut_sealed_incomplete": "sealed_as_of is before the end of the sealed window",
+    "fold_cut_pre_test_reaches_test": "pre_test_last is not before the plan's first test day",
+    "sealed_window_refused": "the connector's rows in a window a locked plan seals could "
+    "leave: only an as_of_cut whose event_bound is before the window or whose event_floor is "
+    "after it may (ADR 0345; the seal binds every principal, the owner included)",
+    "plan_seal_unreadable": "the locked plans' seals or sealed windows cannot be read; every "
+    "cut and export of every connector is refused (fails closed)",
+    "cut_not_ready": "the request is not an executed cut",
+    "cut_too_large": "the cut's files are larger than an inline snapshot allows (16 MiB)",
+    "dated_rows_invalid": "the cut's files fail the dated-rows checks",
     CURSOR_MOVED: "the data state changed since as_of_cursor; read again without it",
     CURSOR_UNSTABLE: "the data state kept changing during the read; retry",
 }
@@ -108,6 +137,7 @@ class ProposeCut(_In):
     fields: Annotated[list[Name], Field(min_length=1, max_length=1000)] | None = None
     entities: Annotated[list[Name], Field(min_length=1, max_length=10_000)] | None = None
     event_bound: Day | Instant | None = None
+    event_floor: Day | Instant | None = None
 
     @model_validator(mode="after")
     def _shape(self) -> ProposeCut:
@@ -122,6 +152,7 @@ class ProposeCut(_In):
                 self.fields,
                 self.entities,
                 self.event_bound,
+                self.event_floor,
             )
         ):
             raise ValueError("a log export takes only connector_id")
@@ -130,6 +161,97 @@ class ProposeCut(_In):
                 check_event_bound(self.event_bound)
             except DatedRowError as error:
                 raise ValueError(str(error)) from None
+        if self.event_floor is not None:
+            try:
+                check_event_floor(self.event_floor, self.event_bound)
+            except DatedRowError as error:
+                raise ValueError(str(error)) from None
+        return self
+
+
+FieldList = Annotated[list[Name], Field(min_length=1, max_length=1000)]
+FoldRole = Literal["train", "test", "sealed", "pre_test"]
+LockId = Annotated[str, StringConstraints(min_length=1, max_length=128)]
+
+
+class FoldCutFields(_In):
+    """Per-role ``fields`` (as in ``ProposeCut``); an absent role takes every field."""
+
+    train: FieldList | None = None
+    test: FieldList | None = None
+    sealed: FieldList | None = None
+    pre_test: FieldList | None = None
+
+
+class ProposeFoldCuts(_In):
+    """Derive every cut of a walk-forward plan from the module's locked plan, the named fold
+    locks and a pinned session list (ADR 0342). No field sets ``as_of``, ``event_bound`` or
+    ``event_floor``: the builder derives them. ``sessions`` must be strictly ascending real
+    days; their canonical bytes (compact JSON array plus newline) must hash to the plan's
+    pin named ``sessions_pin``. ``sealed_as_of`` is required exactly when ``sealed`` is a
+    role, ``pre_test_last`` exactly when ``pre_test`` is."""
+
+    connector_id: ConnectorId
+    module_id: Name
+    split_lock_ids: Annotated[list[LockId], Field(min_length=1, max_length=64)]
+    sessions: Annotated[list[Day], Field(min_length=1, max_length=20_000)]
+    sessions_pin: Name
+    roles: Annotated[list[FoldRole], Field(min_length=1, max_length=4)] = [
+        "train",
+        "test",
+        "sealed",
+    ]
+    fields: FoldCutFields = FoldCutFields()
+    entities: Annotated[list[Name], Field(min_length=1, max_length=10_000)] | None = None
+    recorded_by: Instant | None = None
+    sealed_as_of: Instant | None = None
+    pre_test_last: Day | None = None
+    require_last_key: bool = False
+    last_key_fields: Annotated[list[Name], Field(min_length=1, max_length=16)] | None = None
+
+    @model_validator(mode="after")
+    def _shape(self) -> ProposeFoldCuts:
+        if len(set(self.split_lock_ids)) != len(self.split_lock_ids):
+            raise ValueError("split_lock_ids must be unique")
+        if len(set(self.roles)) != len(self.roles):
+            raise ValueError("roles must be unique")
+        if self.last_key_fields is not None and len(set(self.last_key_fields)) != len(
+            self.last_key_fields
+        ):
+            raise ValueError("last_key_fields must be unique")
+        for day in self.sessions:
+            try:
+                date.fromisoformat(day)
+            except ValueError:
+                raise ValueError(f"session {day} is not a real day") from None
+        if any(a >= b for a, b in zip(self.sessions, self.sessions[1:], strict=False)):
+            raise ValueError("sessions must be strictly ascending")
+        if ("sealed" in self.roles) != (self.sealed_as_of is not None):
+            raise ValueError("sealed_as_of is required exactly when sealed is a role")
+        if ("pre_test" in self.roles) != (self.pre_test_last is not None):
+            raise ValueError("pre_test_last is required exactly when pre_test is a role")
+        for name in ("sealed_as_of", "recorded_by"):
+            value = getattr(self, name)
+            if value is not None:
+                try:
+                    parse_utc(value, name=name)
+                except DatedRowError as error:
+                    raise ValueError(str(error)) from None
+        if self.pre_test_last is not None:
+            try:
+                date.fromisoformat(self.pre_test_last)
+            except ValueError:
+                raise ValueError("pre_test_last is not a real day") from None
+        extra = set(self.fields.model_dump(exclude_none=True)) - set(self.roles)
+        if extra:
+            raise ValueError(f"fields names a role that is not requested: {sorted(extra)}")
+        if self.last_key_fields is not None:
+            for role, names in self.fields.model_dump(exclude_none=True).items():
+                excluded = sorted(set(self.last_key_fields) - set(names))
+                if excluded:
+                    raise ValueError(
+                        f"last_key_fields names a field that fields.{role} excludes: {excluded}"
+                    )
         return self
 
 
@@ -227,6 +349,86 @@ class DataRequestReadOut(DataRequestOut):
     cursor: str
 
 
+class FoldCutCheckOut(_Out):
+    code: str
+    ok: bool
+    detail: str
+
+
+class FoldCutSpecOut(_Out):
+    name: str
+    role: FoldRole
+    lock_id: str | None = None
+    as_of: str
+    event_bound: str
+    event_floor: str | None = None
+    ceiling: str | None = None
+    declared_test_input: bool
+    clamped_by_sealed_window: bool
+    last_key: str
+
+
+class FoldCutSetOut(_Out):
+    plan_digest: str
+    sessions_sha256: str
+    cuts: list[FoldCutSpecOut]
+    requests: list[DataRequestOut] | None = None
+
+
+class FoldCutReadOut(FoldCutSpecOut):
+    request_id: str
+    request_digest: str
+    status: Literal["proposed", "running", "succeeded", "failed", "rejected"]
+    available_at: str | None = None
+    row_date_coverage: dict[str, Any] | None = None
+    last_key_covered: bool
+    checks: list[FoldCutCheckOut]
+    request_count: int
+
+
+class FoldCutSetReadOut(_Out):
+    plan_digest: str
+    sessions_sha256: str
+    cuts: list[FoldCutReadOut]
+    complete: bool
+    cursor: str
+
+
+class SealedWindowOut(_Out):
+    """A connector and the inclusive UTC days a locked plan seals. ``installed`` is false when
+    no available connector has this id: the window then seals nothing until one does (a
+    typo in the plan shows here). Only the instance owner also sees ``module_id`` and
+    ``experiment_id``; for everyone else they are absent, not null."""
+
+    connector_id: str
+    start: str
+    end: str
+    installed: bool
+    module_id: str | None = Field(default=None, description="Owner only.")
+    experiment_id: str | None = Field(default=None, description="Owner only.")
+
+    @model_serializer(mode="wrap")
+    def _omit_owner_fields(self, handler):
+        # Unannotated so the response schema keeps the fields (as ``ScoreBindingOut``).
+        data = handler(self)
+        for key in ("module_id", "experiment_id"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
+
+
+class SealedWindowRefusalOut(_Out):
+    code: str
+    detail: str
+
+
+class SealedWindowListOut(_Out):
+    windows: list[SealedWindowOut]
+    state: Literal["ok", "unreadable"]
+    refusal: SealedWindowRefusalOut | None = None
+    cursor: str
+
+
 class JournalOut(_Out):
     connector_id: str
     ingests: list[dict[str, Any]]
@@ -294,6 +496,27 @@ def data(request: Request) -> ResearchDataStore:
 Data = Annotated[ResearchDataStore, Depends(data)]
 
 
+def _fold_proposer(actor: Actor, store: Data) -> dict[str, Any]:
+    store.authorize_fold_cuts(actor, "propose")
+    return actor
+
+
+def _fold_reader(actor: Actor, store: Data) -> dict[str, Any]:
+    store.authorize_fold_cuts(actor, "read")
+    return actor
+
+
+def _data_reader(actor: Actor, store: Data) -> dict[str, Any]:
+    store.authorize(actor, "read")
+    return actor
+
+
+# Gates as dependencies: a refused caller gets 403 before body validation (ADR 0342).
+FoldProposer = Annotated[dict[str, Any], Depends(_fold_proposer)]
+FoldReader = Annotated[dict[str, Any], Depends(_fold_reader)]
+DataReader = Annotated[dict[str, Any], Depends(_data_reader)]
+
+
 def _result(value: tuple[int, dict[str, Any]]) -> JSONResponse:
     status, body = value
     return JSONResponse(status_code=status, content=body)
@@ -304,6 +527,10 @@ _READ_CONFLICTS = _conflicts(
     "connector_unknown", "data_not_configured", "data_config_invalid", *_PINNED
 )
 _PINNED_CONFLICTS = _conflicts(*_PINNED)
+_SEALED = ("sealed_window_refused", "plan_seal_unreadable")
+_EXPORT_CONFLICTS = _conflicts(
+    "cut_not_ready", "cut_too_large", "dated_rows_invalid", *_SEALED, *_PINNED
+)
 
 
 def _pinned(store: ResearchDataStore, read, as_of: str | None) -> dict[str, Any]:
@@ -351,6 +578,17 @@ def get_request(
     return _pinned(store, lambda: store.get_request(actor, request_id), as_of_cursor)
 
 
+@router.get("/data/sealed-windows", response_model=SealedWindowListOut, responses=_PINNED_CONFLICTS)
+def list_sealed_windows(
+    actor: DataReader, store: Data, as_of_cursor: AsOfCursor = None
+) -> dict[str, Any]:
+    """The connectors and inclusive UTC days locked plans seal (ADR 0345): no cut or export of
+    those rows leaves the data API. ``state`` ``unreadable`` (``plan_seal_unreadable``) means
+    every cut and export is refused. Only the instance owner sees ``module_id`` and
+    ``experiment_id``."""
+    return _pinned(store, lambda: store.sealed_windows_read(actor), as_of_cursor)
+
+
 @router.get("/data/journal/{connector_id}", response_model=JournalOut, responses=_READ_CONFLICTS)
 def read_journal(
     connector_id: ConnectorId, actor: Actor, store: Data, as_of_cursor: AsOfCursor = None
@@ -370,26 +608,28 @@ def verify_log(
 
 
 @router.get(
-    "/data/cuts/{request_id}/export", response_model=CutExportOut, responses=_PINNED_CONFLICTS
+    "/data/cuts/{request_id}/export", response_model=CutExportOut, responses=_EXPORT_CONFLICTS
 )
 def export_cut(
     request_id: RequestId, actor: Actor, store: Data, as_of_cursor: AsOfCursor = None
 ) -> dict[str, Any]:
     """The executed cut's ``dated-rows.json`` and ``dated-rows.jsonl``, ready to upload as an
-    inline snapshot (16 MiB at most; a chunked dated-rows snapshot is refused at admission)."""
+    inline snapshot (16 MiB at most; a chunked dated-rows snapshot is refused at admission).
+    A cut of a connector a locked plan seals leaves only when its verified ``event_bound`` or
+    ``event_floor`` clears every sealed window (ADR 0345); a cut made before the lock too."""
     return _pinned(store, lambda: store.cut_files(actor, request_id), as_of_cursor)
 
 
 @router.get(
     "/data/cuts/{request_id}/availability",
     response_model=CutAvailabilityOut,
-    responses=_PINNED_CONFLICTS,
+    responses=_EXPORT_CONFLICTS,
 )
 def cut_availability(
     request_id: RequestId, actor: Actor, store: Data, as_of_cursor: AsOfCursor = None
 ) -> dict[str, Any]:
     """The ``available_at`` admission will derive from this cut, and whether the cut's
-    ``log_head`` is in the connector's current chain."""
+    ``log_head`` is in the connector's current chain. Refused exactly as the export is."""
     return _pinned(store, lambda: store.cut_availability(actor, request_id), as_of_cursor)
 
 
@@ -433,12 +673,67 @@ def propose_ingest(body: ProposeIngest, actor: Actor, key: Key, store: Data) -> 
     "/data/cuts",
     status_code=201,
     response_model=DataRequestOut,
-    responses=_conflicts("connector_unknown", "connector_broken"),
+    responses=_conflicts("connector_unknown", "connector_broken", *_SEALED),
 )
 def propose_cut(body: ProposeCut, actor: Actor, key: Key, store: Data) -> JSONResponse:
-    """Propose a cut. Nothing is written until the instance owner executes it."""
+    """Propose a cut. Nothing is written until the instance owner executes it. For a connector
+    a locked plan seals, only an ``as_of_cut`` whose ``event_bound`` is before every sealed
+    window or whose ``event_floor`` is after it is accepted (ADR 0345)."""
     payload = body.model_dump(mode="json", exclude_none=True)
     return _result(store.propose_cut(actor, key, payload))
+
+
+_FOLD = {
+    **_conflicts(
+        "connector_unknown",
+        "connector_broken",
+        "plan_unresolvable",
+        "fold_cut_lock_not_policy_fold",
+        "fold_cut_sessions_mismatch",
+        "fold_cut_sessions_unpinned",
+        "fold_cut_reaches_sealed_window",
+        "fold_cut_sealed_incomplete",
+        "fold_cut_pre_test_reaches_test",
+        *_SEALED,
+    ),
+    404: {"model": RefusalOut, "description": "A named split lock was not found (`not_found`)."},
+}
+
+
+@router.post("/data/fold-cuts", status_code=201, response_model=FoldCutSetOut, responses=_FOLD)
+def propose_fold_cuts(
+    actor: FoldProposer, key: Key, body: ProposeFoldCuts, store: Data
+) -> JSONResponse:
+    """Propose every cut of a walk-forward plan at once: per fold lock a ``train`` and a
+    ``test`` cut, and a ``pre_test`` and a ``sealed`` cut, each with a derived ``as_of`` and
+    ``event_bound`` (ADR 0342). All rows are stored in one transaction, or none. Nothing is
+    written until the instance owner executes each request. Needs ``data:propose`` and, for
+    an agent, ``experiments:read``. A set with any cut that meets a window a locked plan seals
+    (such as ``sealed`` after the plan locks ``connectors``) is refused whole (ADR 0345)."""
+    payload = body.model_dump(mode="json", exclude_none=True)
+    return _result(store.propose_fold_cuts(actor, key, payload))
+
+
+@router.post("/data/fold-cuts/plan", response_model=FoldCutSetOut, responses=_FOLD)
+def plan_fold_cuts(actor: FoldReader, body: ProposeFoldCuts, store: Data) -> dict[str, Any]:
+    """Dry run of ``POST /data/fold-cuts``: the same derivation and refusals, nothing stored
+    (``requests`` is null). Needs ``data:read`` and, for an agent, ``experiments:read``."""
+    return store.plan_fold_cuts(actor, body.model_dump(mode="json", exclude_none=True))
+
+
+@router.get(
+    "/data/fold-cuts/{plan_digest}",
+    response_model=FoldCutSetReadOut,
+    responses=_PINNED_CONFLICTS,
+)
+def read_fold_cuts(
+    plan_digest: Digest, actor: DataReader, store: Data, as_of_cursor: AsOfCursor = None
+) -> dict[str, Any]:
+    """The proposed set's cuts with each one's best request (succeeded, running, proposed,
+    failed, rejected), ``available_at``, ``row_date_coverage``, ``last_key_covered`` and
+    checks (``fold_cut_manifest_mismatch``, ``fold_cut_availability_mismatch``,
+    ``fold_cut_last_key_missing``). Read from stored requests and results only."""
+    return _pinned(store, lambda: store.fold_cut_set(actor, plan_digest), as_of_cursor)
 
 
 _DECIDE = ("data_request_not_pending", "data_request_digest_stale")
@@ -481,12 +776,14 @@ def run_ingest(
         "connector_unknown",
         "connector_broken",
         "storage_unavailable",
+        *_SEALED,
     ),
 )
 def execute_cut(
     request_id: RequestId, body: DecideRequest, actor: Actor, key: Key, store: Data
 ) -> JSONResponse:
-    """Owner only. Writes the cut into a new directory and records its derived availability."""
+    """Owner only. Writes the cut into a new directory and records its derived availability.
+    The sealed-window check is repeated here; a refused cut stays ``proposed`` (ADR 0345)."""
     return _result(store.execute_cut(actor, key, request_id, body.model_dump(mode="json")))
 
 
@@ -658,6 +955,9 @@ declare_routes(
         "POST /data/availability-check": "read",
         "GET /data/connectors": "read",
         "POST /data/cuts": "propose",
+        "POST /data/fold-cuts": "propose",
+        "POST /data/fold-cuts/plan": "read",
+        "GET /data/fold-cuts/{plan_digest}": "read",
         "GET /data/cuts/{request_id}/availability": "read",
         "POST /data/cuts/{request_id}/execute": "owner",
         "GET /data/cuts/{request_id}/export": "read",
@@ -674,6 +974,7 @@ declare_routes(
         "GET /data/logs/{connector_id}/verify": "read",
         "GET /data/requests": "read",
         "GET /data/requests/{request_id}": "read",
+        "GET /data/sealed-windows": "read",
         "POST /data/requests/{request_id}/reject": "owner",
         "POST /data/requests/{request_id}/withdraw": "propose",
         "GET /data/snapshots/{snapshot_id}/availability": "read",

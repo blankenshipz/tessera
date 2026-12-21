@@ -50,6 +50,7 @@ from tessera_control.dated_rows import format_utc, parse_utc
 NEW_YORK = ZoneInfo("America/New_York")
 SOURCE = "historicaldata.net"
 ENTITY = "historicaldata.net:"
+LIFECYCLE_ENTITY = f"{ENTITY}lc:"
 COVERAGE_START = "2003-10-01"
 DAY_END = dtime(20, 0)  # end of the extended session, U.S. Eastern
 SETTLE_QUANTITIES = timedelta(days=28)  # "about two trading weeks", 15 trading days refetched
@@ -102,7 +103,13 @@ _SYMBOL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-]{0,31}$")
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _RATIO = r"[0-9]+(\.[0-9]+)?:[0-9]+(\.[0-9]+)?"
 _SPLIT = re.compile(rf"^{_RATIO}(\+{_RATIO})*$")
-_DIVIDEND_TYPE = re.compile(r"^[A-Z]{2,3}(:[A-Z]{3,7})?(\+[A-Z]{2,3}(:[A-Z]{3,7})?)*$")
+# dividend_type tokens (README daily column 16), joined by "+": a cash code (``CD`` regular,
+# ``SC`` special, other 2-3 letter codes), ``CUR:XXX`` (non-USD), ``ADJ:UNKNOWN`` (adjustment
+# availability) and ``ADJ:SPIN:n:d`` (a verified non-cash spin-off price factor n/d).
+_CASH_CODE = re.compile(r"^[A-Z]{2,3}$")
+_NOT_CASH = frozenset({"ADJ", "CUR"})  # prefixes of the ADJ:* and CUR:* tokens, never cash
+_CURRENCY = re.compile(r"^CUR:[A-Z]{3}$")
+_SPIN = re.compile(r"^ADJ:SPIN:([0-9]{1,9}):([0-9]{1,9})$")
 _SHA = re.compile(r"^[a-f0-9]{64}$")
 _NAME = re.compile(r"^[A-Za-z0-9._/-]{1,512}$")
 
@@ -144,10 +151,25 @@ def parse_file_name(name: str) -> FileName:
 
 
 def lifecycle_id(symbol: str, delisted_at: str | None) -> str:
-    """One entity per lifecycle: a reused symbol is never merged across companies."""
+    """The legacy (connector version 1-2) per-security entity: one per lifecycle, so a reused
+    symbol is never merged across companies. Its name carries the delisting date, which is
+    later knowledge for early rows, and it changes when a listed file is sealed; bars are now
+    written to ``opaque_lifecycle_id``. Kept to read logs written by earlier versions and as
+    the key of ``symbols.csv`` reference rows (all known at download)."""
     if not _SYMBOL.match(symbol or ""):
         raise ConnectorError("a symbol must be letters, digits, '.' or '-'")
     return f"{ENTITY}{symbol}" + (f"@delisted:{delisted_at}" if delisted_at else "")
+
+
+def opaque_lifecycle_id(symbol: str, first_date: str) -> str:
+    """The per-security bar entity (connector version 3): a hash of the file's symbol and
+    the date of its first row. It says nothing about the future (no delisting date, no
+    status) and stays the same when a listed file is later sealed as ``_delisted_``."""
+    if not _SYMBOL.match(symbol or ""):
+        raise ConnectorError("a symbol must be letters, digits, '.' or '-'")
+    _valid_date(first_date, "opaque_lifecycle_id")
+    digest = hashlib.sha256(f"hdnet-lc-v1|{symbol}|{first_date}".encode()).hexdigest()
+    return f"{LIFECYCLE_ENTITY}{digest[:16]}"
 
 
 def cross_section_entity(symbol: str) -> str:
@@ -427,11 +449,17 @@ def bar_observations(
     unfinished: str = "refuse",
     window: tuple[str, str] | None = None,
 ) -> Iterator[Observation]:
-    """Dated rows for one verified bar file (day or minute, per-security or cross-section)."""
+    """Dated rows for one verified bar file (day or minute, per-security or cross-section).
+
+    A per-security file writes its rows to ``opaque_lifecycle_id(symbol, first row date)``
+    and, on the same entity, ``lifecycle.file``, ``lifecycle.symbol`` and (for a delisted
+    file) ``lifecycle.delisted_at``, all known at download. Cross-section rows keep their
+    ``xs:`` entity."""
     named = parse_file_name(path)
     kind = Kind(named.grain, named.day is not None)
     downloaded = parse_utc(retrieved_at, name="retrieved_at")
     previous: dict[str, str] = {}
+    lifecycle: str | None = None
     for number, record in _records(content, kind.columns):
         where = f"{path} line {number}"
         stamp = record[kind.columns[0]]
@@ -458,7 +486,12 @@ def bar_observations(
             entity = cross_section_entity(symbol)
             order_key = symbol
         else:
-            entity = named.lifecycle
+            if lifecycle is None:
+                # The first row fixes the entity, whatever the window: a file read in parts,
+                # or later sealed as _delisted_, keeps one entity.
+                lifecycle = opaque_lifecycle_id(named.symbol or "", day)
+                yield from _lifecycle_observations(lifecycle, named, path, day, retrieved_at)
+            entity = lifecycle
             order_key = stamp
         if order_key <= previous.get("key", ""):
             raise ConnectorError(f"{where}: rows are not in ascending order without repeats")
@@ -505,6 +538,26 @@ def bar_observations(
             )
 
 
+def _lifecycle_observations(
+    entity: str, named: FileName, path: str, first_day: str, retrieved_at: str
+) -> Iterator[Observation]:
+    """What the delivery says about a lifecycle entity, known only when it was downloaded.
+    The file name (and so a delisting) can change on a later delivery: that is a new value
+    of the same row, never a different entity."""
+    facts = [("lifecycle.file", path), ("lifecycle.symbol", named.symbol or "")]
+    if named.delisted_at:
+        facts.append(("lifecycle.delisted_at", named.delisted_at))
+    for field_name, value in facts:
+        yield Observation(
+            entity=entity,
+            field=field_name,
+            event_time=f"{first_day}T00:00:00Z",
+            value=value,
+            source_known_at=retrieved_at,
+            attributes=(("source", SOURCE),),
+        )
+
+
 def _check_row(record: Mapping[str, str], where: str, kind: Kind, session: str | None) -> None:
     """The README's section 9 invariants that a parser can check row by row."""
     prices = [record[c] for c in PRICES]
@@ -528,11 +581,32 @@ def _check_row(record: Mapping[str, str], where: str, kind: Kind, session: str |
     split = record["split"]
     if split and not _SPLIT.match(split):  # I10
         raise ConnectorError(f"{where}: split must be from:to")
-    dividend, kind_text = record["dividend"], record["dividend_type"]
-    if kind_text and not _DIVIDEND_TYPE.match(kind_text):
-        raise ConnectorError(f"{where}: dividend_type is malformed")
-    cash_type = bool(kind_text) and kind_text != "ADJ:UNKNOWN"
-    if bool(dividend) != cash_type:  # I11 (ADJ:UNKNOWN alone is an availability tag)
+    dividend = record["dividend"]
+    cash_type = dividend_type_has_cash(record["dividend_type"], where)
+    if bool(dividend) != cash_type:  # I11 (ADJ:* and CUR:* alone are not a cash payment)
         raise ConnectorError(f"{where}: dividend and dividend_type disagree")
     if dividend:
         _number(dividend, where, positive=True)  # I12
+
+
+def dividend_type_has_cash(text: str, where: str = "dividend_type") -> bool:
+    """Check a ``dividend_type`` cell token by token; True when it names a cash payment.
+
+    Tokens are ``+``-joined: cash codes (``CD``, ``SC``, other 2-3 uppercase letters except
+    a bare ``ADJ`` or ``CUR``, which are refused),
+    ``CUR:XXX``, ``ADJ:UNKNOWN`` and ``ADJ:SPIN:n:d`` with ``n`` and ``d`` positive integers.
+    Only a cash code means a cash amount: ``ADJ:SPIN:3:4`` alone is a non-cash spin-off and
+    ``ADJ:UNKNOWN`` alone an availability tag. A blank cell is no event."""
+    if not text:
+        return False
+    cash = False
+    for token in text.split("+"):
+        if _CASH_CODE.match(token) and token not in _NOT_CASH:
+            cash = True
+        elif token == "ADJ:UNKNOWN" or _CURRENCY.match(token):
+            continue
+        else:
+            spin = _SPIN.match(token)
+            if spin is None or int(spin.group(1)) <= 0 or int(spin.group(2)) <= 0:
+                raise ConnectorError(f"{where}: dividend_type is malformed")
+    return cash

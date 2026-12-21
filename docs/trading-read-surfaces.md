@@ -190,6 +190,7 @@ authenticate with `--owner-header <file>`.
 | `tessera ledger budget <program_id>` | `GET /attempt-programs/{id}/budget` (includes N as `n_trials`) |
 | `tessera ledger attempts <program_id>` | `GET /attempt-programs/{id}/attempts` |
 | `tessera ledger scores <program_id>` / `score <program_id> <score_id>` | `GET /attempt-programs/{id}/scores` / `.../scores/{score_id}` |
+| `tessera ledger score-computes <program_id>` | `GET /attempt-programs/{id}/score-computes` (recorded gate computes, ADR 0344) |
 | `tessera ledger holdout-claims --project-id <id> [--partition-digest <d>]` | `GET /projects/{id}/holdout-claims` |
 | `tessera ledger campaign-holdout <campaign_id>` | `GET /campaigns/{id}/holdout` |
 | `tessera trading historicaldata-status <archive-path> [--state-dir <dir>]` | local only; no control-plane call |

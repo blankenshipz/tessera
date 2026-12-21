@@ -32,7 +32,11 @@ from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from typing import Any
 
-from tessera_trading_historicaldata.hdnet import COVERAGE_START
+from tessera_trading_historicaldata.hdnet import (
+    COVERAGE_START,
+    ENTITY,
+    LIFECYCLE_ENTITY,
+)
 
 from tessera_control.dated_rows import DatedRow, DatedRowLog
 
@@ -97,11 +101,44 @@ class Lifecycle:
     segment: tuple[str, str] | None = None
     flags: list[str] = field(default_factory=list)
     excluded: bool = False
+    # The opaque bar entity (historicaldata.net:lc:...) of the vendor day file, from the
+    # edges index (``vendor.price_entity``); a split piece inherits it from its file.
+    price_entity: str = ""
+    # The same for the lifecycle's minute file (``vendor.price_entity``, dimension ``1m``),
+    # when the library holds one: a minute file's first row can fall on another day, so its
+    # opaque entity can differ from the day file's.
+    minute_price_entity: str = ""
 
     @property
     def source_entity(self) -> str:
-        """The vendor lifecycle (and price-file entity) this lifecycle reads."""
+        """The vendor lifecycle (and legacy price-file entity) this lifecycle reads."""
         return self.vendor_entity or self.entity
+
+    @property
+    def price_entities(self) -> tuple[str, ...]:
+        """Every entity this lifecycle's daily bars may sit under, newest form first: the
+        indexed opaque lifecycle (archive connector version 3), then the legacy vendor
+        lifecycle (versions 1-2).
+
+        The opaque name is never guessed: the archive hashes the file's first row of any
+        kind (an event-only row included), which the index's first *priced* day does not
+        give. A lifecycle from an edges index without ``price_entity`` is flagged
+        ``price_entity_unindexed`` instead (``price_unindexed``); rebuild the index."""
+        opaque = self.price_entity
+        if opaque and opaque != self.source_entity:
+            return (opaque, self.source_entity)
+        return (self.source_entity,)
+
+    @property
+    def price_unindexed(self) -> bool:
+        """A vendor price file is indexed (``first_trade``) but its opaque bar entity is not
+        (an edges index older than v3): closes the archive wrote under connector version 3
+        cannot be found for it."""
+        return (
+            self.first_trade is not None
+            and not self.price_entity
+            and bool(_legacy_symbol(self.source_entity))
+        )
 
     def covers_prices_on(self, on: str) -> bool:
         return self.segment is None or self.segment[0] <= on <= self.segment[1]
@@ -296,6 +333,18 @@ def _rows(log: DatedRowLog | None, as_of: str | None) -> list[DatedRow]:
     return [view.row for view in log.as_of(as_of or FAR_FUTURE)]
 
 
+def _legacy_symbol(entity: str) -> str:
+    """``SYM`` of a legacy vendor entity ``historicaldata.net:SYM[@delisted:DATE]``; "" for
+    any other form (renamed rows, opaque entities)."""
+    if not entity.startswith(ENTITY) or entity.startswith(LIFECYCLE_ENTITY):
+        return ""
+    name = entity[len(ENTITY) :]
+    symbol, _, rest = name.partition("@")
+    if rest and not rest.startswith("delisted:"):
+        return ""
+    return symbol if ":" not in symbol else ""
+
+
 def read_lifecycles(rows: Iterable[DatedRow]) -> dict[str, Lifecycle]:
     found: dict[str, Lifecycle] = {}
     for row in rows:
@@ -317,6 +366,11 @@ def read_lifecycles(rows: Iterable[DatedRow]) -> dict[str, Lifecycle]:
             lc.history.append((str(row.value), event_day(row.event_time)))
         elif name == "delisted_at":
             lc.delisted_at = str(row.value)
+        elif name == "price_entity":
+            if row.dimension == "1m":
+                lc.minute_price_entity = str(row.value)
+            else:
+                lc.price_entity = str(row.value)
         elif name == "first_trade":
             lc.first_trade = Cited(row.value, row.known_at, attrs.get("cite", ""))
             lc.first_day = event_day(row.event_time)
@@ -980,6 +1034,9 @@ class SecurityMaster:
             flags = [*flags, "anchor_collision"]
         for lc in chain:
             flags = [*flags, *(f for f in lc.flags if f not in flags)]
+        if any(lc.price_unindexed for lc in chain) and "price_entity_unindexed" not in flags:
+            # Not an identity finding: the stored identity report and its guard are unchanged.
+            flags = [*flags, "price_entity_unindexed"]
         security = Security(sid, chain[0].anchor, chain, flags=list(flags))
         security.excluded = any(lc.excluded for lc in chain)
         ciks = [lc.cik for lc in chain if lc.cik is not None]

@@ -40,6 +40,9 @@ _READS = {
     ("data", "verify"),
     ("data", "export"),
     ("data", "availability"),
+    ("data", "plan-fold-cuts"),
+    ("data", "fold-cuts"),
+    ("data", "sealed-windows"),
     ("data", "licence-policies"),
     ("data", "licence-policy"),
     ("ledger", "programs"),
@@ -48,6 +51,7 @@ _READS = {
     ("ledger", "attempts"),
     ("ledger", "scores"),
     ("ledger", "score"),
+    ("ledger", "score-computes"),
     ("ledger", "holdout-claims"),
     ("ledger", "campaign-holdout"),
 }
@@ -154,6 +158,11 @@ def _add_data_commands(subcommands: argparse._SubParsersAction) -> None:
     )
     verbs = data.add_subparsers(dest="research_action", required=True)
     _common(verbs.add_parser("connectors", help="connectors, limits and secret names"))
+    _common(
+        verbs.add_parser(
+            "sealed-windows", help="connectors and days locked plans seal by date (ADR 0345)"
+        )
+    )
     requests = verbs.add_parser("requests", help="ingest and cut requests")
     requests.add_argument("--kind", choices=["ingest", "cut"])
     requests.add_argument(
@@ -181,7 +190,23 @@ def _add_data_commands(subcommands: argparse._SubParsersAction) -> None:
     cut.add_argument("--as-of", help="as_of instant (omit with --log-export)")
     cut.add_argument("--mode", choices=["latest", "vintages"])
     cut.add_argument("--log-export", action="store_true", help="every release, no as_of")
+    cut.add_argument("--event-bound", help="drop rows dated after this UTC day or ...Z instant")
+    cut.add_argument(
+        "--event-floor", help="drop rows dated before this UTC day or instant (needs a bound)"
+    )
     _common(cut, decision=True)
+    # The fold-cut builder (ADR 0342): derive every cut of a walk-forward plan.
+    fold = verbs.add_parser(
+        "propose-fold-cuts", help="propose every cut of a walk-forward plan (then `execute`)"
+    )
+    fold.add_argument("--request-json", required=True, help="the POST /data/fold-cuts body")
+    _common(fold, decision=True)
+    plan = verbs.add_parser("plan-fold-cuts", help="dry run of propose-fold-cuts; stores nothing")
+    plan.add_argument("--request-json", required=True, help="the POST /data/fold-cuts body")
+    _common(plan)
+    fold_read = verbs.add_parser("fold-cuts", help="a proposed fold-cut set and its checks")
+    fold_read.add_argument("plan_digest")
+    _common(fold_read)
     for name, text in (
         ("run", "run a proposed ingest"),
         ("execute", "execute a proposed cut"),
@@ -211,6 +236,8 @@ def _data_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bo
     action = arguments.research_action
     if action == "connectors":
         return "GET", "/data/connectors", None, False
+    if action == "sealed-windows":
+        return "GET", "/data/sealed-windows", None, False
     if action == "requests":
         query = "&".join(
             f"{name}={value}"
@@ -262,7 +289,20 @@ def _data_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bo
             body["as_of"] = arguments.as_of
         if arguments.mode:
             body["mode"] = arguments.mode
+        if arguments.event_bound:
+            body["event_bound"] = arguments.event_bound
+        if arguments.event_floor:
+            body["event_floor"] = arguments.event_floor
         return "POST", "/data/cuts", body, True
+    if action in ("propose-fold-cuts", "plan-fold-cuts"):
+        request = json.loads(arguments.request_json)
+        if not isinstance(request, dict):
+            raise ValueError("request must be a JSON object")
+        if action == "plan-fold-cuts":
+            return "POST", "/data/fold-cuts/plan", request, False
+        return "POST", "/data/fold-cuts", request, True
+    if action == "fold-cuts":
+        return "GET", "/data/fold-cuts/" + quote(arguments.plan_digest, safe=""), None, False
     body = {"expected_request_digest": arguments.expected_request_digest}
     if arguments.rationale:
         body["rationale"] = arguments.rationale
@@ -292,6 +332,7 @@ def _add_ledger_reads(subcommands: argparse._SubParsersAction) -> None:
         ("budget", "spent and remaining ErrorBudget slices and the attempt count N"),
         ("attempts", "the program's attempt ledger entries"),
         ("scores", "the program's recorded scores"),
+        ("score-computes", "the program's recorded gate computes (ADR 0344)"),
     ):
         sub = verbs.add_parser(name, help=text)
         sub.add_argument("program_id")
@@ -322,7 +363,7 @@ def _ledger_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, 
     path = "/attempt-programs"
     if action != "programs":
         path += "/" + quote(arguments.program_id, safe="")
-    if action in {"budget", "attempts", "scores"}:
+    if action in {"budget", "attempts", "scores", "score-computes"}:
         path += "/" + action
     if action == "score":
         path += "/scores/" + quote(arguments.score_id, safe="")

@@ -43,6 +43,7 @@ import re
 import sqlite3
 from typing import Any
 
+from .campaign_models import KEY_PATTERN
 from .gate_evidence_splits import verified_lock_members
 from .research_checks import (
     PURGED_WALK_FORWARD,
@@ -89,8 +90,46 @@ def _holdout_claim_scope(value: Any) -> str | None:
     return value
 
 
-def declared_split_policy(connection: sqlite3.Connection, module_id: str | None) -> dict[str, Any]:
-    """The pinned module's declared split parameters, read through its locked plan."""
+_METRIC_NAME = re.compile(r"[a-z][a-z0-9_.]{0,63}")
+_INPUT_NAME = re.compile(KEY_PATTERN)
+
+
+def _names(value: Any, pattern: re.Pattern[str], low: int, high: int) -> list[str] | None:
+    """``value`` as a list of ``low``..``high`` distinct names matching ``pattern``, else
+    ``None``."""
+    if not isinstance(value, list) or not low <= len(value) <= high:
+        return None
+    if not all(isinstance(item, str) and pattern.fullmatch(item) for item in value):
+        return None
+    return list(value) if len(set(value)) == len(value) else None
+
+
+def _holdout_statistic(value: Any) -> dict[str, Any] | None:
+    """The plan's optional sealed-holdout statistic (ADR 0343): the one metric that is the
+    holdout statistic, 0-8 further metrics the stage may report, and 1-8 model input names.
+    Absent is None; anything else malformed fails closed. ``report`` reads as ``[]`` when
+    the plan omits it."""
+    if value is None:
+        return None
+    malformed = _fail("split_policy_unavailable", "the sealed holdout statistic is malformed")
+    if not isinstance(value, dict) or set(value) - {"metric", "report", "model_inputs"}:
+        raise malformed
+    metric = value.get("metric")
+    report = _names(value.get("report", []), _METRIC_NAME, 0, 8)
+    models = _names(value.get("model_inputs"), _INPUT_NAME, 1, 8)
+    if (
+        not isinstance(metric, str)
+        or _METRIC_NAME.fullmatch(metric) is None
+        or report is None
+        or metric in report
+        or models is None
+    ):
+        raise malformed
+    return {"metric": metric, "report": report, "model_inputs": models}
+
+
+def _policy_hook_output(connection: sqlite3.Connection, module_id: str | None) -> Any:
+    """The raw output of the pinned module's ``split_policy`` hook over its locked plan."""
     from .research_experiments import locked_experiment_extension
     from .research_module_state import enabled_rows
     from .research_modules import get_module
@@ -115,7 +154,41 @@ def declared_split_policy(connection: sqlite3.Connection, module_id: str | None)
         return locked_experiment_extension(connection, experiment_id, content_digest, namespace)
 
     try:
-        policy = hook(config, resolve=resolve)
+        return hook(config, resolve=resolve)
+    except Exception as error:  # noqa: BLE001 - any failure to read the plan fails closed
+        raise _fail("split_policy_unavailable", str(error)[:200]) from None
+
+
+def declared_test_input_tail(
+    connection: sqlite3.Connection, module_id: str | None
+) -> tuple[int, int] | None:
+    """``(tail_days, label_horizon_sessions)`` the pinned module's plan declares, or None when
+    it declares no tail (ADR 0342).
+
+    Unlike availability's lenient reader, this fails closed: a module, hook or plan that
+    cannot be read, a policy that is not purged walk-forward, a malformed tail or horizon,
+    and a tail above ``MAX_TAIL_DAYS`` all raise ``RequiredCheckRefused``."""
+    from .fold_input_tail import MAX_TAIL_DAYS, declared_plan_tail
+
+    policy = _policy_hook_output(connection, module_id)
+    if not isinstance(policy, dict) or policy.get("kind") != KIND:
+        raise _fail("split_policy_unavailable", "the declared policy is not purged walk-forward")
+    try:
+        tail = declared_plan_tail(policy)
+    except ValueError as error:
+        raise _fail("split_policy_unavailable", str(error)[:200]) from None
+    if tail is not None and tail[0] > MAX_TAIL_DAYS:
+        raise _fail(
+            "split_policy_unavailable",
+            f"the declared tail {tail[0]} exceeds {MAX_TAIL_DAYS} days",
+        )
+    return tail
+
+
+def declared_split_policy(connection: sqlite3.Connection, module_id: str | None) -> dict[str, Any]:
+    """The pinned module's declared split parameters, read through its locked plan."""
+    policy = _policy_hook_output(connection, module_id)
+    try:
         embargo = int(policy["embargo_sessions"])
         horizon = int(policy["label_horizon_sessions"])
     except Exception as error:  # noqa: BLE001 - any failure to read the plan fails closed
@@ -136,6 +209,8 @@ def declared_split_policy(connection: sqlite3.Connection, module_id: str | None)
     return {
         "holdout_snapshot": _holdout_snapshot_pin(policy["holdout"].get("snapshot")),
         "holdout_claim_scope": _holdout_claim_scope(policy["holdout"].get("claim_scope")),
+        # None unless the plan declares ``sealed_holdout.statistic`` (ADR 0343).
+        "holdout_statistic": _holdout_statistic(policy["holdout"].get("statistic")),
         "embargo_sessions": embargo,
         "label_horizon_sessions": horizon,
         "holdout_window": window,

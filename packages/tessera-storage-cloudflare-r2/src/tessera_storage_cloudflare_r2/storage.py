@@ -14,6 +14,15 @@ The data API, the connector kit and admission keep working on local files exactl
 * **publish_cut** (after a cut): every cut file and an ``_index.json`` of their sha256s are
   created write-once; an existing object with a different digest fails closed.
 
+**Licensed data never goes through this provider.** Before any request, ``sync_connector``
+and the read-through of a log or custody directory refuse a connector whose declared licence
+label (``Connector.licence_label``) is licensed or cannot be classified, and ``publish_cut``
+refuses a cut whose manifest is missing, names no source, or names a licensed,
+unclassifiable or unreadable source; a pulled cut is checked the same way before it is
+written locally. ``has_log`` (remote HEAD) and ``verify_connector`` (remote GET) apply the
+same connector check before any request. Licensed data is placed only
+through ``platform.artifacts`` under an owner-approved licence policy.
+
 Key layout (deterministic, opaque, no secrets)::
 
     <prefix>/v1/logs/<connector>/rows.jsonl
@@ -33,9 +42,11 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from tessera_control import platform_artifacts_storage
 from tessera_control.connector_kit import INGEST_JOURNAL, RAW_INDEX, RawCustody
 from tessera_control.dated_data_store import LocalDatedDataStorage
-from tessera_control.dated_rows import DatedRowLog
+from tessera_control.dated_rows import CUT_MANIFEST, DatedRowLog
+from tessera_control.licensed_labels import is_licensed_label
 
 from .client import R2Client, R2StorageError
 
@@ -44,6 +55,44 @@ CUT_INDEX = "_index.json"
 _FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA = re.compile(r"^[a-f0-9]{64}$")
 JOURNALS = (INGEST_JOURNAL, RAW_INDEX)
+LICENSED_REFUSAL = "licensed data is placed only through platform.artifacts"
+
+
+def _connector_is_unlicensed(connector_id: str) -> bool:
+    """True only when the installed connector declares an unlicensed label. An unknown or
+    broken connector cannot be classified: False (fail closed)."""
+    try:
+        label = platform_artifacts_storage.declared_licence_label(connector_id)
+    except Exception:  # noqa: BLE001 - unclassifiable data is never replicated
+        return False
+    return not is_licensed_label(label)
+
+
+def _cut_sources_unlicensed(manifest: Path) -> bool:
+    """True only when the cut manifest names at least one source and every source is
+    unlicensed and classifiable. No manifest, no ``sources`` key, an empty ``sources`` list
+    (a cut written through the library API with ``sources=()``, or an older cut), an
+    unreadable or malformed manifest: False (fail closed, nothing is known about the rows)."""
+    if not manifest.is_file():
+        return False
+    try:
+        document = json.loads(manifest.read_bytes())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(document, dict):
+        return False
+    sources = document.get("sources")
+    if not isinstance(sources, list) or not sources:
+        return False
+    for source in sources:
+        if not isinstance(source, dict):
+            return False
+        cid, label = source.get("connector_id"), source.get("licence_label")
+        if not isinstance(cid, str) or not isinstance(label, str) or is_licensed_label(label):
+            return False
+        if not _connector_is_unlicensed(cid):
+            return False
+    return True
 
 
 def _sha(content: bytes) -> str:
@@ -84,15 +133,22 @@ class R2DatedDataStorage(LocalDatedDataStorage):
 
     # -- DatedDataStorage (read-through) -----------------------------------------------------
 
+    def _require_unlicensed(self, op: str, connector_id: str) -> None:
+        if not _connector_is_unlicensed(connector_id):
+            raise R2StorageError(op, connector_id, LICENSED_REFUSAL)
+
     def log(self, connector_id: str) -> DatedRowLog:
         path = self.root / "logs" / self._connector(connector_id) / "rows.jsonl"
-        if not path.exists() and self.client.head(self._log_key(connector_id)) is not None:
-            _write_atomic(path, self.client.get(self._log_key(connector_id)))
+        if not path.exists():
+            self._require_unlicensed("pull", connector_id)
+            if self.client.head(self._log_key(connector_id)) is not None:
+                _write_atomic(path, self.client.get(self._log_key(connector_id)))
         return super().log(connector_id)
 
     def has_log(self, connector_id: str) -> bool:
         if super().has_log(connector_id):
             return True
+        self._require_unlicensed("head", connector_id)
         return self.client.head(self._log_key(connector_id)) is not None
 
     def custody(self, connector_id: str) -> RawCustody:
@@ -108,6 +164,7 @@ class R2DatedDataStorage(LocalDatedDataStorage):
         return directory
 
     def _pull_custody(self, cid: str, directory: Path) -> None:
+        self._require_unlicensed("pull", cid)
         present = {n: self.client.head(self._custody_key(cid, n)) for n in JOURNALS}
         if not any(present.values()):
             return
@@ -135,6 +192,8 @@ class R2DatedDataStorage(LocalDatedDataStorage):
             for name, digest in files.items():
                 content = self.client.get(self._cut_key(cut_id, name), expected_sha256=digest)
                 (staging / name).write_bytes(content)
+            if not _cut_sources_unlicensed(staging / CUT_MANIFEST):
+                raise R2StorageError("pull", cut_id, LICENSED_REFUSAL)
             os.replace(staging, directory)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
@@ -210,6 +269,7 @@ class R2DatedDataStorage(LocalDatedDataStorage):
         """Push one connector's custody and row log. Order: blobs, journals, log, so a
         remote journal or log never references bytes the remote does not hold."""
         cid = self._connector(connector_id)
+        self._require_unlicensed("sync", cid)
         stats = {"objects_written": 0, "bytes_written": 0}
         directory = self.root / "custody" / cid
         index_path = directory / RAW_INDEX
@@ -243,6 +303,8 @@ class R2DatedDataStorage(LocalDatedDataStorage):
 
     def publish_cut(self, cut_id: str) -> dict[str, Any]:
         directory = super().cut_directory(cut_id)
+        if not _cut_sources_unlicensed(directory / CUT_MANIFEST):
+            raise R2StorageError("publish", cut_id, LICENSED_REFUSAL)
         stats = {"objects_written": 0, "bytes_written": 0}
         files = []
         for path in sorted(directory.iterdir()):
@@ -260,6 +322,7 @@ class R2DatedDataStorage(LocalDatedDataStorage):
     def verify_connector(self, connector_id: str) -> dict[str, Any]:
         """Hashed read of the remote log, compared with the local working copy."""
         cid = self._connector(connector_id)
+        self._require_unlicensed("verify", cid)
         remote = self.client.get(self._log_key(cid))
         local_path = self.root / "logs" / cid / "rows.jsonl"
         local = local_path.read_bytes() if local_path.exists() else b""

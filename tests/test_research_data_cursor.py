@@ -100,3 +100,35 @@ def test_mcp_data_reads_pin_and_relay_cursor_moved(tmp_path):
     _ingest(client, owner, "p2")
     with pytest.raises(ControlRefusal, match="cursor_moved"):
         asyncio.run(control.data_request(row["id"], as_of_cursor=cursor))
+
+
+def test_a_lock_that_seals_a_window_moves_the_cursor(tmp_path, monkeypatch):
+    """ADR 0345: the sealed-window set is part of the data revision, so a pinned read taken
+    before a lock answers ``cursor_moved``; unreadable windows move it to a fixed marker."""
+    from synthetic_module_fixture import install_synthetic
+    from test_sealed_window_by_date import lock
+
+    from tessera_control import research_modules
+
+    install_synthetic(monkeypatch)
+    try:
+        env, client, owner, reader, row, cut = _executed(tmp_path)
+        before = client.get("/data/connectors", headers=reader).json()["cursor"]
+        lock(env, connectors=None)  # a plan that seals no window leaves the cursor alone
+        assert client.get("/data/connectors", headers=reader).json()["cursor"] == before
+        lock(env)
+        for path in ("/data/connectors", f"/data/requests/{row['id']}", "/data/sealed-windows"):
+            moved = client.get(f"{path}?as_of_cursor={before}", headers=reader)
+            assert moved.status_code == 409 and moved.json()["code"] == "cursor_moved", path
+        sealed = client.get("/data/sealed-windows", headers=reader).json()
+        assert sealed["cursor"] != before and len(sealed["windows"]) == 1
+        module = __import__("synthetic_research_module")
+        monkeypatch.setattr(module, "plan_sealed_windows", lambda extension: None)
+        broken = client.get("/data/sealed-windows", headers=reader).json()
+        assert broken["state"] == "unreadable" and broken["cursor"] != sealed["cursor"]
+        again = client.get(f"/data/sealed-windows?as_of_cursor={broken['cursor']}", headers=reader)
+        assert again.status_code == 200 and again.json() == broken
+        refused = client.get(f"/data/cuts/{cut['id']}/export", headers=reader)
+        assert refused.json()["code"] == "plan_seal_unreadable"
+    finally:
+        research_modules._DISCOVERY.clear()

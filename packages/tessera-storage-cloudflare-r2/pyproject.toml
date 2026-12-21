@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tessera-storage-cloudflare-r2"
-version = "0.1.0"
+version = "0.1.1"
 description = "Tessera research-data storage provider for Cloudflare R2 (S3-compatible, SigV4). Optional; not part of tessera-control."
 requires-python = ">=3.11"
 license = "MIT"

@@ -33,6 +33,9 @@ from tessera_trading_historicaldata.hdnet import (  # noqa: E402
     DAY_COLUMNS,
     MINUTE_COLUMNS,
     SYMBOLS_COLUMNS,
+    dividend_type_has_cash,
+    lifecycle_id,
+    opaque_lifecycle_id,
     parse_file_name,
 )
 
@@ -321,7 +324,7 @@ def test_day_by_symbol_rows_are_point_in_time(tmp_path):
         "historicaldata-archive:day_by_symbol/KO_day.csv",
     ]
     rows = _rows(log)
-    ko, day = "historicaldata.net:KO", "2022-09-15T00:00:00Z"
+    ko, day = opaque_lifecycle_id("KO", "2022-09-14"), "2022-09-15T00:00:00Z"
     # Raw prices: known at 20:00 New York on the day (EDT -> 00:00Z next day).
     assert rows[(ko, "close", day)].known_at == "2022-09-16T00:00:00Z"
     assert rows[(ko, "close", day)].value == 59.53 and rows[(ko, "close", day)].dimension == "1d"
@@ -346,9 +349,15 @@ def test_reused_ticker_keeps_two_separate_lifecycles(tmp_path):
     report, log, _ = _run(connector, {"paths": paths}, tmp_path)
     assert report.status == "appended", report.error
     entities = {r.entity for r in log.rows()}
-    assert entities == {"historicaldata.net:TWTR@delisted:2022-10-31", "historicaldata.net:TWTR"}
-    old = [r for r in log.rows() if r.entity.endswith("@delisted:2022-10-31")]
+    first, second = (
+        opaque_lifecycle_id("TWTR", "2022-10-26"),
+        opaque_lifecycle_id("TWTR", "2024-01-02"),
+    )
+    assert entities == {first, second}
+    old = [r for r in log.rows() if r.entity == first]
     assert {r.event_time[:10] for r in old} == {"2022-10-26", "2022-10-27"}
+    delisted = [r for r in log.rows() if r.field == "lifecycle.delisted_at"]
+    assert [(r.entity, r.value) for r in delisted] == [(first, "2022-10-31")]
 
 
 def test_symbols_csv_keeps_one_entity_per_lifecycle(tmp_path):
@@ -448,13 +457,16 @@ def test_minute_bars_known_at_bar_close_with_sessions_and_event_markers(tmp_path
     report, log, _ = _run(connector, {"paths": ["minute_by_symbol/KO_minute.csv"]}, tmp_path)
     assert report.status == "appended", report.error
     rows = _rows(log)
-    ko = "historicaldata.net:KO"
+    ko = opaque_lifecycle_id("KO", "2022-09-10")  # the event marker is the first row
     reg = rows[(ko, "close", "2022-09-15T13:30:00Z")]  # 09:30 EDT
     assert reg.known_at == "2022-09-15T13:31:00Z" and reg.dimension == "1m"
     assert dict(reg.attributes) == {"session": "reg"}
     assert rows[(ko, "volume", "2022-09-15T13:30:00Z")].known_at == "2022-10-14T00:00:00Z"
     assert not any(field == "vwap" for _e, field, _t in rows)  # blank in every minute row
     event = [r for r in log.rows() if dict(r.attributes) == {"session": "event"}]
+    assert rows[(ko, "lifecycle.file", "2022-09-10T00:00:00Z")].value == (
+        "minute_by_symbol/KO_minute.csv"
+    )
     assert {r.field for r in event} == {"dividend", "dividend_type"}
     assert event[0].event_time == "2022-09-10T04:00:00Z"
 
@@ -466,8 +478,15 @@ def test_window_filters_rows(tmp_path):
         "window": {"start": "2022-09-15", "end": "2022-09-15"},
     }
     report, log, _ = _run(connector, request, tmp_path)
-    assert {r.event_time for r in log.rows() if r.entity == "historicaldata.net:KO"} == {
-        "2022-09-15T00:00:00Z"
+    bars = [r for r in log.rows() if not r.field.startswith("lifecycle.")]
+    assert {r.event_time for r in bars} == {"2022-09-15T00:00:00Z"}
+    # The entity comes from the file's first row even when the window skips it; the
+    # lifecycle rows describe the file (known at download), whatever the window.
+    ko = opaque_lifecycle_id("KO", "2022-09-14")
+    assert {r.entity for r in log.rows()} == {ko}
+    assert {(r.field, r.known_at) for r in log.rows() if r.field.startswith("lifecycle.")} == {
+        ("lifecycle.file", NOW),
+        ("lifecycle.symbol", NOW),
     }
 
 
@@ -642,8 +661,8 @@ def test_per_symbol_sync_fetches_every_lifecycle_separately(tmp_path):
         "day_by_symbol/TWTR_day_delisted_2022-10-31.csv",
     ]
     assert {r.entity for r in log.rows()} == {
-        "historicaldata.net:TWTR",
-        "historicaldata.net:TWTR@delisted:2022-10-31",
+        opaque_lifecycle_id("TWTR", "2024-01-02"),
+        opaque_lifecycle_id("TWTR", "2022-10-26"),
     }
 
 
@@ -907,3 +926,362 @@ def test_an_event_bounded_cut_of_an_archive_ingest_excludes_rows_after_the_bound
     dated = {(row["field"], row["event_time"][:10]) for row in rows}
     assert ("close", "2026-12-31") in dated and ("volume", "2026-12-31") in dated
     assert all(row["event_time"][:10] <= "2026-12-31" for row in rows)
+
+
+# -- dividend_type tokens (H-1) ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "cash"),
+    [
+        ("", False),
+        ("CD", True),
+        ("SC+CD", True),
+        ("LI", True),
+        ("CUR:CAD+CD", True),
+        ("CD+CUR:CAD", True),
+        ("ADJ:UNKNOWN", False),
+        ("CD+ADJ:UNKNOWN", True),
+        ("ADJ:SPIN:3:4", False),
+        ("CD+ADJ:SPIN:10:11", True),
+        ("CUR:CAD", False),
+    ],
+)
+def test_dividend_type_tokens_are_parsed_and_only_cash_codes_need_an_amount(text, cash):
+    assert dividend_type_has_cash(text) is cash
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ADJ:SPIN:0:1",
+        "ADJ:SPIN:1:0",
+        "ADJ:SPIN:-1:2",
+        "ADJ:SPIN:3",
+        "ADJ:SPIN:3:4:5",
+        "ADJ:SPIN:a:b",
+        "ADJ:SPLIT",
+        "ADJ",  # a bare prefix is not a cash code
+        "CUR",
+        "CD+ADJ",
+        "CUR:CA",
+        "CUR:cad",
+        "cd",
+        "CDXX",
+        "CD+",
+        "+CD",
+        "CD++SC",
+    ],
+)
+def test_malformed_dividend_type_tokens_are_refused(text):
+    with pytest.raises(ConnectorError, match="dividend_type is malformed"):
+        dividend_type_has_cash(text)
+
+
+def test_spin_off_rows_ingest_with_and_without_a_cash_dividend(tmp_path):
+    rows = [
+        _bad_day(dividend_type="ADJ:SPIN:3:4"),  # a non-cash spin-off: no amount
+        _bad_day(date="2022-09-15", dividend="0.25", dividend_type="CD+ADJ:SPIN:10:11"),
+        _bad_day(date="2022-09-16", dividend="0.1", dividend_type="CUR:CAD+CD"),
+        _bad_day(date="2022-09-19", dividend_type="ADJ:UNKNOWN"),
+    ]
+    connector = _archive(tmp_path, by_symbol={"KO_day.csv": _csv(DAY_COLUMNS, rows)})
+    report, log, _ = _run(connector, {"paths": ["day_by_symbol/KO_day.csv"]}, tmp_path)
+    assert report.status == "appended", report.error
+    values = {(r.field, r.event_time[:10]): r.value for r in log.rows()}
+    assert values[("dividend_type", "2022-09-14")] == "ADJ:SPIN:3:4"
+    assert ("dividend", "2022-09-14") not in values  # blank: never a zero dividend
+    assert values[("dividend_type", "2022-09-15")] == "CD+ADJ:SPIN:10:11"
+    assert values[("dividend", "2022-09-15")] == 0.25
+    assert values[("dividend", "2022-09-16")] == 0.1
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"dividend_type": "ADJ:SPIN:0:1"}, "dividend_type is malformed"),
+        ({"dividend": "0.5", "dividend_type": "ADJ:SPIN:3:4"}, "disagree"),
+        ({"dividend_type": "CD+ADJ:SPIN:10:11"}, "disagree"),
+        ({"dividend": "0.5", "dividend_type": "CUR:CAD"}, "disagree"),
+    ],
+)
+def test_spin_off_rows_that_contradict_the_amount_halt(tmp_path, changes, message):
+    connector = _archive(
+        tmp_path, by_symbol={"KO_day.csv": _csv(DAY_COLUMNS, [_bad_day(**changes)])}
+    )
+    report, log, _ = _run(connector, {"paths": ["day_by_symbol/KO_day.csv"]}, tmp_path)
+    assert report.status == "halted" and message in report.error, report.error
+    assert list(log.rows()) == []
+
+
+# -- opaque lifecycle entities (H-2) -----------------------------------------------------------
+
+
+def test_opaque_lifecycle_id_is_the_published_hash():
+    expected = hashlib.sha256(b"hdnet-lc-v1|TWTR|2013-11-07").hexdigest()[:16]
+    assert opaque_lifecycle_id("TWTR", "2013-11-07") == f"historicaldata.net:lc:{expected}"
+    assert opaque_lifecycle_id("TWTR", "2013-11-07") != opaque_lifecycle_id("TWTR", "2024-01-02")
+    # The legacy form stays available for logs written by connector versions 1-2.
+    assert lifecycle_id("TWTR", "2022-10-31") == "historicaldata.net:TWTR@delisted:2022-10-31"
+    for symbol, first in (("", "2013-11-07"), ("A_B", "2013-11-07"), ("TWTR", "2013-13-01")):
+        with pytest.raises(ConnectorError):
+            opaque_lifecycle_id(symbol, first)
+
+
+def test_a_listed_file_and_its_sealed_copy_share_one_entity(tmp_path):
+    """The vendor later re-files a listed lifecycle as ``_delisted_``: same symbol, same
+    first row, so the same entity; the delisting is known only from that later download."""
+    listed = _csv(DAY_COLUMNS, [_day("2022-10-26", "52.0", "53.0", "51.0", "52.5", "300")])
+    sealed = _csv(
+        DAY_COLUMNS,
+        [
+            _day("2022-10-26", "52.0", "53.0", "51.0", "52.5", "300"),
+            _day("2022-10-27", "53.0", "54.0", "52.0", "53.7", "400"),
+        ],
+    )
+    first_download, later_download = "2022-10-27T12:00:00Z", "2022-11-15T12:00:00Z"
+    log, custody = DatedRowLog(tmp_path / "l.jsonl"), RawCustody(tmp_path / "raw")
+    a = HistoricalDataArchiveConnector(
+        local_root=_library(tmp_path / "a", by_symbol={"SYNB_day.csv": listed}, minute=False)
+    )
+    report = ingest(
+        a,
+        {"paths": ["day_by_symbol/SYNB_day.csv"]},
+        log=log,
+        custody=custody,
+        clock=Clock(first_download),
+    )
+    assert report.status == "appended", report.error
+    name = "SYNB_day_delisted_2022-10-31.csv"
+    b = HistoricalDataArchiveConnector(
+        local_root=_library(tmp_path / "b", by_symbol={name: sealed}, minute=False)
+    )
+    report = ingest(
+        b,
+        {"paths": [f"day_by_symbol/{name}"]},
+        log=log,
+        custody=custody,
+        clock=Clock(later_download),
+    )
+    assert report.status == "appended", report.error
+    entity = opaque_lifecycle_id("SYNB", "2022-10-26")
+    assert {r.entity for r in log.rows()} == {entity}
+    anchor = "2022-10-26T00:00:00Z"
+    # Lifecycle metadata is known only at each download, never earlier.
+    early = {v.row.field: v.row.value for v in log.as_of(first_download)}
+    assert early["lifecycle.file"] == "day_by_symbol/SYNB_day.csv"
+    assert early["lifecycle.symbol"] == "SYNB"
+    assert "lifecycle.delisted_at" not in early
+    files = [r for r in log.rows() if r.field == "lifecycle.file"]
+    assert [(r.value, r.known_at) for r in files] == [
+        ("day_by_symbol/SYNB_day.csv", first_download),
+        (f"day_by_symbol/{name}", later_download),
+    ]
+    [delisted] = [r for r in log.rows() if r.field == "lifecycle.delisted_at"]
+    assert (delisted.entity, delisted.event_time, delisted.value, delisted.known_at) == (
+        entity,
+        anchor,
+        "2022-10-31",
+        later_download,
+    )
+    # Nothing in the entity name says the lifecycle ends.
+    assert "delisted" not in entity and "2022-10-31" not in entity
+
+
+def test_cross_section_rows_keep_their_own_entity(tmp_path):
+    connector = _archive(tmp_path)
+    report, log, _ = _run(connector, {"paths": ["day_by_date/2022-10-27_day.csv"]}, tmp_path)
+    assert report.status == "appended", report.error
+    assert not any(r.entity.startswith("historicaldata.net:lc:") for r in log.rows())
+    assert not any(r.field.startswith("lifecycle.") for r in log.rows())
+
+
+# -- the download link in HTTP client logs (F-3) -----------------------------------------------
+
+
+def test_the_download_link_never_reaches_debug_logs(tmp_path, caplog):
+    import logging
+
+    from tessera_control.connector_kit import RedactSecrets
+
+    caplog.set_level(logging.DEBUG)
+    connector, _ = _http(Delivery(DELIVERY), api_key="HeaderSecret0123456789")
+    report, _, _ = _run(connector, {"window": WINDOW}, tmp_path / "a", redact=(LINK,))
+    assert report.status == "appended", report.error
+    assert any(r.name == "httpx" for r in caplog.records)  # the client did log requests
+    assert "[redacted]" in caplog.text
+    secret_part = LINK.rsplit("/", 1)[1]
+    for text in (LINK, secret_part, "HeaderSecret0123456789"):
+        assert text not in caplog.text
+        for record in caplog.records:
+            assert text not in record.getMessage() and text not in repr(record.args)
+    for name in ("httpx", "httpcore", "httpcore.http11", "httpcore.connection"):
+        assert not any(isinstance(f, RedactSecrets) for f in logging.getLogger(name).filters)
+    caplog.clear()
+    connector, _ = _http(Delivery(DELIVERY, failures=["connect", "connect"]), max_retries=1)
+    _run(connector, {"window": WINDOW}, tmp_path / "b", redact=(LINK,))
+    assert secret_part not in caplog.text
+
+
+def test_a_signed_link_path_and_query_never_reach_debug_logs(caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    signed = "https://dl.vendor.invalid/d/SignedCapabilityPath0123?sig=SyntheticSignature0123456789"
+    connector = HistoricalDataHttpConnector(
+        download_link=signed,
+        file_url_template="{link_path}/{path}?{link_query}",
+        client=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(404))),
+        sleep=lambda _s: None,
+    )
+    with pytest.raises(ConnectorError):
+        list(connector.fetch({"window": WINDOW}, type("C", (), {"now": lambda self: NOW})()))
+    assert any(r.name == "httpx" for r in caplog.records)
+    assert "SignedCapabilityPath0123" not in caplog.text
+    assert "SyntheticSignature0123456789" not in caplog.text
+
+
+# Links httpx normalises before it logs them (review P1-1): the redaction must cover the form
+# actually sent, and a capability too short to redact is refused up front.
+NORMALISED_LINKS = [
+    pytest.param(
+        "https://dl.vendor.invalid/d/Cap ability0123456789",
+        "{link}/{path}",
+        ("Cap ability0123456789", "Cap%20ability0123456789", "ability0123456789"),
+        False,
+        id="space-in-path",
+    ),
+    pytest.param(
+        "https://dl.vendor.invalid/d/x?sig=Synth etic0123456789",
+        "{link_path}/{path}?{link_query}",
+        ("Synth etic0123456789", "Synth%20etic0123456789", "etic0123456789"),
+        False,
+        id="space-in-query",
+    ),
+    pytest.param(
+        "https://DL.Vendor.invalid/Ab3xK9", "{link}/{path}", ("Ab3xK9",), True, id="upper-host"
+    ),
+    pytest.param(
+        "https://dl.vendor.invalid:443/Ab3xK9",
+        "{link}/{path}",
+        ("Ab3xK9",),
+        True,
+        id="default-port",
+    ),
+    pytest.param(
+        "https://dl.vendor.invalid/get?k=Ab3x",
+        "{link_path}/{path}?{link_query}",
+        ("k=Ab3x", "Ab3x"),
+        True,
+        id="short-query",
+    ),
+    pytest.param(
+        "https://DL.Vendor.invalid/Ab3xK9Capability",
+        "{link}/{path}",
+        ("Ab3xK9Capability",),
+        False,
+        id="upper-host-long-path",
+    ),
+    pytest.param(
+        "https://dl.vendor.invalid:443/Ab3xK9Capability",
+        "{link}/{path}",
+        ("Ab3xK9Capability",),
+        False,
+        id="default-port-long-path",
+    ),
+    pytest.param(
+        "https://dl.vendor.invalid/d/Cap|ability0123456789",
+        "{link}/{path}",
+        ("Cap|ability0123456789", "Cap%7Cability0123456789", "ability0123456789"),
+        False,
+        id="encoded-pipe",
+    ),
+]
+
+
+@pytest.mark.parametrize("link,template,fragments,refused", NORMALISED_LINKS)
+def test_a_normalised_or_short_link_never_reaches_http_client_logs(
+    caplog, link, template, fragments, refused
+):
+    import logging
+
+    from tessera_control.connector_kit import HTTP_CLIENT_LOGGERS, RedactSecrets
+
+    caplog.set_level(logging.DEBUG)
+    seen: list[str] = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(404)
+
+    def build():
+        return HistoricalDataHttpConnector(
+            download_link=link,
+            file_url_template=template,
+            client=httpx.Client(transport=httpx.MockTransport(handler)),
+            sleep=lambda _s: None,
+        )
+
+    if refused:
+        with pytest.raises(ConnectorError, match="at least 8 characters") as refusal:
+            build()
+        assert not any(f in str(refusal.value) for f in fragments)
+    else:
+        with pytest.raises(ConnectorError) as failure:
+            list(build().fetch({"window": WINDOW}, type("C", (), {"now": lambda self: NOW})()))
+        assert not any(f in str(failure.value) for f in fragments)
+        assert len(seen) == 1  # one request went out, and httpx logged it
+        assert any(r.name == "httpx" for r in caplog.records)
+    for record in caplog.records:
+        if record.name.split(".")[0] not in ("httpx", "httpcore"):
+            continue
+        for fragment in fragments:
+            assert fragment not in record.getMessage(), (record.name, fragment)
+            assert fragment not in repr(record.args)
+    for name in HTTP_CLIENT_LOGGERS:
+        assert not any(isinstance(f, RedactSecrets) for f in logging.getLogger(name).filters)
+
+
+def test_a_short_capability_is_refused_unless_path_or_query_is_long_enough():
+    for link in (
+        "https://dl.vendor.invalid/Ab3xK9?k=Ab3x",  # neither is 8 characters
+        "https://dl.vendor.invalid/Ab3xK9/",
+    ):
+        with pytest.raises(ConnectorError, match="at least 8 characters"):
+            HistoricalDataHttpConnector(download_link=link)
+    # A link httpx cannot parse is refused with fixed text (its parser would quote it).
+    for link in (
+        "https://dl.vendor.invalid:abc/SyntheticCapability0123",
+        "https://dl.vendor.invalid/Synthetic\x00Capability0123",
+    ):
+        with pytest.raises(ConnectorError) as refusal:
+            HistoricalDataHttpConnector(download_link=link)
+        assert "Capability0123" not in str(refusal.value)
+    # One long component is enough: the short one is not the capability.
+    HistoricalDataHttpConnector(download_link="https://dl.vendor.invalid/d/abc?sig=Signature0")
+    HistoricalDataHttpConnector(download_link="https://dl.vendor.invalid/d/Ab3xK9Zq?k=1")
+
+
+def test_redaction_follows_the_url_actually_sent_without_touching_other_records(caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    link = "https://DL.Vendor.invalid:443/d/Cap ability0123456789"
+
+    def handler(request):
+        # Another request's record logged while this one runs keeps its text.
+        logging.getLogger("httpx").info("unrelated %s", "https://other.invalid/public")
+        return httpx.Response(404)
+
+    connector = HistoricalDataHttpConnector(
+        download_link=link,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=lambda _s: None,
+    )
+    with pytest.raises(ConnectorError):
+        list(connector.fetch({"window": WINDOW}, type("C", (), {"now": lambda self: NOW})()))
+    messages = [r.getMessage() for r in caplog.records if r.name == "httpx"]
+    assert "unrelated https://other.invalid/public" in messages
+    sent = [m for m in messages if m.startswith("HTTP Request")]
+    assert sent and all("[redacted]" in m and "ability" not in m for m in sent)
+    assert all("dl.vendor.invalid" not in m.lower() for m in sent)

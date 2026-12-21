@@ -106,7 +106,8 @@ EXPERIMENT_CONFLICT_CODES: dict[str, str] = {
     "experiment_current_changed": "the current locked version changed",
     "experiment_version_not_pending": "the version was already decided",
     "experiment_digest_stale": "expected_content_digest does not match",
-    "experiment_content_invalid": "the content no longer validates (e.g. its module is off)",
+    "experiment_content_invalid": "the content no longer validates (e.g. its module is off), "
+    "or its sealed windows could not be read once locked (ADR 0345)",
     "experiment_content_digest_changed": "the content no longer matches its digest",
     "experiment_lock_stops_campaigns": "locking supersedes a module's plan and stops pinned "
     "campaigns; read module_refs and send accept_impact",

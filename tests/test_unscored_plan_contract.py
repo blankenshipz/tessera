@@ -33,7 +33,11 @@ EXCLUDED = {
     ],
     "declarations": [{"name": "exclusions", "kind": "row_exclusion", "rule_id": "example-rule"}],
     "diagnostics": [{"label": "example_cost", "bps_per_turn": 1.0}],
+    "prerequisites": [{"label": "example_cost", "stage": "score", "output": "example.json"}],
 }
+
+# Keys that only validate on an ordinary plan alongside another excluded key.
+PAIRED = {"gate_output": ("gate_stage",), "prerequisites": ("diagnostics",)}
 
 
 def _validate(**scoring):
@@ -57,7 +61,7 @@ def test_only_true_is_a_marker(value):
 
 @pytest.mark.parametrize("key", sorted(EXCLUDED))
 def test_the_marker_excludes_every_key_that_describes_a_score(key):
-    paired = {"gate_stage": EXCLUDED["gate_stage"]} if key == "gate_output" else {}
+    paired = {k: EXCLUDED[k] for k in PAIRED.get(key, ())}
     _validate(**paired, **{key: EXCLUDED[key]})  # valid on an ordinary plan
     with pytest.raises(ValidationError, match=f"excludes scoring.{key}"):
         _validate(unscored=True, **{key: EXCLUDED[key]})

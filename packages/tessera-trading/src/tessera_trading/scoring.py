@@ -1,4 +1,4 @@
-"""Scoring vocabulary for the Research-base harness (ADR 0201).
+"""Scoring vocabulary for the Research-base harness (ADR 0341).
 
 The cost, the kill threshold, the evidence class and the annualisation of a gate score are not
 defaults here: they are the ``scoring`` terms of the instance's locked plan, and the core score

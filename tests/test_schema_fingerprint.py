@@ -49,6 +49,10 @@ FRESH_SCHEMA_FINGERPRINTS: dict[int, str] = {
     # renumbered at merge to follow main's released 97 and 98.
     99: "a615711a8391e50ed51a37a23f8400baac0a68e1e17077d910acb4defc5e130c",
     100: "cd206e2104b0a26ada90bb1b9cfb31ac7e0745fd7d55bd3241cca518c1b105f3",
+    # 101: campaign_holdout_claims.statistic_json (ADR 0343).
+    101: "b1d083b444afc9f1888f91d6a5add5e87e658efb760a3363683f0f290d157525",
+    # 102: the gate-compute record (ADR 0344; numbered 101 on its branch).
+    102: "b18285edb1c15eb945eb5de42b851caed09b1f933a8f32c5ac333a449afaa629",
 }
 
 

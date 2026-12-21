@@ -543,7 +543,9 @@ manifest validation pass. Schema v22 persists validated development output to
 private project storage through stage/commit/reconcile; worker slots are not
 project storage. Placement is not classification, release, result/finding
 acceptance, cost settlement, or provider/scientific success. Missing or corrupted artifacts cannot support accepted
-claims. Short-lived object URLs are scoped bearer access; use an authenticated
+claims. Stage outputs may additionally be copied to an operator-placed private bucket
+(`artifact_large`) and read back hashed; the copy is a verified replica, not a release, and
+licensed outputs are never placed there (ADR 0245, amendment 2026-12-21). Short-lived object URLs are scoped bearer access; use an authenticated
 proxy where immediate revocation is required.
 
 ## 5. Authorization, secrets, and client safety

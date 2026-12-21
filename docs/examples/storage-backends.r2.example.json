@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "profiles": {
+    "r2-private": {
+      "backend_kind": "s3-compatible-v1",
+      "provider_label": "cloudflare-r2",
+      "cloud": "cloudflare",
+      "region": "auto",
+      "endpoint_host": "00000000000000000000000000000000.r2.cloudflarestorage.com",
+      "bucket": "example-r2-private-bucket",
+      "prefix": "tessera",
+      "audience": "private",
+      "lock": {"mode": "none"},
+      "credentials": {
+        "access_key_id": "credential-ref:example-r2-key-id",
+        "secret_access_key": "credential-ref:example-r2-secret"
+      }
+    }
+  },
+  "placement": {
+    "artifact_large": "r2-private"
+  }
+}

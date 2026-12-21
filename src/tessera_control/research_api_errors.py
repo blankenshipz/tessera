@@ -1,7 +1,9 @@
 """Machine-readable refusals for the research routers (agent-loop tool boundary).
 
-The app-wide handler answers a ``StoreError`` with ``{"detail": ...}`` only; a refusal's
-stable code is a prefix of ``detail`` or an attribute of the exception. Research routers use
+The app-wide handler answers a ``StoreError`` with ``{"detail": ...}`` only, except that
+route-access and registry refusals (ADR 0201) and the documented holdout / plan-seal
+admission refusals (docs/trading-module-v1.md) add ``code``; a refusal's stable code is a
+prefix of ``detail`` or an attribute of the exception. Research routers use
 :class:`CodedErrorRoute`, which answers the same status with the same ``detail`` plus a
 ``code`` field, so a tool-calling agent can branch on the refusal without parsing prose:
 

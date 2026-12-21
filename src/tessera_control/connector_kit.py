@@ -31,11 +31,13 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import json
+import logging
 import os
 import re
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import cached_property
@@ -560,3 +562,80 @@ def interrupted_ingests(custody: RawCustody, log: DatedRowLog) -> list[dict[str,
         for entry in entries
         if entry.get("event") == "started" and entry.get("ingest_id") not in finished
     ]
+
+
+# -- secrets in HTTP client logs -------------------------------------------------------------
+
+REDACTED = "[redacted]"
+# httpx logs each request line (URL included) and httpcore logs connection details. Filters
+# on a logger do not apply to records of its children, so every logger is named.
+HTTP_CLIENT_LOGGERS = (
+    "httpx",
+    "httpcore",
+    "httpcore.connection",
+    "httpcore.http11",
+    "httpcore.http2",
+    "httpcore.proxy",
+    "httpcore.socks",
+)
+
+
+class RedactSecrets(logging.Filter):
+    """Replaces each secret with ``[redacted]`` in a log record's message and arguments.
+
+    Tuple and mapping arguments are cleaned one by one (non-text arguments such as an
+    ``httpx.URL`` become text only when they carry a secret); a message that still carries a
+    secret once formatted is replaced by its redacted formatted text."""
+
+    def __init__(self, secrets: Iterable[str]):
+        super().__init__()
+        self.secrets = tuple(
+            sorted({s for s in secrets if isinstance(s, str) and s}, key=len, reverse=True)
+        )
+
+    def _clean(self, value: Any) -> Any:
+        if isinstance(value, str):
+            text = value
+        else:
+            try:
+                text = str(value)
+            except Exception:  # noqa: BLE001 - an unprintable argument cannot leak text
+                return value
+            if not any(secret in text for secret in self.secrets):
+                return value
+        for secret in self.secrets:
+            text = text.replace(secret, REDACTED)
+        return text
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not self.secrets:
+            return True
+        record.msg = self._clean(record.msg)
+        if isinstance(record.args, Mapping):
+            record.args = {key: self._clean(value) for key, value in record.args.items()}
+        elif isinstance(record.args, tuple):
+            record.args = tuple(self._clean(value) for value in record.args)
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001 - leave a malformed record to logging's own handling
+            return True
+        if any(secret in message for secret in self.secrets):
+            record.msg, record.args = self._clean(message), None
+        return True
+
+
+@contextmanager
+def redacted_http_logs(
+    secrets: Iterable[str], loggers: Iterable[str] = HTTP_CLIENT_LOGGERS
+) -> Iterator[None]:
+    """Redact ``secrets`` from the HTTP client loggers' records while the block runs; the
+    filter is removed again on exit, however the block ends."""
+    redactor = RedactSecrets(secrets)
+    attached = [logging.getLogger(name) for name in loggers]
+    for logger in attached:
+        logger.addFilter(redactor)
+    try:
+        yield
+    finally:
+        for logger in attached:
+            logger.removeFilter(redactor)

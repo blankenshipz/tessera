@@ -42,6 +42,8 @@ def test_second_gate_score_under_one_plan_digest_is_flagged(tmp_path, monkeypatc
     assert second.json()["plan_not_first"] is True
     listed = _listed(bound)
     assert [(s["plan_ordinal"], s["plan_not_first"]) for s in listed] == [(1, False), (2, True)]
+    # No gate compute was made, so each score came after none (ADR 0344).
+    assert [s["plan_computes_before"] for s in listed] == [0, 0]
     read = bound.client.get(
         f"/attempt-programs/{bound.program}/scores/{second.json()['id']}", headers=bound.proposer
     )
@@ -59,6 +61,7 @@ def test_diagnostics_do_not_count(tmp_path, monkeypatch):
         assert diagnostic.status_code == 201, diagnostic.text
         assert diagnostic.json()["plan_ordinal"] is None
         assert diagnostic.json()["plan_not_first"] is False
+        assert diagnostic.json()["plan_computes_before"] is None
     gate = bound.score(WINNING, key="g1")
     assert gate.status_code == 201, gate.text
     assert gate.json()["plan_ordinal"] == 1
@@ -74,6 +77,7 @@ def test_result_digest_unchanged_for_a_first_score(tmp_path, monkeypatch):
     assert recorded.status_code == 201, recorded.text
     assert recorded.json()["result_digest"] == digest
     assert recorded.json()["plan_ordinal"] == 1
+    assert recorded.json()["plan_computes_before"] == 1
     # A second compute of unchanged inputs names the same digest, and a second record of it
     # is accepted with that digest even though its ordinal is now 2.
     again = bound.score(WINNING, key="c2", compute=True)
@@ -82,6 +86,7 @@ def test_result_digest_unchanged_for_a_first_score(tmp_path, monkeypatch):
     assert rerun.status_code == 201, rerun.text
     assert rerun.json()["result_digest"] == digest
     assert rerun.json()["plan_ordinal"] == 2
+    assert rerun.json()["plan_computes_before"] == 2
     listed = _listed(bound)
     assert [s["result_digest"] for s in listed] == [digest, digest]
     connection = _connect(bound.env.state / "tessera.sqlite3")
@@ -93,6 +98,9 @@ def test_result_digest_unchanged_for_a_first_score(tmp_path, monkeypatch):
     finally:
         connection.close()
     assert json.loads(row["result_json"])["binding"] == recorded.json()["binding"]
+    # Stored beside the result, outside it, like plan_ordinal.
+    assert json.loads(row["result_json"])["plan_computes_before"] == 1
+    assert "plan_computes_before" not in recorded.json()["result"]
 
 
 def test_a_row_stored_before_the_ordinal_derives_it(tmp_path, monkeypatch):
@@ -137,6 +145,44 @@ def test_a_row_stored_before_the_ordinal_derives_it(tmp_path, monkeypatch):
     third = bound.score(WINNING, key="g3")
     assert third.status_code == 201, third.text
     assert (third.json()["plan_ordinal"], third.json()["plan_not_first"]) == (3, True)
+
+
+def test_a_gate_row_stored_before_the_compute_record_reads_null(tmp_path, monkeypatch):
+    bound = _bound(tmp_path, monkeypatch)
+    assert bound.score(WINNING, compute=True).status_code == 200
+    stored = bound.score(WINNING, key="g1")
+    assert stored.status_code == 201, stored.text
+    assert (stored.json()["plan_ordinal"], stored.json()["plan_computes_before"]) == (1, 1)
+    # Rewrite the row as a release before the compute record wrote it: no
+    # plan_computes_before key. It must read null (never recorded), not 0.
+    connection = _connect(bound.env.state / "tessera.sqlite3")
+    try:
+        (trigger,) = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            "AND name='research_attempt_program_scores_no_update'"
+        ).fetchone()
+        connection.execute("DROP TRIGGER research_attempt_program_scores_no_update")
+        row = connection.execute(
+            "SELECT result_json FROM research_attempt_program_scores WHERE id=?",
+            (stored.json()["id"],),
+        ).fetchone()
+        result = json.loads(row["result_json"])
+        assert result.pop("plan_computes_before") == 1
+        connection.execute(
+            "UPDATE research_attempt_program_scores SET result_json=? WHERE id=?",
+            (json.dumps(result), stored.json()["id"]),
+        )
+        connection.execute(trigger)
+        connection.commit()
+    finally:
+        connection.close()
+    (listed,) = _listed(bound)
+    assert (listed["plan_ordinal"], listed["plan_computes_before"]) == (1, None)
+    read = bound.client.get(
+        f"/attempt-programs/{bound.program}/scores/{stored.json()['id']}",
+        headers=bound.proposer,
+    )
+    assert (read.json()["plan_ordinal"], read.json()["plan_computes_before"]) == (1, None)
 
 
 def test_row_score_requires_the_connection():

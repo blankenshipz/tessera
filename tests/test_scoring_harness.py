@@ -1,4 +1,4 @@
-"""Honest scoring harness (ADR 0201)."""
+"""Honest scoring harness (ADR 0341)."""
 
 from __future__ import annotations
 

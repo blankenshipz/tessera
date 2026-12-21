@@ -10,11 +10,14 @@ The path never holds a SQLite write transaction during network I/O:
    multipart id and part digest is recorded in its own short transaction between network
    calls, so an interrupted upload can resume. No bytes ever enter SQLite.
 3. **Commit** (one short transaction): the declared sha256 and size matched what was sent
-   and a HEAD confirmed the size, so the reference becomes ``active`` and the upload
-   ``completed``. On failure the multipart upload is aborted and both rows say ``aborted``.
-   Only a retryable failure (transport or 5xx, classified once by the backend) leaves the
-   upload ``open`` for ``resume``; an open upload that goes stale is settled (``completed``
-   if a HEAD proves it, else ``expired``) by ``settle_stale_uploads``.
+   and a HEAD confirmed both the size and the recorded sha256 metadata, so the reference
+   becomes ``active`` and the upload ``completed``. On failure the multipart upload is
+   aborted and both rows say ``aborted``. Only a retryable failure (transport or 5xx,
+   classified once by the backend) leaves the upload ``open`` for ``resume``; an open upload
+   that goes stale is settled (``completed`` if a HEAD proves size and sha256, else
+   ``expired``) by ``settle_stale_uploads``. A single PUT whose reply was lost (a retryable
+   error with no multipart upload to resume) is checked with one HEAD before it is aborted:
+   the object it did write is finished ``ok`` instead of being orphaned.
 
 The admission gate runs for every placement. The default gate admits unlicensed placements
 and refuses every licensed one; the licensed-input gate (``licensed_admission``) checks the
@@ -35,7 +38,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from .project_artifacts import ProjectArtifactStorageError
-from .storage_backends import BackendRegistry
+from .storage_backends import STAGE_OUTPUT_CLASS, BackendRegistry
 from .storage_refs import (
     DATA_CLASSES,
     LIVE_REF_STATES,
@@ -63,6 +66,12 @@ Admission = Callable[[dict[str, Any], sqlite3.Connection], dict[str, Any]]
 DEFAULT_STALE_UPLOAD_SECONDS = 6 * 3600
 
 
+def _confirms(head: Any, ref: StorageRef) -> bool:
+    """A HEAD confirms a publish only when the object exists with the reference's size and
+    its recorded sha256 metadata equals the reference's sha256 (size alone is not proof)."""
+    return head is not None and head.size == ref.size and head.sha256 == ref.sha256
+
+
 def is_licensed_request(request: dict[str, Any]) -> bool:
     return (
         request.get("retention_class") == "dated_licensed"
@@ -72,7 +81,13 @@ def is_licensed_request(request: dict[str, Any]) -> bool:
 
 
 def public_only_admission(request: dict[str, Any], connection: sqlite3.Connection) -> dict:
-    """The publisher's default gate: admits unlicensed placements, refuses every licensed one."""
+    """The publisher's default gate: admits unlicensed placements, refuses every licensed one
+    and every ``artifact_large`` (stage output) placement, which only the stage-output gate
+    (``stage_output_storage.stage_output_admission``) may admit."""
+    if request.get("retention_class") == STAGE_OUTPUT_CLASS:
+        raise StorageRefError(
+            "stage_output_gate_required", "artifact_large is placed only by the stage-output gate"
+        )
     if is_licensed_request(request):
         raise StorageRefError(
             "licence_gate_required", "a licensed placement needs the licensed-input gate"
@@ -188,6 +203,15 @@ class StoragePublisher:
             raise StorageRefError("storage_class_unknown", f"unknown class {retention_class}")
         if object_role not in OBJECT_ROLES or data_class not in DATA_CLASSES:
             raise StorageRefError("storage_ref_invalid", "unknown object role or data class")
+        if retention_class == STAGE_OUTPUT_CLASS and not getattr(
+            self.admission, "stage_output_gate", False
+        ):
+            # The class itself is gated: only the stage-output gate (lineage classification,
+            # recorded digest, private profile) may admit it, whatever admission was passed.
+            raise StorageRefError(
+                "stage_output_gate_required",
+                "artifact_large is placed only by the stage-output gate",
+            )
         profile_id = profile_id or self.registry.placement_profile(retention_class)
         profile = self.registry.profile(profile_id)
         backend = self.registry.backend(profile_id)
@@ -310,13 +334,20 @@ class StoragePublisher:
                 keep_on_error=True,
             )
             head = backend.head_ref(ref)
-            if head is None or head.size != ref.size:
-                raise StorageRefError("storage_publish_unconfirmed", f"{ref.object_key} missing")
+            if not _confirms(head, ref):
+                if head is not None:
+                    self._discard_unconfirmed(backend, ref)
+                raise StorageRefError(
+                    "storage_publish_unconfirmed", f"{ref.object_key} missing or mismatched"
+                )
         except ProjectArtifactStorageError as error:
             # Classified once by the backend (``S3BackendError.retryable``): only transport and
             # server errors leave the upload open; a 4xx or an integrity failure aborts it.
             if getattr(error, "retryable", False) and self._resumable(upload_id):
                 raise  # left ``publishing``/``open``: resume() continues, abandon() aborts
+            if getattr(error, "retryable", False) and self._written_anyway(backend, ref):
+                self._finish(ref.ref_id, upload_id, ok=True)  # reply lost, object written
+                return self.get(ref.ref_id)
             self._finish(ref.ref_id, upload_id, ok=False)
             raise
         except BaseException:
@@ -324,6 +355,26 @@ class StoragePublisher:
             raise
         self._finish(ref.ref_id, upload_id, ok=True)
         return self.get(ref.ref_id)
+
+    @staticmethod
+    def _discard_unconfirmed(backend, ref: StorageRef) -> None:
+        """Best effort: delete the object just written under this reference's own opaque key
+        when the provider did not confirm its size and sha256 metadata, so an unconfirmed
+        publish does not leave an orphan behind (the reference is then marked aborted). A
+        failure (or a lock that still holds) leaves it for reconcile."""
+        try:
+            backend.delete_ref(ref)
+        except (ProjectArtifactStorageError, StorageRefError):
+            pass
+
+    @staticmethod
+    def _written_anyway(backend, ref: StorageRef) -> bool:
+        """One HEAD after a retryable single-PUT failure: did the write land (size and the
+        recorded sha256 match)? A failing HEAD reads as no."""
+        try:
+            return _confirms(backend.head_ref(ref), ref)
+        except ProjectArtifactStorageError:
+            return False
 
     def _upload(self, upload_id: str) -> sqlite3.Row:
         connection = self._connect()
@@ -475,7 +526,7 @@ class StoragePublisher:
             head = backend.head_ref(ref)
         except ProjectArtifactStorageError:
             head = None
-        if head is not None and head.size == ref.size:
+        if _confirms(head, ref):
             self._finish(ref.ref_id, row["upload_id"], ok=True)
             return "completed"
         if row["multipart_upload_id"]:

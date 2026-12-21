@@ -5,9 +5,18 @@ pages, plus ``EdgarSubmissionsConnector``: one ``edgar.filing`` row per filing, 
 (or a requested form list) and every 8-K item kept. It fetches no filing documents and
 parses no deal terms.
 
-A filing's ``known_at`` is ``filing_known_at``: the next New York midnight after the filing
-date (or the download time when earlier), never the acceptance timestamp, whose zone EDGAR
-does not state reliably.
+A filing's ``known_at`` is ``filing_known_at``. By default (``known_at_policy =
+"filing_day_end"``) it is the next New York midnight after the filing date, moved later only
+when the acceptance timestamp falls after that day; the download time caps it. With
+``known_at_policy = "acceptance"`` it is the acceptance timestamp read as the later of New
+York wall-clock time and UTC (EDGAR does not state its zone reliably) plus
+``acceptance_lag_seconds``. ``acceptanceDateTime`` and ``reportDate`` are kept as row
+attributes either way. The policy applies to rows as they are first written: switching an
+existing log to another policy does not restamp them, so start a fresh log for it.
+
+Older submission pages are never dropped silently: a CIK that lists more older pages than
+``max_older_pages`` halts the read, and the main file's payload records how many older pages
+were listed and read (an ``edgar.filing_pages`` row known at download).
 """
 
 from __future__ import annotations
@@ -29,12 +38,22 @@ from tessera_control.connector_kit import (
     RawPayload,
 )
 
-from . import MAX_CIKS_PER_REQUEST, EdgarCompanyFactsConnector, _cik, filing_known_at
+from . import (
+    DEFAULT_ACCEPTANCE_LAG_SECONDS,
+    DEFAULT_KNOWN_AT_POLICY,
+    KNOWN_AT_POLICIES,
+    MAX_ACCEPTANCE_LAG_SECONDS,
+    MAX_CIKS_PER_REQUEST,
+    EdgarCompanyFactsConnector,
+    _cik,
+    filing_known_at,
+)
 
 __all__ = [
     "ACCESSION_PATTERN",
     "DATE_PATTERN",
     "DOCUMENT_PATTERN",
+    "MAX_OLDER_PAGES_LIMIT",
     "MAX_PAGES_PER_CIK",
     "PAGE_PATTERN",
     "EdgarSubmissionsConnector",
@@ -46,7 +65,8 @@ __all__ = [
     "parse_cik",
 ]
 
-MAX_PAGES_PER_CIK = 20
+MAX_PAGES_PER_CIK = 20  # default number of older submission pages read per CIK
+MAX_OLDER_PAGES_LIMIT = 200  # the most a request may ask for
 MAX_FORMS = 100
 ACCESSION_PATTERN = re.compile(r"^[0-9]{10}-[0-9]{2}-[0-9]{6}$")
 PAGE_PATTERN = re.compile(r"^CIK[0-9]{10}-submissions-[0-9]{3}\.json$")
@@ -90,8 +110,10 @@ def iter_filings(
         if not all(isinstance(table.get(c), list) for c in columns):
             raise ConnectorError("a submissions filings table lacks its columns")
         size = len(table["accessionNumber"])
-        for column in (*columns, "items", "primaryDocument"):
-            if column in table and len(table[column]) != size:
+        optional = ("items", "primaryDocument", "acceptanceDateTime", "reportDate")
+        for column in (*columns, *optional):
+            cells = table.get(column)
+            if cells is not None and (not isinstance(cells, list) or len(cells) != size):
                 raise ConnectorError("a submissions filings table has ragged columns")
         for i in range(size):
             form = str(table["form"][i])
@@ -103,27 +125,48 @@ def iter_filings(
                 raise ConnectorError("a submissions filing has a bad accession or date")
             document = str((table.get("primaryDocument") or [""] * size)[i] or "")
             yield {
+                "acceptance": _cell(table, "acceptanceDateTime", i, size),
                 "accession": accession,
                 "document": document if DOCUMENT_PATTERN.match(document) else "",
                 "filed": filed,
                 "form": form,
                 "items": items,
+                "report_date": _cell(table, "reportDate", i, size),
             }
+
+
+def _cell(table: Mapping[str, Any], column: str, i: int, size: int) -> str:
+    """An optional text cell as written ("" when absent or not text)."""
+    value = (table.get(column) or [""] * size)[i]
+    return value.strip()[:64] if isinstance(value, str) else ""
 
 
 class SubmissionsReader:
     """The paged submissions fetch for one CIK through a caller's throttled ``get``.
 
-    ``pages`` yields ``(url, content, table)`` for the main file and then, when asked, at
-    most ``MAX_PAGES_PER_CIK`` older pages; ``table`` is the filings table of that page."""
+    ``pages`` yields ``(url, content, table)`` for the main file and then, when asked, the
+    older pages; ``table`` is the filings table of that page. A CIK listing more than
+    ``max_older_pages`` older pages halts with ``ConnectorError`` before any older page is
+    read, unless the caller passes ``truncate=True`` and records the shortfall itself (the
+    security master does, through ``pages_expected``). ``older_pages_listed`` and
+    ``older_pages_read`` describe the last CIK read."""
 
     def __init__(self, base_url: str, get: Callable[[str], bytes]):
         self.base_url = base_url.rstrip("/")
         self._get = get
+        self.older_pages_listed = 0
+        self.older_pages_read = 0
 
     def pages(
-        self, cik: Any, *, include_older_pages: bool = True
+        self,
+        cik: Any,
+        *,
+        include_older_pages: bool = True,
+        max_older_pages: int = MAX_PAGES_PER_CIK,
+        truncate: bool = False,
     ) -> Iterator[tuple[str, bytes, Mapping[str, Any]]]:
+        if isinstance(max_older_pages, bool) or not 0 <= max_older_pages <= MAX_OLDER_PAGES_LIMIT:
+            raise ConnectorError(f"max_older_pages must be 0-{MAX_OLDER_PAGES_LIMIT}")
         number = parse_cik(cik)
         url = f"{self.base_url}/submissions/CIK{number:010d}.json"
         content = self._get(url)
@@ -131,43 +174,93 @@ class SubmissionsReader:
         filings = document.get("filings", {})
         if not isinstance(filings, dict):
             raise ConnectorError(f"{url}: filings is not an object")
+        files = filings.get("files") or []
+        if not isinstance(files, list):
+            raise ConnectorError(f"{url}: files is not a list")
+        self.older_pages_listed = len(files)
+        self.older_pages_read = 0
+        if include_older_pages and len(files) > max_older_pages and not truncate:
+            raise ConnectorError(
+                f"CIK {number:010d} lists {len(files)} older submissions pages; more than "
+                f"max_older_pages ({max_older_pages}). Raise max_older_pages (at most "
+                f"{MAX_OLDER_PAGES_LIMIT}) or set include_older_pages=false"
+            )
         yield url, content, filings.get("recent", {}) or {}
         if not include_older_pages:
             return
-        for page in (filings.get("files") or [])[:MAX_PAGES_PER_CIK]:
+        for page in files[:max_older_pages]:
             name = page.get("name") if isinstance(page, dict) else None
             if not isinstance(name, str) or not PAGE_PATTERN.match(name):
                 raise ConnectorError("unexpected submissions page name")
             page_url = f"{self.base_url}/submissions/{name}"
             page_content = self._get(page_url)
+            self.older_pages_read += 1
             yield page_url, page_content, load_json(page_content, page_url)
 
 
 class EdgarSubmissionsRequest(BaseModel):
-    """Up to 200 CIKs; ``forms`` (exact EDGAR form names) narrows the rows, else all forms."""
+    """Up to 200 CIKs; ``forms`` (exact EDGAR form names) narrows the rows, else all forms.
+
+    ``max_older_pages`` bounds the older submissions pages read per CIK; a CIK listing more
+    halts the run rather than losing history silently."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     ciks: list[int] = Field(min_length=1, max_length=MAX_CIKS_PER_REQUEST)
     forms: list[str] | None = Field(default=None, min_length=1, max_length=MAX_FORMS)
     include_older_pages: bool = True
+    max_older_pages: int = Field(default=MAX_PAGES_PER_CIK, ge=0, le=MAX_OLDER_PAGES_LIMIT)
 
 
 class EdgarSubmissionsConnector(EdgarCompanyFactsConnector):
     """Public EDGAR filing lists: one ``edgar.filing`` row per filing, every 8-K item kept."""
 
     connector_id = "edgar.submissions"
-    connector_version = "1"
+    # 2: acceptance/report-date attributes, ``known_at_policy``, ``edgar.filing_pages`` rows,
+    # and a halt (never a silent cut) when a CIK lists more older pages than requested.
+    connector_version = "2"
     licence_label = "us-gov-public"
     known_at_basis = "source"
     request_model = EdgarSubmissionsRequest
     limits = ConnectorLimits(max_runs_per_day=4, max_window_days=36600, cost_cents_per_run=0)
 
+    @classmethod
+    def from_operator(cls, settings: Mapping[str, Any], secrets: Mapping[str, str]):
+        options: dict[str, Any] = {"user_agent": str(settings.get("user_agent", ""))}
+        if "known_at_policy" in settings:
+            options["known_at_policy"] = settings["known_at_policy"]
+        if "acceptance_lag_seconds" in settings:
+            options["acceptance_lag_seconds"] = settings["acceptance_lag_seconds"]
+        return cls(**options)
+
+    def __init__(
+        self,
+        *,
+        known_at_policy: str = DEFAULT_KNOWN_AT_POLICY,
+        acceptance_lag_seconds: float = DEFAULT_ACCEPTANCE_LAG_SECONDS,
+        **options: Any,
+    ):
+        super().__init__(**options)
+        if known_at_policy not in KNOWN_AT_POLICIES:
+            raise ConnectorError(f"known_at_policy must be one of {', '.join(KNOWN_AT_POLICIES)}")
+        if (
+            isinstance(acceptance_lag_seconds, bool)
+            or not isinstance(acceptance_lag_seconds, int | float)
+            or not 0 <= acceptance_lag_seconds <= MAX_ACCEPTANCE_LAG_SECONDS
+        ):
+            raise ConnectorError(
+                f"acceptance_lag_seconds must be 0-{MAX_ACCEPTANCE_LAG_SECONDS} seconds"
+            )
+        self.known_at_policy = known_at_policy
+        self.acceptance_lag_seconds = float(acceptance_lag_seconds)
+
     def public_config(self) -> Mapping[str, Any]:
         # The User-Agent carries a contact email: keep it out of public provenance.
         return {
+            "acceptance_lag_seconds": self.acceptance_lag_seconds,
             "base_url": self.base_url,
             "endpoint": "submissions",
+            "known_at_policy": self.known_at_policy,
             "min_interval_seconds": self.min_interval_seconds,
         }
 
@@ -192,9 +285,20 @@ class EdgarSubmissionsConnector(EdgarCompanyFactsConnector):
             )
             reader = SubmissionsReader(self.base_url, lambda url: self._get(client, url))
             for cik in dict.fromkeys(parsed.ciks):
-                pages = reader.pages(cik, include_older_pages=parsed.include_older_pages)
-                for url, content, _ in pages:
-                    yield RawPayload(url + fragment, content, context.now(), "application/json")
+                pages = reader.pages(
+                    cik,
+                    include_older_pages=parsed.include_older_pages,
+                    max_older_pages=parsed.max_older_pages,
+                )
+                for index, (url, content, _) in enumerate(pages):
+                    reference = url + fragment
+                    if index == 0:
+                        # The main file records how many older pages this run reads; the
+                        # reader has already halted when it would read fewer than listed.
+                        read = reader.older_pages_listed if parsed.include_older_pages else 0
+                        extra = urlencode({"older_pages_read": read})
+                        reference += ("&" if fragment else "#") + extra
+                    yield RawPayload(reference, content, context.now(), "application/json")
         finally:
             if self._client is None:
                 client.close()
@@ -207,6 +311,7 @@ class EdgarSubmissionsConnector(EdgarCompanyFactsConnector):
             raise ConnectorError("unexpected EDGAR submissions payload reference")
         cik = match.group(1)
         document = load_json(payload.content, reference)
+        query = parse_qs(fragment)
         if "filings" in document:  # the main file: its recent table
             if parse_cik(document.get("cik")) != int(cik):
                 raise ConnectorError("the submissions file is for another CIK")
@@ -214,16 +319,37 @@ class EdgarSubmissionsConnector(EdgarCompanyFactsConnector):
             table = filings.get("recent", {}) if isinstance(filings, dict) else None
             if not isinstance(table, dict):
                 raise ConnectorError("the submissions file has no recent filings table")
+            files = filings.get("files") or []
+            read = query.get("older_pages_read")
+            if read:  # absent on payloads stored by connector version 1
+                if not isinstance(files, list) or not read[0].isdigit():
+                    raise ConnectorError("the submissions page count is malformed")
+                if int(read[0]) > len(files):
+                    raise ConnectorError("the submissions page count exceeds the listed pages")
+                yield Observation(
+                    f"sec-cik:{cik}",
+                    "edgar.filing_pages",
+                    f"{payload.retrieved_at[:10]}T00:00:00Z",
+                    json.dumps(
+                        {"expected": len(files), "read": int(read[0])},
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                    source_known_at=payload.retrieved_at,
+                    attributes=(("source", "sec.edgar"),),
+                )
         else:
             table = document
-        listed = parse_qs(fragment).get("forms")
+        listed = query.get("forms")
         forms = None if not listed else frozenset(listed[0].split(","))
         keep = None if forms is None else (lambda form, _items: form in forms)
         for filing in iter_filings([table], keep=keep):
             attributes = {
+                "acceptance_datetime": filing["acceptance"],
                 "cite": f"sec:{filing['accession']}:{filing['form']}",
                 "items": ",".join(filing["items"]),
                 "primary_document": filing["document"],
+                "report_date": filing["report_date"],
                 "source": "sec.edgar",
             }
             yield Observation(
@@ -232,6 +358,12 @@ class EdgarSubmissionsConnector(EdgarCompanyFactsConnector):
                 f"{filing['filed']}T00:00:00Z",
                 filing["form"],
                 dimension=filing["accession"],
-                source_known_at=filing_known_at(filing["filed"], payload.retrieved_at),
+                source_known_at=filing_known_at(
+                    filing["filed"],
+                    payload.retrieved_at,
+                    acceptance=filing["acceptance"] or None,
+                    policy=self.known_at_policy,
+                    acceptance_lag_seconds=self.acceptance_lag_seconds,
+                ),
                 attributes=tuple(sorted((k, v[:256]) for k, v in attributes.items() if v)),
             )

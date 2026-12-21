@@ -452,3 +452,14 @@ def test_owner_cli_proposes_runs_cuts_and_reads(tmp_path, capsys):
     assert code == 0 and len(exported["files"]) == 2
     code, rows = _cli(client, ["data", "requests", "--kind", "cut", *header], capsys)
     assert code == 0 and [r["id"] for r in rows["requests"]] == [cut["id"]]
+    as_of = ["--as-of", "2099-01-01T00:00:00Z"]
+    code, bounded = _cli(
+        client,
+        ["data", "propose-cut", "local.files", *as_of, "--event-bound", "2026-01-03", *header],
+        capsys,
+    )
+    assert code == 0 and bounded["request"]["event_bound"] == "2026-01-03", bounded
+    assert "event_floor" not in bounded["request"]
+    floored = [*as_of, "--event-bound", "2026-01-03", "--event-floor", "2026-01-02"]
+    code, both = _cli(client, ["data", "propose-cut", "local.files", *floored, *header], capsys)
+    assert code == 0 and both["request"]["event_floor"] == "2026-01-02", both

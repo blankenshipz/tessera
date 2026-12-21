@@ -17,9 +17,9 @@ Rules:
 * Errors carry the backend kind, profile id and opaque key only: never a URL, endpoint,
   bucket credential or provider error text.
 
-The schema is one additive migration (schema 95; it follows the research-module schema 94,
-and 93 is reserved for the retry-budget migration). It does not rebuild any existing CHECK: the
-existing ``project_artifact_placements`` table and its behaviour are unchanged.
+The schema is one additive migration (schema 100; it follows the research-module schema 99).
+It does not rebuild any existing CHECK: the existing ``project_artifact_placements`` table and
+its behaviour are unchanged.
 """
 
 from __future__ import annotations
@@ -177,8 +177,8 @@ LICENCE_POLICIES_SQL = f"""CREATE TABLE IF NOT EXISTS storage_licence_policies (
 
 
 def create_platform_storage_schema(connection: sqlite3.Connection) -> None:
-    """Idempotent and additive (schema 95, 94 on its branch): references, upload records and
-    licence policies. No existing table or CHECK is rebuilt."""
+    """Idempotent and additive (schema 100, renumbered at merge from 95): references, upload
+    records and licence policies. No existing table or CHECK is rebuilt."""
     connection.execute(STORAGE_OBJECT_REFS_SQL)
     connection.execute(
         "CREATE INDEX IF NOT EXISTS storage_object_refs_by_scope "

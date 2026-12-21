@@ -126,6 +126,18 @@ def owner_decision_label(label: str | None) -> bool:
     )
 
 
+def owner_reader(connection: sqlite3.Connection, live: dict[str, Any]) -> bool:
+    """The read-side owner predicate: the instance owner (the root owner credential, or an
+    owner-rooted ``human_session``) for reads that show owner-only fields, such as experiment
+    ids. Decisions use the stricter per-store checks (automation label, delegation)."""
+    return (
+        live["role"] == "human"
+        and live.get("kind") in {"local_owner", "human_session"}
+        and live["org_id"] == LOCAL_ORG_ID
+        and _owner_rooted(connection, live.get("credential_id"))
+    )
+
+
 def _owner_rooted(connection: sqlite3.Connection, credential_id: str | None) -> bool:
     """Whether a credential is the instance root owner credential, or was issued (directly or
     through issued sessions) by it. The root is a live ``local_owner`` with no parent, of a

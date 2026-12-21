@@ -9,7 +9,7 @@ connector.** It adds no money-moving path.
 | Piece | Where |
 |---|---|
 | Research modules, manifest v2 | core (ADR 0192) |
-| Experiments, attempt ledger, `tessera_stats` | core and `packages/` (ADR 0194, 0201) |
+| Experiments, attempt ledger, `tessera_stats` | core and `packages/` (ADR 0194, 0341) |
 | Connector kit, dated rows, data API | core (ADR 0199) |
 | Plan experiment format and split policy (the module) | `packages/tessera-trading` |
 | Purged walk-forward, as-of and leakage checks, score binding, sealed-holdout checks | core (`research_split_checks`, `availability`, `score_terms`) |
@@ -69,7 +69,7 @@ optional distribution creates and migrates the database and builds the app, MCP 
 with no Trading surface and no import of one) and `tests/test_trading_optional_disabled.py`
 (installed but not enabled, the off switch, and a module registered under its real id). The rest
 of the suite can be run with the optional distributions blocked:
-`TESSERA_TEST_ABSENT_PACKAGES=tessera_trading,tessera_connector_edgar,tessera_connector_fred,tessera_storage_cloudflare_r2`
+`TESSERA_TEST_ABSENT_PACKAGES=tessera_trading,tessera_connector_edgar,tessera_connector_fred,tessera_connector_tiingo,tessera_storage_cloudflare_r2`
 (tests that need one are skipped, not failed).
 
 Core's research-module governance, experiment, pin, split-check and attempt-ledger tests do not
@@ -235,19 +235,63 @@ admitted: with a split policy, `as_of` stops at the sealed window's first day an
 lock holds no input available after the first test day, so a holdout input honestly available
 after the sealed window is refused. Admitting it is deferred, not designed.
 
-Refusal codes. At submit and approval they are a 409 carrying the code; before an input
-release the attempt fails with `sealed_partition` and the reason starts with the code. One
-exception: when the claim transaction finds the digest already claimed (in any scope) or the
-same partition and scope claimed in the project, the attempt fails with failure class
-`holdout_already_claimed` itself and an unprefixed "claimed ..." detail:
+Refusal codes. At submit, approval and the other admission routes that run the same check
+(spec validation, approved-submission and standing-approval creation) they are a 409 whose
+plain-HTTP body is `{detail, code}`; a delegated approval reports them as its typed reason
+`spec_references_invalid`. Before an input release the attempt fails with `sealed_partition`
+and the reason starts with the code. One exception: when the claim transaction finds the
+digest already claimed (in any scope) or the same partition and scope claimed in the project,
+the attempt fails with failure class `holdout_already_claimed` itself and an unprefixed
+"claimed ..." detail:
 
 | Code | When |
 |---|---|
 | `plan_sealed_input_refused` | a sealed snapshot, its bytes or its id reach a stage that is not the authorised holdout stage |
 | `holdout_claim_not_planned` | a holdout stage on a sealed snapshot that the current LOCKED plan of the campaign's module does not authorise (no or another `claim_scope`, another module, no module) |
 | `holdout_stage_is_fold_stage` | that holdout stage carries a split lock |
+| `holdout_statistic_not_planned` | the plan declares `sealed_holdout.statistic` and that holdout stage's `metrics` are not exactly its `metric` and `report`, or one of them is `required: false` ([ADR 0343](decisions/0343-holdout-statistic-typing.md)) |
+| `holdout_inputs_not_planned` | the plan declares `sealed_holdout.statistic` and that holdout stage's inputs are not exactly the holdout input, its `model_inputs` and inputs whose digest is a plan pin, or a model input holds more than one file |
 | `holdout_already_claimed` | another campaign already holds a claim on the sealed digest, or on another partition sharing a non-empty file with it, in any scope |
 | `plan_seal_unreadable` | a module's `plan_sealed_inputs` hook raised or returned a wrong shape, the installed module that owns a locked plan's namespace has no such hook, or a sealed snapshot's stored inventory cannot be read |
+
+**Date seal: `sealed_holdout.connectors` (ADR 0345).** A plan may name 1 to 16 distinct
+connector ids in `sealed_holdout.connectors`. Unset, it is left out of the dump, so the plan
+keeps its digest and seals no window. Core reads it through the optional hook
+`plan_sealed_windows(extension)` over every LOCKED version, current or superseded; from the
+moment such a version locks, the data API refuses, for every principal including the owner and
+permanently, any cut of a named connector whose event range can meet `sealed_holdout.start` to
+`end` (inclusive UTC days): an unbounded `as_of_cut`, one whose `event_bound` reaches the
+window with no `event_floor` after it, and every `log_export` (`sealed_window_refused`, at
+propose, execute, export and availability, and in the fold-cut builder). An `as_of_cut` whose
+`event_bound` is before the window's first day, whatever its `as_of`, or whose `event_floor`
+is after its last day, still leaves. A cut made before the lock, the sealed cut included, can
+no longer be exported after it, so build and export the sealed cut under a seal-waiver lock
+first and re-lock with the snapshot pin and `connectors` (ADR 0342's two-lock sequence).
+With `connectors` set, `start` and `end` must be calendar days with `start` on or before
+`end`, and core refuses a lock whose windows it could not read (409
+`experiment_content_invalid`), so one impossible day cannot block every cut after the lock.
+`GET /data/sealed-windows` (`tessera data sealed-windows`, `tessera_data_sealed_windows`)
+lists the windows; `installed: false` flags a connector id no available connector has (such a
+window seals nothing until one does, so check it after locking). Unreadable windows refuse every cut and export of every connector
+(`plan_seal_unreadable`); a module without the hook declares none, but only after the byte
+seals read cleanly, so a module rolled back past `connectors` still refuses.
+**Stated limits:** the seal covers the data API's cuts and exports, not plugin reads that open
+a connector log directly: the security-master routes under `/trading/data/secmaster/*` still
+serve row-derived content (delistings, final returns) for a named `trading.secmaster.*`
+connector; admission does not check uploaded snapshots against the windows (a snapshot's
+`sources` is written by the uploader); ingests are not refused; files already on
+the operator's disk are out of reach; and, as for byte seals, the off switch or an uninstall
+drops the windows. Do not roll the module back past `connectors` once a plan using it is
+locked.
+
+**Holdout statistic (ADR 0343).** A plan with a `claim_scope` may also declare
+`sealed_holdout.statistic: {metric, report, model_inputs}`. The claim then opens with a typed
+`statistic` (`metric`, `experiment_id`, `plan_digest`, `model_inputs` with digests) and closes
+with its measured `value`, always a finite number on a `scored` claim; claims under a plan without it carry no `statistic` key. Whatever the
+plan declares, the returns a plan-sealed holdout stage wrote take no gate or diagnostic score,
+with or without `campaign_id` (`score_source_is_holdout`, 409). The check matches the periods
+digest only. Once a plan with `statistic` is locked, do not roll the module back past the release
+that introduced it: `plan_seals` would fail closed.
 
 **Residual: uninstalling the module drops its seals.** Core reads a plan's pins through the
 owning module's hook. A plan namespace whose module is no longer installed cannot be read and
@@ -258,8 +302,10 @@ plan's namespace refuses with `plan_seal_unreadable` instead.
 **What the seal covers.** The seal is on the pinned bytes: the pinned snapshot's digest and id,
 and the sha256 of each of its non-empty files as its stored inventory lists them. Admission does
 not read the dates of a snapshot's rows, so a different snapshot cut from the same raw data,
-with different file bytes, is not caught. That no other snapshot holds rows from the
-sealed window is vouched for by the plan author, not checked. The file seal also over-refuses:
+with different file bytes, is not caught by the byte seal. The date seal below closes the data
+API's own routes for the connectors a plan names; for uploaded snapshots, that no other
+snapshot holds rows from the sealed window is still vouched for by the plan author, not
+checked. The file seal also over-refuses:
 any other snapshot that holds a non-empty file byte-identical to one in a sealed snapshot (a
 common schema or README file, say) is refused in every project, permanently, under any id. A
 locked plan version cannot be removed, so this cannot be undone.
@@ -412,6 +458,22 @@ score.
   source_bound}`, where `source_bound` says whether the periods are an output of a final
   succeeded attempt of any stage of the campaign's succeeded receipt. It is information, not a
   gate.
+* **Prerequisites (ADR 0344).** A plan may declare `scoring.prerequisites` (at most 8),
+  placeholder example `[{"label": "zero_cost", "stage": "gate", "output": "out/returns.json",
+  "detects_edge": false}]`. Each `label` must be one of the plan's `scoring.diagnostics` (each
+  at most once); `stage` and `output` name where its returns must come from; `detects_edge`
+  (optional) is the only pass condition. When the plan declares prerequisites, every labelled
+  diagnostic of a campaign of that module also records `source_stage` and `source_output` under
+  `diagnostic` (the prerequisite's own stage and path when the returns are bound there, else
+  the first place they are bound, else null). A gate compute or record then needs, for each
+  prerequisite, a stored diagnostic of the same campaign and receipt with that label,
+  `planned: true`, `source_bound: true` and that stage and output: none is
+  `score_prerequisite_missing`, and a latest one whose `detects_edge` differs from the
+  condition is `score_prerequisite_failed` (both HTTP 409). The gate binding gains
+  `prerequisites: [{label, score_id, result_digest, stage_key, output}]`. A plan without the
+  key keeps its digest, terms, bindings and input digests. A module older than ADR 0344
+  refuses a plan that carries it: do not roll the module back past that release while such a
+  plan is locked.
 * **A fold's output.** A gate score takes its returns from the scored stage only; a single fold
   stage's output may still be scored as a diagnostic (it is then `source_bound`, never bound).
 * **Counting is the owner's.** A diagnostic score adds no ledger entry and `n_trials` does not
@@ -537,6 +599,18 @@ so a rerun of unchanged inputs names the same digest and is still visible as a r
 diagnostic score has `plan_ordinal: null` and does not count. A score stored before the
 ordinal existed derives it from the append-only rows recorded before it.
 
+**Gate-compute record (ADR 0344).** `POST .../scores/compute` stays a read-class route, but
+every gate compute that passes auth and resolves its plan appends one row to
+`research_attempt_score_computes` (schema 102): computed, with its result digest and
+`plan_compute_ordinal` (its position among computed gate results under that plan digest in any
+program), or refused, with the code only. The compute answers `compute_id` and
+`plan_compute_ordinal`; a stored gate score answers `plan_computes_before`, the computed gate
+computes under its plan recorded before it. None of these is in `result_digest`. A diagnostic
+compute writes nothing and answers null for each. A gate compute during a restore hold is
+refused, since it cannot be recorded. `GET /attempt-programs/{id}/score-computes`
+(`tessera ledger score-computes`, MCP `tessera_attempt_score_computes_list`) lists a program's
+rows. Computes before schema 102 were never recorded.
+
 A module with no split policy and a plan with no `gate_stage` behaves as before: the returns may
 come from any gate stage. A diagnostic score is unaffected (see "Diagnostics"). The evidence
 series is bound to the same attempt as the returns, so it follows the scored stage.
@@ -564,7 +638,8 @@ not validate. An explicit `null` is the unset default and is omitted from the du
 has one encoding. Absent means an ordinary plan,
 and the key is omitted from the dump when unset, so existing plan digests do not move. It
 excludes every scoring key that describes a score: `gate_stage`, `gate_output`, `series`,
-`criteria`, `declarations` and `diagnostics` (`scoring.unscored excludes scoring.<name>`). It
+`criteria`, `declarations`, `diagnostics` and `prerequisites`
+(`scoring.unscored excludes scoring.<name>`). It
 also excludes `sealed_holdout.claim_scope` (an unscored plan authorises no sealed-holdout
 claim); `sealed_holdout.snapshot` or `seal_waiver` are still required to lock, as for any plan.
 The six base terms (`bps_per_turn`, `kill_threshold`, `evidence_class`, `periods_per_year`,
@@ -597,8 +672,8 @@ score.
 
 **No score.** Every score request that names a campaign whose receipt binds an unscored plan
 version (any status, superseded included), or whose module's current plan is unscored, is
-refused with `score_plan_unscored`: gate and diagnostic, labelled or not, the read-only compute
-and the recorded propose alike, so no statistic is returned. A diagnostic that names no campaign
+refused with `score_plan_unscored`: gate and diagnostic, labelled or not, the compute
+(read-class, recorded for a gate) and the recorded propose alike, so no statistic is returned. A diagnostic that names no campaign
 is refused while the program's module's current plan is unscored.
 
 **Supersession.** A later plan version without the marker is a new pre-registration with a new
@@ -645,9 +720,8 @@ and ticker-mixing defects themselves are not fixed here; they wait on the owner.
 
 | Schema | Change |
 |---|---|
-| 93 | **Reserved** for the retry-budget change (ADR 0236). Not part of this change. |
-| 94 | Research modules, experiments, attempt ledger, data requests (one migration) |
-| 95 | Platform storage references, upload records, licence policies |
+| 99 | Research modules, experiments, attempt ledger, data requests (one migration; renumbered at merge from 94) |
+| 100 | Platform storage references, upload records, licence policies |
 
 These tables are core's generic research-module, experiment, ledger and data-request tables:
 none is named for Trading, and the Trading packages have no schema of their own (their data are
@@ -658,9 +732,8 @@ version, a database is the same shape on every instance, and the modules, experi
 ledger are core features that other research modules use too). The cost of an unused instance is
 a handful of empty tables.
 
-A database must reach 93 (the retry-budget change deployed first) before it can migrate to 94
-and 95. On a main that already has 93, rebase these commits and re-record the schema
-fingerprints for 94 and 95 (`tests/test_schema_fingerprint.py`, append, never edit).
+A database migrates through the contiguous chain to 99 and then 100. Their schema fingerprints
+are recorded in `tests/test_schema_fingerprint.py` (append, never edit).
 
 ADR numbers: 0192 research modules, 0194 experiments, 0199 research connectors and dated
-rows, 0201 attempt ledger, 0245 platform storage.
+rows, 0341 attempt ledger, 0245 platform storage.

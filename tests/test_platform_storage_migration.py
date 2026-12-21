@@ -42,7 +42,9 @@ def _to_99(path):
 
 
 def test_a_99_database_migrates_to_the_fresh_100_shape_and_stales_the_backup(tmp_path):
-    assert PLATFORM_STORAGE_SCHEMA_VERSION == LATEST_SCHEMA_VERSION == 100
+    # Holdout statistic typing (101, ADR 0343) and the gate-compute record (102, ADR 0344)
+    # follow; migrating from 99 runs the chain to the end.
+    assert PLATFORM_STORAGE_SCHEMA_VERSION == 100 and LATEST_SCHEMA_VERSION == 102
     fresh, migrated = tmp_path / "fresh", tmp_path / "migrated"
     initialize_state(fresh)
     initialize_state(migrated)
@@ -58,7 +60,8 @@ def test_a_99_database_migrates_to_the_fresh_100_shape_and_stales_the_backup(tmp
     assert actual_rows == expected_rows and len(actual_rows) >= 3 + 4
     assert actual_shapes == expected_shapes
     with sqlite3.connect(migrated / "tessera.sqlite3") as connection:
-        assert connection.execute("SELECT schema_version FROM schema_meta").fetchone()[0] == 100
+        version = connection.execute("SELECT schema_version FROM schema_meta").fetchone()[0]
+        assert version == LATEST_SCHEMA_VERSION
         health = connection.execute(
             "SELECT last_success_at, last_backup_id FROM operator_backup_health"
         ).fetchone()

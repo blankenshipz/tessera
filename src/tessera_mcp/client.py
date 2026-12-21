@@ -90,6 +90,7 @@ SCORE_REFUSALS = frozenset(
         "score_stage_not_planned",
         "score_stage_partial",
         "score_plan_unscored",
+        "score_source_is_holdout",
         "honesty_battery_failed",
     }
 )
@@ -972,6 +973,11 @@ class ControlClient:
             "/attempt-programs/" + segment(program_id) + "/scores", as_of_cursor
         )
 
+    async def list_attempt_score_computes(self, program_id, as_of_cursor=None):
+        return await self._pinned_get(
+            "/attempt-programs/" + segment(program_id) + "/score-computes", as_of_cursor
+        )
+
     async def attempt_score_status(self, program_id, score_id, as_of_cursor=None):
         return await self._pinned_get(
             "/attempt-programs/" + segment(program_id) + "/scores/" + segment(score_id),
@@ -1113,6 +1119,9 @@ class ControlClient:
     async def data_storage(self, as_of_cursor=None):
         return await self._data_get("/data/storage", as_of_cursor)
 
+    async def data_sealed_windows(self, as_of_cursor=None):
+        return await self._data_get("/data/sealed-windows", as_of_cursor)
+
     async def data_requests(self, kind=None, status=None, as_of_cursor=None):
         return await self._data_get(
             "/data/requests", as_of_cursor, {"kind": kind, "status": status}
@@ -1153,6 +1162,15 @@ class ControlClient:
 
     async def data_propose_cut(self, body, idempotency_key):
         return await self._request("POST", "/data/cuts", body=body, key=idempotency_key)
+
+    async def data_propose_fold_cuts(self, body, idempotency_key):
+        return await self._request("POST", "/data/fold-cuts", body=body, key=idempotency_key)
+
+    async def data_plan_fold_cuts(self, body):
+        return await self._request("POST", "/data/fold-cuts/plan", body=body)
+
+    async def data_fold_cuts(self, plan_digest, as_of_cursor=None):
+        return await self._data_get("/data/fold-cuts/" + segment(plan_digest), as_of_cursor)
 
     async def data_withdraw(self, request_id, expected_request_digest, rationale, idempotency_key):
         body = {"expected_request_digest": expected_request_digest}

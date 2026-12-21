@@ -10,12 +10,24 @@ Builder input from a downloaded HistoricalData.net library (the same operator-on
   close of its first and last row, and an identity scan: the largest calendar gap between
   priced rows, the rows on either side of every gap that skips more than
   ``GAP_SCAN_WEEKDAYS`` weekdays, and, for a delisted file, any priced rows after the
-  delisting date in its name. The bars themselves stay in the historicaldata log.
+  delisting date in its name, and the opaque entity its bars are written to by
+  ``tessera-trading-historicaldata`` version 3 (``opaque_lifecycle_id`` of the symbol and the
+  file's first row date). When the library also holds the lifecycle's per-security minute
+  file (``minute_by_symbol/SYM_minute[_delisted_DATE].csv``), the index names that file and
+  its own opaque entity (from its first row's date; only the head of the file is read, so it
+  is not checksum-verified here: the archive verifies the bars it ingests). The bars
+  themselves stay in the historicaldata log.
 
 Every fact is a dated row on the vendor lifecycle entity (``historicaldata.net:SYM`` or
 ``historicaldata.net:SYM@delisted:DATE``), ``known_at`` = the download time (the vendor
-told us then), with a ``cite`` (file and line) and ``confidence`` attribute. Turning
-lifecycles into securities is the resolver's job (``master.py``).
+told us then), with a ``cite`` (file and line) and ``confidence`` attribute. The legacy
+entity is kept on purpose: security ids are anchored on these lifecycles and must not move.
+``vendor.price_entity`` maps a lifecycle to its opaque bar entity, so prices resolve whether
+they were ingested under the legacy or the opaque name: one row per grain, dimension ``""``
+for the day file and ``1m`` for the minute file (whose first row, and so entity, can differ).
+Join day and minute bars of one listing through these rows (the security master), never
+through ``lifecycle.symbol``, which a reused ticker shares. Turning lifecycles into securities
+is the resolver's job (``master.py``).
 """
 
 from __future__ import annotations
@@ -36,6 +48,7 @@ from tessera_trading_historicaldata.hdnet import (
     SYMBOLS_COLUMNS,
     Manifest,
     lifecycle_id,
+    opaque_lifecycle_id,
     parse_file_name,
     parse_manifest,
 )
@@ -62,10 +75,13 @@ from .identity import GAP_SCAN_WEEKDAYS, weekdays_between
 SOURCE = "historicaldata.net"
 SYMBOLS_REFERENCE = "secmaster-vendor:symbols.csv"
 INDEX_REFERENCE = "secmaster-vendor:edges-index:day_by_symbol"
-INDEX_VERSION = "secmaster-edges-index-v2"
+INDEX_VERSION = "secmaster-edges-index-v3"
 # v1 indexes (first/last rows only) still normalize; the resolver flags their lifecycles
-# ``identity_unscanned``.
-INDEX_VERSIONS = ("secmaster-edges-index-v1", INDEX_VERSION)
+# ``identity_unscanned``. v2 indexes lack ``price_entity`` (v3).
+INDEX_VERSIONS = ("secmaster-edges-index-v1", "secmaster-edges-index-v2", INDEX_VERSION)
+_PRICE_ENTITY_PREFIX = "historicaldata.net:lc:"
+MINUTE_COLLECTION = "minute_by_symbol"
+_HEAD_BYTES = 64 * 1024  # enough for a header and a first row of a minute file
 DEFAULT_MAX_FILE_BYTES = 1024 * 1024 * 1024
 MAX_FILES = 100_000
 
@@ -81,7 +97,8 @@ class VendorRequest(BaseModel):
 
 class VendorLifecycleConnector(Connector):
     connector_id = VENDOR_CONNECTOR_ID
-    connector_version = "1"
+    # 2: ``vendor.price_entity`` (the opaque historicaldata bar entity of each lifecycle).
+    connector_version = "2"
     licence_label = "historicaldata-net-license"
     known_at_basis = "source"
     request_model = VendorRequest
@@ -148,6 +165,8 @@ class VendorLifecycleConnector(Connector):
             manifest_sha = hashlib.sha256(raw).hexdigest()
         elif require_manifest:
             raise ConnectorError(f"{collection}: no manifest.json; set require_manifest false")
+        minute = self._root / MINUTE_COLLECTION
+        with_minute = collection == "day_by_symbol" and minute.is_dir() and not minute.is_symlink()
         files = []
         names = sorted(p.name for p in folder.iterdir() if p.name.endswith(".csv"))
         if len(names) > MAX_FILES:
@@ -161,15 +180,20 @@ class VendorLifecycleConnector(Connector):
             if manifest is not None:
                 manifest.verify(relative, content)
             scan = _scan(content, relative, delisted_at=named.delisted_at)
-            files.append(
-                {
-                    **scan,
-                    "lifecycle": named.lifecycle,
-                    "name": relative,
-                    "sha256": hashlib.sha256(content).hexdigest(),
-                    "size": len(content),
-                }
-            )
+            first_row = scan.pop("first_row_date")
+            item = {
+                **scan,
+                "lifecycle": named.lifecycle,
+                "price_entity": (
+                    opaque_lifecycle_id(named.symbol, first_row) if first_row else None
+                ),
+                "name": relative,
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "size": len(content),
+            }
+            if with_minute:
+                item.update(self._minute(named.symbol, named.delisted_at))
+            files.append(item)
         return {
             "collection": collection,
             "files": files,
@@ -177,7 +201,33 @@ class VendorLifecycleConnector(Connector):
             "version": INDEX_VERSION,
         }
 
+    def _minute(self, symbol: str, delisted_at: str | None) -> dict[str, Any]:
+        """The lifecycle's minute file and its opaque bar entity, when the library has one.
+
+        The archive names a minute file's entity after its own first row, which can fall on
+        another day than the day file's, so the two grains are indexed separately."""
+        suffix = f"_delisted_{delisted_at}" if delisted_at else ""
+        relative = f"{MINUTE_COLLECTION}/{symbol}_minute{suffix}.csv"
+        path = self._root / relative
+        if not path.exists() and not path.is_symlink():
+            return {}
+        first = _first_minute_day(self._head(relative), relative)
+        if first is None:
+            return {}
+        return {
+            "minute_file": relative,
+            "minute_price_entity": opaque_lifecycle_id(symbol, first),
+        }
+
+    def _head(self, relative: str) -> bytes:
+        # Only the head is read, so a minute file over max_file_bytes is not refused.
+        with self._path(relative, capped=False).open("rb") as handle:
+            return handle.read(_HEAD_BYTES)
+
     def _read(self, relative: str) -> bytes:
+        return self._path(relative).read_bytes()
+
+    def _path(self, relative: str, *, capped: bool = True) -> Path:
         path = self._root / relative
         for parent in (path, *path.parents):
             if parent == self._root:
@@ -188,9 +238,9 @@ class VendorLifecycleConnector(Connector):
             raise ConnectorError(f"{relative}: outside local_root")
         if not path.is_file():
             raise ConnectorError(f"{relative}: no such file under local_root")
-        if path.stat().st_size > self.max_file_bytes:
+        if capped and path.stat().st_size > self.max_file_bytes:
             raise ConnectorError(f"{relative}: larger than {self.max_file_bytes} bytes")
-        return path.read_bytes()
+        return path
 
     # -- normalize ---------------------------------------------------------------------
 
@@ -210,6 +260,36 @@ def _text(content: bytes) -> str:
         raise ConnectorError("the file is not text") from None
 
 
+def _first_minute_day(head: bytes, where: str) -> str | None:
+    """New York date of a minute file's first row (its ``timestamp`` is New York wall-clock
+    time), read from the head of the file; None for a file without rows."""
+    lines = _text_head(head, where).splitlines()
+    complete = lines if len(head) < _HEAD_BYTES else lines[:-1]  # the last may be cut
+    reader = csv.reader(io.StringIO("\n".join(complete), newline=""))
+    header = next(reader, None)
+    if not header or "timestamp" not in header:
+        raise ConnectorError(f"{where}: no timestamp header")
+    at = header.index("timestamp")
+    for number, row in enumerate(reader, start=2):
+        if not row:
+            continue
+        if len(row) != len(header):
+            raise ConnectorError(f"{where} line {number}: field count differs from header")
+        return day(row[at][:10], f"{where} line {number}")
+    if len(head) >= _HEAD_BYTES:
+        raise ConnectorError(f"{where}: no complete first row in the head of the file")
+    return None
+
+
+def _text_head(head: bytes, where: str) -> str:
+    try:
+        return head.decode("utf-8-sig")
+    except UnicodeDecodeError as failure:
+        if failure.start >= len(head) - 3:  # a multi-byte character cut at the end
+            return head[: failure.start].decode("utf-8-sig")
+        raise ConnectorError(f"{where}: the file is not text") from None
+
+
 def _scan(content: bytes, where: str, *, delisted_at: str | None = None) -> dict[str, Any]:
     """First and last priced rows, plus the identity scan (gaps, rows after delisting)."""
     reader = csv.reader(io.StringIO(_text(content), newline=""))
@@ -223,11 +303,14 @@ def _scan(content: bytes, where: str, *, delisted_at: str | None = None) -> dict
     largest: dict[str, Any] | None = None
     after_rows = 0
     after_first = None
+    first_row_date = None  # of any row, priced or not: the opaque bar entity's anchor
     for number, row in enumerate(reader, start=2):
         if not row:
             continue
         if len(row) != len(header):
             raise ConnectorError(f"{where} line {number}: field count differs from header")
+        if first_row_date is None:
+            first_row_date = day(row[at_date], f"{where} line {number}")
         if row[at_close] == "":
             continue  # event-only row (no trade): not a trading day for this purpose
         day(row[at_date], f"{where} line {number}")
@@ -254,6 +337,7 @@ def _scan(content: bytes, where: str, *, delisted_at: str | None = None) -> dict
             None if not after_rows else {"first": after_first, "last": last, "rows": after_rows}
         ),
         "first": first,
+        "first_row_date": first_row_date,
         "gap_scan_weekdays": GAP_SCAN_WEEKDAYS,
         "gaps": gaps,
         "largest_gap": largest,
@@ -371,6 +455,34 @@ def index_facts(content: bytes, retrieved_at: str) -> Iterator[Observation]:
         sha = item["sha256"][:16]
         if index["version"] != INDEX_VERSIONS[0]:
             yield from _scan_facts(item, entity, sha, retrieved_at)
+        price_entity = item.get("price_entity")
+        if price_entity is not None:
+            if not _is_price_entity(price_entity):
+                raise ConnectorError(f"{item['name']}: malformed price entity")
+            first = item.get("first")
+            yield Observation(
+                entity,
+                "vendor.price_entity",
+                day_time(first["date"]) if first else day_time(COVERAGE_START),
+                price_entity,
+                source_known_at=retrieved_at,
+                attributes=_attrs(f"{SOURCE}:{item['name']}", file_sha256=sha),
+            )
+        minute_entity = item.get("minute_price_entity")
+        if minute_entity is not None:
+            minute_file = item.get("minute_file")
+            if not _is_price_entity(minute_entity) or not isinstance(minute_file, str):
+                raise ConnectorError(f"{item['name']}: malformed minute price entity")
+            first = item.get("first")
+            yield Observation(
+                entity,
+                "vendor.price_entity",
+                day_time(first["date"]) if first else day_time(COVERAGE_START),
+                minute_entity,
+                dimension="1m",
+                source_known_at=retrieved_at,
+                attributes=_attrs(f"{SOURCE}:{minute_file}"),
+            )
         for edge in ("first", "last"):
             point = item.get(edge)
             if point is None:
@@ -387,6 +499,15 @@ def index_facts(content: bytes, retrieved_at: str) -> Iterator[Observation]:
                 source_known_at=retrieved_at,
                 attributes=_attrs(f"{SOURCE}:{item['name']}#L{point['line']}", file_sha256=sha),
             )
+
+
+def _is_price_entity(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and value.startswith(_PRICE_ENTITY_PREFIX)
+        and len(value) == len(_PRICE_ENTITY_PREFIX) + 16
+        and all(c in "0123456789abcdef" for c in value[-16:])
+    )
 
 
 def _scan_facts(item: Mapping[str, Any], entity: str, sha: str, retrieved_at: str):

@@ -47,14 +47,18 @@ def declared_plan_tail(policy: Mapping) -> tuple[int, int] | None:
     return tail, horizon
 
 
-def _last_instant(key: str) -> datetime:
-    """The last instant a key or bound covers: a day to its end, an instant itself."""
+def last_instant(key: str) -> datetime:
+    """The last instant a key or bound covers: a day to its end, an instant itself. Public
+    for the date seal (``sealed_windows``, ADR 0345); raises ``ValueError`` otherwise."""
     if isinstance(key, str) and _DAY.match(key):
         day = datetime.strptime(key, "%Y-%m-%d").replace(tzinfo=UTC)
         return day + timedelta(days=1) - _TICK
     if isinstance(key, str) and _INSTANT.match(key):
         return datetime.strptime(key, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
     raise ValueError(f"{key!r} is not a UTC day or a ...Z instant")
+
+
+_last_instant = last_instant  # the original private name, used below
 
 
 def label_limit(

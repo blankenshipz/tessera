@@ -47,8 +47,10 @@ name because the README gives no column order and the sample has no `symbols.csv
 
 **Row checks (§9):** I2 ascending with no repeats; I3 low ≤ open,close ≤ high; I4 day
 prices > 0; I5 volume ≥ 0; I6 priced rows carry volume; I7 adjusted prices all present or
-all blank; I10 `from:to[+from:to]` splits; I11 dividend and type both present or both blank
-(`ADJ:UNKNOWN` alone is an availability tag; `+CUR:XXX` accepted); I12 dividend > 0; I13
+all blank; I10 `from:to[+from:to]` splits; I11 a dividend amount exactly when
+`dividend_type` holds a cash code (`+`-joined tokens: `CD`, `SC`, other 2-3 letter codes,
+`CUR:XXX`, `ADJ:UNKNOWN`, `ADJ:SPIN:n:d` with n, d > 0; `ADJ:*` and `CUR:*` alone are not
+cash, so a non-cash spin-off row ingests); I12 dividend > 0; I13
 session values and event markers. A blank cell means "not available" (§3), so it produces
 no row and is never stored as zero.
 
@@ -70,16 +72,25 @@ and HTTP sync drops it by default (`unfinished_bars: refuse` is available).
 
 ## 4. Lifecycles: reused tickers are never merged
 
-* Per-security files map to one entity per lifecycle: `historicaldata.net:TWTR` (listed)
-  and `historicaldata.net:TWTR@delisted:2022-10-31`. A `renamed` row in `symbols.csv` gets
-  `…@renamed:{figi|cik|name-hash}`. Two `symbols.csv` rows for the same lifecycle halt the
-  ingest.
+* Per-security bar files (connector version 3) map to an opaque entity per lifecycle,
+  `historicaldata.net:lc:<16 hex of sha256("hdnet-lc-v1|SYMBOL|first row date")>`. The
+  name carries no delisting date or status (no later knowledge on early rows), and a listed
+  file later sealed as `_delisted_{date}` keeps its first row and so its entity. Each
+  entity carries `lifecycle.file`, `lifecycle.symbol` and, for a delisted file,
+  `lifecycle.delisted_at` rows known at download. A day file and a minute file of one
+  listing hash their own first rows, so they can get different entities; the security
+  master's edges index maps a lifecycle to both (`vendor.price_entity`, dimension `""` for
+  day and `1m` for minute). Join the grains through it, never through `lifecycle.symbol`
+  (a reused ticker shares the symbol).
+* Versions 1-2 used `historicaldata.net:TWTR` (listed) and
+  `historicaldata.net:TWTR@delisted:2022-10-31` (`lifecycle_id`); those logs remain
+  readable and `symbols.csv` reference rows keep that form (a `renamed` row gets
+  `…@renamed:{figi|cik|name-hash}`; two rows for the same lifecycle halt the ingest). The
+  security master maps each legacy lifecycle to its opaque entity and reads closes from
+  either. Never select a universe from entity names.
 * Cross-section rows (`day_by_date`) name the symbol *as of that day*. They go to
   `historicaldata.net:xs:{SYMBOL}` and are not joined to a lifecycle automatically. README
   §7.5 makes that join the user's decision (CIK, FIGI, `symbol_history`).
-* Known gap: when a listed file is later sealed as `_delisted_{date}`, its rows arrive under
-  the new lifecycle entity. The Trading platform should link the two using `symbols.csv`
-  identifiers rather than by symbol.
 * Manifest metadata is kept: `trading_day_missing` and `event_only_day` rows on
   `historicaldata.net:manifest:{product}`, `delisted_as_of` on the cross-section entity, and
   `correction.{dividend,dividend_type,split}` (text, `""` = withdrawn). The manifest bytes
@@ -87,7 +98,7 @@ and HTTP sync drops it by default (`unfinished_bars: refuse` is available).
 
 ## 5. Wrappers
 
-**Archive** (`trading.historicaldata.archive`, v2). Request:
+**Archive** (`trading.historicaldata.archive`, v3). Request:
 `{paths: [relative paths], format: historicaldata_net | configured_csv, window?}`.
 `local_root` is operator-only and stays out of provenance.
 
@@ -101,7 +112,7 @@ and HTTP sync drops it by default (`unfinished_bars: refuse` is available).
 * Path safety: no `..`, no absolute paths, no symlinks anywhere under `local_root`, and a
   1 GiB per-file cap.
 
-**HTTP sync** (`trading.historicaldata.http`, v2). Request:
+**HTTP sync** (`trading.historicaldata.http`, v3). Request:
 `{collection: day_by_date | day_by_symbol | minute_by_symbol, symbols, include_symbols_csv, window}`.
 
 * It fetches the manifest (`day_by_date/last-21-days_manifest.json` or

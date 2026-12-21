@@ -24,6 +24,10 @@ PriceLookup = Callable[[Security, str, str | None], float | None]
 class HistoricalDataPrices:
     """Closes from the historicaldata archive log (raw daily ``close``, dimension ``1d``).
 
+    A lifecycle's closes are read from its legacy vendor entity (archive connector versions
+    1-2) or its opaque lifecycle entity (version 3, ``Lifecycle.price_entities``), so a log
+    written by either version prices the same securities; security ids never change.
+
     With a ``guard`` (``identity_feed.IdentityGuard``), a security built from a vendor piece
     the identity check has not cleared reads no close at all."""
 
@@ -57,11 +61,12 @@ class HistoricalDataPrices:
             # other security that shares the file.
             if not lc.covers_prices_on(day):
                 continue
-            row = self.log.visible(
-                (lc.source_entity, "close", f"{day}T00:00:00Z", "1d"), at=as_of or FAR_FUTURE
-            )
-            if row is not None and not row.retracted and isinstance(row.value, int | float):
-                return float(row.value), lc
+            for entity in lc.price_entities:
+                row = self.log.visible(
+                    (entity, "close", f"{day}T00:00:00Z", "1d"), at=as_of or FAR_FUTURE
+                )
+                if row is not None and not row.retracted and isinstance(row.value, int | float):
+                    return float(row.value), lc
         return None
 
 

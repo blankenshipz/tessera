@@ -75,6 +75,50 @@
       "title": "HoldoutSnapshot",
       "type": "object"
     },
+    "HoldoutStatistic": {
+      "additionalProperties": false,
+      "description": "The holdout statistic one opening of the sealed holdout reports (ADR 0343).\n\n``metric`` is the one value that is the holdout statistic; ``report`` lists up to eight\nfurther metrics the holdout stage may record (counts, sanity values); ``model_inputs``\nnames the one to eight stage inputs that carry the models scored, so its length is the\nplan's limit on models per opening. Core refuses a holdout stage whose metrics are not\nexactly ``metric`` and ``report`` (``holdout_statistic_not_planned``), or whose inputs are\nnot exactly the holdout input, ``model_inputs`` and inputs whose digest is a\n``pinned_inputs`` value (``holdout_inputs_not_planned``). An empty ``report`` is left out\nof the dump, as an omitted one is.",
+      "properties": {
+        "metric": {
+          "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+          "title": "Metric",
+          "type": "string"
+        },
+        "report": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+                "type": "string"
+              },
+              "maxItems": 8,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Report"
+        },
+        "model_inputs": {
+          "items": {
+            "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+            "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "title": "Model Inputs",
+          "type": "array"
+        }
+      },
+      "required": [
+        "metric",
+        "model_inputs"
+      ],
+      "title": "HoldoutStatistic",
+      "type": "object"
+    },
     "Labels": {
       "additionalProperties": false,
       "properties": {
@@ -326,6 +370,23 @@
           "default": null,
           "title": "Diagnostics"
         },
+        "prerequisites": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ScoringPrerequisite"
+              },
+              "maxItems": 8,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prerequisites"
+        },
         "gate_stage": {
           "anyOf": [
             {
@@ -515,6 +576,47 @@
       "title": "ScoringDiagnostic",
       "type": "object"
     },
+    "ScoringPrerequisite": {
+      "additionalProperties": false,
+      "description": "A planned diagnostic that must be stored before a gate compute or record (core\n``score_terms``, ADR 0344): its ``label`` (one of ``scoring.diagnostics``), the campaign\nstage and output path its returns must come from, and the optional pass condition on its\nresult's ``detects_edge``. Without ``detects_edge`` it only has to be stored.",
+      "properties": {
+        "label": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Label",
+          "type": "string"
+        },
+        "stage": {
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "title": "Stage",
+          "type": "string"
+        },
+        "output": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Output",
+          "type": "string"
+        },
+        "detects_edge": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Detects Edge"
+        }
+      },
+      "required": [
+        "label",
+        "stage",
+        "output"
+      ],
+      "title": "ScoringPrerequisite",
+      "type": "object"
+    },
     "ScoringSeries": {
       "additionalProperties": false,
       "description": "Which per-period series the gate scores. ``reference_adjusted`` means the scorer\nsubtracts ``reference_scale * reference_return`` from each period's gross return before\ncost; absent means the absolute series.",
@@ -533,7 +635,7 @@
     },
     "SealedHoldout": {
       "additionalProperties": false,
-      "description": "The sealed window, cut out at ingest and claimed at most once. The core check requires\nevery walk-forward lock to carry a holdout partition inside this window.\n\n``snapshot`` pins the snapshot cut for that window and seals it: only the holdout stage\nthis plan authorises may receive it. The pin exempts no input from the fold-end bound.\n\n``claim_scope`` (optional, needs ``snapshot``) names the one holdout claim this plan\nauthorises on the pinned snapshot. Absent, the plan authorises no claim. It is left out of\nthe dump when unset, so a plan without it keeps its digest; ``snapshot`` dumps as before,\n``null`` included.\n\n``seal_waiver`` (optional, excludes ``snapshot``) states why a LOCKED plan seals nothing.\nWithout it, the instance-config hook refuses a LOCKED plan whose ``snapshot`` is null; the\nplan itself still parses. It is left out of the dump when unset.",
+      "description": "The sealed window, cut out at ingest and claimed at most once. The core check requires\nevery walk-forward lock to carry a holdout partition inside this window.\n\n``snapshot`` pins the snapshot cut for that window and seals it: only the holdout stage\nthis plan authorises may receive it. The pin exempts no input from the fold-end bound.\n\n``claim_scope`` (optional, needs ``snapshot``) names the one holdout claim this plan\nauthorises on the pinned snapshot. Absent, the plan authorises no claim. It is left out of\nthe dump when unset, so a plan without it keeps its digest; ``snapshot`` dumps as before,\n``null`` included.\n\n``seal_waiver`` (optional, excludes ``snapshot``) states why a LOCKED plan seals nothing.\nWithout it, the instance-config hook refuses a LOCKED plan whose ``snapshot`` is null; the\nplan itself still parses. It is left out of the dump when unset.\n\n``connectors`` (optional, 1-16 distinct connector ids) seals the window by date (ADR\n0345): once a version naming them is LOCKED, no cut or export of those connectors whose\nevent range can meet ``start``..``end`` (inclusive UTC days) leaves the data API, for\nany principal, permanently. With ``connectors`` set, ``start`` and ``end`` must be\ncalendar days, ``start`` on or before ``end``. It is left out of the dump when unset, so\na plan without it keeps its digest and seals no window.\n\n``statistic`` (optional, needs ``claim_scope``) types the holdout statistic and bounds what\nthe one opening reports and reads (``HoldoutStatistic``, ADR 0343). It is left out of the\ndump when unset, so a plan without it keeps its digest and its split policy.",
       "properties": {
         "description": {
           "maxLength": 4000,
@@ -588,6 +690,42 @@
           ],
           "default": null,
           "title": "Seal Waiver"
+        },
+        "connectors": {
+          "anyOf": [
+            {
+              "examples": [
+                [
+                  "example.connector"
+                ]
+              ],
+              "items": {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$",
+                "type": "string"
+              },
+              "maxItems": 16,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Connectors"
+        },
+        "statistic": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HoldoutStatistic"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [

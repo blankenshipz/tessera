@@ -1,4 +1,4 @@
-"""Control API and propose-only MCP tools for the attempt ledger (ADR 0201)."""
+"""Control API and propose-only MCP tools for the attempt ledger (ADR 0341)."""
 
 from __future__ import annotations
 
@@ -310,6 +310,7 @@ def test_mcp_registers_read_and_propose_tools_and_no_spend_tool():
         "tessera_attempt_status",
         "tessera_attempt_scores_list",
         "tessera_attempt_score_status",
+        "tessera_attempt_score_computes_list",
         "tessera_attempt_enrollment_proposals_list",
         "tessera_attempt_enrollment_proposal_get",
         "tessera_attempt_score_compute",

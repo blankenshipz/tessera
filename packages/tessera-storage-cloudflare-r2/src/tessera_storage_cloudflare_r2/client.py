@@ -1,10 +1,13 @@
 """A minimal S3 client for Cloudflare R2: head, get, conditional put. Nothing else.
 
 Requests go to ``https://<account_id>[.<jurisdiction>].r2.cloudflarestorage.com/<bucket>/<key>``
-(path style), signed with SigV4 (region ``auto``, service ``s3``). Every write carries the
-payload's sha256 in ``x-amz-content-sha256`` (R2 checks it) and in object metadata
-``x-amz-meta-tessera-sha256`` (we check it on every read). Errors name the operation, the
-opaque key and the HTTP status only: never the account id, endpoint, key id or secret.
+(path style; jurisdictions ``default``, ``eu``, ``fedramp``, ``us``), signed with SigV4 (region
+``auto``, service ``s3``). Every write carries the payload's sha256 in ``x-amz-content-sha256``
+(R2 checks it) and in object metadata ``x-amz-meta-tessera-sha256`` (we check it on every read).
+Errors name the operation, the opaque key and the HTTP status with the allowlisted S3 error
+code (``tessera_control.s3_errors``) only: never the account id, endpoint, key id, secret or
+provider message. ``endpoint_override`` (``http://127.0.0.1:<port>``/``http://localhost:<port>``
+only) points the client at a local stand-in for tests; it is not an operator setting.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from urllib.parse import quote
 
 import httpx
 
+from tessera_control.s3_errors import install_httpx_log_filter, status_why
 from tessera_control.storage_providers import StorageUnavailable
 
 from .sigv4 import EMPTY_SHA256, amz_date, sign
@@ -30,15 +34,18 @@ JURISDICTION_HOSTS = {
     "default": "r2.cloudflarestorage.com",
     "eu": "eu.r2.cloudflarestorage.com",
     "fedramp": "fedramp.r2.cloudflarestorage.com",
+    "us": "us.r2.cloudflarestorage.com",
 }
+# Matched with ``fullmatch`` (``$`` would accept a trailing newline); port bounded 1..65535.
+_OVERRIDE = re.compile(r"http://(127\.0\.0\.1|localhost):([0-9]{1,5})")
 
 
 class R2StorageError(StorageUnavailable):
     """An R2 operation failed. Fixed text: provider, operation, opaque key, status."""
 
-    def __init__(self, op: str, key: str, why: str):
+    def __init__(self, op: str, key: str, why: str, *, s3_code: str | None = None):
         super().__init__(f"cloudflare.r2 {op} {key!r}: {why}")
-        self.op, self.key, self.why = op, key, why
+        self.op, self.key, self.why, self.s3_code = op, key, why, s3_code
 
 
 @dataclass(frozen=True)
@@ -48,7 +55,7 @@ class R2Credentials:
     secret_access_key: str
 
     def __post_init__(self) -> None:
-        if not _ACCOUNT.match(self.account_id or ""):
+        if not _ACCOUNT.fullmatch(self.account_id or ""):
             raise StorageUnavailable("cloudflare.r2 account_id must be a 32-character hex id")
         for name in ("access_key_id", "secret_access_key"):
             value = getattr(self, name)
@@ -79,15 +86,35 @@ class R2Client:
         timeout: float = 60.0,
         transport: httpx.BaseTransport | None = None,
         clock: Callable[[], str] = amz_date,
+        endpoint_override: str | None = None,
     ):
         self._credentials = credentials
         self.bucket = bucket
-        self.host = f"{credentials.account_id}.{JURISDICTION_HOSTS[jurisdiction]}"
+        if jurisdiction not in JURISDICTION_HOSTS:
+            raise StorageUnavailable("cloudflare.r2 jurisdiction is not supported")
+        self._account_host = f"{credentials.account_id}.{JURISDICTION_HOSTS[jurisdiction]}"
+        self.scheme, self.host = "https", self._account_host
+        if endpoint_override is not None:
+            match = _OVERRIDE.fullmatch(endpoint_override or "")
+            if match is None or not 1 <= int(match[2]) <= 65535:
+                raise StorageUnavailable(
+                    "cloudflare.r2 endpoint_override must be plain http to a loopback "
+                    "address with an explicit port"
+                )
+            self.scheme, self.host = "http", f"{match[1]}:{match[2]}"
+        install_httpx_log_filter()
         self._clock = clock
-        self._http = httpx.Client(transport=transport, timeout=timeout, follow_redirects=False)
+        # No proxy from the environment for the loopback http override: signed plain-http
+        # requests must not be routed through HTTP_PROXY/ALL_PROXY.
+        self._http = httpx.Client(
+            transport=transport,
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=self.scheme != "http",
+        )
 
     def __repr__(self) -> str:
-        return f"R2Client(bucket={self.bucket!r}, [endpoint redacted])"
+        return "R2Client([bucket and endpoint redacted])"
 
     def close(self) -> None:
         self._http.close()
@@ -95,9 +122,13 @@ class R2Client:
     # -- plumbing ----------------------------------------------------------------------------
 
     def _redact(self, text: str) -> str:
-        for value in (*self._credentials.values(), self.host):
+        for value in (*self._credentials.values(), self._account_host, self.host, self.bucket):
             text = text.replace(value, "[redacted]")
         return text
+
+    def _error(self, op: str, key: str, why: str, *, s3_code: str | None = None) -> R2StorageError:
+        """Every client error goes through ``_redact`` (credentials, endpoints, bucket)."""
+        return R2StorageError(op, key, self._redact(why), s3_code=s3_code)
 
     def _send(
         self,
@@ -122,14 +153,18 @@ class R2Client:
             service=SERVICE,
             timestamp=self._clock(),
         )
-        url = f"https://{self.host}{quote(path, safe='/-_.~')}"
+        url = f"{self.scheme}://{self.host}{quote(path, safe='/-_.~')}"
         try:
             return self._http.request(method, url, content=content or None, headers=signed)
         except httpx.HTTPError as error:
-            raise R2StorageError(op, key, f"transport error ({type(error).__name__})") from None
+            # Raised after the handler, so the httpx request (URL, Authorization) is not
+            # chained as __context__.
+            failure = self._error(op, key, f"transport error ({type(error).__name__})")
+        raise failure
 
     def _fail(self, op: str, key: str, response: httpx.Response):
-        raise R2StorageError(op, key, f"HTTP {response.status_code}")
+        why, code = status_why(response.status_code, response.content)
+        raise self._error(op, key, why, s3_code=code)
 
     @staticmethod
     def _info(response: httpx.Response) -> ObjectInfo:
@@ -156,16 +191,16 @@ class R2Client:
         ``expected_sha256`` when given). Fails closed on a missing or wrong digest."""
         response = self._send("get", "GET", key)
         if response.status_code == 404:
-            raise R2StorageError("get", key, "object not found")
+            raise self._error("get", key, "object not found")
         if response.status_code != 200:
             self._fail("get", key, response)
         content = response.content
         recorded = self._info(response).sha256
         actual = hashlib.sha256(content).hexdigest()
         if recorded is None:
-            raise R2StorageError("get", key, "object has no recorded sha256")
+            raise self._error("get", key, "object has no recorded sha256")
         if actual != recorded or (expected_sha256 is not None and actual != expected_sha256):
-            raise R2StorageError("get", key, "sha256 mismatch")
+            raise self._error("get", key, "sha256 mismatch")
         return content
 
     def put(
@@ -190,7 +225,7 @@ class R2Client:
         if response.status_code == 412 and create_only:
             return None
         if response.status_code == 412:
-            raise R2StorageError("put", key, "the remote object changed underneath (412)")
+            raise self._error("put", key, "the remote object changed underneath (412)")
         if response.status_code not in (200, 201):
             self._fail("put", key, response)
         return response.headers.get("etag")

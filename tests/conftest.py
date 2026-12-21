@@ -45,9 +45,9 @@ def _bridge_unlanded_migrations() -> None:
 
 
 # -- optional distributions -----------------------------------------------------------------
-# The Trading packages, the EDGAR and FRED connectors and the R2 storage provider are separate
-# distributions: a plain ``tessera-control`` install has none of them. The suite proves core
-# works without them by blocking their import: set ``TESSERA_TEST_ABSENT_PACKAGES`` to a
+# The Trading packages, the EDGAR, FRED and Tiingo connectors and the R2 storage provider are
+# separate distributions: a plain ``tessera-control`` install has none of them. The suite proves
+# core works without them by blocking their import: set ``TESSERA_TEST_ABSENT_PACKAGES`` to a
 # comma-separated list of top-level package names (prefix match, so ``tessera_trading`` also
 # blocks ``tessera_trading_securitymaster``). A test module that cannot import one of them is
 # skipped, not failed; everything else must pass.
@@ -56,6 +56,7 @@ OPTIONAL_PACKAGES = (
     "tessera_trading",
     "tessera_connector_edgar",
     "tessera_connector_fred",
+    "tessera_connector_tiingo",
     "tessera_storage_cloudflare_r2",
 )
 

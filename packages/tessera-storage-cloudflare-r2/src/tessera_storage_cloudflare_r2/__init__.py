@@ -13,7 +13,10 @@ operator turns it on in ``research-data.json``::
 
 All three credentials are secret refs (``research-data-secrets/<name>``, 0600); settings
 refuse anything secret-looking, and nothing here returns, logs or echoes a credential, the
-account id or the endpoint.
+account id or the endpoint. Licensed connector data never leaves through this provider: a
+connector whose declared licence label is licensed (or cannot be classified), and a cut whose
+manifest names such a source, are refused before any request; licensed data is placed only
+through ``platform.artifacts`` and its licence policy.
 """
 
 from __future__ import annotations
@@ -39,7 +42,7 @@ __all__ = [
     "R2StorageError",
 ]
 
-PROVIDER_VERSION = "0.1.0"
+PROVIDER_VERSION = "0.1.1"
 SECRET_NAMES = ("account_id", "access_key_id", "secret_access_key")
 
 # Test seam: a transport (``httpx.MockTransport``) every client opened by the provider uses.
@@ -57,11 +60,16 @@ class R2Settings(BaseModel):
         StringConstraints(pattern=r"^([a-z0-9][a-z0-9_-]{0,62}(/[a-z0-9][a-z0-9_-]{0,62}){0,7})?$"),
     ] = ""
     cache_dir: Annotated[str, StringConstraints(min_length=1, max_length=4096)] | None = None
-    jurisdiction: Literal["default", "eu", "fedramp"] = "default"
+    jurisdiction: Literal["default", "eu", "fedramp", "us"] = "default"
     timeout_seconds: Annotated[int, Field(ge=1, le=300)] = 60
 
 
 class CloudflareR2StorageProvider:
+    # Test seam: a loopback stand-in (``http://127.0.0.1:<port>`` only) that clients opened
+    # by this provider talk to instead of the R2 endpoint. Set only on a test's own subclass;
+    # not a setting (research-data.json cannot reach it) and always None on this class.
+    endpoint_override: ClassVar[str | None] = None
+
     manifest: ClassVar[StorageProviderManifest] = StorageProviderManifest(
         provider_id="cloudflare.r2",
         provider_version=PROVIDER_VERSION,
@@ -114,5 +122,6 @@ class CloudflareR2StorageProvider:
             jurisdiction=settings.jurisdiction,
             timeout=float(settings.timeout_seconds),
             transport=TRANSPORT,
+            endpoint_override=cls.endpoint_override,
         )
         return R2DatedDataStorage(root, client, settings.prefix)

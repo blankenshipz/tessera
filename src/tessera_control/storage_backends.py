@@ -28,12 +28,24 @@ Credentials are only ``credential-ref:<name>`` values, resolved from
 never when profiles are listed. A public bucket is refused at load and at bind; a shared
 bucket is allowed only for classes the licensed-input gate does not cover. ``placement``
 maps a retention class to a profile: modules and connectors never pick a bucket or key.
+``artifact_large`` (stage outputs, ``stage_output_storage``) must be placed on a ``private``
+profile; without that key stage outputs stay local and nothing touches the network.
+
+A ``cloudflare-r2`` profile is tied to its endpoint: the host must be
+``<32 hex account id>[.eu|.fedramp|.us].r2.cloudflarestorage.com`` (the S3 API domain, never
+a custom or ``*.r2.dev`` public domain), the region ``auto`` and the lock ``none`` (R2 does
+not implement S3 object-lock headers). An R2 host under any other provider label is refused,
+so a licence policy that allows or excludes ``cloudflare-r2`` cannot be sidestepped by the
+label. R2 does not implement ``GetBucketPolicyStatus`` or ``GetObjectLockConfiguration``, so
+``check_binding`` sends neither probe and reports ``public: null`` (not verifiable through
+the S3 API), never verified-private.
 
 The public repo ships the schema and a placeholder example only
 (``docs/examples/storage-backends.example.json``, loaded by the tests). No real profile, account
 or credential exists until the owner approves one. ``tessera deploy-check --state-dir``
-validates the live file (``deploy_finding``), so a bad file is found at deploy time rather
-than on first use.
+validates the live file (``deploy_findings``: the file, stage-output placement and the
+optional R2 plugin), so a bad file is found at deploy time rather than on first use. All of
+it is offline: no deploy check opens a backend or sends a request.
 """
 
 from __future__ import annotations
@@ -55,6 +67,7 @@ from .s3_compatible import (
     S3CompatibleBackend,
     S3CompatibleClient,
     S3Credentials,
+    loopback_host_ok,
 )
 from .storage_refs import RETENTION_CLASSES, StorageRef, StorageRefError
 
@@ -63,6 +76,13 @@ BACKEND_SECRETS_DIR = "storage-backend-secrets"
 PROVIDER_LABELS = ("backblaze-b2", "cloudflare-r2", "aws-s3", "wasabi", "s3-other")
 #: Destinations no profile may name (Salad and other shared-tenant compute are not storage).
 FORBIDDEN_HOST_WORDS = ("salad",)
+R2_LABEL = "cloudflare-r2"
+#: The R2 S3 API endpoint (account id, optional jurisdiction). Nothing else is an R2 profile.
+R2_HOST = re.compile(r"^[0-9a-f]{32}(\.(eu|fedramp|us))?\.r2\.cloudflarestorage\.com$")
+R2_API_SUFFIX = ".r2.cloudflarestorage.com"
+#: R2's public bucket domain: never a storage destination.
+R2_PUBLIC_SUFFIX = ".r2.dev"
+STAGE_OUTPUT_CLASS = "artifact_large"
 
 ProfileId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,62}$")]
 SecretRef = Annotated[str, StringConstraints(pattern=r"^credential-ref:[a-z0-9-]{1,63}$")]
@@ -112,17 +132,67 @@ class StorageBackendsConfig(_Strict):
     placement: dict[str, ProfileId] = Field(default_factory=dict)
 
 
+#: Provider host suffixes: a host under one of these is refused under any other label. This
+#: binds labels to hosts by name only; a provider reached through a CNAME cannot be detected.
+PROVIDER_HOST_SUFFIXES = {
+    "aws-s3": ".amazonaws.com",
+    "backblaze-b2": ".backblazeb2.com",
+    "wasabi": ".wasabisys.com",
+}
+
+
+def _check_r2(profile_id: str, profile: BucketProfile) -> None:
+    """C1: a ``cloudflare-r2`` profile is the R2 S3 API endpoint, region ``auto``, no lock;
+    an R2 host is never labelled as another provider, and a public ``*.r2.dev`` host is never
+    a destination. Messages name the profile id and the rule only."""
+    host = profile.endpoint_host
+    if host == R2_PUBLIC_SUFFIX[1:] or host.endswith(R2_PUBLIC_SUFFIX):
+        raise StorageBackendConfigError(f"profile {profile_id} names a public r2.dev host")
+    for label, suffix in PROVIDER_HOST_SUFFIXES.items():
+        if (host.endswith(suffix) or host == suffix[1:]) and profile.provider_label != label:
+            raise StorageBackendConfigError(
+                f"profile {profile_id} names a {label} endpoint under another provider label"
+            )
+    is_r2_host = host.endswith(R2_API_SUFFIX) or host == R2_API_SUFFIX[1:]
+    if profile.provider_label != R2_LABEL:
+        if is_r2_host:
+            raise StorageBackendConfigError(
+                f"profile {profile_id} names an R2 endpoint under another provider label"
+            )
+        return
+    if not R2_HOST.match(host):
+        raise StorageBackendConfigError(
+            f"profile {profile_id} must use the R2 account S3 endpoint host"
+        )
+    if profile.region != "auto":
+        raise StorageBackendConfigError(f"profile {profile_id} must use region auto on R2")
+    if profile.cloud != "cloudflare":
+        raise StorageBackendConfigError(f"profile {profile_id} must use cloud cloudflare on R2")
+    if profile.lock.mode != "none":
+        raise StorageBackendConfigError(
+            f"profile {profile_id} must use lock none on R2 (object lock is not implemented)"
+        )
+
+
 def _check_config(config: StorageBackendsConfig) -> None:
     for profile_id, profile in config.profiles.items():
         if any(word in profile.endpoint_host for word in FORBIDDEN_HOST_WORDS):
             raise StorageBackendConfigError(f"profile {profile_id} names a compute provider")
         if profile.lock.mode != "none" and profile.lock.retain_days is None:
             raise StorageBackendConfigError(f"profile {profile_id} lock needs retain_days")
+        _check_r2(profile_id, profile)
     for retention_class, profile_id in config.placement.items():
         if retention_class not in RETENTION_CLASSES:
             raise StorageBackendConfigError(f"placement names unknown class {retention_class}")
         if profile_id not in config.profiles:
             raise StorageBackendConfigError(f"placement names unknown profile {profile_id}")
+        if (
+            retention_class == STAGE_OUTPUT_CLASS
+            and config.profiles[profile_id].audience != "private"
+        ):
+            raise StorageBackendConfigError(
+                f"placement {STAGE_OUTPUT_CLASS} must name a private profile"
+            )
 
 
 def parse_backends_document(text: str) -> StorageBackendsConfig:
@@ -187,6 +257,7 @@ def deploy_finding(state_dir: Path):
     detail = {
         "profiles": len(config.profiles),
         "placement": dict(sorted(config.placement.items())),
+        "provider_labels": sorted({p.provider_label for p in config.profiles.values()}),
     }
     if missing:
         return Finding(
@@ -197,6 +268,107 @@ def deploy_finding(state_dir: Path):
             {**detail, "profiles_missing_credentials": missing},
         )
     return Finding(check_id, "config", "ok", f"{BACKENDS_FILE} is valid.", detail)
+
+
+def _credential_files_present(state_dir: Path, profile: BucketProfile) -> bool:
+    """Stat only (never read): both credential files exist and are private."""
+    directory = Path(state_dir) / BACKEND_SECRETS_DIR
+    try:
+        _private(directory, directory=True)
+        for name in ("access_key_id", "secret_access_key"):
+            _private(
+                directory / getattr(profile.credentials, name).split(":", 1)[1], directory=False
+            )
+    except (DataConfigError, FileNotFoundError, OSError):
+        return False
+    return True
+
+
+def stage_output_finding(state_dir: Path):
+    """``config.storage_stage_outputs``: whether stage outputs get an off-box copy. No file or
+    no ``artifact_large`` placement is ``skipped`` (stage outputs stay local); a shape error
+    is reported by ``config.storage_backends``, not here."""
+    from .deploy_check import Finding
+
+    check_id = "config.storage_stage_outputs"
+    try:
+        config = load_backends_config(Path(state_dir))
+    except StorageBackendConfigError:
+        return Finding(
+            check_id,
+            "config",
+            "skipped",
+            f"{BACKENDS_FILE} is invalid; see config.storage_backends.",
+        )
+    if config is None or STAGE_OUTPUT_CLASS not in config.placement:
+        return Finding(
+            check_id, "config", "skipped", "No artifact_large placement: stage outputs stay local."
+        )
+    profile_id = config.placement[STAGE_OUTPUT_CLASS]
+    profile = config.profiles[profile_id]
+    detail = {
+        "placement": STAGE_OUTPUT_CLASS,
+        "profile_id": profile_id,
+        "provider_label": profile.provider_label,
+        "audience": profile.audience,
+    }
+    if not _credential_files_present(Path(state_dir), profile):
+        return Finding(
+            check_id,
+            "config",
+            "warn",
+            "Stage outputs are placed on a profile whose credential files are missing or not "
+            "private.",
+            detail,
+        )
+    return Finding(check_id, "config", "ok", "Stage outputs get a verified off-box copy.", detail)
+
+
+def r2_plugin_finding():
+    """``config.storage_r2_plugin``: the optional ``cloudflare.r2`` research-data provider.
+    Absent is ``skipped`` (core never needs it); a broken install is ``warn`` with the error
+    type name only. Discovery loads entry points; it opens nothing and sends nothing."""
+    from .deploy_check import Finding
+    from .storage_providers import discover_storage_providers
+
+    check_id = "config.storage_r2_plugin"
+    try:
+        found = {item.provider_id: item for item in discover_storage_providers()}
+    except Exception as error:  # noqa: BLE001 - discovery must not break the deploy check
+        return Finding(
+            check_id,
+            "config",
+            "warn",
+            "Storage provider discovery failed.",
+            {"error_type": type(error).__name__},
+        )
+    item = found.get("cloudflare.r2")
+    if item is None:
+        return Finding(
+            check_id, "config", "skipped", "The optional cloudflare.r2 provider is not installed."
+        )
+    if item.provider is None:
+        error = (item.error or "error").split(":", 1)[0].strip()[:80]
+        return Finding(
+            check_id,
+            "config",
+            "warn",
+            "The cloudflare.r2 provider is installed but does not load.",
+            {"error_type": error},
+        )
+    version = getattr(getattr(item.provider, "manifest", None), "provider_version", None)
+    return Finding(
+        check_id,
+        "config",
+        "ok",
+        "The cloudflare.r2 provider loads.",
+        {"provider_version": version},
+    )
+
+
+def deploy_findings(state_dir: Path) -> list:
+    """Every offline storage finding for the deploy check (no network, no credential read)."""
+    return [deploy_finding(state_dir), stage_output_finding(state_dir), r2_plugin_finding()]
 
 
 _SECRETISH = re.compile(r"(secret|password|token|access_key)", re.IGNORECASE)
@@ -263,7 +435,9 @@ def describe_backends(config: StorageBackendsConfig | None) -> dict[str, Any]:
 class BackendRegistry:
     """Backends keyed by ``(backend_kind, profile_id)``; every consumer dispatches on the
     reference's own kind and profile, never on a default. Secrets are read when a backend is
-    first opened. ``transport`` is for tests (an in-memory fake); production uses httpx's."""
+    first opened. ``transport`` is for tests (an in-memory fake); production uses httpx's.
+    ``loopback_endpoints`` (constructor only, never from ``storage-backends.json``) points a
+    named profile at a loopback stand-in over plain http: ``{"profile": "127.0.0.1:<port>"}``."""
 
     def __init__(
         self,
@@ -273,7 +447,12 @@ class BackendRegistry:
         transport: httpx.BaseTransport | None = None,
         min_part_size: int = MIN_PART_SIZE,
         factories: Mapping[str, Callable[..., Any]] | None = None,
+        loopback_endpoints: Mapping[str, str] | None = None,
     ):
+        for endpoint in (loopback_endpoints or {}).values():
+            if not isinstance(endpoint, str) or not loopback_host_ok(endpoint):
+                raise StorageBackendConfigError("a loopback endpoint must be 127.0.0.1:<port>")
+        self._loopback = dict(loopback_endpoints or {})
         self.state_dir = Path(state_dir)
         self.config = config if config is not None else load_backends_config(self.state_dir)
         self._transport = transport
@@ -317,13 +496,15 @@ class BackendRegistry:
 
     def _open_s3(self, profile_id: str, profile: BucketProfile) -> S3CompatibleBackend:
         credentials = resolve_backend_secrets(self.state_dir, profile.credentials)
+        loopback = self._loopback.get(profile_id)
         client = S3CompatibleClient(
-            endpoint_host=profile.endpoint_host,
+            endpoint_host=loopback or profile.endpoint_host,
             bucket=profile.bucket,
             region=profile.region,
             credentials=credentials,
             profile_id=profile_id,
             transport=self._transport,
+            scheme="http" if loopback else "https",
         )
         return S3CompatibleBackend(
             client,
@@ -337,8 +518,19 @@ class BackendRegistry:
 
     def check_binding(self, profile_id: str) -> dict[str, Any]:
         """Bind-time check (network): refuse a public bucket or one whose default lock mode
-        is weaker than the profile expects. Returns what was observed."""
+        is weaker than the profile expects. Returns what was observed.
+
+        R2 implements neither ``GetBucketPolicyStatus`` nor ``GetObjectLockConfiguration``:
+        for a ``cloudflare-r2`` profile no probe is sent and the result says so
+        (``public: None``, ``probes: not_available_on_provider``), never verified-private."""
         profile = self.profile(profile_id)
+        if profile.provider_label == R2_LABEL:
+            return {
+                "profile_id": profile_id,
+                "public": None,
+                "lock_mode": None,
+                "probes": "not_available_on_provider",
+            }
         backend = self.backend(profile_id)
         public = backend.client.is_public()
         if public:

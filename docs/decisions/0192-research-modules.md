@@ -8,7 +8,7 @@ loader and optional module pin; registered metric categories; optional
 a purged walk-forward split kind; a Trading module skeleton shipped as its own
 distribution (manifest, namespaced metric categories, a split policy, and the
 plan experiment format with an EXAMPLE experiment); and instance enable/configure
-(schema 94, proposals, owner or delegated approval, control API, propose-only
+(schema 99, proposals, owner or delegated approval, control API, propose-only
 MCP tools, and a desktop Modules page). Every hook is optional: omitting it
 reproduces the behaviour from before this ADR, and existing specs, receipts, manifests
 and published JSON Schemas verify identically. One later exception: a module
@@ -31,7 +31,7 @@ and [ADR 0164](0164-sealed-role-inputs.md) (optional v2 fields omitted from the
 canonical form when absent). Complements [ADR 0036](0036-generic-salad-gpu-workloads.md)
 and ADR 0038's rule that program-specific drivers live outside this repository.
 
-Schema 94 (reserved as 93 on its branch and renumbered because the platform's 93 is ADR 0236, attempt number range) adds `research_module_state`, `research_module_proposals` and the
+Schema 99 (renumbered at merge from 94) adds `research_module_state`, `research_module_proposals` and the
 append-only `research_module_delegated_decisions` ledger, with triggers that
 keep decided proposals, state rows and ledger rows. The migration is
 registered with `claim_schema_version`, which fails loudly if another change
@@ -313,7 +313,7 @@ kill switch, promotion ladder) is out of scope here.
   relabelled; the `SplitPartition` docstring ("e.g. scaffold ids") is the
   published JSON Schema description, so it changes with the UI relabels.
 * It does not add a `module_digest` column on `campaign_approvals`, or a new
-  data class. Schema 94 is only the additive module-state, proposal and
+  data class. Schema 99 is only the additive module-state, proposal and
   module-decision ledger tables.
 * It does not implement the Action module, a live or paper broker path,
   vendor connectors, or Salad changes. It does not change Salad provider

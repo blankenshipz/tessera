@@ -578,6 +578,11 @@ Console scripts installed by the package, one line each:
   operator policy: a dry run first, never the last restorable backup or anything a live
   campaign, lineage or hold references, every deletion on a receipt ([ADR 0094](docs/decisions/0094-storage-retention-policy.md), [recovery](docs/recovery.md)).
   `tessera serve` also takes scheduled control database backups when the retention policy sets `scheduled_backup: true` (opt-in), keeps at least two restorable ones when it prunes, and reports disk space in health ([ADR 0285](docs/decisions/0285-scheduled-backup-retention-disk-guard.md)). A timer pass takes no backup while the newest verified one (a deploy's included) is under `scheduled_backup_recent_hours` (default 6) old ([ADR 0313](docs/decisions/0313-recent-backup-suppresses-scheduled-and-executor-profiles-freshness.md)).
+  `tessera storage place-stage-outputs` copies succeeded stage outputs to the operator's
+  `artifact_large` bucket profile (for example a private Cloudflare R2 bucket) and reads each copy
+  back hashed; licensed outputs stay local, and without that placement nothing leaves the machine.
+  `tessera storage stage-outputs` shows each output's status and `tessera storage preflight` is an
+  opt-in probe of one bucket profile ([ADR 0245](docs/decisions/0245-platform-storage.md)).
   `tessera db table-sizes` reports each table's rows and bytes from the stopped database, read-only
   ([ADR 0271](docs/decisions/0271-faster-retention-and-unrestorable-removal.md)).
   `tessera db compact` reclaims free space in the control database while the service is

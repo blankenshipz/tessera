@@ -1,9 +1,10 @@
 """Core with Trading absent (Trading is an optional, separately installed module).
 
 Runs in a fresh interpreter whose import system refuses every optional distribution
-(``tessera_trading*``, the EDGAR and FRED connectors, the R2 provider) and whose path holds only
-core's ``src``: core must create and migrate its database, build the app, the MCP server and
-the CLI, find no Trading route, tool, command or connector, and never import a Trading package.
+(``tessera_trading*``, the EDGAR, FRED and Tiingo connectors, the R2 provider) and whose path
+holds only core's ``src``: core must create and migrate its database, build the app, the MCP
+server and the CLI, find no Trading route, tool, command or connector, and never import a
+Trading package.
 A static check pins that nothing in core's source imports one.
 """
 
@@ -16,7 +17,12 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-OPTIONAL = ("tessera_trading", "tessera_connector_edgar", "tessera_connector_fred")
+OPTIONAL = (
+    "tessera_trading",
+    "tessera_connector_edgar",
+    "tessera_connector_fred",
+    "tessera_connector_tiingo",
+)
 
 PROBE = r"""
 import asyncio, json, sys, tempfile
@@ -25,7 +31,8 @@ from pathlib import Path
 class Block:
     def find_spec(self, name, path=None, target=None):
         if name.startswith(("tessera_trading", "tessera_connector_edgar",
-                            "tessera_connector_fred", "tessera_storage_cloudflare_r2")):
+                            "tessera_connector_fred", "tessera_connector_tiingo",
+                            "tessera_storage_cloudflare_r2")):
             raise ModuleNotFoundError("No module named " + repr(name))
 
 sys.meta_path.insert(0, Block())

@@ -3,9 +3,11 @@
 The shared copy: moved here from the optional R2 plugin so the platform's
 ``s3-compatible-v1`` backend and the plugin sign the same way; the plugin's ``sigv4``
 module re-exports this one. Works for any S3 API (B2, R2 with region ``auto``, S3,
-Wasabi). Only the header form (``Authorization``) is implemented; presigned URLs are not,
-so no credential ever lands in a URL. Header values are trimmed and single-spaced as the
-spec requires.
+Wasabi). Requests use the header form (``Authorization``). ``presign`` is the query-string
+form (a presigned URL) as a signer primitive only: methods GET, HEAD, PUT and DELETE, expiry
+1 s to 7 days, payload ``UNSIGNED-PAYLOAD``; the secret never appears in the URL, but the URL
+itself is a bearer token until it expires (callers wrap it in a redacting value type and
+never log it). Header values are trimmed and single-spaced as the spec requires.
 """
 
 from __future__ import annotations
@@ -19,6 +21,10 @@ from urllib.parse import quote
 ALGORITHM = "AWS4-HMAC-SHA256"
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 UNSIGNED_SAFE = "-_.~"
+UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD"
+#: R2 and S3 accept presigned URLs for these methods only (R2 does not support POST).
+PRESIGN_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE"})
+MAX_PRESIGN_SECONDS = 604_800  # 7 days
 
 
 def _hmac(key: bytes, text: str) -> bytes:
@@ -106,3 +112,72 @@ def sign(
         f"SignedHeaders={signed}, Signature={signature}"
     )
     return out
+
+
+def presign(
+    *,
+    method: str,
+    path: str,
+    host: str,
+    access_key_id: str,
+    secret_access_key: str,
+    region: str,
+    timestamp: str,
+    expires: int,
+    service: str = "s3",
+    content_type: str | None = None,
+    query: Mapping[str, str] | None = None,
+) -> str:
+    """The query string of a presigned URL for ``method`` on ``path`` (SigV4 query form).
+
+    Signs ``host`` (and ``content-type`` when given, so an upload with another type fails
+    ``SignatureDoesNotMatch``) over ``UNSIGNED-PAYLOAD``. Emits the six ``X-Amz-*``
+    parameters; the signature covers every parameter except ``X-Amz-Signature``. Raises
+    ``ValueError`` for a method outside ``PRESIGN_METHODS`` or an expiry outside
+    ``1..MAX_PRESIGN_SECONDS``."""
+    verb = str(method).upper()
+    if verb not in PRESIGN_METHODS:
+        raise ValueError("presigned URLs support GET, HEAD, PUT and DELETE only")
+    if type(expires) is not int or not 1 <= expires <= MAX_PRESIGN_SECONDS:
+        raise ValueError("presigned URL expiry must be 1 to 604800 seconds")
+    if content_type is not None and verb != "PUT":
+        raise ValueError("content_type is pinned on presigned PUT only")
+    headers = {"host": _value(host)}
+    if content_type is not None:
+        headers["content-type"] = _value(content_type)
+    names = sorted(headers)
+    signed = ";".join(names)
+    day = timestamp[:8]
+    scope = f"{day}/{region}/{service}/aws4_request"
+    params = dict(query or {})
+    if any(name.lower().startswith("x-amz-") for name in params):
+        raise ValueError("extra presign parameters must not be X-Amz-*")
+    params.update(
+        {
+            "X-Amz-Algorithm": ALGORITHM,
+            "X-Amz-Credential": f"{access_key_id}/{scope}",
+            "X-Amz-Date": timestamp,
+            "X-Amz-Expires": str(expires),
+            "X-Amz-SignedHeaders": signed,
+        }
+    )
+    encoded = canonical_query(params)
+    request = "\n".join(
+        [
+            verb,
+            canonical_uri(path),
+            encoded,
+            "".join(f"{name}:{headers[name]}\n" for name in names),
+            signed,
+            UNSIGNED_PAYLOAD,
+        ]
+    )
+    to_sign = "\n".join(
+        [ALGORITHM, timestamp, scope, hashlib.sha256(request.encode("utf-8")).hexdigest()]
+    )
+    signature = hmac.new(
+        signing_key(secret_access_key, day, region, service),
+        to_sign.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{encoded}&X-Amz-Signature={signature}"

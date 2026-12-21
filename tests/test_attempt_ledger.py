@@ -1,4 +1,4 @@
-"""Attempt / error-budget ledger (ADR 0201)."""
+"""Attempt / error-budget ledger (ADR 0341)."""
 
 from __future__ import annotations
 

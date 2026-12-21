@@ -45,7 +45,7 @@ from .campaign_gates import (
     record_evaluations,
 )
 from .campaign_hold import not_before_reaches
-from .campaign_holdout import campaign_claims, check_unclaimed
+from .campaign_holdout import HTTP_REFUSAL_CODES, campaign_claims, check_unclaimed
 from .campaign_image_pull import SECTION as image_pull_section
 from .campaign_image_pull import latest_by_stage as image_pull_latest
 from .campaign_io import (
@@ -665,6 +665,13 @@ class CampaignStore(
             code = getattr(error, "code", None)
             if isinstance(code, str):
                 conflict.code = code  # type: ignore[attr-defined]
+            if code in HTTP_REFUSAL_CODES:
+                # docs/trading-module-v1.md: at submit, approval and the other admission routes
+                # that run this check (validate, approved submissions, standing approvals; all
+                # intentional), the documented refusals are a 409 carrying the typed code.
+                # The plain-HTTP handler adds it for this marker only; ``sealed_partition``
+                # keeps its {detail} body.
+                conflict.coded_refusal = True  # type: ignore[attr-defined]
             raise conflict from None
 
     @staticmethod

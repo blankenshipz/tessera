@@ -1,4 +1,4 @@
-"""Attempt and error-budget ledger for confirmatory research (ADR 0201).
+"""Attempt and error-budget ledger for confirmatory research (ADR 0341).
 
 A program is an optional, domain-neutral record that groups experiments and
 confirmatory tests so attempts can be counted across experiments and an ErrorBudget
@@ -20,8 +20,8 @@ Campaign receipts are read only through
 ``tessera_control.campaign_receipt_read.load_verified_receipt``. This module
 does not import or write ``campaign_receipts``.
 
-Tables are created with the unreleased research-module migration (schema 94, reserved as 93 on
-this work; no schema number of their own). Rows are append-only by trigger, and
+Tables are created with the research-module migration (schema 99, renumbered at merge from
+94; they take no schema number of their own). Rows are append-only by trigger, and
 entries are hash-chained.
 
 Enrollment proposals and recorded scores are append-only companion tables on the
@@ -43,6 +43,7 @@ from tessera_stats.sharpe import DeflatedSharpeResult, deflated_sharpe_ratio
 
 from .approval_trust import AUTOMATION_KEY, DESKTOP_OWNER_LABEL, require_decision_actor
 from .campaign_receipt_read import load_verified_receipt
+from .migrations import GATE_COMPUTE_RECORD_SCHEMA_VERSION
 from .research_experiments import experiment_versions
 from .research_module_commands import _owner_rooted
 from .store import (
@@ -187,7 +188,7 @@ def require_ledger_owner(connection: sqlite3.Connection, actor: Mapping[str, Any
         raise Forbidden("Only the instance owner may take this attempt-ledger action.")
 
 
-# -- tables (created in the research-module schema migration; see the schema-94 note) ---------
+# -- tables (created in the research-module migration, schema 99) -----------------------------
 
 RESEARCH_ATTEMPT_PROGRAMS_TABLE_SQL = """CREATE TABLE research_attempt_programs (
             id TEXT PRIMARY KEY CHECK (id GLOB 'rprog_*'),
@@ -271,6 +272,39 @@ RESEARCH_ATTEMPT_PROGRAM_SCORES_TABLE_SQL = """CREATE TABLE research_attempt_pro
             UNIQUE (program_id, seq)
         )"""
 
+# Gate computes (ADR 0344, schema GATE_COMPUTE_RECORD_SCHEMA_VERSION): one append-only row per
+# ``role: gate`` compute that passed auth and resolved its plan, computed or refused. A refused
+# row has no result digest and no ordinal; ``plan_compute_ordinal`` counts computed rows under
+# the plan digest in any program. Never holds the result or the periods.
+RESEARCH_ATTEMPT_SCORE_COMPUTES_TABLE_SQL = """CREATE TABLE research_attempt_score_computes (
+            id TEXT PRIMARY KEY CHECK (id GLOB 'rcompute_*'),
+            org_id TEXT NOT NULL,
+            program_id TEXT NOT NULL REFERENCES research_attempt_programs(id),
+            campaign_id TEXT NOT NULL,
+            plan_digest TEXT NOT NULL,
+            input_digest TEXT NOT NULL,
+            result_digest TEXT,
+            outcome TEXT NOT NULL CHECK (outcome IN ('computed', 'refused')),
+            refusal_code TEXT CHECK (
+                refusal_code IS NULL OR length(refusal_code) BETWEEN 1 AND 200
+            ),
+            n_trials INTEGER NOT NULL CHECK (n_trials >= 1),
+            plan_compute_ordinal INTEGER CHECK (
+                plan_compute_ordinal IS NULL OR plan_compute_ordinal >= 1
+            ),
+            created_at TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            created_credential_id TEXT,
+            CHECK ((outcome = 'computed') = (
+                result_digest IS NOT NULL AND refusal_code IS NULL
+                AND plan_compute_ordinal IS NOT NULL
+            )),
+            CHECK ((outcome = 'refused') = (
+                result_digest IS NULL AND refusal_code IS NOT NULL
+                AND plan_compute_ordinal IS NULL
+            ))
+        )"""
+
 _TRIGGERS = (
     """CREATE TRIGGER IF NOT EXISTS research_attempt_programs_no_update
         BEFORE UPDATE ON research_attempt_programs
@@ -308,6 +342,12 @@ _TRIGGERS = (
     """CREATE TRIGGER IF NOT EXISTS research_attempt_program_scores_no_delete
         BEFORE DELETE ON research_attempt_program_scores
         BEGIN SELECT RAISE(ABORT, 'research attempt program scores are append-only'); END""",
+    """CREATE TRIGGER IF NOT EXISTS research_attempt_score_computes_no_update
+        BEFORE UPDATE ON research_attempt_score_computes
+        BEGIN SELECT RAISE(ABORT, 'research attempt score computes are append-only'); END""",
+    """CREATE TRIGGER IF NOT EXISTS research_attempt_score_computes_no_delete
+        BEFORE DELETE ON research_attempt_score_computes
+        BEGIN SELECT RAISE(ABORT, 'research attempt score computes are append-only'); END""",
 )
 
 
@@ -359,6 +399,18 @@ def create_attempt_ledger_schema(connection: sqlite3.Connection) -> None:
             "CREATE INDEX IF NOT EXISTS research_attempt_program_scores_by_program "
             "ON research_attempt_program_scores(program_id, seq)"
         )
+    if not _has_table(connection, "research_attempt_score_computes"):
+        connection.execute(RESEARCH_ATTEMPT_SCORE_COMPUTES_TABLE_SQL)
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS research_attempt_score_computes_by_plan "
+        "ON research_attempt_score_computes(plan_digest, id)"
+    )
+    # The per-program list read (``list_score_computes``) without a scan of every compute. An
+    # index entry ends with the rowid, so ``WHERE program_id=? ORDER BY rowid`` needs no sort.
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS research_attempt_score_computes_by_program "
+        "ON research_attempt_score_computes(program_id)"
+    )
     for trigger in _TRIGGERS:
         connection.execute(trigger)
 
@@ -754,7 +806,7 @@ def record_campaign_run_attempts(
     *,
     now: str | None = None,
 ) -> list[AttemptEntry]:
-    """Platform patch 3 (ADR 0201): count a completed campaign as an attempt.
+    """Platform patch 3 (ADR 0341): count a completed campaign as an attempt.
 
     Called by the campaign runner in its completion transaction, after the receipt row is
     written. Like :func:`record_run_attempt` it appends one counting ``attempt`` entry on every
@@ -985,7 +1037,7 @@ def _family_exclusions(
 
 
 def n_trials(connection: sqlite3.Connection, program_id: str) -> int:
-    """Family-wide attempt count for multiple-testing correction (ADR 0201).
+    """Family-wide attempt count for multiple-testing correction (ADR 0341).
 
     Locked versions of every experiment in the family, plus confirmatory or
     generic ``attempt`` entries on any program in the family, minus owner
@@ -1586,6 +1638,7 @@ def score_result_as_dict(
 
 
 _PLAN_ORDINAL_KEY = "plan_ordinal"
+_PLAN_COMPUTES_BEFORE_KEY = "plan_computes_before"
 
 
 def _gate_scores_under_plan(
@@ -1613,6 +1666,11 @@ def _row_score(row: Mapping[str, Any], connection: sqlite3.Connection) -> dict[s
     # unchanged inputs names the same result digest. A row stored before the ordinal existed
     # derives it from the append-only rows before it.
     ordinal = result.pop(_PLAN_ORDINAL_KEY, None) if isinstance(result, dict) else None
+    # Likewise the gate computes recorded before this score (ADR 0344). A row stored before
+    # the compute record existed has none: earlier computes were never recorded.
+    computes_before = (
+        result.pop(_PLAN_COMPUTES_BEFORE_KEY, None) if isinstance(result, dict) else None
+    )
     plan_digest = binding.get("plan_digest") if isinstance(binding, dict) else None
     if ordinal is None and plan_digest is not None:
         ordinal = (
@@ -1635,6 +1693,9 @@ def _row_score(row: Mapping[str, Any], connection: sqlite3.Connection) -> dict[s
         # diagnostic), and whether an earlier gate score under that plan exists.
         "plan_ordinal": ordinal,
         "plan_not_first": ordinal is not None and ordinal > 1,
+        # ADR 0344: computed (non-refused) gate computes under the plan digest, in any
+        # program, recorded before this score; None for a diagnostic or a pre-record row.
+        "plan_computes_before": computes_before,
         "created_at": row["created_at"],
         "created_by": row["created_by"],
     }
@@ -1713,6 +1774,9 @@ def record_score(
             # Counted on this connection before the insert, inside the caller's write
             # transaction, so two concurrent records cannot both take the same ordinal.
             body[_PLAN_ORDINAL_KEY] = _gate_scores_under_plan(connection, plan_digest) + 1
+            # The same transaction fixes how many gate computes this score came after, so a
+            # later compute never changes it (ADR 0344).
+            body[_PLAN_COMPUTES_BEFORE_KEY] = gate_computes_under_plan(connection, plan_digest)
     n = (
         int(result.deflated.n_trials)
         if result.deflated is not None
@@ -1740,6 +1804,155 @@ def record_score(
         ),
     )
     return get_score(connection, program_id, score_id)
+
+
+# -- gate-compute record (ADR 0344) ----------------------------------------------------------
+
+COMPUTE_OUTCOMES = ("computed", "refused")
+# The list read's note: computes before the record existed were never recorded.
+SCORE_COMPUTES_NOTE = (
+    f"Gate computes are recorded from schema {GATE_COMPUTE_RECORD_SCHEMA_VERSION} (ADR 0344). "
+    "Computes made before that were never recorded, so counts start there; diagnostic "
+    "computes are never recorded."
+)
+
+
+def _compute_id() -> str:
+    return "rcompute_" + uuid.uuid4().hex
+
+
+def gate_computes_under_plan(connection: sqlite3.Connection, plan_digest: str) -> int:
+    """Computed (non-refused) gate computes recorded under ``plan_digest`` in any program."""
+    return int(
+        connection.execute(
+            "SELECT COUNT(*) FROM research_attempt_score_computes "
+            "WHERE plan_digest=? AND outcome='computed'",
+            (plan_digest,),
+        ).fetchone()[0]
+    )
+
+
+def _row_compute(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "program_id": row["program_id"],
+        "campaign_id": row["campaign_id"],
+        "plan_digest": row["plan_digest"],
+        "input_digest": row["input_digest"],
+        "result_digest": row["result_digest"],
+        "outcome": row["outcome"],
+        "refusal_code": row["refusal_code"],
+        "n_trials": int(row["n_trials"]),
+        "plan_compute_ordinal": (
+            None if row["plan_compute_ordinal"] is None else int(row["plan_compute_ordinal"])
+        ),
+        "created_at": row["created_at"],
+        "created_by": row["created_by"],
+    }
+
+
+def record_score_compute(
+    connection: sqlite3.Connection,
+    program_id: str,
+    *,
+    actor: Mapping[str, Any],
+    campaign_id: str,
+    plan_digest: str,
+    input_digest: str,
+    n_trials: int,
+    result_digest: str | None = None,
+    refusal_code: str | None = None,
+    now: str | None = None,
+) -> dict[str, Any]:
+    """Append one gate-compute row inside the caller's write transaction (ADR 0344).
+
+    ``result_digest`` given: a computed row, whose ``plan_compute_ordinal`` is counted here
+    on the same connection, so two concurrent computes cannot take the same ordinal.
+    ``refusal_code`` given: a refused row, with no result digest and no ordinal. Exactly one
+    of the two is required. The program's organization must be the caller's."""
+    if (result_digest is None) == (refusal_code is None):
+        raise ValueError("a compute row is either computed (result_digest) or refused (code)")
+    program = get_program(connection, program_id)
+    if program.org_id != actor.get("org_id"):
+        raise NotFound("Research attempt program not found.")
+    ordinal = (
+        None if result_digest is None else gate_computes_under_plan(connection, plan_digest) + 1
+    )
+    compute_id = _compute_id()
+    connection.execute(
+        """INSERT INTO research_attempt_score_computes (
+               id, org_id, program_id, campaign_id, plan_digest, input_digest, result_digest,
+               outcome, refusal_code, n_trials, plan_compute_ordinal, created_at, created_by,
+               created_credential_id
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            compute_id,
+            program.org_id,
+            program_id,
+            campaign_id,
+            plan_digest,
+            input_digest,
+            result_digest,
+            "refused" if result_digest is None else "computed",
+            refusal_code,
+            max(int(n_trials), 1),
+            ordinal,
+            now or utc_now(),
+            _actor_id(actor),
+            actor.get("credential_id"),
+        ),
+    )
+    row = connection.execute(
+        "SELECT * FROM research_attempt_score_computes WHERE id=?", (compute_id,)
+    ).fetchone()
+    return _row_compute(row)
+
+
+def list_score_computes(connection: sqlite3.Connection, program_id: str) -> list[dict[str, Any]]:
+    """The program's gate-compute rows in the order they were recorded (rows are append-only,
+    so rowid order is fixed). Each carries its ordinal under its plan in any program."""
+    get_program(connection, program_id)
+    rows = connection.execute(
+        "SELECT * FROM research_attempt_score_computes WHERE program_id=? ORDER BY rowid",
+        (program_id,),
+    ).fetchall()
+    return [_row_compute(row) for row in rows]
+
+
+def latest_prerequisite_diagnostic(
+    connection: sqlite3.Connection,
+    *,
+    org_id: str,
+    campaign_id: str,
+    receipt_digest: str,
+    label: str,
+    stage: str,
+    output: str,
+) -> dict[str, Any] | None:
+    """The latest stored diagnostic score, in any program of ``org_id``, of this campaign and
+    receipt whose ``result.diagnostic`` is ``{label, planned: true, source_bound: true,
+    source_stage: stage, source_output: output}`` (ADR 0344), or ``None``."""
+    rows = connection.execute(
+        """SELECT s.rowid, s.* FROM research_attempt_program_scores s
+        JOIN research_attempt_programs p ON p.id = s.program_id
+        WHERE p.org_id=? AND s.role='diagnostic' AND s.campaign_id=? AND s.receipt_digest=?
+        AND json_extract(s.result_json, '$.diagnostic.label')=?
+        ORDER BY s.rowid DESC""",
+        (org_id, campaign_id, receipt_digest, label),
+    ).fetchall()
+    for row in rows:
+        score = _row_score(row, connection)
+        diagnostic = score["result"].get("diagnostic")
+        if (
+            isinstance(diagnostic, Mapping)
+            and diagnostic.get("label") == label
+            and diagnostic.get("planned") is True
+            and diagnostic.get("source_bound") is True
+            and diagnostic.get("source_stage") == stage
+            and diagnostic.get("source_output") == output
+        ):
+            return score
+    return None
 
 
 def exclude_attempt(

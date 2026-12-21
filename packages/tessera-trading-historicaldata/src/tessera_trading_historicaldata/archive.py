@@ -92,7 +92,9 @@ class ArchiveRequest(BaseModel):
 
 class HistoricalDataArchiveConnector(Connector):
     connector_id = "trading.historicaldata.archive"
-    connector_version = "2"
+    # 3: per-security bars on the opaque lifecycle entity (historicaldata.net:lc:<hash>)
+    # with lifecycle.* rows; dividend_type accepts ADJ:SPIN:n:d.
+    connector_version = "3"
     licence_label = DEFAULT_LICENCE_LABEL
     known_at_basis = "source"
     request_model = ArchiveRequest

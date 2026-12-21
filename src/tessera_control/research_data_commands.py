@@ -22,11 +22,18 @@ stored, logged, journaled or returned (the kit redacts them from errors).
 No SQLite write transaction is held while a connector downloads or a cut is written: a run
 is marked ``running`` in one short transaction, executed, then recorded in another. Rows,
 logs and cuts live in garage-local files behind ``DatedDataStorage`` (``dated_data_store``).
+
+Sealed windows by date (ADR 0345, ``sealed_windows``): proposing, executing and exporting a
+cut, and the fold-cut builder, refuse a cut whose event range can meet a window a locked plan
+seals for its connector (``sealed_window_refused``), and refuse every cut and export when the
+windows cannot be read (``plan_seal_unreadable``). The seal binds every principal, the owner
+included. ``sealed_windows_read`` lists the windows.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
 from datetime import date
@@ -35,6 +42,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from . import sealed_windows
 from .approval_trust import AUTOMATION_KEY, decision_class, require_decision_actor
 from .connector_fixture import LocalFileConnector
 from .connector_kit import (
@@ -53,7 +61,11 @@ from .dated_rows import (
     DatedRowError,
     LogTampered,
     check_event_bound,
+    check_event_floor,
     cut_available_at,
+    cut_event_coverage,
+    cut_event_floor,
+    field_last_event_dates,
     write_cut,
     write_log_export,
 )
@@ -65,7 +77,12 @@ from .research_data_config import (
     load_data_config,
     resolve_secrets,
 )
-from .research_module_commands import _audit, _owner_rooted, owner_decision_label
+from .research_module_commands import (
+    _audit,
+    _owner_rooted,
+    owner_decision_label,
+    owner_reader,
+)
 from .research_read_cursor import DATA_DOMAIN, domain_revision, files_revision
 from .storage_providers import (
     StorageReplication,
@@ -79,6 +96,12 @@ from .store import canonical_digest as _digest
 
 READ_SCOPE = "data:read"
 PROPOSE_SCOPE = "data:propose"
+# The fold-cut builder discloses fold boundaries and the sealed window (lock and plan
+# content), so an agent also needs this experiments scope (ADR 0342).
+FOLD_CUT_PLAN_SCOPE = "experiments:read"
+FOLD_CUT_PLAN_UNRESOLVABLE = "plan_unresolvable"
+_DAY_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_EXPERIMENT_ID = re.compile(r"rexp_[0-9a-f]+")
 MAX_EXPORT_BYTES = 16 * 1024 * 1024
 BUILTIN_CONNECTORS: dict[str, type[Connector]] = {"local.files": LocalFileConnector}
 
@@ -105,7 +128,7 @@ RESEARCH_DATA_REQUESTS_TABLE_SQL = """CREATE TABLE research_data_requests (
 
 
 def create_research_data_schema(connection: sqlite3.Connection) -> None:
-    """Idempotent. Shares the unreleased schema 94 migration (no schema number of its own)."""
+    """Idempotent. Shares the research-module schema 99 migration (no schema number of its own)."""
     exists = connection.execute(
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='research_data_requests'"
     ).fetchone()
@@ -220,6 +243,22 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
         finally:
             connection.close()
 
+    def authorize_fold_cuts(self, actor, level: str) -> str:
+        """The fold-cut routes' gate (a route dependency, so a refusal comes before body
+        validation): ``authorize(actor, level)``, then ``experiments:read`` for an agent."""
+        principal_id = self.authorize(actor, level)
+        connection = self._connect()
+        try:
+            live = self._actor(connection, actor)
+            self._require_fold_plan(connection, live)
+        finally:
+            connection.close()
+        return principal_id
+
+    def _require_fold_plan(self, connection, live) -> None:
+        if live["role"] == "agent":
+            self._scope(connection, live, FOLD_CUT_PLAN_SCOPE)
+
     def data_config(self):
         """The operator's research-data config (Conflict ``data_not_configured`` or
         ``data_config_invalid``). Public for plugins; never returns secret values."""
@@ -293,8 +332,16 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             ],
             default=str,
         ).encode()
+        # ADR 0345: the sealed-window set, computed once per revision; a lock moves the cursor.
+        connection = self._connect()
+        try:
+            windows = sealed_windows.revision_bytes(connection)
+        finally:
+            connection.close()
         return domain_revision(
-            self.database_path, DATA_DOMAIN, extra=(config_bytes, installed, files_revision(root))
+            self.database_path,
+            DATA_DOMAIN,
+            extra=(config_bytes, installed, files_revision(root), windows),
         )
 
     def list_storage(self, principal) -> dict[str, Any]:
@@ -408,10 +455,57 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             "knowable_through": log.knowable_through(),
         }
 
+    def sealed_windows_read(self, principal) -> dict[str, Any]:
+        """ADR 0345: the connectors and inclusive UTC days locked plans seal, deduplicated.
+        Only the instance owner (``owner_reader``, the read predicate experiment reads use)
+        also sees each window's ``module_id`` and ``experiment_id``. ``installed`` says whether
+        the connector id names a connector available now (``available_connectors``); a window
+        on any other id seals nothing until such a connector exists, so a typo shows here.
+        Unreadable windows answer ``state`` ``unreadable`` with ``plan_seal_unreadable`` (the
+        owner's detail with experiment ids redacted; everyone else a fixed detail)."""
+        from .plan_seals import PLAN_SEAL_UNREADABLE, PlanSealRefused, plan_sealed_windows
+
+        connection, live = self._read(principal)
+        try:
+            owner = owner_reader(connection, live)
+            try:
+                windows = plan_sealed_windows(connection)
+            except Exception as error:
+                detail = sealed_windows.UNREADABLE_DETAIL
+                if owner and isinstance(error, PlanSealRefused):
+                    detail = _EXPERIMENT_ID.sub("an experiment", error.detail)
+                return {
+                    "windows": [],
+                    "state": "unreadable",
+                    "refusal": {"code": PLAN_SEAL_UNREADABLE, "detail": detail},
+                }
+        finally:
+            connection.close()
+        installed = {cid for cid, _cls, _error in available_connectors()}
+        seen: set[tuple[Any, ...]] = set()
+        listed: list[dict[str, Any]] = []
+        for window in sorted(
+            windows, key=lambda w: (w.connector_id, w.start, w.end, w.module_id, w.experiment_id)
+        ):
+            entry = {
+                "connector_id": window.connector_id,
+                "start": window.start,
+                "end": window.end,
+                "installed": window.connector_id in installed,
+            }
+            if owner:
+                entry |= {"module_id": window.module_id, "experiment_id": window.experiment_id}
+            ident = tuple(entry.values())
+            if ident not in seen:
+                seen.add(ident)
+                listed.append(entry)
+        return {"windows": listed, "state": "ok", "refusal": None}
+
     def cut_files(self, principal, request_id: str) -> dict[str, Any]:
         connection, _live = self._read(principal)
         try:
             row = _row(self._request_row(connection, request_id))
+            windows = sealed_windows.read_windows(connection)
         finally:
             connection.close()
         if row["kind"] != "cut" or row["status"] != "succeeded":
@@ -426,6 +520,7 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                 raise Conflict("cut_too_large: dated-rows snapshots must be inline (16 MiB)")
             files.append({"relative_path": name, "size": len(content), "content": content})
         available_at = self._derive(files)
+        self._check_export_window(windows, row["connector_id"], files[0]["content"])
         return {
             "request_id": request_id,
             "available_at": available_at,
@@ -439,6 +534,30 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                 for item in files
             ],
         }
+
+    @staticmethod
+    def _check_export_window(windows, connector_id: str, manifest_bytes: bytes) -> None:
+        """ADR 0345: an executed cut leaves only when its manifest's verified ``event_bound``
+        or ``event_floor`` clears every window sealing its connector (read after
+        ``cut_available_at`` re-checked the rows against them). A claim that cannot be
+        verified counts as unbounded."""
+        if not any(window.connector_id == connector_id for window in windows):
+            return
+        try:
+            kind = json.loads(manifest_bytes).get("kind")
+            coverage = cut_event_coverage(manifest_bytes)
+            floor = cut_event_floor(manifest_bytes)
+        except (DatedRowError, ValueError, TypeError, AttributeError):
+            kind, coverage, floor = None, None, None
+        refused = sealed_windows.window_refusal(
+            windows,
+            connector_id=connector_id,
+            kind=kind,
+            event_bound=None if coverage is None else coverage[0],
+            event_floor=floor,
+        )
+        if refused is not None:
+            raise Conflict(refused)
 
     @staticmethod
     def _derive(files) -> str | None:
@@ -571,6 +690,8 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             self._require(connection, live, PROPOSE_SCOPE)
             self._connector_class(body["connector_id"])
             stored = {k: v for k, v in body.items() if v is not None}
+            if "fold_cut" in stored:
+                raise StoreError("fold_cut is stamped only by the fold-cut builder")
             if stored["kind"] == "as_of_cut" and "as_of" not in stored:
                 raise StoreError("an as_of cut needs as_of")
             if stored["kind"] == "log_export" and set(stored) - {"connector_id", "kind"}:
@@ -580,9 +701,209 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                     check_event_bound(stored["event_bound"])
                 except DatedRowError as error:
                     raise StoreError(str(error)) from None
+            if "event_floor" in stored:
+                try:
+                    check_event_floor(stored["event_floor"], stored.get("event_bound"))
+                except DatedRowError as error:
+                    raise StoreError(str(error)) from None
+            sealed_windows.check_request(connection, stored)
             return 201, self._insert(connection, live, "cut", stored)
 
         return self._mutate(principal, key, "POST", "/data/cuts", _digest(body), command)
+
+    # -- fold cuts (ADR 0342) ----------------------------------------------------------------
+
+    def _fold_cut_facts(self, connection, live, body: dict[str, Any]) -> dict[str, Any]:
+        """Read every fact the builder derives from, in refusal order: the locks (404), the
+        connector, the plan (``plan_unresolvable``), the sessions pin, each lock as a policy
+        fold, then the sessions against each lock. The first failure wins."""
+        from . import fold_cut_builder as builder
+        from .availability import _lock_window, plan_first_test_day
+        from .gate_evidence_splits import SplitLockMixin, verified_lock_members
+        from .research_checks import RequiredCheckRefused
+        from .research_split_checks import declared_split_policy, declared_test_input_tail
+        from .score_terms import ScoreTermsRefused, plan_pinned_inputs
+        from .split_policy import KIND, lock_policy_record, walk_forward_lock_problem
+
+        lock_rows = [
+            SplitLockMixin._lock(connection, live, lock_id) for lock_id in body["split_lock_ids"]
+        ]
+        self._connector_class(body["connector_id"])
+        module_id = body["module_id"]
+        try:
+            declared = declared_split_policy(connection, module_id)
+            tail = declared_test_input_tail(connection, module_id)
+            first_test_day = plan_first_test_day(connection, module_id)
+            pinned = plan_pinned_inputs(connection, module_id)
+            if len(declared["holdout_window"]) != 2:
+                raise ValueError("the declared sealed window is not two UTC days")
+            for day in (*declared["holdout_window"], first_test_day):
+                if not isinstance(day, str) or not _DAY_RE.fullmatch(day):
+                    raise ValueError(
+                        "the declared sealed window and first test day must be UTC days"
+                    )
+                date.fromisoformat(day)
+        except (RequiredCheckRefused, ScoreTermsRefused, Conflict, ValueError) as error:
+            detail = str(error)
+            prefix = f"{FOLD_CUT_PLAN_UNRESOLVABLE}: "
+            if detail.startswith(prefix):
+                detail = detail[len(prefix) :]
+            raise Conflict(f"{prefix}{detail[:300]}") from None
+        sessions = body["sessions"]
+        roles = builder.ordered_roles(body.get("roles"))
+        try:
+            builder.check_pin(sessions, body["sessions_pin"], pinned)
+            if len({row["project_id"] for row in lock_rows}) > 1:
+                raise builder.FoldCutRefused(
+                    builder.FOLD_CUT_LOCK_NOT_POLICY_FOLD,
+                    "the split locks belong to more than one project",
+                )
+            locks = []
+            for row in lock_rows:
+                lock_id = row["id"]
+                members = verified_lock_members(connection, lock_id)
+                refused = None
+                if members is None:
+                    refused = "it is missing or altered"
+                else:
+                    record = lock_policy_record(members)
+                    problem = walk_forward_lock_problem(
+                        members,
+                        required_embargo_sessions=declared["embargo_sessions"],
+                        required_label_horizon=declared["label_horizon_sessions"],
+                        holdout_window=declared["holdout_window"],
+                    )
+                    if record.get("kind") != KIND:
+                        refused = "it is not a purged walk-forward fold"
+                    elif problem is not None:
+                        refused = f"{problem[0]}: {problem[1]}"
+                    elif not members.get("train"):
+                        refused = "the fold has no train keys"
+                if refused is None:
+                    try:
+                        window = _lock_window(connection, lock_id, "fold-cuts")
+                    except Conflict as error:
+                        window, refused = None, str(error)
+                    if refused is None and window is None:
+                        refused = "it is not a policy fold"
+                if refused is not None:
+                    raise builder.FoldCutRefused(
+                        builder.FOLD_CUT_LOCK_NOT_POLICY_FOLD, f"split lock {lock_id}: {refused}"
+                    )
+                builder.check_lock_tail(lock_id, record, None if tail is None else tail[0])
+                locks.append(
+                    {
+                        "lock_id": lock_id,
+                        "membership_digest": row["membership_digest"],
+                        "members": members,
+                        "record": record,
+                        "train_end": window[0][1],
+                        "test_end": window[1][1],
+                    }
+                )
+            builder.check_sessions(
+                sessions,
+                locks,
+                roles=roles,
+                holdout_window=declared["holdout_window"],
+                pre_test_last=body.get("pre_test_last"),
+            )
+        except builder.FoldCutRefused as error:
+            raise Conflict(str(error)) from None
+        return {
+            "policy": {
+                "holdout_window": tuple(declared["holdout_window"]),
+                "label_horizon_sessions": declared["label_horizon_sessions"],
+                "first_test_day": first_test_day,
+                "test_input_tail_days": None if tail is None else tail[0],
+            },
+            "locks": locks,
+        }
+
+    def _derive_fold_cuts(self, connection, live, body: dict[str, Any]) -> dict[str, Any]:
+        from . import fold_cut_builder as builder
+
+        facts = self._fold_cut_facts(connection, live, body)
+        try:
+            derived = builder.derive(
+                connector_id=body["connector_id"],
+                module_id=body["module_id"],
+                sessions=body["sessions"],
+                sessions_pin=body["sessions_pin"],
+                policy=facts["policy"],
+                locks=facts["locks"],
+                request=body,
+            )
+        except builder.FoldCutRefused as error:
+            raise Conflict(str(error)) from None
+        # ADR 0345: the set is refused whole when any derived cut meets a sealed window. The
+        # windows are read once for the whole set.
+        windows = sealed_windows.read_windows(connection)
+        for cut in derived["cuts"]:
+            sealed_windows.check_request(
+                connection, builder.stored_request(derived, cut, body), windows=windows
+            )
+        return derived
+
+    @staticmethod
+    def _fold_cut_out(derived: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "plan_digest": derived["plan_digest"],
+            "sessions_sha256": derived["sessions_sha256"],
+            "cuts": derived["cuts"],
+        }
+
+    def plan_fold_cuts(self, principal, payload: dict[str, Any]) -> dict[str, Any]:
+        """Dry run: derive the set and store nothing (no row, no idempotency, no audit)."""
+        connection, live = self._read(principal)
+        try:
+            self._require_fold_plan(connection, live)
+            derived = self._derive_fold_cuts(connection, live, dict(payload))
+            return {**self._fold_cut_out(derived), "requests": None}
+        finally:
+            connection.close()
+
+    def propose_fold_cuts(self, principal, key, payload: dict[str, Any]):
+        """Derive the set and insert one ordinary ``cut`` request per cut, all in one
+        transaction or none. Execution stays the owner's ``execute`` per request."""
+        from . import fold_cut_builder as builder
+
+        body = dict(payload)
+
+        def command(connection, live):
+            self._require(connection, live, PROPOSE_SCOPE)
+            self._require_fold_plan(connection, live)
+            derived = self._derive_fold_cuts(connection, live, body)
+            stored_rows = [builder.stored_request(derived, cut, body) for cut in derived["cuts"]]
+            for stored in stored_rows:
+                try:
+                    check_event_bound(stored["event_bound"])
+                    if "event_floor" in stored:
+                        check_event_floor(stored["event_floor"], stored["event_bound"])
+                except DatedRowError as error:
+                    raise Conflict(f"{FOLD_CUT_PLAN_UNRESOLVABLE}: {error}") from None
+            requests = [self._insert(connection, live, "cut", stored) for stored in stored_rows]
+            return 201, {**self._fold_cut_out(derived), "requests": requests}
+
+        return self._mutate(principal, key, "POST", "/data/fold-cuts", _digest(body), command)
+
+    def fold_cut_set(self, principal, plan_digest: str) -> dict[str, Any]:
+        """The verifying read of a proposed set, from its stored requests and results only."""
+        from .fold_cut_builder import read_set
+
+        connection, _live = self._read(principal)
+        try:
+            rows = connection.execute(
+                """SELECT * FROM research_data_requests WHERE org_id=? AND kind='cut'
+                   AND json_extract(request_json, '$.fold_cut.plan_digest')=?
+                   ORDER BY created_at, id""",
+                (LOCAL_ORG_ID, plan_digest),
+            ).fetchall()
+        finally:
+            connection.close()
+        if not rows:
+            raise NotFound("Fold-cut set was not found.")
+        return read_set([_row(row) for row in rows])
 
     def _insert(self, connection, live, kind: str, stored: dict[str, Any]) -> dict[str, Any]:
         request_id = "dreq_" + uuid.uuid4().hex
@@ -811,6 +1132,8 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                 raise Conflict("data_request_kind_mismatch: not a cut request")
             self._pending(row, body)
             cls = self._connector_class(row["connector_id"])
+            # ADR 0345: re-checked here; a refusal leaves the request ``proposed``.
+            sealed_windows.check_request(connection, json.loads(row["request_json"]))
             prepared.update(
                 request=json.loads(row["request_json"]), cls=cls, storage=self.storage()
             )
@@ -854,6 +1177,7 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                     fields=request.get("fields"),
                     entities=request.get("entities"),
                     event_bound=request.get("event_bound"),
+                    event_floor=request.get("event_floor"),
                 )
             files = [
                 {"relative_path": name, "content": (directory / name).read_bytes()}
@@ -866,6 +1190,10 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             if "event_bound" in manifest:
                 result["event_bound"] = manifest["event_bound"]
                 result["row_date_coverage"] = manifest["row_date_coverage"]
+            if "event_floor" in manifest:
+                result["event_floor"] = manifest["event_floor"]
+            if "fold_cut" in request:
+                result["field_last_dates"] = field_last_event_dates(files[1]["content"])
             published = self._replicate(storage, "cut", request_id)
             if published is not None:
                 result["storage_publish"] = {"ok": True, **published}
@@ -911,4 +1239,10 @@ def _refuse_secret_names(value: Any, path: str = "") -> None:
             _refuse_secret_names(item, path)
 
 
-__all__ = ["PROPOSE_SCOPE", "READ_SCOPE", "ResearchDataStore", "create_research_data_schema"]
+__all__ = [
+    "FOLD_CUT_PLAN_SCOPE",
+    "PROPOSE_SCOPE",
+    "READ_SCOPE",
+    "ResearchDataStore",
+    "create_research_data_schema",
+]

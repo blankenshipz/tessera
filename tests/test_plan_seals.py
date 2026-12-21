@@ -18,8 +18,10 @@ from tessera_control.plan_seals import (
     PLAN_SEAL_UNREADABLE,
     PlanSeal,
     PlanSealRefused,
+    SealedWindow,
     plan_sealed_digests,
     plan_sealed_snapshot_ids,
+    plan_sealed_windows,
     plan_seals,
 )
 from tessera_control.research_experiments import create_experiment_definition_schema
@@ -255,5 +257,137 @@ def test_an_instance_without_the_experiment_tables_has_no_seals():
     db = sqlite3.connect(":memory:")
     try:
         assert plan_seals(db) == []
+    finally:
+        db.close()
+
+
+# -- sealed windows by date (ADR 0345) -------------------------------------------------------
+
+
+def _windowed(pin=None, connectors=("example.connector",)):
+    extension = _extension(pin)
+    extension["sealed_holdout"] = {**extension["sealed_holdout"], "connectors": list(connectors)}
+    return extension
+
+
+def test_a_locked_plan_with_connectors_declares_its_windows(connection):
+    register_module(synthetic())
+    experiment_id = _experiment(connection)
+    _version(
+        connection,
+        experiment_id,
+        1,
+        "locked",
+        {"synthetic": _windowed(connectors=("example.connector", "other.connector"))},
+    )
+    assert plan_sealed_windows(connection) == [
+        SealedWindow(
+            "tessera.synthetic",
+            experiment_id,
+            "sealed_holdout",
+            connector,
+            "2010-01-01",
+            "2010-12-31",
+        )
+        for connector in ("example.connector", "other.connector")
+    ]
+
+
+def test_windows_of_a_superseded_version_still_count_and_proposals_do_not(connection):
+    register_module(synthetic())
+    experiment_id = _experiment(connection)
+    _version(connection, experiment_id, 1, "locked", {"synthetic": _windowed()})
+    _version(connection, experiment_id, 2, "locked", {"synthetic": _extension()})
+    _version(connection, experiment_id, 3, "proposed", {"synthetic": _windowed(("x.y",))})
+    assert [w.connector_id for w in plan_sealed_windows(connection)] == ["example.connector"]
+
+
+def test_a_module_without_the_window_hook_declares_no_window(connection, monkeypatch):
+    module = synthetic()
+    register_module(module)
+    monkeypatch.delattr(module, "plan_sealed_windows")
+    _version(connection, _experiment(connection), 1, "locked", {"synthetic": _windowed()})
+    assert plan_sealed_windows(connection) == []
+
+
+def test_unreadable_byte_seals_trip_the_window_reader(connection, monkeypatch):
+    # The tripwire: a module rolled back past ``connectors`` cannot parse the locked version,
+    # so its plan_sealed_inputs raises, and the windows are unreadable too.
+    module = synthetic()
+    register_module(module)
+    monkeypatch.delattr(module, "plan_sealed_windows")
+    monkeypatch.setattr(module, "plan_sealed_inputs", _raises)
+    _version(connection, _experiment(connection), 1, "locked", {"synthetic": _windowed()})
+    with pytest.raises(PlanSealRefused) as raised:
+        plan_sealed_windows(connection)
+    assert raised.value.code == PLAN_SEAL_UNREADABLE
+
+
+def test_a_downgraded_strict_model_refuses_a_locked_plan_with_connectors(connection, monkeypatch):
+    module = synthetic()
+    register_module(module)
+    _version(connection, _experiment(connection), 1, "locked", {"synthetic": _windowed()})
+
+    def strict_old_inputs(extension):
+        if "connectors" in extension["sealed_holdout"]:
+            raise ValueError("extra field not permitted")
+        return []
+
+    monkeypatch.delattr(module, "plan_sealed_windows")
+    monkeypatch.setattr(module, "plan_sealed_inputs", strict_old_inputs)
+    with pytest.raises(PlanSealRefused):
+        plan_sealed_windows(connection)
+
+
+_GOOD = {
+    "name": "sealed_holdout",
+    "connector_id": "a.b",
+    "start": "2010-01-01",
+    "end": "2010-01-01",
+}
+
+
+@pytest.mark.parametrize(
+    "hook",
+    [
+        _raises,
+        lambda extension: None,
+        lambda extension: _GOOD,
+        lambda extension: ["a.b"],
+        lambda extension: [{k: v for k, v in _GOOD.items() if k != "end"}],
+        lambda extension: [{**_GOOD, "extra": 1}],
+        lambda extension: [{**_GOOD, "name": ""}],
+        lambda extension: [{**_GOOD, "connector_id": ""}],
+        lambda extension: [{**_GOOD, "connector_id": "A-b"}],
+        lambda extension: [{**_GOOD, "connector_id": 7}],
+        lambda extension: [{**_GOOD, "start": "2010-02-30"}],
+        lambda extension: [{**_GOOD, "start": "2010-1-01"}],
+        lambda extension: [{**_GOOD, "end": "2010-01-01T00:00:00Z"}],
+        lambda extension: [{**_GOOD, "start": "2010-01-02"}],
+    ],
+)
+def test_a_window_hook_that_raises_or_returns_garbage_is_refused(connection, monkeypatch, hook):
+    module = synthetic()
+    register_module(module)
+    monkeypatch.setattr(module, "plan_sealed_windows", hook)
+    _version(connection, _experiment(connection), 1, "locked", {"synthetic": _extension()})
+    with pytest.raises(PlanSealRefused) as raised:
+        plan_sealed_windows(connection)
+    assert raised.value.code == PLAN_SEAL_UNREADABLE
+
+
+def test_a_well_formed_window_hook_is_read(connection, monkeypatch):
+    module = synthetic()
+    register_module(module)
+    monkeypatch.setattr(module, "plan_sealed_windows", lambda extension: [_GOOD])
+    _version(connection, _experiment(connection), 1, "locked", {"synthetic": _extension()})
+    (window,) = plan_sealed_windows(connection)
+    assert (window.connector_id, window.start, window.end) == ("a.b", "2010-01-01", "2010-01-01")
+
+
+def test_an_instance_without_the_experiment_tables_has_no_windows():
+    db = sqlite3.connect(":memory:")
+    try:
+        assert plan_sealed_windows(db) == []
     finally:
         db.close()

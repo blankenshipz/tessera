@@ -153,6 +153,41 @@ def test_follow_up_tools_have_their_permissions_and_codes(manifest):
     assert {"preview_stale", "lock_escalated", "outside_delegation"} <= set(commit["refusal_codes"])
     assert compute["permission"] == "read" and compute["mutates"] is False
     assert compute["mcp_tool"] == "tessera_attempt_score_compute"
+    # ADR 0344: read class, but a gate compute is recorded, so a retry is a second look.
+    assert compute["side_effects"] == (
+        "a gate compute appends one compute record; a retry is a second look"
+    )
+    assert {"score_prerequisite_missing", "score_prerequisite_failed"} <= set(
+        compute["refusal_codes"]
+    )
+    assert {"score_prerequisite_missing", "score_prerequisite_failed"} <= set(
+        record["refusal_codes"]
+    )
+    computes = _entry(manifest, "GET", "/attempt-programs/{program_id}/score-computes")
+    assert (computes["permission"], computes["mcp_tool"]) == (
+        "read",
+        "tessera_attempt_score_computes_list",
+    )
+    assert computes["mutates"] is False
+    # This module manifest marks every non-owner route loop_callable (checked above); the agent
+    # loop's own gate is the platform LOOP_CALLABLE_TOOLS, which names no ledger tool.
+    from tessera_control.tool_registry_platform import LOOP_CALLABLE_TOOLS
+
+    assert "tessera_attempt_score_computes_list" not in LOOP_CALLABLE_TOOLS
+    # The platform manifest (the catalog the agent host loads) discloses the same text, and
+    # only for this tool; the committed copy matches (regenerated with the CLI).
+    from pathlib import Path
+
+    from tessera_control.tool_registry import MCP_SIDE_EFFECTS
+
+    assert dict(MCP_SIDE_EFFECTS) == {
+        compute["mcp_tool"]: tm.SIDE_EFFECTS[("POST", compute["path"])]
+    }
+    committed = json.loads(
+        (Path(__file__).parents[1] / "docs/agent-tools/platform-agent-manifest.json").read_text()
+    )
+    (platform,) = [t for t in committed["tools"] if t["name"] == compute["mcp_tool"]]
+    assert platform["side_effects"] == compute["side_effects"]
     assert record["permission"] == "propose" and "score_result_changed" in record["refusal_codes"]
     assert _entry(manifest, "POST", "/experiments/versions/{version_id}/lock")["permission"] == (
         "owner"
@@ -168,6 +203,29 @@ def test_follow_up_tools_have_their_permissions_and_codes(manifest):
     delegated = _entry(manifest, "POST", "/modules/proposals/{proposal_id}/delegated-decision")
     assert {"outside_delegation", "proposal_not_pending"} <= set(delegated["refusal_codes"])
     assert "reasons" not in delegated["refusal_codes"]
+    # The fold-cut builder (ADR 0342): propose, a dry run and a pinned read, none loop-callable.
+    fold_codes = {
+        "connector_unknown",
+        "connector_broken",
+        "plan_unresolvable",
+        "fold_cut_lock_not_policy_fold",
+        "fold_cut_sessions_mismatch",
+        "fold_cut_sessions_unpinned",
+        "fold_cut_reaches_sealed_window",
+        "fold_cut_sealed_incomplete",
+        "fold_cut_pre_test_reaches_test",
+        "not_found",
+    }
+    fold = _entry(manifest, "POST", "/data/fold-cuts")
+    assert (fold["permission"], fold["mcp_tool"]) == ("propose", "tessera_data_propose_fold_cuts")
+    assert fold_codes <= set(fold["refusal_codes"])
+    plan = _entry(manifest, "POST", "/data/fold-cuts/plan")
+    assert (plan["permission"], plan["mcp_tool"]) == ("read", "tessera_data_plan_fold_cuts")
+    assert fold_codes <= set(plan["refusal_codes"])
+    read = _entry(manifest, "GET", "/data/fold-cuts/{plan_digest}")
+    assert (read["permission"], read["mcp_tool"]) == ("read", "tessera_data_fold_cuts")
+    assert {"cursor_moved", "not_found"} <= set(read["refusal_codes"])
+    assert "fold_cut_last_key_missing" not in fold["refusal_codes"]  # a read check, not a code
 
 
 def test_pinned_reads_take_and_document_as_of_cursor(manifest):
@@ -267,6 +325,7 @@ UNPINNED_READS = {
     ("POST", "/experiments/bindings/check"),
     ("POST", "/attempt-programs/{program_id}/scores/compute"),
     ("POST", "/data/availability-check"),
+    ("POST", "/data/fold-cuts/plan"),  # a dry run, like availability-check
     ("GET", "/projects/{project_id}/plan-seals"),
     ("GET", "/gate-evidence/split-locks/{lock_id}"),
     ("GET", "/gate-evidence/experiment-attempts/{attempt_id}/split-binding"),

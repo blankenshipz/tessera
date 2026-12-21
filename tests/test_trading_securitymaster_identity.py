@@ -17,7 +17,13 @@ from datetime import date, timedelta
 import httpx
 import pytest
 from secmaster_fixture import USER_AGENT, Clock, edgar_transport
-from tessera_trading_historicaldata.hdnet import DAY_COLUMNS, SYMBOLS_COLUMNS
+from tessera_trading_historicaldata.hdnet import (
+    DAY_COLUMNS,
+    MINUTE_COLUMNS,
+    SYMBOLS_COLUMNS,
+    bar_observations,
+    opaque_lifecycle_id,
+)
 from tessera_trading_securitymaster import (
     DEFAULT_POLICY,
     EDGAR_CONNECTOR_ID,
@@ -33,11 +39,13 @@ from tessera_trading_securitymaster import (
 )
 from tessera_trading_securitymaster._scope import digest
 from tessera_trading_securitymaster.identity import GAP_SCAN_WEEKDAYS, weekdays_between
+from tessera_trading_securitymaster.master import Cited, Lifecycle, read_lifecycles
 from tessera_trading_securitymaster.service import EXPERIMENTAL_NOTE
 
 from tessera_control import research_modules
+from tessera_control.connector_kit import RawCustody, ingest
 from tessera_control.dated_data_store import LocalDatedDataStorage
-from tessera_control.dated_rows import NewObservation
+from tessera_control.dated_rows import DatedRowLog, NewObservation
 
 VENDOR_AT = "2043-03-16T23:00:00Z"
 EDGAR_AT = "2043-03-20T12:00:00Z"
@@ -667,3 +675,259 @@ def _resolutions(service):
     from tessera_trading_securitymaster.identity_feed import read_resolutions
 
     return read_resolutions(service._identity_root())
+
+
+# -- opaque lifecycle entities (historicaldata connector v3) -------------------------------
+
+
+def _closes(entity: str, closes: list[tuple[str, float]]) -> list[NewObservation]:
+    return [
+        NewObservation(
+            entity,
+            "close",
+            f"{day}T00:00:00Z",
+            VENDOR_AT,
+            "trading.historicaldata.archive",
+            "0" * 64,
+            value=close,
+            dimension="1d",
+        )
+        for day, close in closes
+    ]
+
+
+def test_prices_resolve_from_opaque_and_legacy_entities_without_moving_security_ids(built):
+    clean = _one(built, "TSTH", "2036-07-08")
+    early, late = _one(built, "TSTA", "2033-04-04"), _one(built, "TSTA", "2041-03-01")
+    before = {sid: built.security(sid)["security_id"] for sid in (clean["security_id"],)}
+    master = built.master()
+    tsth = master.get(clean["security_id"])
+    # The edges index maps each legacy lifecycle to its opaque bar entity; the security
+    # itself stays anchored on the legacy lifecycle.
+    opaque = opaque_lifecycle_id("TSTH", LIBRARY["TSTH"][-1][0][0])
+    assert [lc.price_entity for lc in tsth.lifecycles] == [opaque]
+    assert [lc.source_entity for lc in tsth.lifecycles] == ["historicaldata.net:TSTH"]
+    archive = built.storage.log("trading.historicaldata.archive")
+    # One day under the opaque entity (connector v3), another under the legacy one (v1-2).
+    archive.append(
+        _closes(opaque, [("2036-07-08", 41.0)])
+        + _closes("historicaldata.net:TSTH", [("2036-07-09", 42.0)]),
+        recorded_at=VENDOR_AT,
+    )
+    prices = HistoricalDataPrices(archive)
+    assert prices(tsth, "2036-07-08", None) == 41.0
+    assert prices(tsth, "2036-07-09", None) == 42.0
+    assert prices.pair(tsth, "2036-07-08", "2036-07-09", None) == (41.0, 42.0)
+    assert prices(tsth, "2036-07-10", None) is None
+    # A split file's pieces share one opaque entity, and still never read across the split.
+    tsta = opaque_lifecycle_id("TSTA", LIBRARY["TSTA"][-1][0][0])
+    archive.append(
+        _closes(tsta, [("2033-04-04", 90.0), ("2041-03-01", 10.0)]), recorded_at=VENDOR_AT
+    )
+    master = built.master()
+    first, second = master.get(early["security_id"]), master.get(late["security_id"])
+    assert {lc.price_entity for lc in (*first.lifecycles, *second.lifecycles)} == {tsta}
+    assert prices(first, "2033-04-04", None) == 90.0 and prices(first, "2041-03-01", None) is None
+    assert prices(second, "2041-03-01", None) == 10.0 and prices(second, "2033-04-04", None) is None
+    # Prices never feed identity: the same ids resolve after the archive gained rows.
+    assert _one(built, "TSTH", "2036-07-08")["security_id"] == clean["security_id"]
+    assert _one(built, "TSTA", "2033-04-04")["security_id"] == early["security_id"]
+    assert {sid: built.security(sid)["security_id"] for sid in before} == before
+
+
+def test_an_older_edges_index_never_guesses_the_opaque_entity():
+    first = Cited(10.0, VENDOR_AT, "historicaldata.net:day_by_symbol/SYNC_day.csv#L2")
+    whole = Lifecycle(
+        "historicaldata.net:SYNC@delisted:2030-01-31", first_trade=first, first_day="2029-01-02"
+    )
+    # No guess from the first priced day: the archive hashes the first row of any kind.
+    assert whole.price_entities == ("historicaldata.net:SYNC@delisted:2030-01-31",)
+    assert whole.price_unindexed
+    indexed = dataclasses.replace(whole, price_entity=opaque_lifecycle_id("SYNC", "2028-12-29"))
+    assert indexed.price_entities == (
+        opaque_lifecycle_id("SYNC", "2028-12-29"),
+        "historicaldata.net:SYNC@delisted:2030-01-31",
+    )
+    assert not indexed.price_unindexed
+    piece = dataclasses.replace(indexed, segment=("2029-06-03", "2029-12-31"))
+    assert piece.price_entities == indexed.price_entities  # a piece inherits its file's
+    renamed = Lifecycle("historicaldata.net:SYND@renamed:BBG0", first_day="2029-01-02")
+    assert renamed.price_entities == ("historicaldata.net:SYND@renamed:BBG0",)
+    assert not renamed.price_unindexed  # no price file: nothing to index
+
+
+def test_an_older_edges_index_flags_securities_instead_of_guessing(
+    tmp_path, trading_on, monkeypatch
+):
+    current = _build(tmp_path / "v3")
+    clean = _one(current, "TSTH", "2036-07-08")
+    assert "price_entity_unindexed" not in clean["flags"]
+    original = VendorLifecycleConnector._edges
+
+    def v2_index(self, collection, *, require_manifest):
+        index = original(self, collection, require_manifest=require_manifest)
+        for item in index["files"]:
+            item.pop("price_entity")
+        return index | {"version": "secmaster-edges-index-v2"}
+
+    monkeypatch.setattr(VendorLifecycleConnector, "_edges", v2_index)
+    older = _build(tmp_path / "v2")
+    match = _one(older, "TSTH", "2036-07-08")
+    assert match["security_id"] == clean["security_id"]  # identity never moves
+    assert "price_entity_unindexed" in match["flags"]
+    assert any(
+        item["kind"] == "price_entity_unindexed" and item["security_id"] == clean["security_id"]
+        for item in older.review_queue()["items"]
+    )
+    tsth = older.master().get(match["security_id"])
+    assert [lc.price_entities for lc in tsth.lifecycles] == [("historicaldata.net:TSTH",)]
+    # Closes written under the opaque entity are not read through a guessed name.
+    archive = older.storage.log("trading.historicaldata.archive")
+    opaque = opaque_lifecycle_id("TSTH", LIBRARY["TSTH"][-1][0][0])
+    archive.append(_closes(opaque, [("2036-07-08", 41.0)]), recorded_at=VENDOR_AT)
+    assert HistoricalDataPrices(archive)(tsth, "2036-07-08", None) is None
+
+
+# -- event-only first rows and minute files (historicaldata connector v3) ----------------------
+
+
+def _event_only(day: str) -> list[str]:
+    row = dict.fromkeys(DAY_COLUMNS, "") | {"date": day, "dividend": "0.5", "dividend_type": "CD"}
+    return [row[c] for c in DAY_COLUMNS]
+
+
+def _minute(stamp: str, close: str) -> list[str]:
+    row = dict(zip(DAY_COLUMNS, _bar(stamp[:10], close), strict=True))
+    row |= {"timestamp": stamp, "session": "reg"}
+    return [row[c] for c in MINUTE_COLUMNS]
+
+
+def _small_library(root, minute: dict[str, bytes] | None = None):
+    """SYNB twice: a delisted lifecycle (2038-2039) and a listed one whose day file opens
+    with an event-only row on a Saturday before its first bar."""
+    day = {
+        "SYNB_day_delisted_2039-06-30.csv": _csv(
+            DAY_COLUMNS, [_bar(d, "7") for d in _weekdays("2038-03-01", "2039-06-30")]
+        ),
+        "SYNB_day.csv": _csv(
+            DAY_COLUMNS,
+            [
+                _event_only("2042-10-25"),
+                *(_bar(d, "12") for d in _weekdays("2042-10-27", "2042-12-31")),
+            ],
+        ),
+    }
+    folder = root / "day_by_symbol"
+    folder.mkdir(parents=True)
+    files = []
+    for name, content in day.items():
+        (folder / name).write_bytes(content)
+        files.append(
+            {"name": name, "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+        )
+    (folder / "manifest.json").write_text(
+        json.dumps({"product": "synthetic", "files": files, "files_count": len(files)})
+    )
+    if minute is not None:
+        (root / "minute_by_symbol").mkdir()
+        for name, content in minute.items():
+            (root / "minute_by_symbol" / name).write_bytes(content)
+    symbols = [
+        [
+            "SYNB",
+            "SYNB:2038-03-01",
+            "Old Synthetic Corp",
+            "CS",
+            "NYSE",
+            "delisted",
+            "2039-06-30",
+            "",
+            "",
+        ],
+        ["SYNB", "SYNB:2042-10-25", "New Synthetic Inc", "CS", "NYSE", "active", "", "", ""],
+    ]
+    (root / "symbols.csv").write_bytes(_csv(SYMBOLS_COLUMNS, symbols))
+    return day
+
+
+def _vendor_lifecycles(root, tmp_path):
+    log, custody = DatedRowLog(tmp_path / "vendor.jsonl"), RawCustody(tmp_path / "raw")
+    report = ingest(
+        VendorLifecycleConnector(local_root=str(root)),
+        {},
+        log=log,
+        custody=custody,
+        clock=Clock(VENDOR_AT),
+    )
+    assert report.status == "appended", report.error
+    return read_lifecycles(log.rows()), list(log.rows())
+
+
+def _archive_entities(content: bytes, path: str) -> set[str]:
+    return {o.entity for o in bar_observations(content, path=path, retrieved_at=VENDOR_AT)}
+
+
+def test_an_event_only_first_row_keeps_index_and_archive_on_one_entity(tmp_path, trading_on):
+    day = _small_library(tmp_path / "lib")
+    lifecycles, _ = _vendor_lifecycles(tmp_path / "lib", tmp_path)
+    listed = lifecycles["historicaldata.net:SYNB"]
+    archive = _archive_entities(day["SYNB_day.csv"], "day_by_symbol/SYNB_day.csv")
+    assert archive == {opaque_lifecycle_id("SYNB", "2042-10-25")}  # the event-only row
+    assert listed.first_day == "2042-10-27"  # the first priced day differs ...
+    assert opaque_lifecycle_id("SYNB", listed.first_day) not in archive  # ... so no guessing
+    assert {listed.price_entity} == archive and listed.price_entities[0] in archive
+    assert not listed.price_unindexed
+    delisted = lifecycles["historicaldata.net:SYNB@delisted:2039-06-30"]
+    assert delisted.price_entity == opaque_lifecycle_id("SYNB", "2038-03-01")
+    assert delisted.minute_price_entity == ""  # no minute folder in this library
+
+
+def test_minute_files_are_indexed_per_lifecycle_under_their_own_entity(tmp_path, trading_on):
+    minute = {
+        # First minute bars a day after the day file's first (event-only) row.
+        "SYNB_minute.csv": _csv(
+            MINUTE_COLUMNS,
+            [_minute("2042-10-27 09:30:00", "12"), _minute("2042-10-27 09:31:00", "12")],
+        ),
+        "SYNB_minute_delisted_2039-06-30.csv": _csv(
+            MINUTE_COLUMNS, [_minute("2038-03-02 09:30:00", "7")]
+        ),
+    }
+    day = _small_library(tmp_path / "lib", minute=minute)
+    lifecycles, rows = _vendor_lifecycles(tmp_path / "lib", tmp_path)
+    listed = lifecycles["historicaldata.net:SYNB"]
+    delisted = lifecycles["historicaldata.net:SYNB@delisted:2039-06-30"]
+    # The archive (connector v3) writes each per-security minute file to its own entity ...
+    listed_minute = _archive_entities(minute["SYNB_minute.csv"], "minute_by_symbol/SYNB_minute.csv")
+    assert listed_minute == {opaque_lifecycle_id("SYNB", "2042-10-27")}
+    assert listed_minute != _archive_entities(day["SYNB_day.csv"], "day_by_symbol/SYNB_day.csv")
+    minute_rows = list(
+        bar_observations(
+            minute["SYNB_minute.csv"],
+            path="minute_by_symbol/SYNB_minute.csv",
+            retrieved_at=VENDOR_AT,
+        )
+    )
+    assert {o.field for o in minute_rows} >= {"lifecycle.file", "lifecycle.symbol", "close"}
+    # ... and the edges index maps each lifecycle to it (one vendor.price_entity per grain).
+    assert {listed.minute_price_entity} == listed_minute
+    assert listed.price_entity == opaque_lifecycle_id("SYNB", "2042-10-25")
+    old_minute = _archive_entities(
+        minute["SYNB_minute_delisted_2039-06-30.csv"],
+        "minute_by_symbol/SYNB_minute_delisted_2039-06-30.csv",
+    )
+    assert {delisted.minute_price_entity} == old_minute
+    # A reused ticker: the two lifecycles' minute bars never share an entity.
+    assert delisted.minute_price_entity != listed.minute_price_entity
+    grains = {(r.entity, r.dimension): r.value for r in rows if r.field == "vendor.price_entity"}
+    assert grains == {
+        ("historicaldata.net:SYNB", ""): listed.price_entity,
+        ("historicaldata.net:SYNB", "1m"): listed.minute_price_entity,
+        ("historicaldata.net:SYNB@delisted:2039-06-30", ""): delisted.price_entity,
+        ("historicaldata.net:SYNB@delisted:2039-06-30", "1m"): delisted.minute_price_entity,
+    }
+    # Security ids stay anchored on the legacy lifecycles (no minute entity involved).
+    assert set(lifecycles) == {
+        "historicaldata.net:SYNB",
+        "historicaldata.net:SYNB@delisted:2039-06-30",
+    }

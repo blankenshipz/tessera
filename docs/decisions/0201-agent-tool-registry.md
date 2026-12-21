@@ -129,9 +129,11 @@ the MCP tool definitions it offers.
    those routes keep their status and `detail` and gain a stable code (`forbidden`, `not_found`, `conflict`,
    `invalid`, ...). Only registry refusals (`ToolRefused`, `ToolForbidden`) and refusals relayed by these routes
    carry the marker that adds `code`; an ordinary route's error body stays `{detail}` even when the error has a
-   code attribute. The
-   platform-reserved codes are listed in `GENERIC_REFUSAL_CODES`; a module must not reuse one with another
-   meaning.
+   code attribute. Amendment (v0.151.1): a further exception is the `coded_refusal` marker, which campaign submit,
+   approval and the other admission routes running the same sealed-input check set only for the documented
+   holdout and plan-seal codes of [Trading module v1](../trading-module-v1.md); that body is `{detail, code}` and
+   never an escalation. The platform-reserved codes are listed in `GENERIC_REFUSAL_CODES`; a module must not reuse
+   one with another meaning.
 
 ## Consequences
 

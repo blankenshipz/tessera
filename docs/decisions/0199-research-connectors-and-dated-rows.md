@@ -9,13 +9,14 @@ Proposed. Implemented on its branch: the dated-row contract and append-only log
 (`tessera_control.dated_rows`), the connector kit (`tessera_control.connector_kit`), a
 local file adapter for tests and hand-curated files (`tessera_control.connector_fixture`),
 admission that derives availability from dated-rows snapshots and checks every campaign
-input, a governed data API with MCP tools and an owner CLI, and two optional adapters
+input, a governed data API with MCP tools and an owner CLI, and three optional adapters
 shipped as their own distributions: SEC EDGAR company facts
-(`packages/tessera-connector-edgar`) and FRED/ALFRED (`packages/tessera-connector-fred`).
-One table (`research_data_requests`) is added inside the branch's unpublished schema 94 (93 on its branch)
-migration (see `design/schema-94-renumber-note.md`); no schema version, spec field, receipt
-field or published JSON Schema changes. A snapshot with no dated-rows files, in a campaign
-whose modules do not require `lookahead_reidentification`, is admitted exactly as before.
+(`packages/tessera-connector-edgar`), FRED/ALFRED (`packages/tessera-connector-fred`) and
+Tiingo news and end-of-day prices (`packages/tessera-connector-tiingo`).
+One table (`research_data_requests`) is added inside the research-module schema 99
+migration (renumbered at merge from 94); no schema version, spec field, receipt field or
+published JSON Schema changes. A snapshot with no dated-rows files, in a campaign whose
+modules do not require `lookahead_reidentification`, is admitted exactly as before.
 
 Builds on [ADR 0192](0192-research-modules.md), whose `available_at` is one instant per
 snapshot. This ADR keeps that declaration and adds per-row times beside it.
@@ -150,6 +151,15 @@ and a response that echoes it is refused. Errors are fixed text. Requests are sp
 0.5 s apart (FRED: 120 per minute) and paged by offset. Some FRED series are copyrighted by
 their source; the label says to check each series.
 
+The Tiingo adapters (`tiingo.news` and `tiingo.eod`, licensed label `tiingo-internal-use`)
+send the operator's token only in an `Authorization` header and never follow redirects. A
+news article is known at the later of its published and crawl times (plus an optional lag); an
+end-of-day bar is known at a fixed New York time after its session (06:00 the next day by
+default). Neither depends on the download time, so a later vendor edit is re-stamped as a
+revision in place; a row not yet known at download is stored by a later run. Every row of a
+stale article found by a ticker or tag filter is known only at download, because the filter
+reflects the vendor's current tagging. Tests use synthetic data.
+
 **Log writers (review 2, M-8, L-7, L-3, L-2).** `DatedRowLog` takes an exclusive `fcntl` lock
 on `<log>.lock` and reloads before it plans and writes, so two processes cannot fork the chain;
 a plan made before another writer appended is refused (`planned_head`). An ingest journals a
@@ -192,10 +202,17 @@ storage layer can replace them later; nothing here writes to project artifacts o
 buckets.
 
 
+Sealed windows by date ([ADR 0345](0345-sealed-window-by-date.md)) narrow the cut routes: for
+a connector a locked plan's sealed window names, proposing, executing and exporting a cut (and
+its availability read) refuse with `sealed_window_refused` unless the cut is an `as_of_cut`
+whose `event_bound` is before the window or whose `event_floor` is after it; every
+`log_export` of that connector refuses; unreadable windows refuse every cut of every connector
+(`plan_seal_unreadable`). `GET /data/sealed-windows` lists the windows.
+
 ## Consequences
 
 - ADR 0192's snapshot-level limit is lifted for dated-rows snapshots without a spec field.
-  Specs, approvals, receipts, terms and published JSON Schemas are unchanged; the schema 94
+  Specs, approvals, receipts, terms and published JSON Schemas are unchanged; the schema 99
   fingerprint changes once, for `research_data_requests`.
 - Strict modules now refuse undeclared snapshots, public artifacts and receipt outputs, and a
   bound plan or a walk-forward fold bounds `as_of`. Non-strict campaigns are refused only for

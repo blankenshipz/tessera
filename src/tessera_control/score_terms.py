@@ -1,4 +1,4 @@
-"""A gate score reads its pre-registered terms from the locked plan (ADR 0201).
+"""A gate score reads its pre-registered terms from the locked plan (ADR 0341).
 
 The cost, the kill threshold, the evidence class and the annualisation of a gate score are
 pre-registered quantities, so a caller may not choose them at scoring time. A campaign pinned
@@ -23,7 +23,7 @@ import math
 import re
 import sqlite3
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .scoring_harness import SERIES_KINDS, StatisticCriterion
@@ -53,6 +53,9 @@ SCORE_INPUT_INVALID = "score_input_invalid"
 SCORE_STAGE_NOT_PLANNED = "score_stage_not_planned"
 SCORE_STAGE_PARTIAL = "score_stage_partial"
 SCORE_PLAN_UNSCORED = "score_plan_unscored"
+# A gate compute or record before the plan's prerequisite diagnostics are stored (ADR 0344).
+SCORE_PREREQUISITE_MISSING = "score_prerequisite_missing"
+SCORE_PREREQUISITE_FAILED = "score_prerequisite_failed"
 # The scoring keys that describe a score, so an unscored plan may set none of them.
 UNSCORED_EXCLUDES = (
     "gate_stage",
@@ -61,6 +64,7 @@ UNSCORED_EXCLUDES = (
     "criteria",
     "declarations",
     "diagnostics",
+    "prerequisites",
 )
 
 
@@ -76,6 +80,7 @@ DECLARATION_KINDS = ("row_exclusion",)
 MAX_CRITERIA = 8
 MAX_DECLARATIONS = 8
 MAX_DIAGNOSTICS = 32
+MAX_PREREQUISITES = 8
 _IDENTIFIER = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
@@ -111,6 +116,25 @@ class PlanDiagnostic:
         return out
 
 
+@dataclass(frozen=True)
+class PlanPrerequisite:
+    """A planned diagnostic that must be stored before a gate compute or record
+    (``scoring.prerequisites``, ADR 0344): the diagnostic ``label``, the campaign stage and
+    output path its returns must come from, and the optional pass condition on its result's
+    ``detects_edge`` (``None``: it only has to be stored)."""
+
+    label: str
+    stage: str
+    output: str
+    detects_edge: bool | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"label": self.label, "stage": self.stage, "output": self.output}
+        if self.detects_edge is not None:
+            out["detects_edge"] = self.detects_edge
+        return out
+
+
 def _criterion_dict(criterion: StatisticCriterion) -> dict[str, Any]:
     out: dict[str, Any] = {
         "name": criterion.name,
@@ -139,6 +163,8 @@ class PlanScoringTerms:
     criteria: tuple[StatisticCriterion, ...] = ()
     declarations: tuple[PlanDeclaration, ...] = ()
     diagnostics: tuple[PlanDiagnostic, ...] = ()
+    # Planned diagnostics a gate compute or record requires first (ADR 0344).
+    prerequisites: tuple[PlanPrerequisite, ...] = ()
     # The stage whose output must be the returns; ``None`` means any gate stage.
     gate_stage: str | None = None
     # The output path on the scored stage that must hold the returns; ``None`` means any output.
@@ -166,6 +192,8 @@ class PlanScoringTerms:
             out["declarations"] = [item.as_dict() for item in self.declarations]
         if self.diagnostics:
             out["diagnostics"] = [item.as_dict() for item in self.diagnostics]
+        if self.prerequisites:
+            out["prerequisites"] = [item.as_dict() for item in self.prerequisites]
         if self.gate_stage is not None:
             out["gate_stage"] = self.gate_stage
         if self.gate_output is not None:
@@ -718,6 +746,72 @@ def bound_anywhere(receipt: Mapping[str, Any], digest: str) -> bool:
     return False
 
 
+def bound_sources(receipt: Mapping[str, Any], digest: str) -> list[tuple[str, str]]:
+    """``(stage key, output path)`` for each output of the final, succeeded attempt of any
+    stage of a succeeded receipt whose sha256 is ``digest``, in receipt order (the condition
+    ``bound_anywhere`` reads). An output without a string path is skipped."""
+    if not isinstance(receipt, Mapping) or receipt.get("status") != "succeeded":
+        return []
+    found: list[tuple[str, str]] = []
+    for stage in receipt.get("stages") or ():
+        if not isinstance(stage, Mapping) or not isinstance(stage.get("stage_key"), str):
+            continue
+        attempts = [item for item in stage.get("attempts") or () if isinstance(item, Mapping)]
+        if not attempts or attempts[-1].get("status") != "succeeded":
+            continue
+        for item in attempts[-1].get("io") or ():
+            if (
+                isinstance(item, Mapping)
+                and item.get("direction") == "output"
+                and item.get("sha256") == digest
+                and isinstance(item.get("path"), str)
+            ):
+                found.append((stage["stage_key"], item["path"]))
+    return found
+
+
+def diagnostic_source(
+    receipt: Mapping[str, Any], digest: str, prerequisite: PlanPrerequisite | None
+) -> tuple[str | None, str | None]:
+    """The ``(source_stage, source_output)`` a diagnostic records when its plan declares
+    prerequisites (ADR 0344): the prerequisite's own stage and path when the returns are bound
+    there, else the first place they are bound, else ``(None, None)``. Information that the
+    prerequisite check compares exactly; it never widens what satisfies a prerequisite."""
+    sources = bound_sources(receipt, digest)
+    if prerequisite is not None and (prerequisite.stage, prerequisite.output) in sources:
+        return prerequisite.stage, prerequisite.output
+    if sources:
+        return sources[0]
+    return None, None
+
+
+def prerequisite_refusal(
+    prerequisite: PlanPrerequisite, latest: Mapping[str, Any] | None
+) -> ScoreTermsRefused | None:
+    """The refusal for one prerequisite given the latest stored diagnostic that matches it
+    (``None`` when none is stored): ``score_prerequisite_missing`` without one,
+    ``score_prerequisite_failed`` when its result's ``detects_edge`` differs from the plan's
+    pass condition, else ``None``."""
+    where = f"stage {prerequisite.stage!r} output {prerequisite.output!r}"
+    if latest is None:
+        return ScoreTermsRefused(
+            SCORE_PREREQUISITE_MISSING,
+            f"the locked plan requires a stored planned diagnostic {prerequisite.label!r} of "
+            f"this run, bound to {where}, before a gate score",
+        )
+    if prerequisite.detects_edge is None:
+        return None
+    result = latest.get("result")
+    observed = result.get("detects_edge") if isinstance(result, Mapping) else None
+    if observed is not prerequisite.detects_edge:
+        return ScoreTermsRefused(
+            SCORE_PREREQUISITE_FAILED,
+            f"the latest stored diagnostic {prerequisite.label!r} ({where}) has detects_edge "
+            f"{observed!r}; the locked plan requires {prerequisite.detects_edge!r}",
+        )
+    return None
+
+
 def _input_digests(attempt: Mapping[str, Any]) -> set[str]:
     found: set[str] = set()
     for item in attempt.get("io") or ():
@@ -1138,6 +1232,67 @@ def _plan_diagnostics(terms: Mapping[str, Any]) -> tuple[PlanDiagnostic, ...]:
     return tuple(diagnostics)
 
 
+def _plan_output_path(value: Any, key: str) -> str:
+    """A plan output path: the rules ``scoring.gate_output`` follows (relative POSIX path, no
+    empty, ``.`` or ``..`` segment, no edge whitespace), else the plan's terms are invalid."""
+    from .campaign_models import folder_path_problem
+
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 4000
+        or value != value.strip()
+        or folder_path_problem(value) is not None
+    ):
+        raise _invalid(key)
+    return value
+
+
+def _plan_prerequisites(
+    terms: Mapping[str, Any], diagnostics: tuple[PlanDiagnostic, ...]
+) -> tuple[PlanPrerequisite, ...]:
+    """The optional ``scoring.prerequisites`` (ADR 0344): 1 to 8 objects ``{label, stage,
+    output, detects_edge?}``. ``label`` names one of the plan's ``scoring.diagnostics`` (each at
+    most once), ``stage`` a campaign stage key and ``output`` an output path on it;
+    ``detects_edge``, when present, is a boolean. Anything else fails closed as
+    ``scoring_terms_missing``."""
+    from .campaign_models import KEY_PATTERN
+
+    key = "prerequisites"
+    entries = _entries(
+        terms,
+        key,
+        MAX_PREREQUISITES,
+        frozenset({"label", "stage", "output", "detects_edge"}),
+        frozenset({"label", "stage", "output"}),
+    )
+    if entries is None:
+        return ()
+    planned = {item.label for item in diagnostics}
+    prerequisites = []
+    for item in entries:
+        label = _identifier(item["label"], key)
+        stage = item["stage"]
+        detects_edge = item.get("detects_edge")
+        if (
+            label not in planned
+            or not isinstance(stage, str)
+            or re.fullmatch(KEY_PATTERN, stage) is None
+            or (detects_edge is not None and not isinstance(detects_edge, bool))
+        ):
+            raise _invalid(key)
+        prerequisites.append(
+            PlanPrerequisite(
+                label=label,
+                stage=stage,
+                output=_plan_output_path(item["output"], key),
+                detects_edge=detects_edge,
+            )
+        )
+    _distinct([item.label for item in prerequisites], key)
+    return tuple(prerequisites)
+
+
 def plan_scoring_object(connection, module_id: str | None) -> tuple[str, str, Mapping[str, Any]]:
     """The experiment id, digest and raw ``scoring`` object of ``module_id``'s current locked
     plan; refused as ``plan_scoring_terms`` documents."""
@@ -1226,7 +1381,8 @@ def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
             "the plan's scoring.gate_output requires scoring.gate_stage, the stage whose "
             "output it names",
         )
-    return read
+    # Read after ``unscored``, so an unscored plan that sets it is refused as unscored first.
+    return replace(read, prerequisites=_plan_prerequisites(terms, read.diagnostics))
 
 
 def resolve_terms(requested: Mapping[str, Any], plan: PlanScoringTerms) -> dict[str, Any]:

@@ -1,4 +1,4 @@
-"""Governed HTTP commands for the attempt ledger and scoring harness (ADR 0201).
+"""Governed HTTP commands for the attempt ledger and scoring harness (ADR 0341).
 
 Reads and enrollment or score proposals may come from a human of the instance, or
 from an agent with ``experiments:read`` / ``experiments:propose``. Creating a
@@ -34,9 +34,11 @@ from .attempt_ledger import (
     get_entry,
     get_program,
     get_score,
+    latest_prerequisite_diagnostic,
     list_enrollment_proposals,
     list_entries,
     list_programs,
+    list_score_computes,
     list_scores,
     n_trials,
     program_as_dict,
@@ -44,9 +46,11 @@ from .attempt_ledger import (
     propose_enrollment,
     record_attempt,
     record_score,
+    record_score_compute,
     score_result_as_dict,
     spend_test,
 )
+from .campaign_holdout import SCORE_SOURCE_IS_HOLDOUT, plan_sealed_holdout_output
 from .campaign_models import parse_spec_json
 from .campaign_receipt_read import load_verified_receipt
 from .external_agents import ExternalAgentStore
@@ -68,6 +72,7 @@ from .score_terms import (
     check_scored_stage,
     check_scored_stage_folds,
     check_series,
+    diagnostic_source,
     feeding_stage_keys,
     gate_stage_keys,
     periods_digest,
@@ -75,6 +80,7 @@ from .score_terms import (
     plan_scoring_terms,
     plan_unscored,
     planned_diagnostic_terms,
+    prerequisite_refusal,
     producing_attempt,
     receipt_binds_unscored_plan,
     resolve_terms,
@@ -82,6 +88,7 @@ from .score_terms import (
 from .scoring_harness import SERIES_KINDS, CostModel, ScoringRefused, score_period_returns
 from .store import (
     LOCAL_ORG_ID,
+    Conflict,
     Forbidden,
     NotFound,
     StoreError,
@@ -145,12 +152,41 @@ def _family_counted_campaign(
     return any(row[0] not in excluded_entries for row in rows)
 
 
+def _refuse_holdout_source(connection, org_id: str, periods: Any, campaign_id: str | None) -> None:
+    """``score_source_is_holdout`` when ``periods`` are the output of a plan-sealed holdout
+    stage (``campaign_holdout.plan_sealed_holdout_output``; the reason names only the
+    request's ``campaign_id``). Periods that do not encode are left to the scoring harness,
+    which refuses them."""
+    try:
+        digest = periods_digest(periods)
+    except (TypeError, ValueError, KeyError):
+        return
+    reason = plan_sealed_holdout_output(connection, org_id, digest, campaign_id)
+    if reason is not None:
+        raise AttemptLedgerRefused(SCORE_SOURCE_IS_HOLDOUT, reason)
+
+
 def _with_result_digest(score: dict[str, Any]) -> dict[str, Any]:
     """A score with ``result_digest``: the digest a compute of the same inputs names."""
     return {
         **score,
         "result_digest": canonical_digest({name: score[name] for name in _DIGESTED}),
     }
+
+
+def _refusal_code(error: StoreError) -> str:
+    """The code a refused gate compute records: the refusal's own, else its HTTP default."""
+    from .research_api_errors import refusal_code
+
+    if isinstance(error, Conflict):
+        status = 409
+    elif isinstance(error, Forbidden):
+        status = 403
+    elif isinstance(error, NotFound):
+        status = 404
+    else:
+        status = 400
+    return refusal_code(error, status)[:200]
 
 
 class AttemptLedgerStore(ExternalAgentStore):
@@ -319,6 +355,21 @@ class AttemptLedgerStore(ExternalAgentStore):
             return _with_result_digest(get_score(connection, program_id, score_id))
         finally:
             connection.close()
+
+    def list_score_computes(self, principal, program_id: str) -> dict[str, Any]:
+        """The program's recorded gate computes (ADR 0344), oldest first, with the note that
+        computes before the record existed were never recorded."""
+        from .attempt_ledger import SCORE_COMPUTES_NOTE
+
+        connection = self._connect()
+        try:
+            live = self._actor(connection, principal)
+            self._require_reader(connection, live)
+            self._program(connection, program_id)
+            computes = list_score_computes(connection, program_id)
+        finally:
+            connection.close()
+        return {"computes": computes, "note": SCORE_COMPUTES_NOTE}
 
     # -- writes ------------------------------------------------------------------------------
 
@@ -504,8 +555,50 @@ class AttemptLedgerStore(ExternalAgentStore):
             command,
         )
 
-    def _compute_score(self, connection, program_id: str, body: dict[str, Any]):
+    def _prerequisite_bindings(
+        self, connection, org_id: str, campaign_id: str, receipt_digest: str, plan
+    ) -> list[dict[str, Any]]:
+        """One binding item per plan prerequisite (ADR 0344): the latest stored planned,
+        source-bound diagnostic of this campaign and receipt from the prerequisite's stage and
+        output. Refused (``ScoreTermsRefused``) as ``score_prerequisite_missing`` when none is
+        stored and ``score_prerequisite_failed`` when it fails the pass condition."""
+        items: list[dict[str, Any]] = []
+        for prerequisite in plan.prerequisites:
+            latest = latest_prerequisite_diagnostic(
+                connection,
+                org_id=org_id,
+                campaign_id=campaign_id,
+                receipt_digest=receipt_digest,
+                label=prerequisite.label,
+                stage=prerequisite.stage,
+                output=prerequisite.output,
+            )
+            refusal = prerequisite_refusal(prerequisite, latest)
+            if refusal is not None:
+                raise refusal
+            assert latest is not None  # noqa: S101 - prerequisite_refusal refused None
+            items.append(
+                {
+                    "label": prerequisite.label,
+                    "score_id": latest["id"],
+                    "result_digest": _with_result_digest(latest)["result_digest"],
+                    "stage_key": prerequisite.stage,
+                    "output": prerequisite.output,
+                }
+            )
+        return items
+
+    def _compute_score(
+        self,
+        connection,
+        program_id: str,
+        body: dict[str, Any],
+        resolved: dict[str, Any] | None = None,
+    ):
         """Score ``body`` against the program's current N; records nothing.
+
+        ``resolved`` (when given) receives ``plan_digest`` as soon as a gate score's locked
+        plan is read, so a caller can record a refusal raised after that point (ADR 0344).
 
         A ``gate`` score is bound to the locked plan and a verified receipt: it needs a
         ``campaign_id`` whose receipt verifies, takes cost, kill threshold, evidence class and
@@ -516,7 +609,10 @@ class AttemptLedgerStore(ExternalAgentStore):
         declares takes the planned diagnostic's terms (a different requested value is refused).
         Nothing scores under an unscored plan (``scoring.unscored``): a run whose receipt binds
         one, any run of a module whose current plan is one, and a campaign-less diagnostic in
-        such a module's program are all ``score_plan_unscored``, for compute and record alike."""
+        such a module's program are all ``score_plan_unscored``, for compute and record alike.
+        Nothing scores the returns a plan-sealed holdout stage wrote, in any campaign of the
+        program's organisation, with or without ``campaign_id``: ``score_source_is_holdout``
+        (ADR 0343), for compute and record and any role."""
         program = self._program(connection, program_id)
         role = body.get("role") or "gate"
         campaign_id = body.get("campaign_id")
@@ -563,6 +659,8 @@ class AttemptLedgerStore(ExternalAgentStore):
             "n_resamples": body.get("n_resamples"),
             "seed": body.get("seed"),
         }
+        # ADR 0343: before the campaign checks, so a campaign-less diagnostic is covered too.
+        _refuse_holdout_source(connection, program.org_id, body.get("periods"), campaign_id)
         if role == "gate" and campaign_id is None:
             raise AttemptLedgerRefused(
                 CAMPAIGN_REQUIRED, "a gate score names the campaign whose output it scores"
@@ -621,6 +719,8 @@ class AttemptLedgerStore(ExternalAgentStore):
             if role == "gate":
                 try:
                     plan = plan_scoring_terms(connection, module_id)
+                    if resolved is not None:
+                        resolved["plan_digest"] = plan.plan_digest
                     if plan.unscored:
                         raise ScoreTermsRefused(
                             SCORE_PLAN_UNSCORED,
@@ -655,6 +755,10 @@ class AttemptLedgerStore(ExternalAgentStore):
                     declarations = check_declarations(
                         plan, verified.receipt, fed_keys, submitted_declarations, pinned
                     )
+                    # Planned diagnostics first, gate number second (ADR 0344).
+                    prerequisites = self._prerequisite_bindings(
+                        connection, program.org_id, campaign_id, receipt_digest, plan
+                    )
                 except ScoreTermsRefused as error:
                     raise AttemptLedgerRefused(error.code, str(error)) from None
                 plan_digest = plan.plan_digest
@@ -677,12 +781,18 @@ class AttemptLedgerStore(ExternalAgentStore):
                     ]
                 if plan.declarations:
                     binding["declarations"] = declarations
+                # Present only when the plan declares prerequisites, so other bindings (and
+                # their result digests) do not move.
+                if plan.prerequisites:
+                    binding["prerequisites"] = prerequisites
             else:
                 planned = False
+                prerequisites_planned = ()
                 if label is not None and module_id:
                     # A label the locked plan declares takes its terms from the plan (D2).
                     try:
                         plan = plan_scoring_terms(connection, module_id)
+                        prerequisites_planned = plan.prerequisites
                         declared = {item.label: item for item in plan.diagnostics}.get(label)
                         if declared is not None:
                             # Only a run under the current plan takes its terms (review m-a).
@@ -701,6 +811,16 @@ class AttemptLedgerStore(ExternalAgentStore):
                         verified.receipt, periods_digest(body["periods"])
                     ),
                 }
+                if prerequisites_planned:
+                    # Where the returns came from, recorded only when the plan declares
+                    # prerequisites, so other diagnostics keep their digests (ADR 0344).
+                    source_stage, source_output = diagnostic_source(
+                        verified.receipt,
+                        periods_digest(body["periods"]),
+                        next((p for p in prerequisites_planned if p.label == label), None),
+                    )
+                    diagnostic["source_stage"] = source_stage
+                    diagnostic["source_output"] = source_output
         elif program.module_id and plan_unscored(connection, program.module_id):
             # A campaign-less diagnostic in an unscored module's program.
             raise AttemptLedgerRefused(
@@ -803,15 +923,90 @@ class AttemptLedgerStore(ExternalAgentStore):
         return scored, _with_result_digest(computed), diagnostic
 
     def compute_score(self, principal, program_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """Read-only and deterministic: the score a record would store now, with
-        ``result_digest``; nothing is written."""
+        """Deterministic: the score a record would store now, with ``result_digest``. It
+        changes no research state, but it is not retry-neutral (ADR 0344).
+
+        A diagnostic compute writes nothing; its ``compute_id`` and ``plan_compute_ordinal``
+        are ``None``. A gate compute runs in its own ``BEGIN IMMEDIATE`` write transaction
+        under the restore hold and the smoke-credential route check (a hold refuses it, since
+        it could not be recorded) and appends one ``research_attempt_score_computes`` row:
+        computed, with its result digest and ordinal under the plan, or, when refused after its
+        plan resolved (409 or 400), refused with the code, committed before the refusal is
+        re-raised. A refusal before the plan resolved records nothing."""
+        body = dict(payload)
         connection = self._connect()
         try:
+            if (body.get("role") or "gate") != "gate":
+                live = self._actor(connection, principal)
+                self._require_reader(connection, live)
+                computed = self._compute_score(connection, program_id, body)[1]
+                return {**computed, "compute_id": None, "plan_compute_ordinal": None}
+            connection.execute("BEGIN IMMEDIATE")
             live = self._actor(connection, principal)
             self._require_reader(connection, live)
-            return self._compute_score(connection, program_id, dict(payload))[1]
+            self._require_recordable(connection, live, program_id)
+            resolved: dict[str, Any] = {}
+            # The refused row is committed in this transaction, so whatever the refused
+            # computation might have written is rolled back first: the commit persists the
+            # refusal row and nothing else.
+            connection.execute("SAVEPOINT gate_compute")
+            try:
+                computed = self._compute_score(connection, program_id, body, resolved)[1]
+            except StoreError as error:
+                plan_digest = resolved.get("plan_digest")
+                if plan_digest is None:
+                    raise
+                connection.execute("ROLLBACK TO SAVEPOINT gate_compute")
+                connection.execute("RELEASE SAVEPOINT gate_compute")
+                # Record the refusal, commit it, then answer with the original refusal.
+                record_score_compute(
+                    connection,
+                    program_id,
+                    actor=live,
+                    campaign_id=body["campaign_id"],
+                    plan_digest=plan_digest,
+                    input_digest=canonical_digest(payload),
+                    n_trials=n_trials(connection, program_id),
+                    refusal_code=_refusal_code(error),
+                )
+                connection.execute("COMMIT")
+                raise
+            connection.execute("RELEASE SAVEPOINT gate_compute")
+            row = record_score_compute(
+                connection,
+                program_id,
+                actor=live,
+                campaign_id=computed["campaign_id"],
+                plan_digest=computed["binding"]["plan_digest"],
+                input_digest=computed["input_digest"],
+                n_trials=computed["n_trials"],
+                result_digest=computed["result_digest"],
+            )
+            connection.execute("COMMIT")
+            return {
+                **computed,
+                "compute_id": row["id"],
+                "plan_compute_ordinal": row["plan_compute_ordinal"],
+            }
         finally:
+            # An uncommitted transaction (any other failure) rolls back on close.
             connection.close()
+
+    def _require_recordable(self, connection, live, program_id: str) -> None:
+        """What ``_mutate`` checks before a write, for the gate-compute record: a smoke
+        approver's route limit, the program (404), and the restore hold."""
+        if live.get("kind") == "human_session":
+            from .smoke_credentials import check_route
+
+            check_route(connection, live, "POST", f"/attempt-programs/{program_id}/scores/compute")
+        self._program(connection, program_id)
+        recovery = connection.execute(
+            "SELECT state FROM control_recovery WHERE singleton=1"
+        ).fetchone()
+        if recovery is None or recovery["state"] != "active":
+            raise Forbidden(
+                "Control state is held after restore; a gate compute cannot be recorded."
+            )
 
     def propose_score(self, principal, key, program_id: str, payload: dict[str, Any]):
         """Record a score. It is recomputed here; ``expected_result_digest`` (from a compute)

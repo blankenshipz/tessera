@@ -317,7 +317,7 @@ def stored_content(content_json: str) -> dict[str, Any]:
     return value
 
 
-# -- tables (created in the research-module schema migration; see the schema-94 note) ---------
+# -- tables (created in the research-module migration, schema 99) -----------------------------
 
 EXPERIMENT_DEFINITIONS_TABLE_SQL = """CREATE TABLE experiment_definitions (
             id TEXT PRIMARY KEY CHECK (id GLOB 'rexp_*'),

@@ -20,11 +20,12 @@ from pydantic import (
     SerializerFunctionWrapHandler,
     StrictBool,
     StringConstraints,
+    field_validator,
     model_serializer,
     model_validator,
 )
 
-from tessera_control.campaign_models import Key
+from tessera_control.campaign_models import Key, MetricName
 from tessera_control.research_models import StrictResearchRequest
 from tessera_control.research_modules import (
     InstanceConfigRefused,
@@ -79,19 +80,55 @@ class HoldoutSnapshot(_Card):
     digest: Sha256
 
 
+class HoldoutStatistic(_OmitNone):
+    """Mirrors Trading's ``sealed_holdout.statistic`` (ADR 0343); an empty ``report`` is
+    omitted from the dump."""
+
+    metric: MetricName
+    report: Annotated[list[MetricName], Field(max_length=8)] | None = None
+    model_inputs: Annotated[list[Key], Field(min_length=1, max_length=8)]
+
+    @field_validator("report")
+    @classmethod
+    def _empty_report_is_absent(cls, value: list[str] | None) -> list[str] | None:
+        return value or None
+
+    @model_validator(mode="after")
+    def _distinct(self) -> HoldoutStatistic:
+        report = self.report or []
+        if len(set(report)) != len(report) or self.metric in report:
+            raise ValueError("sealed_holdout.statistic.report repeats a metric")
+        if len(set(self.model_inputs)) != len(self.model_inputs):
+            raise ValueError("sealed_holdout.statistic.model_inputs repeats an input")
+        return self
+
+
 class Holdout(_OmitNone):
-    """The sealed window; ``snapshot`` and ``claim_scope`` mirror Trading's (both omitted
-    when unset here, since this module never dumped a ``snapshot`` key)."""
+    """The sealed window; ``snapshot``, ``claim_scope`` and ``statistic`` mirror Trading's (all
+    omitted when unset here, since this module never dumped a ``snapshot`` key)."""
 
     start: Day
     end: Day
     snapshot: HoldoutSnapshot | None = None
     claim_scope: ClaimScope | None = None
+    # ADR 0345, as in Trading: the connectors whose rows dated start..end are sealed.
+    connectors: (
+        Annotated[
+            list[
+                Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$")]
+            ],
+            Field(min_length=1, max_length=16),
+        ]
+        | None
+    ) = None
+    statistic: HoldoutStatistic | None = None
 
     @model_validator(mode="after")
     def _claim_needs_snapshot(self) -> Holdout:
         if self.claim_scope is not None and self.snapshot is None:
             raise ValueError("sealed_holdout.claim_scope requires sealed_holdout.snapshot")
+        if self.statistic is not None and self.claim_scope is None:
+            raise ValueError("sealed_holdout.statistic requires sealed_holdout.claim_scope")
         return self
 
 
@@ -121,6 +158,13 @@ class ScoringDiagnostic(_OmitNone):
     series: Literal["absolute", "reference_adjusted", "reference_unit_scale"] | None = None
 
 
+class ScoringPrerequisite(_OmitNone):
+    label: Identifier
+    stage: Key
+    output: Annotated[str, StringConstraints(min_length=1, max_length=4000)]
+    detects_edge: StrictBool | None = None
+
+
 def _unique(values: list[str], what: str) -> None:
     if len(set(values)) != len(values):
         raise ValueError(f"scoring.{what} repeats a name")
@@ -144,6 +188,9 @@ class Scoring(_OmitNone):
     diagnostics: Annotated[list[ScoringDiagnostic], Field(min_length=1, max_length=32)] | None = (
         None
     )
+    prerequisites: (
+        Annotated[list[ScoringPrerequisite], Field(min_length=1, max_length=8)] | None
+    ) = None
     # The campaign stage whose output is the gate score's returns; absent means any gate stage.
     gate_stage: Key | None = None
     # Mirrors Trading's: present only as true, the plan takes no score.
@@ -160,7 +207,14 @@ class Scoring(_OmitNone):
         if self.unscored is False:
             raise ValueError("scoring.unscored may only be true; omit it for a scored plan")
         if self.unscored:
-            for name in ("gate_stage", "series", "criteria", "declarations", "diagnostics"):
+            for name in (
+                "gate_stage",
+                "series",
+                "criteria",
+                "declarations",
+                "diagnostics",
+                "prerequisites",
+            ):
                 if getattr(self, name) is not None:
                     raise ValueError(
                         f"scoring.unscored excludes scoring.{name}: an unscored plan takes no score"
@@ -312,7 +366,9 @@ def split_policy(
         "start": walk["start"],
         "end": walk["end"],
         "test_years": walk["test_years"],
-        "holdout": dict(experiment["sealed_holdout"]),
+        "holdout": {
+            key: value for key, value in experiment["sealed_holdout"].items() if key != "connectors"
+        },
     }
 
 
@@ -324,4 +380,13 @@ def plan_sealed_inputs(extension: dict) -> list[dict]:
         return []
     return [
         {"name": "sealed_holdout", "snapshot_id": snapshot.snapshot_id, "digest": snapshot.digest}
+    ]
+
+
+def plan_sealed_windows(extension: dict) -> list[dict]:
+    """Core sealed-window hook, as in Trading: one window per ``sealed_holdout.connectors``."""
+    holdout = SyntheticExperiment.model_validate(extension).sealed_holdout
+    return [
+        {"name": "sealed_holdout", "connector_id": cid, "start": holdout.start, "end": holdout.end}
+        for cid in holdout.connectors or ()
     ]

@@ -69,3 +69,62 @@ def platform_state(tmp_path: Path, config: dict | None = None) -> Path:
 
 def registry(state: Path, fake: FakeS3, *, min_part_size: int = 1) -> BackendRegistry:
     return BackendRegistry(state, transport=fake.transport(), min_part_size=min_part_size)
+
+
+# -- a cloudflare-r2 profile served by the local stand-in (tests/s3_standin.py) ---------------
+
+#: All-zero account placeholder: the R2 host rule (C1) holds, nothing real is named.
+R2_PLACEHOLDER_HOST = "0" * 32 + ".r2.cloudflarestorage.com"
+R2_PROFILE = "r2-private"
+R2_SECRET_REFS = ("r2-standin-key-id", "r2-standin-secret")
+
+
+def r2_profile(bucket: str = "standin-bucket", **over) -> dict:
+    base = profile(
+        provider_label="cloudflare-r2",
+        cloud="cloudflare",
+        region="auto",
+        endpoint_host=R2_PLACEHOLDER_HOST,
+        bucket=bucket,
+        lock={"mode": "none"},
+        credentials={
+            "access_key_id": f"credential-ref:{R2_SECRET_REFS[0]}",
+            "secret_access_key": f"credential-ref:{R2_SECRET_REFS[1]}",
+        },
+    )
+    base.update(over)
+    return base
+
+
+def r2_config(*, placement: dict | None = None, **profiles) -> dict:
+    profiles = profiles or {R2_PROFILE: r2_profile()}
+    return {
+        "version": 1,
+        "profiles": profiles,
+        "placement": {"artifact_large": R2_PROFILE} if placement is None else placement,
+    }
+
+
+def write_r2_secrets(state: Path, standin) -> None:
+    directory = state / "storage-backend-secrets"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    write_private(directory / R2_SECRET_REFS[0], standin.access_key_id + "\n")
+    write_private(directory / R2_SECRET_REFS[1], standin.secret + "\n")
+
+
+def r2_state(tmp_path: Path, standin, config: dict | None = None) -> Path:
+    """A fresh state dir whose ``artifact_large`` placement is an R2 profile (stand-in)."""
+    state = tmp_path / "state"
+    initialize_state(state)
+    write_private(state / "storage-backends.json", json.dumps(config or r2_config()))
+    write_r2_secrets(state, standin)
+    return state
+
+
+def standin_registry(
+    state: Path, standin, *, profile_id: str = R2_PROFILE, min_part_size: int = 1
+) -> BackendRegistry:
+    """The real httpx transport over a loopback socket to the stand-in (constructor seam)."""
+    return BackendRegistry(
+        state, min_part_size=min_part_size, loopback_endpoints={profile_id: standin.endpoint}
+    )

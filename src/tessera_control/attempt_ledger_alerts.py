@@ -1,4 +1,4 @@
-"""Attempt-ledger refusals at campaign completion stay visible (platform patch 3, ADR 0201).
+"""Attempt-ledger refusals at campaign completion stay visible (platform patch 3, ADR 0341).
 
 The runner never lets the ledger wedge a completion: a refusal rolls back only the ledger
 writes and appends a ``campaign.attempt_ledger_refused`` event. This module projects those

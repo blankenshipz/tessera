@@ -785,6 +785,19 @@ def _codes(name: str, path: str) -> list[str]:
     return sorted(codes)
 
 
+# Side effects a read-class MCP tool still has, carried into its platform entry so the catalog
+# the agent host loads discloses them (``tessera_mcp.tool_manifest.SIDE_EFFECTS`` holds the
+# same text for the module manifest). ``idempotent`` stays derived from the route class.
+MCP_SIDE_EFFECTS: Mapping[str, str] = MappingProxyType(
+    {
+        # ADR 0344: a gate compute is recorded, so it is not retry-neutral.
+        "tessera_attempt_score_compute": (
+            "a gate compute appends one compute record; a retry is a second look"
+        ),
+    }
+)
+
+
 def _entry(
     *,
     name: str,
@@ -823,7 +836,7 @@ def _entry(
         "idempotent": not mutates or has_key,
         "idempotency_key_required": has_key,
         "refusal_codes": _codes(name, path),
-        "side_effects": None,
+        "side_effects": MCP_SIDE_EFFECTS.get(mcp_tool) if mcp_tool else None,
         "preview_commit": name in PREVIEW_COMMIT_TOOLS,
         "as_of_cursor": "accepts_and_echoes" if name in AS_OF_CURSOR_TOOLS else "none",
     }

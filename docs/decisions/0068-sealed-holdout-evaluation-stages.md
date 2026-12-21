@@ -2,7 +2,9 @@
 
 ## Status
 
-Implemented (schema 72: one additive table). Extends the campaign spec of
+Implemented (schema 72: one additive table). Sections 1, 6, 7 and 8 are extended by
+[ADR 0343](0343-holdout-statistic-typing.md) (holdout statistic typing, schema 101). Extends the
+campaign spec of
 [ADR 0040](0040-multi-stage-multi-vendor-campaigns.md) and keeps the data-class invariant of
 [ADR 0047](0047-agent-routed-data-destinations.md).
 
@@ -100,6 +102,12 @@ providers and records stage metrics on the receipt. What was missing was a durab
    `sealed_partition` and the reason starts with the code. The seal is on the pinned bytes: a
    second snapshot cut from the same rows with other bytes is not caught, and the plan author
    vouches that no other snapshot holds sealed-window rows.
+   - **Date seal ([ADR 0345](0345-sealed-window-by-date.md)).** A module may also expose
+     `plan_sealed_windows(extension) -> [{name, connector_id, start, end}]`; Trading's
+     `sealed_holdout.connectors` feeds it. Over the same locked versions, the data API then
+     refuses every cut, cut export and log export of a named connector that can meet the window
+     (`sealed_window_refused`), for every principal, permanently. Uploaded snapshots are still
+     not checked, so for them the plan author's vouching above remains the guarantee.
 
 The one human approval of the spec digest is the only decision: it covers the scorer image, the
 partition digest and the claim scope. No per-scoring "go" is needed.

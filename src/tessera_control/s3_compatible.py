@@ -3,8 +3,15 @@
 A minimal S3 client (``S3CompatibleClient``) over ``httpx`` with the shared SigV4 signer
 (``s3_sigv4``): conditional put (``If-None-Match: *``), multipart upload with a sha256 per
 part (the signed ``x-amz-content-sha256``) and for the whole object (``x-amz-meta-tessera-
-sha256``), head, ranged get, streamed get, delete and list. No boto3, no presigned URLs:
-credentials only ever travel in the ``Authorization`` header.
+sha256``), head, ranged get, streamed get, delete, list and ``head_bucket``. No boto3.
+Requests carry credentials in the ``Authorization`` header only. Presigning is a signer
+primitive (no product path issues one yet): the result is a ``PresignedUrl`` whose
+``repr``/``str`` are redacted. The public entry points are ``presigned_preflight_url`` (the
+preflight canary key only) and ``S3CompatibleBackend.presign_ref`` (GET/HEAD on an active,
+unlicensed reference of the backend's own profile). The scheme is ``https``; ``http`` is
+accepted only for a loopback host (``127.0.0.1:<port>``/``localhost:<port>``), a
+constructor-only seam for the local stand-in
+that ``storage-backends.json`` cannot select.
 
 ``S3CompatibleBackend`` places objects under opaque platform keys
 (``<prefix>/v1/<tenant ns>/<project ns>/<sha256("artifact:" + id)>``), so no connector id,
@@ -13,8 +20,9 @@ publisher, verify and scrub use, and also the ``ProjectArtifactBackend`` contrac
 methods for small objects, plus ``stage_stream``/``read_stream``/``head``/``verify``).
 
 Errors are ``S3BackendError`` with fixed text: backend kind, profile id, operation, the
-64-hex opaque object key and an HTTP status or transport error type. Never an endpoint,
-bucket, credential, request id or provider error body.
+64-hex opaque object key and an HTTP status (with the allowlisted S3 error code, e.g.
+``HTTP 403 (SignatureDoesNotMatch)``, ``s3_errors``) or transport error type. Never an
+endpoint, bucket, credential, signature, request id or provider error message.
 """
 
 from __future__ import annotations
@@ -30,6 +38,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, BinaryIO
 from urllib.parse import quote
+from xml.sax.saxutils import escape as xml_escape
 
 import httpx
 
@@ -38,8 +47,9 @@ from .project_artifacts import (
     ProjectArtifactStage,
     ProjectArtifactStorageError,
 )
-from .s3_sigv4 import EMPTY_SHA256, amz_date, canonical_query, sign
-from .storage_refs import ObjectHead, StorageRef, namespaces, opaque_key
+from .s3_errors import MAX_ERROR_BODY, install_httpx_log_filter, status_why, xml_body_is_safe
+from .s3_sigv4 import EMPTY_SHA256, amz_date, canonical_query, presign, sign
+from .storage_refs import ObjectHead, StorageRef, StorageRefError, namespaces, opaque_key
 
 BACKEND_KIND = "s3-compatible-v1"
 SHA_META = "x-amz-meta-tessera-sha256"
@@ -48,8 +58,28 @@ MIN_PART_SIZE = 5 * 1024 * 1024  # S3's minimum for every part but the last
 DEFAULT_PART_SIZE = 8 * 1024 * 1024
 MAX_PARTS = 10_000
 READ_CHUNK = 1024 * 1024
+#: Upper bound on an XML reply that is parsed (list, multipart create/complete).
+MAX_XML_REPLY = 8 * 1024 * 1024
 _HEX = re.compile(r"^[0-9a-f]{64}$")
-_HOST = re.compile(r"^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?$")
+_HOST = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?")
+#: The only hosts plain ``http`` may reach: a loopback stand-in on an explicit port.
+#: Matched with ``fullmatch`` (``$`` would accept a trailing newline); the port is also
+#: bounded to 1..65535 by ``loopback_host_ok``.
+LOOPBACK_HOST = re.compile(r"(127\.0\.0\.1|localhost):([0-9]{1,5})")
+#: The only keys a public presign may name: the preflight canary (``<prefix>/v1/_preflight/<hex>``).
+_PREFLIGHT_KEY = re.compile(r"(?:[^/]+/)*v1/_preflight/[0-9a-f]{64}")
+#: Methods ``presign_ref`` serves: a presigned PUT carries no create-only condition or sha256
+#: metadata and a presigned DELETE bypasses tombstones and holds, so neither is offered.
+PRESIGN_REF_METHODS = frozenset({"GET", "HEAD"})
+
+
+def loopback_host_ok(host: str) -> bool:
+    """True for ``127.0.0.1:<port>`` or ``localhost:<port>`` with a port in 1..65535."""
+    match = LOOPBACK_HOST.fullmatch(host or "")
+    return match is not None and 1 <= int(match[2]) <= 65535
+
+
+DEFAULT_PRESIGN_SECONDS = 300
 _NS = "{http://s3.amazonaws.com/doc/2006-03-01/}"
 
 
@@ -103,11 +133,13 @@ class S3BackendError(ProjectArtifactStorageError):
         code: str = "",
         status: int | None = None,
         kind: str | None = None,
+        s3_code: str | None = None,
     ):
         object_key = key.rsplit("/", 1)[-1]
         super().__init__(f"{BACKEND_KIND} {profile_id} {op} {object_key!r}: {why}")
         self.profile_id, self.op, self.object_key, self.why = profile_id, op, object_key, why
         self.status = status
+        self.s3_code = s3_code  # allowlisted S3 error code (``s3_errors``) or "other"/None
         self.kind = kind or classify_backend_error(why, status)
         self.code = code or "storage_unavailable"
 
@@ -147,12 +179,35 @@ class S3ObjectInfo:
     retain_until: str | None = None
 
 
+class PresignedUrl:
+    """A presigned URL: a bearer token until it expires. ``repr``/``str`` are redacted; only
+    ``reveal()`` returns the URL, for the one caller that hands it to an HTTP client."""
+
+    __slots__ = ("_url", "expires_in", "method")
+
+    def __init__(self, url: str, method: str, expires_in: int):
+        self._url, self.method, self.expires_in = url, method, expires_in
+
+    def reveal(self) -> str:
+        return self._url
+
+    def __repr__(self) -> str:
+        return f"PresignedUrl(method={self.method!r}, expires_in={self.expires_in}, [redacted])"
+
+    __str__ = __repr__
+
+    def __reduce__(self):  # never pickled into a cache or a job payload
+        raise TypeError("a presigned URL is not serializable")
+
+
 def _md5_b64(content: bytes) -> str:
     return base64.b64encode(hashlib.md5(content).digest()).decode()  # noqa: S324 - S3 wire check
 
 
 class S3CompatibleClient:
-    """Path-style S3 requests to one bucket on one endpoint host, SigV4 header auth only."""
+    """Path-style S3 requests to one bucket on one endpoint host, SigV4 header auth (and
+    ``presigned_preflight_url``, query auth, as a primitive). ``scheme="http"`` only for
+    loopback."""
 
     def __init__(
         self,
@@ -165,16 +220,32 @@ class S3CompatibleClient:
         timeout: float = 60.0,
         transport: httpx.BaseTransport | None = None,
         clock: Callable[[], str] = amz_date,
+        scheme: str = "https",
     ):
-        if not _HOST.match(endpoint_host or ""):
+        if not _HOST.fullmatch(endpoint_host or ""):
             raise ProjectArtifactStorageError(f"{BACKEND_KIND} endpoint host is malformed")
+        if scheme not in ("https", "http") or (
+            scheme == "http" and not loopback_host_ok(endpoint_host)
+        ):
+            raise ProjectArtifactStorageError(
+                f"{BACKEND_KIND} plain http is allowed only for a loopback host"
+            )
+        install_httpx_log_filter()
+        self.scheme = scheme
         self.host = endpoint_host
         self.bucket = bucket
         self.region = region
         self.profile_id = profile_id
         self._credentials = credentials
         self._clock = clock
-        self._http = httpx.Client(transport=transport, timeout=timeout, follow_redirects=False)
+        # trust_env=False for loopback http: a HTTP_PROXY/ALL_PROXY in the environment must not
+        # route plain-http signed requests through a proxy.
+        self._http = httpx.Client(
+            transport=transport,
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=scheme != "http",
+        )
 
     def __repr__(self) -> str:
         return f"S3CompatibleClient(profile={self.profile_id!r}, [endpoint redacted])"
@@ -185,9 +256,16 @@ class S3CompatibleClient:
     # -- plumbing ----------------------------------------------------------------------------
 
     def _error(
-        self, op: str, key: str, why: str, cls=S3BackendError, *, status: int | None = None
+        self,
+        op: str,
+        key: str,
+        why: str,
+        cls=S3BackendError,
+        *,
+        status: int | None = None,
+        s3_code: str | None = None,
     ) -> S3BackendError:
-        return cls(self.profile_id, op, key, why, status=status)
+        return cls(self.profile_id, op, key, why, status=status, s3_code=s3_code)
 
     def _request(
         self,
@@ -213,7 +291,7 @@ class S3CompatibleClient:
             service="s3",
             timestamp=self._clock(),
         )
-        url = f"https://{self.host}{quote(path, safe='/-_.~')}"
+        url = f"{self.scheme}://{self.host}{quote(path, safe='/-_.~')}"
         encoded = canonical_query(query)
         if encoded:
             url += "?" + encoded
@@ -224,10 +302,28 @@ class S3CompatibleClient:
         try:
             return self._http.send(request)
         except httpx.HTTPError as error:
-            raise self._error(op, key, f"transport error ({type(error).__name__})") from None
+            # Built here, raised after the handler: nothing (the httpx request, its URL and
+            # Authorization header) is chained as __context__ or __cause__.
+            failure = self._error(op, key, f"transport error ({type(error).__name__})")
+        raise failure
+
+    @staticmethod
+    def _error_body(response: httpx.Response) -> bytes:
+        """At most ``MAX_ERROR_BODY + 1`` bytes of a failed reply (streamed or not); empty
+        when it cannot be read. Only ``s3_errors.error_code`` ever looks at it."""
+        body = b""
+        try:
+            for chunk in response.iter_bytes():
+                body += chunk
+                if len(body) > MAX_ERROR_BODY:
+                    break
+        except (httpx.HTTPError, RuntimeError):
+            return body
+        return body[: MAX_ERROR_BODY + 1]
 
     def _fail(self, op: str, key: str, response: httpx.Response):
-        raise self._error(op, key, f"HTTP {response.status_code}", status=response.status_code)
+        why, code = status_why(response.status_code, self._error_body(response))
+        raise self._error(op, key, why, status=response.status_code, s3_code=code)
 
     @staticmethod
     def _info(response: httpx.Response) -> S3ObjectInfo:
@@ -252,12 +348,19 @@ class S3CompatibleClient:
         }
 
     def _xml(self, op: str, key: str, response: httpx.Response) -> ElementTree.Element:
+        body = response.content
+        if len(body) > MAX_XML_REPLY or not xml_body_is_safe(body):
+            raise self._error(op, key, "malformed XML reply")
+        root = None
         try:
-            root = ElementTree.fromstring(response.content)  # noqa: S314 - bounded S3 reply
+            root = ElementTree.fromstring(body)  # noqa: S314 - bounded, UTF-8, no DTD (checked)
         except ElementTree.ParseError:
-            raise self._error(op, key, "malformed XML reply") from None
+            pass
+        if root is None:
+            raise self._error(op, key, "malformed XML reply")
         if root.tag.replace(_NS, "") == "Error":  # S3 can answer 200 with an error body
-            raise self._error(op, key, "error in reply")
+            # S3 documents a 200 carrying <Error> (CompleteMultipartUpload) as retryable.
+            raise S3BackendError(self.profile_id, op, key, "error in reply", kind="server")
         return root
 
     @staticmethod
@@ -294,10 +397,13 @@ class S3CompatibleClient:
         (after writing) when the bytes do not hash to the recorded or expected sha256: the
         caller must stage ``sink`` and discard it on error."""
         request = self._request("get", "GET", key)
+        failure: S3BackendError | None = None
         try:
             response = self._http.send(request, stream=True)
         except httpx.HTTPError as error:
-            raise self._error("get", key, f"transport error ({type(error).__name__})") from None
+            failure = self._error("get", key, f"transport error ({type(error).__name__})")
+        if failure is not None:
+            raise failure
         try:
             if response.status_code == 404:
                 raise self._error("get", key, "object not found")
@@ -314,7 +420,9 @@ class S3CompatibleClient:
                         raise self._error("get", key, "size mismatch")
                     sink.write(chunk)
             except httpx.HTTPError as error:
-                raise self._error("get", key, f"transport error ({type(error).__name__})") from None
+                failure = self._error("get", key, f"transport error ({type(error).__name__})")
+            if failure is not None:
+                raise failure
         finally:
             response.close()
         actual = digest.hexdigest()
@@ -425,7 +533,7 @@ class S3CompatibleClient:
         body = (
             "<CompleteMultipartUpload>"
             + "".join(
-                f"<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part>"
+                f"<Part><PartNumber>{number}</PartNumber><ETag>{xml_escape(etag)}</ETag></Part>"
                 for number, etag in parts
             )
             + "</CompleteMultipartUpload>"
@@ -454,6 +562,70 @@ class S3CompatibleClient:
             self._fail("abort_multipart", key, response)
 
     # -- bucket ------------------------------------------------------------------------------
+
+    def head_bucket(self) -> bool:
+        """HeadBucket: True when the bucket answers, False on 404 (so a missing bucket is not
+        mistaken for a missing object). Any other status is an ``S3BackendError``."""
+        response = self._send("head_bucket", "HEAD", "")
+        if response.status_code == 200:
+            return True
+        if response.status_code == 404:
+            return False
+        self._fail("head_bucket", "", response)
+        return False  # unreachable
+
+    # -- presigned URLs (primitive) ----------------------------------------------------------
+
+    def presigned_preflight_url(
+        self, method: str, key: str, *, expires: int = DEFAULT_PRESIGN_SECONDS
+    ) -> PresignedUrl:
+        """The public presign: only for the preflight canary key
+        (``<prefix>/v1/_preflight/<64 hex>``). Stored objects are presigned through
+        ``S3CompatibleBackend.presign_ref``, which applies the licensed-data checks."""
+        if not _PREFLIGHT_KEY.fullmatch(key or ""):
+            raise ProjectArtifactStorageError(
+                f"{BACKEND_KIND} presigning is refused outside the preflight prefix"
+            )
+        return self._presigned_url(method, key, expires=expires)
+
+    def _presigned_url(
+        self,
+        method: str,
+        key: str,
+        *,
+        expires: int = DEFAULT_PRESIGN_SECONDS,
+        content_type: str | None = None,
+    ) -> PresignedUrl:
+        """A presigned URL for one object (GET, HEAD, PUT or DELETE; 1 s to 7 days). Signed
+        offline: no request is sent. ``content_type`` pins the type of a presigned PUT.
+        Private: it checks nothing about the key; use ``presigned_preflight_url`` or
+        ``S3CompatibleBackend.presign_ref``. Before any product path issues URLs: the signer
+        does not validate the clock's timestamp or the host, and has no session-token
+        (``X-Amz-Security-Token``) parameter, which R2 temporary credentials need."""
+        if not key:
+            raise ProjectArtifactStorageError(f"{BACKEND_KIND} presigning needs an object key")
+        path = f"/{self.bucket}/{key}"
+        try:
+            query = presign(
+                method=method,
+                path=path,
+                host=self.host,
+                access_key_id=self._credentials.access_key_id,
+                secret_access_key=self._credentials.secret_access_key,
+                region=self.region,
+                timestamp=self._clock(),
+                expires=expires,
+                content_type=content_type,
+            )
+        except ValueError as error:
+            query, refusal = (
+                None,
+                ProjectArtifactStorageError(f"{BACKEND_KIND} presign refused: {error}"),
+            )
+        if query is None:
+            raise refusal
+        url = f"{self.scheme}://{self.host}{quote(path, safe='/-_.~')}?{query}"
+        return PresignedUrl(url, str(method).upper(), expires)
 
     def list_objects(self, prefix: str) -> Iterator[tuple[str, int]]:
         """Every ``(key, size)`` under ``prefix`` (ListObjectsV2, paged)."""
@@ -761,6 +933,42 @@ class S3CompatibleBackend:
     def abort_upload(self, ref: StorageRef, upload_id: str) -> None:
         self.client.abort_multipart(self._ref_key(ref), upload_id)
 
+    def presign_ref(
+        self,
+        ref: StorageRef,
+        method: str = "GET",
+        *,
+        expires: int = DEFAULT_PRESIGN_SECONDS,
+        content_type: str | None = None,
+    ) -> PresignedUrl:
+        """A GET or HEAD presigned URL for an active reference of this profile. Refused for
+        licensed data (data class ``licensed``, retention class ``dated_licensed`` or any
+        licence label): a bearer URL would carry licensed bytes past every placement and
+        compute gate. PUT and DELETE are refused: they would bypass create-only writes,
+        sha256 metadata, tombstones and holds. The caller should pass a reference re-read
+        from the database; the fields of the object are what is checked."""
+        if (
+            ref.data_class == "licensed"
+            or ref.licence_label is not None
+            or ref.retention_class == "dated_licensed"
+        ):
+            raise StorageRefError(
+                "presign_licensed_refused", "a licensed reference is never presigned"
+            )
+        if str(method).upper() not in PRESIGN_REF_METHODS:
+            raise StorageRefError(
+                "presign_method_refused", "only GET and HEAD are presigned for a reference"
+            )
+        if ref.profile_id != self.profile_id:
+            raise StorageRefError(
+                "presign_profile_mismatch", "the reference belongs to another profile"
+            )
+        if ref.state != "active":
+            raise StorageRefError("presign_ref_not_active", "the reference is not active")
+        return self.client._presigned_url(
+            method, self._ref_key(ref), expires=expires, content_type=content_type
+        )
+
     def inventory(self) -> Iterator[tuple[str, str, str, int]]:
         """``(tenant ns, project ns, object key, size)`` for every object under this
         profile's prefix; other keys are reported as ``("?", "?", key, size)``."""
@@ -923,7 +1131,11 @@ class S3CompatibleBackend:
 __all__ = [
     "BACKEND_KIND",
     "ERROR_KINDS",
+    "LOOPBACK_HOST",
+    "PRESIGN_REF_METHODS",
+    "loopback_host_ok",
     "LockRefused",
+    "PresignedUrl",
     "RETRYABLE_KINDS",
     "classify_backend_error",
     "S3BackendError",

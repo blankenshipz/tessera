@@ -10,10 +10,14 @@ from __future__ import annotations
 from tessera_control.s3_sigv4 import (  # noqa: F401 - the plugin's public signer names
     ALGORITHM,
     EMPTY_SHA256,
+    MAX_PRESIGN_SECONDS,
+    PRESIGN_METHODS,
+    UNSIGNED_PAYLOAD,
     UNSIGNED_SAFE,
     amz_date,
     canonical_query,
     canonical_uri,
+    presign,
     sign,
     signing_key,
 )

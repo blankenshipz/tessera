@@ -1,4 +1,4 @@
-# 0201 — Attempt ledger and honest scoring harness
+# 0341 — Attempt ledger and honest scoring harness
 
 ## Status
 
@@ -37,9 +37,9 @@ but does not ship a model, a real experiment, or vendor wiring. The cost and
 the kill threshold are not defaults anywhere in code: they are pre-registered
 in a plan (section 2).
 
-Tables are created with the unreleased research-module migration (schema 94, reserved as 93 on its branch
-on this work; they take no schema number of their own). Rows are append-only
-by trigger. Ledger entries are also hash-chained.
+Tables are created with the research-module migration (schema 99, renumbered at merge from
+94; they take no schema number of their own). Rows are append-only by trigger. Ledger
+entries are also hash-chained.
 
 * `research_attempt_programs`: id `rprog_*`, a frozen ErrorBudget allocation
   (always the default 10% over six tests, front-loaded 4/2/1/1/1/1; the

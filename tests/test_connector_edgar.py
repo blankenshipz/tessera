@@ -61,13 +61,14 @@ ORIGINAL = {
     "fp": "Q1",
     "form": "10-Q",
     "filed": "2024-05-02",
-    "frame": "CY2024Q1",
 }
+# As in SEC company facts, only the last-filed fact for a period carries the ``frame`` tag.
 RESTATED = ORIGINAL | {
     "val": 95,
     "accn": "0001234567-24-000020",
     "form": "10-Q/A",
     "filed": "2024-08-15",
+    "frame": "CY2024Q1",
 }
 
 
@@ -177,6 +178,35 @@ def test_a_restatement_appends_a_release_and_as_of_sees_each_vintage(tmp_path):
             "licence_label": "us-gov-public",
         }
     ]
+
+
+def test_the_frame_tag_never_reaches_a_historical_row(tmp_path):
+    # SEC gives ``frame`` to the fact filed last for a period; on the original 2024-05 row it
+    # would leak the August restatement. No row carries it, whatever the fact says.
+    connector, _, _ = _connector(_facts([ORIGINAL, RESTATED]))
+    log = DatedRowLog(tmp_path / "l.jsonl")
+    ingest(
+        connector, {"ciks": [1234567]}, log=log, custody=RawCustody(tmp_path / "r"), clock=Clock()
+    )
+    rows = list(log.rows())
+    assert rows
+    assert all("frame" not in dict(row.attributes) for row in rows)
+    assert "CY2024Q1" not in json.dumps([list(row.attributes) for row in rows])
+    original = next(r for r in rows if r.value == 100)
+    assert dict(original.attributes) == {
+        "accn": "0001234567-24-000010",
+        "form": "10-Q",
+        "fp": "Q1",
+        "fy": "2024",
+    }
+    # An earlier frame-tagged fixture (as SEC data could look on a single fact) is still clean.
+    tagged, _, _ = _connector(_facts([ORIGINAL | {"frame": "CY2024Q1"}]))
+    log2 = DatedRowLog(tmp_path / "l2.jsonl")
+    ingest(
+        tagged, {"ciks": [1234567]}, log=log2, custody=RawCustody(tmp_path / "r2"), clock=Clock()
+    )
+    assert all("frame" not in dict(row.attributes) for row in log2.rows())
+    assert EdgarCompanyFactsConnector.connector_version == "2"
 
 
 def test_http_refusals_and_bad_payloads_halt_with_no_rows(tmp_path):

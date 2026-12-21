@@ -9,21 +9,32 @@
   Exit code 1 and the opaque ids of any missing or mismatched reference when it fails.
 * ``reconcile --profile ID``: a dry run comparing references with the backend listing
   (missing, size mismatch, orphan objects). It changes nothing; exit 1 when not clean.
+* ``place-stage-outputs``: copy succeeded stage outputs to the ``artifact_large`` profile and
+  read each back hashed (``stage_output_storage``). Unconfigured prints ``configured: false``
+  and exits 0 with no request; exit 1 on any ``failed``, ``readback_failed`` or
+  ``local_corrupt`` outcome. Licensed outputs stay local (``held_local``).
+* ``stage-outputs``: read-only status per output (``local_only``, ``held_local_licensed``,
+  ``placed``, ``verified``, ``degraded``); opens no backend.
+* ``preflight --profile ID [--presign]``: the opt-in bounded probe of one bucket profile
+  (``storage_preflight``) with a synthetic canary it always deletes; exit 1 when a step fails.
 
-Nothing here writes to a bucket or schedules anything.
+Only ``place-stage-outputs`` and ``preflight`` write to a bucket, and only when run. Nothing
+here schedules anything. Output is built from closed vocabularies: never an endpoint,
+bucket, key, credential or presigned URL.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
 from .project_artifacts import ProjectArtifactStorageError
 from .storage_backends import BackendRegistry, StorageBackendConfigError, describe_backends
 from .storage_refs import StorageRefError, require_references_restorable, verify_remote_references
-from .store import DATABASE_NAME, _connect
+from .store import DATABASE_NAME, LOCAL_ORG_ID, _connect
 
 
 def add_parser(subcommands) -> None:
@@ -42,12 +53,71 @@ def add_parser(subcommands) -> None:
     reconcile = actions.add_parser("reconcile", help="dry run: references vs backend listing")
     reconcile.add_argument("--state-dir", required=True, type=Path)
     reconcile.add_argument("--profile", required=True)
+    place = actions.add_parser(
+        "place-stage-outputs", help="copy succeeded stage outputs to the artifact_large profile"
+    )
+    place.add_argument("--state-dir", required=True, type=Path)
+    place.add_argument("--org", default=LOCAL_ORG_ID)
+    place.add_argument("--project")
+    place.add_argument("--campaign")
+    place.add_argument("--limit", type=int, default=50)
+    place.add_argument("--cursor")
+    place.add_argument("--verify", choices=["head", "sha256"], default="sha256")
+    place.add_argument("--dry-run", action="store_true")
+    status = actions.add_parser("stage-outputs", help="read-only placement status of outputs")
+    status.add_argument("--state-dir", required=True, type=Path)
+    status.add_argument("--org", default=LOCAL_ORG_ID)
+    status.add_argument("--project")
+    status.add_argument("--campaign")
+    preflight = actions.add_parser(
+        "preflight", help="opt-in network probe of one bucket profile (synthetic canary)"
+    )
+    preflight.add_argument("--state-dir", required=True, type=Path)
+    preflight.add_argument("--profile", required=True)
+    preflight.add_argument("--presign", action="store_true")
 
 
 def run(arguments: argparse.Namespace, *, registry: BackendRegistry | None = None) -> int:
     state = Path(arguments.state_dir)
     try:
+        if arguments.storage_action == "stage-outputs":
+            from .stage_output_storage import stage_output_status
+
+            report = stage_output_status(
+                state,
+                org_id=arguments.org,
+                project_id=arguments.project,
+                campaign_id=arguments.campaign,
+            )
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 0
+        if arguments.storage_action == "place-stage-outputs":
+            from .stage_output_storage import place_stage_outputs, report_failed
+
+            try:
+                result = place_stage_outputs(
+                    state,
+                    org_id=arguments.org,
+                    project_id=arguments.project,
+                    campaign_id=arguments.campaign,
+                    limit=arguments.limit,
+                    verify=arguments.verify,
+                    registry=registry,
+                    dry_run=arguments.dry_run,
+                    cursor=arguments.cursor,
+                )
+            except ValueError as error:
+                print(str(error)[:200], file=sys.stderr)
+                return 2
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 1 if report_failed(result) else 0
         registry = registry or BackendRegistry(state)
+        if arguments.storage_action == "preflight":
+            from .storage_preflight import run_preflight
+
+            result = run_preflight(registry, arguments.profile, presign=arguments.presign)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0 if result["ok"] else 1
         if arguments.storage_action == "backends":
             print(json.dumps(describe_backends(registry.config), indent=2, sort_keys=True))
             return 0
@@ -76,4 +146,10 @@ def run(arguments: argparse.Namespace, *, registry: BackendRegistry | None = Non
         return 0
     except (StorageBackendConfigError, StorageRefError, ProjectArtifactStorageError) as error:
         print(str(error)[:500], file=sys.stderr)
+        return 1
+    except sqlite3.Error as error:
+        # Fixed text: a busy, locked or uninitialised control database.
+        print(
+            f"storage: the control database is not usable ({type(error).__name__})", file=sys.stderr
+        )
         return 1

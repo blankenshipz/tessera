@@ -31,7 +31,26 @@ spaces requests at least 0.1 s apart (0.12 s by default). See
 is the start of the day after the filing date in New York time (a conservative bound, since
 company facts carry only the filing date), or the download time when that is earlier. A later
 filing that restates a value appends a new release; the earlier one is closed, not replaced.
-The `accn`, `form`, `fy`, `fp` and `frame` of the filing are kept as row attributes.
+The `accn`, `form`, `fy` and `fp` of the filing are kept as row attributes. The company-facts
+`frame` tag is **not** kept (connector version 2): SEC assigns a frame to the one fact per
+period that was filed last, so on an early row it would carry knowledge from a later filing.
+
+**Filing lists.** `EdgarSubmissionsConnector` (`edgar.submissions`, version 2) writes one
+`edgar.filing` row per filing and keeps `acceptanceDateTime` and `reportDate` as the row
+attributes `acceptance_datetime` and `report_date`. Operator settings choose the `known_at`:
+
+| `known_at_policy` | `known_at` |
+|---|---|
+| `filing_day_end` (default) | next New York midnight after the filing date; later only when the acceptance falls after that day |
+| `acceptance` | the acceptance read as New York wall-clock time **and** as UTC, the later of the two (and the later reading of an ambiguous DST hour), plus `acceptance_lag_seconds` (default 60, 0-86400); never before the start of the New York filing day; a missing or unparseable acceptance, or one more than five days before the filing day, falls back to the day-end rule |
+
+Both are capped at the download time and recorded in `public_config`. A policy applies to
+rows as they are first written: switching an existing log to another policy does not restamp
+its rows (the earlier `known_at` deduplicates as unchanged), so start a fresh log for it. Older submission pages
+are never dropped silently: a CIK listing more older pages than the request's
+`max_older_pages` (default 20, at most 200) halts the run before any older page is read, and
+each main file yields an `edgar.filing_pages` row `{"expected": N, "read": M}` known at
+download.
 
 The licence label `us-gov-public` is declared vocabulary only. It is recorded in provenance and
 cut manifests; it is never applied as a snapshot licence label or used for provider gating.

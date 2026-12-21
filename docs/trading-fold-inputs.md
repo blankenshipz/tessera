@@ -98,6 +98,41 @@ these hold:
    carrying one is refused `test_input_snapshot_not_bare_cut`, with a detail naming the file. A
    snapshot whose file list cannot be read is refused `as_of_after_fold_test_end`.
 
+## Building the cuts
+
+Rather than typing each fold's `as_of` and `event_bound`, ask the builder
+([ADR 0342](decisions/0342-public-fold-cut-builder.md)) to derive them from the module's locked
+plan, the fold locks and the session calendar. `POST /data/fold-cuts/plan` (owner CLI
+`tessera data plan-fold-cuts --request-json JSON`) is a dry run; `POST /data/fold-cuts`
+(`tessera data propose-fold-cuts`, with an idempotency key) proposes every cut as an ordinary
+`as_of_cut`, all or nothing. The owner then executes each proposal as usual. A synthetic body:
+
+```json
+{
+  "connector_id": "example.daily_bars",
+  "module_id": "example.module",
+  "split_lock_ids": ["lock_fold_a", "lock_fold_b"],
+  "sessions": ["2001-01-02", "2001-01-03", "..."],
+  "sessions_pin": "sessions",
+  "roles": ["train", "test", "sealed"],
+  "sealed_as_of": "2003-02-01T00:00:00Z"
+}
+```
+
+- `sessions` must hash, as compact JSON plus one newline (`["2001-01-02","2001-01-03"]\n`), to
+  the plan's pinned input named `sessions_pin`; the delivered sessions file must be exactly
+  those bytes.
+- Each `test` cut uses the plan's tail as described above; each `train` cut stays capped at its
+  training end. A December `train` cut therefore lacks the last bar: the read reports
+  `last_key_covered: false` rather than moving the cap. Name `last_key_fields` to judge
+  coverage per field, and set `require_last_key` to fail the read check when it is missing.
+- The `sealed` cut holds only rows between the sealed start (`event_floor`) and the sealed end
+  (`event_bound`). Build and export it while the plan is locked with a seal waiver, then
+  re-lock with the snapshot pin (and `connectors`); the set's `plan_digest` does not change.
+  After that re-lock the sealed-window rule (ADR 0345) refuses the `sealed` role and the
+  sealed cut's export (`sealed_window_refused`), so keep to this order.
+- `tessera data fold-cuts PLAN_DIGEST` reads the set back with each cut's status and checks.
+
 ## What stays refused
 
 - Any test input available after the test end without an `event_bound`:

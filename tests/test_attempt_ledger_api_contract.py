@@ -13,6 +13,10 @@ from tessera_control.attempt_ledger_api import (
     AttemptEntryOut,
     BudgetOut,
     ProgramOut,
+    ScoreBindingOut,
+    ScoreComputeOut,
+    ScoreComputeRecordListOut,
+    ScoreOut,
 )
 from tessera_control.attempt_ledger_api import router as ledger_router
 from tessera_control.scoring_harness import MIXED_EVIDENCE, ScoringRefused
@@ -33,6 +37,34 @@ def test_every_ledger_route_declares_a_typed_response_and_its_conflict_codes():
             if method == "post" and path != "/attempt-programs":
                 codes = set(CODE.findall(operation["responses"]["409"]["description"]))
                 assert codes and codes <= set(LEDGER_CONFLICT_CODES), (method, path)
+
+
+def test_gate_compute_record_contract_is_pinned():
+    """ADR 0344: the compute-record read, the compute's record fields, the score's count, the
+    binding's prerequisites and the two prerequisite conflict codes."""
+    app = FastAPI()
+    app.include_router(ledger_router)
+    spec = app.openapi()
+    listed = spec["paths"]["/attempt-programs/{program_id}/score-computes"]
+    assert set(listed) == {"get"}
+    ok = listed["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+    assert ok["$ref"].endswith("/ScoreComputeRecordListOut")
+    params = {param["name"] for param in listed["get"]["parameters"]}
+    assert {"program_id", "as_of_cursor"} <= params
+    assert set(ScoreComputeRecordListOut.model_fields) == {"computes", "note", "cursor"}
+    for name in ("compute_id", "plan_compute_ordinal"):
+        field = ScoreComputeOut.model_fields[name]
+        assert field.default is None and not field.is_required()
+    assert ScoreOut.model_fields["plan_computes_before"].default is None
+    assert ScoreBindingOut.model_fields["prerequisites"].default is None
+    for code in ("score_prerequisite_missing", "score_prerequisite_failed"):
+        assert code in LEDGER_CONFLICT_CODES
+        for path in (
+            "/attempt-programs/{program_id}/scores/compute",
+            "/attempt-programs/{program_id}/scores",
+        ):
+            conflicts = spec["paths"][path]["post"]["responses"]["409"]["description"]
+            assert code in set(CODE.findall(conflicts)), (path, code)
 
 
 def test_ledger_bodies_match_their_models_and_refusals_carry_codes(tmp_path):

@@ -1,4 +1,4 @@
-"""Per-instance research-module state (ADR 0192, schema 94).
+"""Per-instance research-module state (ADR 0192, schema 99).
 
 An installed module is discovered from entry points; it becomes active only
 when this instance has an approved enabled row. A fresh database has no rows,
@@ -141,7 +141,7 @@ def create_research_module_state_schema(connection: sqlite3.Connection) -> None:
         )
     for trigger in _TRIGGERS:
         connection.execute(trigger)
-    # ADR 0194 / ADR 0201: experiment definitions and the attempt ledger share
+    # ADR 0194 / ADR 0341: experiment definitions and the attempt ledger share
     # this unreleased migration (no schema number of their own).
     from .attempt_ledger import create_attempt_ledger_schema
     from .research_experiments import create_experiment_definition_schema

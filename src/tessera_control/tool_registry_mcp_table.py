@@ -490,7 +490,7 @@ MCP_TOOLS: dict[str, McpToolDecl] = {
         "read",
     ),  # dry run, stores nothing
     # Research modules, experiments, the attempt ledger, gate reads and research data (ADRs
-    # 0192, 0194, 0199, 0201), declared at the merge from the research tool manifest
+    # 0192, 0194, 0199, 0341), declared at the merge from the research tool manifest
     # (``tessera_mcp.tool_manifest``): each tool's scope is the one its registration already
     # checks, and its permission is its route's in the route access table. Installed trading
     # tool sets declare their own tools (``trading_plugins.plugin_mcp_declarations``). The
@@ -535,6 +535,13 @@ MCP_TOOLS: dict[str, McpToolDecl] = {
         "experiments:read",
         "POST",
         "/attempt-programs/{program_id}/scores/compute",
+        "read",
+    ),
+    "tessera_attempt_score_computes_list": McpToolDecl(
+        "experiment_tools",
+        "experiments:read",
+        "GET",
+        "/attempt-programs/{program_id}/score-computes",
         "read",
     ),
     "tessera_attempt_score_propose": McpToolDecl(
@@ -602,6 +609,18 @@ MCP_TOOLS: dict[str, McpToolDecl] = {
     ),
     "tessera_data_propose_cut": McpToolDecl(
         "data_tools", "data:propose", "POST", "/data/cuts", "propose"
+    ),
+    "tessera_data_propose_fold_cuts": McpToolDecl(
+        "data_tools", "data:propose", "POST", "/data/fold-cuts", "propose"
+    ),
+    "tessera_data_plan_fold_cuts": McpToolDecl(
+        "data_tools", "data:read", "POST", "/data/fold-cuts/plan", "read"
+    ),
+    "tessera_data_fold_cuts": McpToolDecl(
+        "data_tools", "data:read", "GET", "/data/fold-cuts/{plan_digest}", "read"
+    ),
+    "tessera_data_sealed_windows": McpToolDecl(
+        "data_tools", "data:read", "GET", "/data/sealed-windows", "read"
     ),
     "tessera_data_propose_ingest": McpToolDecl(
         "data_tools", "data:propose", "POST", "/data/ingests", "propose"

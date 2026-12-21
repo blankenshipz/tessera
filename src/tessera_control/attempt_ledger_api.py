@@ -1,4 +1,4 @@
-"""Control API for attempt programs, enrollments, attempts, budgets and scores (ADR 0201).
+"""Control API for attempt programs, enrollments, attempts, budgets and scores (ADR 0341).
 
 Paths are under ``/attempt-programs`` so they stay distinct from ``/experiments``
 (experiment definitions; list filters use ``?type=`` in the unified naming).
@@ -7,9 +7,11 @@ read and propose through the matching MCP tools (``experiments:read`` /
 ``experiments:propose``).
 
 reads take ``as_of_cursor`` and answer with ``cursor`` (``research_read_cursor``);
-scoring is split into a read-only, deterministic ``POST .../scores/compute`` and the
+scoring is split into a deterministic, read-class ``POST .../scores/compute`` and the
 propose-level record ``POST .../scores``, which recomputes and, given
 ``expected_result_digest``, refuses a different result with ``score_result_changed``.
+A gate compute changes no research state but appends one compute record (ADR 0344), listed
+by ``GET .../score-computes``; a diagnostic compute writes nothing.
 """
 
 from __future__ import annotations
@@ -172,14 +174,19 @@ class ComputeScore(BaseModel):
 
     A ``diagnostic`` may carry a ``label`` (never ``"gate"``) and choose its ``series``
     (``absolute`` by default). It never carries a binding; its stored result records
-    ``diagnostic: {label, planned, source_bound}`` when it has a label or a campaign. A label the
+    ``diagnostic: {label, planned, source_bound}`` when it has a label or a campaign, plus
+    ``source_stage`` and ``source_output`` (where the returns are bound, else null) when the
+    locked plan declares ``scoring.prerequisites`` (ADR 0344). A label the
     campaign's locked plan declares under ``scoring.diagnostics`` is a planned diagnostic: its
     cost and series are the plan diagnostic's and its other terms the plan's (omit them, or repeat
     them exactly), and ``bps_per_turn`` may then be omitted. Any other label is ad hoc.
 
     Nothing scores under an unscored plan (``scoring.unscored``): a gate or diagnostic score of a
     run whose receipt binds one, of any run while the module's current plan is one, or a
-    campaign-less diagnostic in such a module's program, is ``score_plan_unscored`` (409)."""
+    campaign-less diagnostic in such a module's program, is ``score_plan_unscored`` (409).
+
+    Returns that are an output of a plan-sealed holdout stage take no score of any role, with or
+    without ``campaign_id``: ``score_source_is_holdout`` (409, ADR 0343)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -351,12 +358,15 @@ class ScoreBindingOut(_Out):
     # ``[{lock_id, membership_digest}]`` in listed order; present only when the scored stage
     # names a lock set (``split_lock_ids``).
     split_locks: list[dict[str, str]] | None = None
+    # ``[{label, score_id, result_digest, stage_key, output}]``: the stored diagnostics that
+    # met the plan's ``scoring.prerequisites``; present only when the plan declares them.
+    prerequisites: list[dict[str, Any]] | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent(self, handler):
         # The response shows the stored binding: a key it does not hold stays absent.
         dumped = handler(self)
-        for key in ("evidence", "declarations", "stage_key", "split_locks"):
+        for key in ("evidence", "declarations", "stage_key", "split_locks", "prerequisites"):
             if dumped.get(key) is None:
                 dumped.pop(key, None)
         return dumped
@@ -383,6 +393,10 @@ class ScoreOut(_Out):
     # ``result_digest``: a rerun of unchanged inputs names the same digest.
     plan_ordinal: int | None = None
     plan_not_first: bool = False
+    # Computed (not refused) gate computes under its plan digest, in any program, recorded
+    # before this score (ADR 0344); fixed when it was recorded. Null for a diagnostic and for
+    # a score recorded before the compute record existed. Not in ``result_digest``.
+    plan_computes_before: int | None = None
     created_at: str
     created_by: str
 
@@ -393,7 +407,11 @@ class ScoreListOut(_Out):
 
 
 class ScoreComputeOut(_Out):
-    """A computed, unrecorded score: deterministic for the same inputs and ledger state."""
+    """A computed score, not recorded as a score: deterministic for the same inputs and ledger
+    state. A gate compute is recorded as a compute (ADR 0344): ``compute_id`` names that row
+    and ``plan_compute_ordinal`` is its position among computed gate results under the plan
+    digest in any program. Both are null for a diagnostic, and neither is in
+    ``result_digest``."""
 
     program_id: str
     evidence_class: str
@@ -405,6 +423,33 @@ class ScoreComputeOut(_Out):
     result: dict[str, Any]
     binding: ScoreBindingOut | None = None
     result_digest: str
+    compute_id: str | None = None
+    plan_compute_ordinal: int | None = None
+
+
+class ScoreComputeRecordOut(_Out):
+    """One recorded gate compute (ADR 0344). It never holds the result or the periods. A
+    refused compute has ``outcome: refused``, its ``refusal_code``, no ``result_digest`` and
+    no ordinal; its ``input_digest`` is the digest of the submitted request."""
+
+    id: str
+    program_id: str
+    campaign_id: str
+    plan_digest: str
+    input_digest: str
+    result_digest: str | None
+    outcome: Literal["computed", "refused"]
+    refusal_code: str | None
+    n_trials: int
+    plan_compute_ordinal: int | None
+    created_at: str
+    created_by: str
+
+
+class ScoreComputeRecordListOut(_Out):
+    computes: list[ScoreComputeRecordOut]
+    note: str
+    cursor: str
 
 
 class ProgramReadOut(ProgramOut):
@@ -438,6 +483,16 @@ LEDGER_CONFLICT_CODES: dict[str, str] = {
     "already_excluded": "it is already excluded",
     "reason_required": "a reason is required",
     "score_result_changed": "the recomputed score differs from expected_result_digest",
+    "score_source_is_holdout": (
+        "the returns are an output of a plan-sealed holdout stage; they take no gate or "
+        "diagnostic score"
+    ),
+    "score_prerequisite_missing": (
+        "the locked plan's prerequisite diagnostic of this run is not stored yet"
+    ),
+    "score_prerequisite_failed": (
+        "the latest stored prerequisite diagnostic fails the plan's detects_edge condition"
+    ),
     CURSOR_MOVED: "the ledger changed since as_of_cursor; read again without it",
     CURSOR_UNSTABLE: "the ledger kept changing during the read; retry",
     "refusal_not_open": "the completion refusal was already repaired",
@@ -676,16 +731,39 @@ def get_score(
     return _pinned(store, lambda: store.get_score(actor, program_id, score_id), as_of_cursor)
 
 
+@router.get(
+    "/attempt-programs/{program_id}/score-computes",
+    response_model=ScoreComputeRecordListOut,
+    responses=_READ,
+)
+def list_score_computes(
+    program_id: ProgramId, actor: Actor, store: Programs, as_of_cursor: AsOfCursor = None
+) -> dict[str, Any]:
+    """The program's recorded gate computes, oldest first, each with its ordinal under its
+    plan digest in any program. Computes before the record existed were never recorded
+    (``note``)."""
+    return _pinned(store, lambda: store.list_score_computes(actor, program_id), as_of_cursor)
+
+
 @router.post(
     "/attempt-programs/{program_id}/scores/compute",
     response_model=ScoreComputeOut,
-    responses=_conflicts("receipt_missing", "ledger_chain_broken"),
+    responses=_conflicts(
+        "receipt_missing",
+        "ledger_chain_broken",
+        "score_source_is_holdout",
+        "score_prerequisite_missing",
+        "score_prerequisite_failed",
+    ),
 )
 def compute_score(
     program_id: ProgramId, body: ComputeScore, actor: Actor, store: Programs
 ) -> dict[str, Any] | JSONResponse:
-    """Read-only and deterministic: the score a record would store now (same inputs,
-    the program's current N) and its ``result_digest``. Nothing is recorded."""
+    """Deterministic: the score a record would store now (same inputs, the program's current
+    N) and its ``result_digest``; no score is recorded and no slice is spent. A gate compute
+    appends one compute record (refused ones too, once the plan resolved), so a retry is a
+    second look; a diagnostic compute writes nothing. During a restore hold a gate compute is
+    refused (403), since it cannot be recorded."""
     try:
         return store.compute_score(actor, program_id, _payload(body))
     except AttemptLedgerRefused as error:
@@ -696,7 +774,14 @@ def compute_score(
     "/attempt-programs/{program_id}/scores",
     response_model=ScoreOut,
     status_code=201,
-    responses=_conflicts("receipt_missing", "ledger_chain_broken", "score_result_changed"),
+    responses=_conflicts(
+        "receipt_missing",
+        "ledger_chain_broken",
+        "score_result_changed",
+        "score_source_is_holdout",
+        "score_prerequisite_missing",
+        "score_prerequisite_failed",
+    ),
 )
 def propose_score(
     program_id: ProgramId, body: ProposeScore, actor: Actor, key: Key, store: Programs
@@ -794,6 +879,7 @@ declare_routes(
         "POST /attempt-programs/{program_id}/enrollment-proposals/{proposal_id}/decide": "owner",
         "POST /attempt-programs/{program_id}/exclusions": "owner",
         "POST /attempt-programs/{program_id}/experiments": "owner",
+        "GET /attempt-programs/{program_id}/score-computes": "read",
         "GET /attempt-programs/{program_id}/scores": "read",
         "POST /attempt-programs/{program_id}/scores": "propose",
         "POST /attempt-programs/{program_id}/scores/compute": "read",

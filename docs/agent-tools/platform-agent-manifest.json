@@ -1961,7 +1961,7 @@
   },
   "ComputeScore": {
    "additionalProperties": false,
-   "description": "Inputs of a score (compute; the record takes the same plus a digest).\n\nA ``gate`` score (the default role) names its ``campaign_id`` and takes cost, kill threshold,\nevidence class, annualisation and the bootstrap's ``n_resamples`` and ``seed`` from the locked\nplan: omit them, or repeat them exactly. A ``diagnostic`` score may choose them\n(``bps_per_turn`` is then required; the bootstrap defaults to 1000 resamples, seed 0) and is\nnever gate evidence. Which series a gate score scores is the plan's ``scoring.series``, not\nthe request's: every period carries both reference fields, or none does.\n\n``evidence_series`` maps each of the locked plan's ``scoring.criteria`` names to its\nper-period values (the periods of the returns, in order). The criterion's level, block\nlength, threshold and the bootstrap's resamples and seed are the plan's; the request carries\nonly the values, which must be an output of the attempt that produced the returns.\n\n``declarations`` carries one declaration file per (plan ``scoring.declarations`` entry,\ngate stage of the campaign); each must be an output of its own stage's final succeeded\nattempt and match the plan's kind, rule and pinned basis.\n\nA ``diagnostic`` may carry a ``label`` (never ``\"gate\"``) and choose its ``series``\n(``absolute`` by default). It never carries a binding; its stored result records\n``diagnostic: {label, planned, source_bound}`` when it has a label or a campaign. A label the\ncampaign's locked plan declares under ``scoring.diagnostics`` is a planned diagnostic: its\ncost and series are the plan diagnostic's and its other terms the plan's (omit them, or repeat\nthem exactly), and ``bps_per_turn`` may then be omitted. Any other label is ad hoc.\n\nNothing scores under an unscored plan (``scoring.unscored``): a gate or diagnostic score of a\nrun whose receipt binds one, of any run while the module's current plan is one, or a\ncampaign-less diagnostic in such a module's program, is ``score_plan_unscored`` (409).",
+   "description": "Inputs of a score (compute; the record takes the same plus a digest).\n\nA ``gate`` score (the default role) names its ``campaign_id`` and takes cost, kill threshold,\nevidence class, annualisation and the bootstrap's ``n_resamples`` and ``seed`` from the locked\nplan: omit them, or repeat them exactly. A ``diagnostic`` score may choose them\n(``bps_per_turn`` is then required; the bootstrap defaults to 1000 resamples, seed 0) and is\nnever gate evidence. Which series a gate score scores is the plan's ``scoring.series``, not\nthe request's: every period carries both reference fields, or none does.\n\n``evidence_series`` maps each of the locked plan's ``scoring.criteria`` names to its\nper-period values (the periods of the returns, in order). The criterion's level, block\nlength, threshold and the bootstrap's resamples and seed are the plan's; the request carries\nonly the values, which must be an output of the attempt that produced the returns.\n\n``declarations`` carries one declaration file per (plan ``scoring.declarations`` entry,\ngate stage of the campaign); each must be an output of its own stage's final succeeded\nattempt and match the plan's kind, rule and pinned basis.\n\nA ``diagnostic`` may carry a ``label`` (never ``\"gate\"``) and choose its ``series``\n(``absolute`` by default). It never carries a binding; its stored result records\n``diagnostic: {label, planned, source_bound}`` when it has a label or a campaign, plus\n``source_stage`` and ``source_output`` (where the returns are bound, else null) when the\nlocked plan declares ``scoring.prerequisites`` (ADR 0344). A label the\ncampaign's locked plan declares under ``scoring.diagnostics`` is a planned diagnostic: its\ncost and series are the plan diagnostic's and its other terms the plan's (omit them, or repeat\nthem exactly), and ``bps_per_turn`` may then be omitted. Any other label is ad hoc.\n\nNothing scores under an unscored plan (``scoring.unscored``): a gate or diagnostic score of a\nrun whose receipt binds one, of any run while the module's current plan is one, or a\ncampaign-less diagnostic in such a module's program, is ``score_plan_unscored`` (409).\n\nReturns that are an output of a plan-sealed holdout stage take no score of any role, with or\nwithout ``campaign_id``: ``score_source_is_holdout`` (409, ADR 0343).",
    "properties": {
     "bps_per_turn": {
      "anyOf": [
@@ -5204,6 +5204,417 @@
     "message"
    ],
    "title": "FieldErrorOut",
+   "type": "object"
+  },
+  "FoldCutCheckOut": {
+   "additionalProperties": true,
+   "properties": {
+    "code": {
+     "title": "Code",
+     "type": "string"
+    },
+    "detail": {
+     "title": "Detail",
+     "type": "string"
+    },
+    "ok": {
+     "title": "Ok",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "code",
+    "ok",
+    "detail"
+   ],
+   "title": "FoldCutCheckOut",
+   "type": "object"
+  },
+  "FoldCutFields": {
+   "additionalProperties": false,
+   "description": "Per-role ``fields`` (as in ``ProposeCut``); an absent role takes every field.",
+   "properties": {
+    "pre_test": {
+     "anyOf": [
+      {
+       "items": {
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+       },
+       "maxItems": 1000,
+       "minItems": 1,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Pre Test"
+    },
+    "sealed": {
+     "anyOf": [
+      {
+       "items": {
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+       },
+       "maxItems": 1000,
+       "minItems": 1,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Sealed"
+    },
+    "test": {
+     "anyOf": [
+      {
+       "items": {
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+       },
+       "maxItems": 1000,
+       "minItems": 1,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Test"
+    },
+    "train": {
+     "anyOf": [
+      {
+       "items": {
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+       },
+       "maxItems": 1000,
+       "minItems": 1,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Train"
+    }
+   },
+   "title": "FoldCutFields",
+   "type": "object"
+  },
+  "FoldCutReadOut": {
+   "additionalProperties": true,
+   "properties": {
+    "as_of": {
+     "title": "As Of",
+     "type": "string"
+    },
+    "available_at": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Available At"
+    },
+    "ceiling": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Ceiling"
+    },
+    "checks": {
+     "items": {
+      "$ref": "#/$defs/FoldCutCheckOut"
+     },
+     "title": "Checks",
+     "type": "array"
+    },
+    "clamped_by_sealed_window": {
+     "title": "Clamped By Sealed Window",
+     "type": "boolean"
+    },
+    "declared_test_input": {
+     "title": "Declared Test Input",
+     "type": "boolean"
+    },
+    "event_bound": {
+     "title": "Event Bound",
+     "type": "string"
+    },
+    "event_floor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Event Floor"
+    },
+    "last_key": {
+     "title": "Last Key",
+     "type": "string"
+    },
+    "last_key_covered": {
+     "title": "Last Key Covered",
+     "type": "boolean"
+    },
+    "lock_id": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Lock Id"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "request_count": {
+     "title": "Request Count",
+     "type": "integer"
+    },
+    "request_digest": {
+     "title": "Request Digest",
+     "type": "string"
+    },
+    "request_id": {
+     "title": "Request Id",
+     "type": "string"
+    },
+    "role": {
+     "enum": [
+      "train",
+      "test",
+      "sealed",
+      "pre_test"
+     ],
+     "title": "Role",
+     "type": "string"
+    },
+    "row_date_coverage": {
+     "anyOf": [
+      {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Row Date Coverage"
+    },
+    "status": {
+     "enum": [
+      "proposed",
+      "running",
+      "succeeded",
+      "failed",
+      "rejected"
+     ],
+     "title": "Status",
+     "type": "string"
+    }
+   },
+   "required": [
+    "name",
+    "role",
+    "as_of",
+    "event_bound",
+    "declared_test_input",
+    "clamped_by_sealed_window",
+    "last_key",
+    "request_id",
+    "request_digest",
+    "status",
+    "last_key_covered",
+    "checks",
+    "request_count"
+   ],
+   "title": "FoldCutReadOut",
+   "type": "object"
+  },
+  "FoldCutSetOut": {
+   "additionalProperties": true,
+   "properties": {
+    "cuts": {
+     "items": {
+      "$ref": "#/$defs/FoldCutSpecOut"
+     },
+     "title": "Cuts",
+     "type": "array"
+    },
+    "plan_digest": {
+     "title": "Plan Digest",
+     "type": "string"
+    },
+    "requests": {
+     "anyOf": [
+      {
+       "items": {
+        "$ref": "#/$defs/DataRequestOut"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Requests"
+    },
+    "sessions_sha256": {
+     "title": "Sessions Sha256",
+     "type": "string"
+    }
+   },
+   "required": [
+    "plan_digest",
+    "sessions_sha256",
+    "cuts"
+   ],
+   "title": "FoldCutSetOut",
+   "type": "object"
+  },
+  "FoldCutSetReadOut": {
+   "additionalProperties": true,
+   "properties": {
+    "complete": {
+     "title": "Complete",
+     "type": "boolean"
+    },
+    "cursor": {
+     "title": "Cursor",
+     "type": "string"
+    },
+    "cuts": {
+     "items": {
+      "$ref": "#/$defs/FoldCutReadOut"
+     },
+     "title": "Cuts",
+     "type": "array"
+    },
+    "plan_digest": {
+     "title": "Plan Digest",
+     "type": "string"
+    },
+    "sessions_sha256": {
+     "title": "Sessions Sha256",
+     "type": "string"
+    }
+   },
+   "required": [
+    "plan_digest",
+    "sessions_sha256",
+    "cuts",
+    "complete",
+    "cursor"
+   ],
+   "title": "FoldCutSetReadOut",
+   "type": "object"
+  },
+  "FoldCutSpecOut": {
+   "additionalProperties": true,
+   "properties": {
+    "as_of": {
+     "title": "As Of",
+     "type": "string"
+    },
+    "ceiling": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Ceiling"
+    },
+    "clamped_by_sealed_window": {
+     "title": "Clamped By Sealed Window",
+     "type": "boolean"
+    },
+    "declared_test_input": {
+     "title": "Declared Test Input",
+     "type": "boolean"
+    },
+    "event_bound": {
+     "title": "Event Bound",
+     "type": "string"
+    },
+    "event_floor": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Event Floor"
+    },
+    "last_key": {
+     "title": "Last Key",
+     "type": "string"
+    },
+    "lock_id": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Lock Id"
+    },
+    "name": {
+     "title": "Name",
+     "type": "string"
+    },
+    "role": {
+     "enum": [
+      "train",
+      "test",
+      "sealed",
+      "pre_test"
+     ],
+     "title": "Role",
+     "type": "string"
+    }
+   },
+   "required": [
+    "name",
+    "role",
+    "as_of",
+    "event_bound",
+    "declared_test_input",
+    "clamped_by_sealed_window",
+    "last_key"
+   ],
+   "title": "FoldCutSpecOut",
    "type": "object"
   },
   "FolderFile": {
@@ -8501,6 +8912,22 @@
      ],
      "title": "Event Bound"
     },
+    "event_floor": {
+     "anyOf": [
+      {
+       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+       "type": "string"
+      },
+      {
+       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Event Floor"
+    },
     "fields": {
      "anyOf": [
       {
@@ -8640,6 +9067,161 @@
     "experiment_id"
    ],
    "title": "ProposeEnrollment",
+   "type": "object"
+  },
+  "ProposeFoldCuts": {
+   "additionalProperties": false,
+   "description": "Derive every cut of a walk-forward plan from the module's locked plan, the named fold\nlocks and a pinned session list (ADR 0342). No field sets ``as_of``, ``event_bound`` or\n``event_floor``: the builder derives them. ``sessions`` must be strictly ascending real\ndays; their canonical bytes (compact JSON array plus newline) must hash to the plan's\npin named ``sessions_pin``. ``sealed_as_of`` is required exactly when ``sealed`` is a\nrole, ``pre_test_last`` exactly when ``pre_test`` is.",
+   "properties": {
+    "connector_id": {
+     "maxLength": 128,
+     "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$",
+     "title": "Connector Id",
+     "type": "string"
+    },
+    "entities": {
+     "anyOf": [
+      {
+       "items": {
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+       },
+       "maxItems": 10000,
+       "minItems": 1,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Entities"
+    },
+    "fields": {
+     "$ref": "#/$defs/FoldCutFields",
+     "default": {}
+    },
+    "last_key_fields": {
+     "anyOf": [
+      {
+       "items": {
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+       },
+       "maxItems": 16,
+       "minItems": 1,
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Last Key Fields"
+    },
+    "module_id": {
+     "maxLength": 256,
+     "minLength": 1,
+     "title": "Module Id",
+     "type": "string"
+    },
+    "pre_test_last": {
+     "anyOf": [
+      {
+       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Pre Test Last"
+    },
+    "recorded_by": {
+     "anyOf": [
+      {
+       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Recorded By"
+    },
+    "require_last_key": {
+     "default": false,
+     "title": "Require Last Key",
+     "type": "boolean"
+    },
+    "roles": {
+     "default": [
+      "train",
+      "test",
+      "sealed"
+     ],
+     "items": {
+      "enum": [
+       "train",
+       "test",
+       "sealed",
+       "pre_test"
+      ],
+      "type": "string"
+     },
+     "maxItems": 4,
+     "minItems": 1,
+     "title": "Roles",
+     "type": "array"
+    },
+    "sealed_as_of": {
+     "anyOf": [
+      {
+       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Sealed As Of"
+    },
+    "sessions": {
+     "items": {
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+      "type": "string"
+     },
+     "maxItems": 20000,
+     "minItems": 1,
+     "title": "Sessions",
+     "type": "array"
+    },
+    "sessions_pin": {
+     "maxLength": 256,
+     "minLength": 1,
+     "title": "Sessions Pin",
+     "type": "string"
+    },
+    "split_lock_ids": {
+     "items": {
+      "maxLength": 128,
+      "minLength": 1,
+      "type": "string"
+     },
+     "maxItems": 64,
+     "minItems": 1,
+     "title": "Split Lock Ids",
+     "type": "array"
+    }
+   },
+   "required": [
+    "connector_id",
+    "module_id",
+    "split_lock_ids",
+    "sessions",
+    "sessions_pin"
+   ],
+   "title": "ProposeFoldCuts",
    "type": "object"
   },
   "ProposeIngest": {
@@ -10799,6 +11381,21 @@
      "title": "Plan Digest",
      "type": "string"
     },
+    "prerequisites": {
+     "anyOf": [
+      {
+       "items": {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Prerequisites"
+    },
     "split_locks": {
      "anyOf": [
       {
@@ -10837,7 +11434,7 @@
   },
   "ScoreComputeOut": {
    "additionalProperties": true,
-   "description": "A computed, unrecorded score: deterministic for the same inputs and ledger state.",
+   "description": "A computed score, not recorded as a score: deterministic for the same inputs and ledger\nstate. A gate compute is recorded as a compute (ADR 0344): ``compute_id`` names that row\nand ``plan_compute_ordinal`` is its position among computed gate results under the plan\ndigest in any program. Both are null for a diagnostic, and neither is in\n``result_digest``.",
    "properties": {
     "binding": {
      "anyOf": [
@@ -10860,6 +11457,17 @@
      ],
      "title": "Campaign Id"
     },
+    "compute_id": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Compute Id"
+    },
     "evidence_class": {
      "title": "Evidence Class",
      "type": "string"
@@ -10871,6 +11479,17 @@
     "n_trials": {
      "title": "N Trials",
      "type": "integer"
+    },
+    "plan_compute_ordinal": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Plan Compute Ordinal"
     },
     "program_id": {
      "title": "Program Id",
@@ -10913,6 +11532,128 @@
     "result_digest"
    ],
    "title": "ScoreComputeOut",
+   "type": "object"
+  },
+  "ScoreComputeRecordListOut": {
+   "additionalProperties": true,
+   "properties": {
+    "computes": {
+     "items": {
+      "$ref": "#/$defs/ScoreComputeRecordOut"
+     },
+     "title": "Computes",
+     "type": "array"
+    },
+    "cursor": {
+     "title": "Cursor",
+     "type": "string"
+    },
+    "note": {
+     "title": "Note",
+     "type": "string"
+    }
+   },
+   "required": [
+    "computes",
+    "note",
+    "cursor"
+   ],
+   "title": "ScoreComputeRecordListOut",
+   "type": "object"
+  },
+  "ScoreComputeRecordOut": {
+   "additionalProperties": true,
+   "description": "One recorded gate compute (ADR 0344). It never holds the result or the periods. A\nrefused compute has ``outcome: refused``, its ``refusal_code``, no ``result_digest`` and\nno ordinal; its ``input_digest`` is the digest of the submitted request.",
+   "properties": {
+    "campaign_id": {
+     "title": "Campaign Id",
+     "type": "string"
+    },
+    "created_at": {
+     "title": "Created At",
+     "type": "string"
+    },
+    "created_by": {
+     "title": "Created By",
+     "type": "string"
+    },
+    "id": {
+     "title": "Id",
+     "type": "string"
+    },
+    "input_digest": {
+     "title": "Input Digest",
+     "type": "string"
+    },
+    "n_trials": {
+     "title": "N Trials",
+     "type": "integer"
+    },
+    "outcome": {
+     "enum": [
+      "computed",
+      "refused"
+     ],
+     "title": "Outcome",
+     "type": "string"
+    },
+    "plan_compute_ordinal": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Plan Compute Ordinal"
+    },
+    "plan_digest": {
+     "title": "Plan Digest",
+     "type": "string"
+    },
+    "program_id": {
+     "title": "Program Id",
+     "type": "string"
+    },
+    "refusal_code": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Refusal Code"
+    },
+    "result_digest": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Result Digest"
+    }
+   },
+   "required": [
+    "id",
+    "program_id",
+    "campaign_id",
+    "plan_digest",
+    "input_digest",
+    "result_digest",
+    "outcome",
+    "refusal_code",
+    "n_trials",
+    "plan_compute_ordinal",
+    "created_at",
+    "created_by"
+   ],
+   "title": "ScoreComputeRecordOut",
    "type": "object"
   },
   "ScoreListOut": {
@@ -10985,6 +11726,17 @@
     "n_trials": {
      "title": "N Trials",
      "type": "integer"
+    },
+    "plan_computes_before": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Plan Computes Before"
     },
     "plan_not_first": {
      "default": false,
@@ -11104,6 +11856,17 @@
     "n_trials": {
      "title": "N Trials",
      "type": "integer"
+    },
+    "plan_computes_before": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Plan Computes Before"
     },
     "plan_not_first": {
      "default": false,
@@ -11229,6 +11992,120 @@
     "role"
    ],
    "title": "SealSpec",
+   "type": "object"
+  },
+  "SealedWindowListOut": {
+   "additionalProperties": true,
+   "properties": {
+    "cursor": {
+     "title": "Cursor",
+     "type": "string"
+    },
+    "refusal": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/SealedWindowRefusalOut"
+      },
+      {
+       "type": "null"
+      }
+     ]
+    },
+    "state": {
+     "enum": [
+      "ok",
+      "unreadable"
+     ],
+     "title": "State",
+     "type": "string"
+    },
+    "windows": {
+     "items": {
+      "$ref": "#/$defs/SealedWindowOut"
+     },
+     "title": "Windows",
+     "type": "array"
+    }
+   },
+   "required": [
+    "windows",
+    "state",
+    "cursor"
+   ],
+   "title": "SealedWindowListOut",
+   "type": "object"
+  },
+  "SealedWindowOut": {
+   "additionalProperties": true,
+   "description": "A connector and the inclusive UTC days a locked plan seals. ``installed`` is false when\nno available connector has this id: the window then seals nothing until one does (a\ntypo in the plan shows here). Only the instance owner also sees ``module_id`` and\n``experiment_id``; for everyone else they are absent, not null.",
+   "properties": {
+    "connector_id": {
+     "title": "Connector Id",
+     "type": "string"
+    },
+    "end": {
+     "title": "End",
+     "type": "string"
+    },
+    "experiment_id": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "Owner only.",
+     "title": "Experiment Id"
+    },
+    "installed": {
+     "title": "Installed",
+     "type": "boolean"
+    },
+    "module_id": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "Owner only.",
+     "title": "Module Id"
+    },
+    "start": {
+     "title": "Start",
+     "type": "string"
+    }
+   },
+   "required": [
+    "connector_id",
+    "start",
+    "end",
+    "installed"
+   ],
+   "title": "SealedWindowOut",
+   "type": "object"
+  },
+  "SealedWindowRefusalOut": {
+   "additionalProperties": true,
+   "properties": {
+    "code": {
+     "title": "Code",
+     "type": "string"
+    },
+    "detail": {
+     "title": "Detail",
+     "type": "string"
+    }
+   },
+   "required": [
+    "code",
+    "detail"
+   ],
+   "title": "SealedWindowRefusalOut",
    "type": "object"
   },
   "SeriesValueBody": {
@@ -15327,6 +16204,87 @@
     "invalid_request",
     "not_found"
    ],
+   "side_effects": "a gate compute appends one compute record; a retry is a second look",
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "as_of_cursor": {
+      "anyOf": [
+       {
+        "pattern": "^rev_[0-9a-f]{32}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
+      "title": "As Of Cursor"
+     },
+     "program_id": {
+      "pattern": "^rprog_[0-9a-f]{32}$",
+      "title": "Program Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "program_id"
+    ],
+    "type": "object"
+   },
+   "loop_callable": false,
+   "mcp_input_schema": {
+    "properties": {
+     "as_of_cursor": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "As Of Cursor"
+     },
+     "program_id": {
+      "title": "Program Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "program_id"
+    ],
+    "title": "tessera_attempt_score_computes_listArguments",
+    "type": "object"
+   },
+   "mcp_scope": "experiments:read",
+   "mcp_tool": "tessera_attempt_score_computes_list",
+   "method": "GET",
+   "module": "platform",
+   "mutates": false,
+   "name": "tessera_attempt_score_computes_list",
+   "output_schema": {
+    "$ref": "#/$defs/ScoreComputeRecordListOut"
+   },
+   "path": "/attempt-programs/{program_id}/score-computes",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found"
+   ],
    "side_effects": null,
    "subtask_inheritable": true
   },
@@ -17791,6 +18749,87 @@
       "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
       "title": "As Of Cursor"
      },
+     "plan_digest": {
+      "pattern": "^[a-f0-9]{64}$",
+      "title": "Plan Digest",
+      "type": "string"
+     }
+    },
+    "required": [
+     "plan_digest"
+    ],
+    "type": "object"
+   },
+   "loop_callable": false,
+   "mcp_input_schema": {
+    "properties": {
+     "as_of_cursor": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "As Of Cursor"
+     },
+     "plan_digest": {
+      "title": "Plan Digest",
+      "type": "string"
+     }
+    },
+    "required": [
+     "plan_digest"
+    ],
+    "title": "tessera_data_fold_cutsArguments",
+    "type": "object"
+   },
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_data_fold_cuts",
+   "method": "GET",
+   "module": "platform",
+   "mutates": false,
+   "name": "tessera_data_fold_cuts",
+   "output_schema": {
+    "$ref": "#/$defs/FoldCutSetReadOut"
+   },
+   "path": "/data/fold-cuts/{plan_digest}",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "as_of_cursor": {
+      "anyOf": [
+       {
+        "pattern": "^rev_[0-9a-f]{32}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
+      "title": "As Of Cursor"
+     },
      "connector_id": {
       "maxLength": 128,
       "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$",
@@ -18027,6 +19066,189 @@
    "available": true,
    "cost_class": "free",
    "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "body": {
+      "$ref": "#/$defs/ProposeFoldCuts"
+     }
+    },
+    "required": [
+     "body"
+    ],
+    "type": "object"
+   },
+   "loop_callable": false,
+   "mcp_input_schema": {
+    "properties": {
+     "connector_id": {
+      "title": "Connector Id",
+      "type": "string"
+     },
+     "entities": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Entities"
+     },
+     "fields": {
+      "anyOf": [
+       {
+        "additionalProperties": {
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        },
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Fields"
+     },
+     "last_key_fields": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Last Key Fields"
+     },
+     "module_id": {
+      "title": "Module Id",
+      "type": "string"
+     },
+     "pre_test_last": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Pre Test Last"
+     },
+     "recorded_by": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Recorded By"
+     },
+     "require_last_key": {
+      "default": false,
+      "title": "Require Last Key",
+      "type": "boolean"
+     },
+     "roles": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Roles"
+     },
+     "sealed_as_of": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Sealed As Of"
+     },
+     "sessions": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Sessions",
+      "type": "array"
+     },
+     "sessions_pin": {
+      "title": "Sessions Pin",
+      "type": "string"
+     },
+     "split_lock_ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Split Lock Ids",
+      "type": "array"
+     }
+    },
+    "required": [
+     "connector_id",
+     "module_id",
+     "split_lock_ids",
+     "sessions",
+     "sessions_pin"
+    ],
+    "title": "tessera_data_plan_fold_cutsArguments",
+    "type": "object"
+   },
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_data_plan_fold_cuts",
+   "method": "POST",
+   "module": "platform",
+   "mutates": false,
+   "name": "tessera_data_plan_fold_cuts",
+   "output_schema": {
+    "$ref": "#/$defs/FoldCutSetOut"
+   },
+   "path": "/data/fold-cuts/plan",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
@@ -18086,6 +19308,18 @@
       "default": null,
       "title": "Event Bound"
      },
+     "event_floor": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Event Floor"
+     },
      "fields": {
       "anyOf": [
        {
@@ -18140,6 +19374,194 @@
     "$ref": "#/$defs/DataRequestOut"
    },
    "path": "/data/cuts",
+   "permission": "propose",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "body": {
+      "$ref": "#/$defs/ProposeFoldCuts"
+     }
+    },
+    "required": [
+     "body"
+    ],
+    "type": "object"
+   },
+   "loop_callable": false,
+   "mcp_input_schema": {
+    "properties": {
+     "connector_id": {
+      "title": "Connector Id",
+      "type": "string"
+     },
+     "entities": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Entities"
+     },
+     "fields": {
+      "anyOf": [
+       {
+        "additionalProperties": {
+         "items": {
+          "type": "string"
+         },
+         "type": "array"
+        },
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Fields"
+     },
+     "idempotency_key": {
+      "title": "Idempotency Key",
+      "type": "string"
+     },
+     "last_key_fields": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Last Key Fields"
+     },
+     "module_id": {
+      "title": "Module Id",
+      "type": "string"
+     },
+     "pre_test_last": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Pre Test Last"
+     },
+     "recorded_by": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Recorded By"
+     },
+     "require_last_key": {
+      "default": false,
+      "title": "Require Last Key",
+      "type": "boolean"
+     },
+     "roles": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Roles"
+     },
+     "sealed_as_of": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Sealed As Of"
+     },
+     "sessions": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Sessions",
+      "type": "array"
+     },
+     "sessions_pin": {
+      "title": "Sessions Pin",
+      "type": "string"
+     },
+     "split_lock_ids": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Split Lock Ids",
+      "type": "array"
+     }
+    },
+    "required": [
+     "connector_id",
+     "module_id",
+     "split_lock_ids",
+     "sessions",
+     "sessions_pin",
+     "idempotency_key"
+    ],
+    "title": "tessera_data_propose_fold_cutsArguments",
+    "type": "object"
+   },
+   "mcp_scope": "data:propose",
+   "mcp_tool": "tessera_data_propose_fold_cuts",
+   "method": "POST",
+   "module": "platform",
+   "mutates": true,
+   "name": "tessera_data_propose_fold_cuts",
+   "output_schema": {
+    "$ref": "#/$defs/FoldCutSetOut"
+   },
+   "path": "/data/fold-cuts",
    "permission": "propose",
    "preview_commit": false,
    "refusal_codes": [
@@ -18519,6 +19941,72 @@
     "$ref": "#/$defs/DataRequestListOut"
    },
    "path": "/data/requests",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "as_of_cursor": {
+      "anyOf": [
+       {
+        "pattern": "^rev_[0-9a-f]{32}$",
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Pin the read to this revision (from an earlier response's `cursor`); 409 `cursor_moved` when the state has changed since.",
+      "title": "As Of Cursor"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "loop_callable": false,
+   "mcp_input_schema": {
+    "properties": {
+     "as_of_cursor": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "As Of Cursor"
+     }
+    },
+    "title": "tessera_data_sealed_windowsArguments",
+    "type": "object"
+   },
+   "mcp_scope": "data:read",
+   "mcp_tool": "tessera_data_sealed_windows",
+   "method": "GET",
+   "module": "platform",
+   "mutates": false,
+   "name": "tessera_data_sealed_windows",
+   "output_schema": {
+    "$ref": "#/$defs/SealedWindowListOut"
+   },
+   "path": "/data/sealed-windows",
    "permission": "read",
    "preview_commit": false,
    "refusal_codes": [

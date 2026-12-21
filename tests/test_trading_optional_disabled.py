@@ -151,7 +151,7 @@ def test_other_values_leave_plugins_on(monkeypatch, value):
 
 
 def test_the_schema_trading_rides_on_is_core_generic_and_inert_while_disabled(tmp_path, installed):
-    """Schema 94 holds the generic research-module, experiment and ledger tables: none is named
+    """Schema 99 holds the generic research-module, experiment and ledger tables: none is named
     for Trading, and they stay empty until a module is enabled."""
     import sqlite3
 

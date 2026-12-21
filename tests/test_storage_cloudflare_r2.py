@@ -28,7 +28,8 @@ from tessera_storage_cloudflare_r2 import (  # noqa: E402
 from tessera_storage_cloudflare_r2.sigv4 import EMPTY_SHA256, sign  # noqa: E402
 from test_research_data_api import _agent, _decide, _ingest, _post, _world  # noqa: E402
 
-from tessera_control import storage_providers  # noqa: E402
+from tessera_control import platform_artifacts_storage, storage_providers  # noqa: E402
+from tessera_control.dated_data_store import LocalDatedDataStorage  # noqa: E402
 from tessera_control.research_data_config import write_private  # noqa: E402
 from tessera_control.storage_providers import StorageUnavailable, resolve_storage  # noqa: E402
 
@@ -46,6 +47,23 @@ def fake(monkeypatch):
     monkeypatch.setattr(r2, "TRANSPORT", server.transport())
     monkeypatch.setattr(storage_providers, "_entry_points", lambda group: [ENTRY])
     return server
+
+
+@pytest.fixture
+def labels(monkeypatch):
+    """Declared connector licence labels for direct storage tests (no installed connector):
+    ``labels["a.b"] = "unlabelled"``. A connector missing here cannot be classified."""
+    declared: dict[str, str] = {}
+
+    def declared_licence_label(connector_id: str) -> str:
+        if connector_id not in declared:
+            raise StorageUnavailable("licensed_connector_unknown: cannot be classified")
+        return declared[connector_id]
+
+    monkeypatch.setattr(
+        platform_artifacts_storage, "declared_licence_label", declared_licence_label
+    )
+    return declared
 
 
 def _client(server: FakeR2) -> R2Client:
@@ -389,7 +407,8 @@ def test_a_diverged_remote_log_fails_the_ingest_closed(fake, tmp_path):
     _no_secret(json.dumps(done))
 
 
-def test_sync_refuses_a_remote_that_is_ahead_or_diverged(tmp_path):
+def test_sync_refuses_a_remote_that_is_ahead_or_diverged(tmp_path, labels):
+    labels["a.b"] = "unlabelled"
     server = FakeR2()
     storage = R2DatedDataStorage(tmp_path, _client(server), "p")
     log = tmp_path / "logs/a.b/rows.jsonl"
@@ -407,14 +426,16 @@ def test_sync_refuses_a_remote_that_is_ahead_or_diverged(tmp_path):
         storage.sync_connector("a.b")
 
 
-def test_a_corrupt_remote_object_is_never_written_into_the_cache(tmp_path):
+def test_a_corrupt_remote_object_is_never_written_into_the_cache(tmp_path, labels):
+    labels["open.feed"] = "unlabelled"
     server = FakeR2()
     client = _client(server)
     storage = R2DatedDataStorage(tmp_path / "a", client, "")
     cut_id = "dreq_" + "1" * 32
     directory = storage.cut_directory(cut_id)
     directory.mkdir(parents=True)
-    (directory / "dated-rows.json").write_bytes(b"{}")
+    sources = [{"connector_id": "open.feed", "licence_label": "unlabelled"}]
+    (directory / "dated-rows.json").write_text(json.dumps({"sources": sources}))
     (directory / "dated-rows.jsonl").write_bytes(b"")
     storage.publish_cut(cut_id)
     server.corrupt(f"v1/cuts/{cut_id}/dated-rows.json", b'{"evil":1}')
@@ -465,3 +486,178 @@ def test_mcp_lists_storage_read_only(fake, tmp_path):
     body = result[1] if isinstance(result, tuple) else result
     assert body["active_provider"] == "cloudflare.r2"
     _no_secret(json.dumps(body))
+
+
+# -- jurisdictions, licence refusal (F-A), coded errors, loopback seam -------------------------
+
+
+def test_the_us_jurisdiction_uses_its_endpoint():
+    server = FakeR2(host=f"{ACCOUNT}.us.r2.cloudflarestorage.com")
+    client = R2Client(
+        R2Credentials(ACCOUNT, KEY_ID, SECRET),
+        BUCKET,
+        jurisdiction="us",
+        transport=server.transport(),
+    )
+    assert client.put("k", b"1") is not None
+    assert str(server.requests[-1].url).startswith(
+        f"https://{ACCOUNT}.us.r2.cloudflarestorage.com/"
+    )
+    assert r2.R2Settings(bucket="tessera-dated", jurisdiction="us").jurisdiction == "us"
+    with pytest.raises(StorageUnavailable, match="jurisdiction"):
+        R2Client(R2Credentials(ACCOUNT, KEY_ID, SECRET), BUCKET, jurisdiction="apac")
+
+
+_NO_SOURCES_KEY = object()
+_NO_MANIFEST = object()
+
+
+def _cut(storage: R2DatedDataStorage, sources) -> str:
+    cut_id = "dreq_" + "2" * 32
+    # The local path only: the read-through ``cut_directory`` would probe the remote first.
+    directory = LocalDatedDataStorage.cut_directory(storage, cut_id)
+    directory.mkdir(parents=True)
+    if sources is _NO_SOURCES_KEY:
+        (directory / "dated-rows.json").write_text(json.dumps({"cut_id": cut_id}))
+    elif sources is not _NO_MANIFEST:
+        (directory / "dated-rows.json").write_text(json.dumps({"sources": sources}))
+    (directory / "dated-rows.jsonl").write_bytes(b"")
+    return cut_id
+
+
+def test_a_licensed_connector_is_refused_before_any_request(tmp_path, labels):
+    labels["vendor.feed"] = "vendor-terms"
+    labels["open.feed"] = "unlabelled"
+    server = FakeR2()
+    storage = R2DatedDataStorage(tmp_path / "a", _client(server), "p")
+    log = tmp_path / "a/logs/vendor.feed/rows.jsonl"
+    log.parent.mkdir(parents=True)
+    log.write_bytes(b"licensed rows\n")
+    with pytest.raises(R2StorageError, match="placed only through platform.artifacts"):
+        storage.sync_connector("vendor.feed")
+    # cut: a licensed declared label, or an unlicensed label on a licensed connector; and a
+    # cut that records nothing about its sources (no manifest, no ``sources`` key, an empty
+    # list) cannot be classified, so it is refused too (fail closed)
+    for index, sources in enumerate(
+        (
+            [{"connector_id": "open.feed", "licence_label": "vendor-terms"}],
+            [{"connector_id": "vendor.feed", "licence_label": "unlabelled"}],
+            [],
+            _NO_SOURCES_KEY,
+            _NO_MANIFEST,
+        )
+    ):
+        # one working copy per case (no request is sent, so nothing else tells them apart)
+        fresh = R2DatedDataStorage(tmp_path / f"c{index}", _client(server), "p")
+        cut_id = _cut(fresh, sources)
+        with pytest.raises(R2StorageError, match="placed only through platform.artifacts"):
+            fresh.publish_cut(cut_id)
+    # read-through: a licensed connector's log and custody are never pulled
+    remote = R2DatedDataStorage(tmp_path / "b", _client(server), "p")
+    with pytest.raises(R2StorageError, match="placed only through platform.artifacts"):
+        remote.log("vendor.feed")
+    with pytest.raises(R2StorageError, match="placed only through platform.artifacts"):
+        remote.custody("vendor.feed")
+    # the remote HEAD of has_log and the remote GET of verify_connector are refused as well
+    with pytest.raises(R2StorageError, match="placed only through platform.artifacts"):
+        remote.has_log("vendor.feed")
+    with pytest.raises(R2StorageError, match="placed only through platform.artifacts"):
+        remote.verify_connector("vendor.feed")
+    assert server.requests == [] and server.objects == {}
+    # a remote cut naming a licensed source is never written into the local cache
+    clean = R2DatedDataStorage(tmp_path / "d", _client(server), "p")
+    cut_id = _cut(clean, [{"connector_id": "open.feed", "licence_label": "unlabelled"}])
+    clean.publish_cut(cut_id)
+    key = f"p/v1/cuts/{cut_id}/dated-rows.json"
+    forged = json.dumps({"sources": [{"connector_id": "x.y", "licence_label": "vendor-terms"}]})
+    server.objects[key] = (
+        forged.encode(),
+        {
+            **server.objects[key][1],
+            "x-amz-meta-tessera-sha256": hashlib.sha256(forged.encode()).hexdigest(),
+        },
+    )
+    index_key = f"p/v1/cuts/{cut_id}/_index.json"
+    index = json.loads(server.objects[index_key][0])
+    for item in index["files"]:
+        if item["name"] == "dated-rows.json":
+            item["sha256"] = hashlib.sha256(forged.encode()).hexdigest()
+    body = json.dumps(index, sort_keys=True).encode()
+    server.objects[index_key] = (
+        body,
+        {
+            **server.objects[index_key][1],
+            "x-amz-meta-tessera-sha256": hashlib.sha256(body).hexdigest(),
+        },
+    )
+    pulled = R2DatedDataStorage(tmp_path / "e", _client(server), "p")
+    with pytest.raises(R2StorageError, match="placed only through platform.artifacts"):
+        pulled.cut_directory(cut_id)
+    assert not (tmp_path / "e" / "cuts" / cut_id).exists()
+
+
+def test_an_unclassifiable_connector_is_refused(tmp_path, labels):
+    server = FakeR2()
+    storage = R2DatedDataStorage(tmp_path, _client(server), "p")
+    log = tmp_path / "logs/ghost.feed/rows.jsonl"
+    log.parent.mkdir(parents=True)
+    log.write_bytes(b"rows\n")
+    with pytest.raises(R2StorageError, match="placed only through platform.artifacts"):
+        storage.sync_connector("ghost.feed")
+    cut_id = _cut(storage, [{"connector_id": "ghost.feed", "licence_label": "unlabelled"}])
+    with pytest.raises(R2StorageError, match="placed only through platform.artifacts"):
+        storage.publish_cut(cut_id)
+    (storage.cut_directory(cut_id) / "dated-rows.json").write_text("{not json")
+    with pytest.raises(R2StorageError, match="placed only through platform.artifacts"):
+        storage.publish_cut(cut_id)
+    assert server.requests == []
+
+
+def test_errors_carry_the_s3_code_and_never_the_message():
+    canary = "provider-message-canary"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = (
+            f"<Error><Code>SignatureDoesNotMatch</Code><Message>{canary} {ACCOUNT} {KEY_ID}"
+            f"</Message><Resource>/{BUCKET}/k</Resource><RequestId>{canary}</RequestId></Error>"
+        )
+        return httpx.Response(403, content=body.encode())
+
+    client = R2Client(
+        R2Credentials(ACCOUNT, KEY_ID, SECRET), BUCKET, transport=httpx.MockTransport(handler)
+    )
+    with pytest.raises(R2StorageError) as caught:
+        client.put("k", b"x")
+    assert caught.value.why == "HTTP 403 (SignatureDoesNotMatch)"
+    assert caught.value.s3_code == "SignatureDoesNotMatch"
+    text = str(caught.value) + repr(caught.value)
+    _no_secret(text)
+    assert canary not in text and BUCKET not in text
+
+
+@pytest.mark.parametrize(
+    ("override", "accepted"),
+    [
+        ("http://127.0.0.1:9000", True),
+        ("http://localhost:65535", True),
+        ("https://127.0.0.1:9000", False),
+        ("http://127.0.0.2:9000", False),
+        ("http://10.0.0.5:9000", False),
+        ("http://example.test:80", False),
+        ("http://127.0.0.1", False),
+        ("http://127.0.0.1:9000/path", False),
+    ],
+)
+def test_endpoint_override_accepts_loopback_only(override, accepted):
+    credentials = R2Credentials(ACCOUNT, KEY_ID, SECRET)
+    if accepted:
+        client = R2Client(credentials, BUCKET, endpoint_override=override)
+        assert client.scheme == "http" and override.endswith(client.host)
+        assert "127.0.0.1" not in repr(client) and "localhost" not in repr(client)
+        return
+    with pytest.raises(StorageUnavailable, match="endpoint_override") as refused:
+        R2Client(credentials, BUCKET, endpoint_override=override)
+    assert override not in str(refused.value)
+    # the seam is a class attribute a test subclass sets; never set on the shipped class
+    assert r2.CloudflareR2StorageProvider.endpoint_override is None
+    assert not hasattr(r2, "ENDPOINT_OVERRIDE")

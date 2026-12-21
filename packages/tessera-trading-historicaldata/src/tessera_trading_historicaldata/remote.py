@@ -17,9 +17,13 @@ download link. ``file_url_template`` defaults to ``{link}/{path}``; ``{link_path
 
 Secrets: the download link is a bearer capability, so it is a ``credential-ref:`` secret
 (``download_link``) exactly like a key. It is never written into a payload reference, a
-journal, a report, an error, ``repr`` or ``public_config``; references use the logical
-``historicaldata.net:<path>``. An optional header secret (``api_key`` + ``auth_header``) is
-supported for operators whose delivery needs one; it is not documented by the vendor.
+journal, a report, an error, a log line (``httpx``/``httpcore`` records are redacted while a
+request runs, in the raw form and in the normalised, percent-encoded form httpx prints),
+``repr`` or ``public_config``; references use the logical ``historicaldata.net:<path>``. A
+link whose capability path and query are both shorter than 8 characters is refused: a
+fragment that short cannot be redacted safely. An optional header secret (``api_key`` +
+``auth_header``) is supported for operators whose delivery needs one; it is not documented by
+the vendor.
 Requests are spaced, retried with backoff on 429/5xx/transport errors, and every file is
 verified against the manifest (size + SHA-256) before it is yielded.
 """
@@ -42,6 +46,7 @@ from tessera_control.connector_kit import (
     FetchContext,
     Observation,
     RawPayload,
+    redacted_http_logs,
 )
 
 from ._common import (
@@ -72,6 +77,9 @@ MIN_INTERVAL_FLOOR = 0.25
 MAX_RETRIES_CAP = 5
 MAX_RETRY_AFTER_SECONDS = 60.0
 DEFAULT_MAX_BYTES = 1024 * 1024 * 1024
+MIN_SECRET_CHARS = 8  # shorter text cannot be redacted without hiding ordinary log text
+# Rendered in place of {path} to learn how httpx prints the link around a file path.
+_PATH_PROBE = "tesseraPathProbe0"
 Collection = Literal["day_by_date", "day_by_symbol", "minute_by_symbol"]
 
 
@@ -93,7 +101,9 @@ def manifest_path(collection: str) -> str:
 
 class HistoricalDataHttpConnector(Connector):
     connector_id = "trading.historicaldata.http"
-    connector_version = "2"
+    # 3: per-security bars on the opaque lifecycle entity (historicaldata.net:lc:<hash>)
+    # with lifecycle.* rows; dividend_type accepts ADJ:SPIN:n:d; redacted HTTP logs.
+    connector_version = "3"
     licence_label = DEFAULT_LICENCE_LABEL
     known_at_basis = "source"
     request_model = SyncRequest
@@ -149,9 +159,14 @@ class HistoricalDataHttpConnector(Connector):
         split = urlsplit(download_link or "")
         if split.scheme != "https" or not split.netloc or split.fragment or "@" in split.netloc:
             raise ConnectorError("the download link is missing or not a plain https URL")
-        if len(download_link) < 16 or not (split.path.strip("/") or split.query):
-            raise ConnectorError("the download link must carry its capability path or query")
-        if api_key and len(api_key) < 8:
+        if len(download_link) < 16 or (
+            len(split.path.strip("/")) < MIN_SECRET_CHARS and len(split.query) < MIN_SECRET_CHARS
+        ):
+            raise ConnectorError(
+                "the download link must carry its capability path or query "
+                f"(at least {MIN_SECRET_CHARS} characters, so it can be redacted safely)"
+            )
+        if api_key and len(api_key) < MIN_SECRET_CHARS:
             raise ConnectorError("the header secret is too short to be redacted safely")
         fields = set(re.findall(r"\{([a-z_]+)\}", file_url_template or ""))
         if not fields <= _TEMPLATE_FIELDS or "path" not in fields:
@@ -173,8 +188,40 @@ class HistoricalDataHttpConnector(Connector):
         self._link_query = split.query
         self._host = split.netloc.lower()  # the only host the header secret may reach
         self._api_key = api_key
-        self._hidden = tuple(v for v in (self._link, self._link_query, api_key) if len(v) >= 8)
+        self._hidden = tuple(
+            v for v in (self._link, self._link_query, api_key) if len(v) >= MIN_SECRET_CHARS
+        )
         self.file_url_template = file_url_template
+        # httpx logs the URL it sends, normalised (host lower-cased, default port dropped,
+        # unsafe characters percent-encoded): redact that form as well as the raw one.
+        try:
+            probe = str(httpx.URL(self._url(_PATH_PROBE)))
+            link, link_path = httpx.URL(self._link), httpx.URL(self._link_path)
+        except (httpx.InvalidURL, ValueError):
+            # Fixed text: the parser's message would quote the link.
+            raise ConnectorError("the download link is not a valid URL") from None
+        self._sent_prefix, found, self._sent_suffix = probe.partition(_PATH_PROBE)
+        if not found:  # not expected; every request then redacts its whole URL
+            self._sent_prefix, self._sent_suffix = probe, ""
+        forms = (
+            # Raw: the link, its path (a template may use it alone) and its query.
+            self._link,
+            self._link_path,
+            split.path.rstrip("/"),
+            self._link_query,
+            # As sent: what precedes and follows the file path, and each part on its own.
+            self._sent_prefix,
+            self._sent_suffix,
+            str(link),
+            str(link_path),
+            link.raw_path.decode("ascii").partition("?")[0].rstrip("/"),
+            link.query.decode("ascii"),
+            link.path.rstrip("/"),  # decoded
+        )
+        self._log_secrets = (
+            *self._hidden,
+            *(v for v in forms if len(v.strip("/?")) >= MIN_SECRET_CHARS),
+        )
         self.auth_header = auth_header
         self.min_interval_seconds = float(min_interval_seconds)
         self.max_retries = max_retries
@@ -276,11 +323,17 @@ class HistoricalDataHttpConnector(Connector):
         if target.scheme != "https" or target.netloc.lower() != self._host:
             # The header secret goes only to the download link's own host (review F-m7).
             raise ConnectorError(f"historicaldata.net {path}: not the download link's host")
+        log_secrets = self._log_secrets
+        sent = str(httpx.URL(url))  # the form httpx logs
+        if not (sent.startswith(self._sent_prefix) and sent.endswith(self._sent_suffix)):
+            log_secrets = (*log_secrets, sent)  # a path changed the link's form: hide it all
         for attempt in range(self.max_retries + 1):
             self._space()
             try:
                 # A redirect is never followed: it could carry the secret to another host.
-                response = client.get(url, headers=headers, follow_redirects=False)
+                # httpx logs the request URL (the link) at INFO: redact it there.
+                with redacted_http_logs(log_secrets):
+                    response = client.get(url, headers=headers, follow_redirects=False)
             except httpx.HTTPError as failure:
                 # Fixed text: an httpx error carries the URL, and the URL is the link.
                 if attempt < self.max_retries:

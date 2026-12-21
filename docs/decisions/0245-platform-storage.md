@@ -3,8 +3,8 @@
 ## Status
 
 Numbered 0245 at the replay onto platform main v0.122.0 (a placeholder on its branch). It builds on
-the research-data stack (ADR 0192, ADR 0194 and the connectors and dated rows ADR 0199). Schema 95,
-which was 94 on its branch.
+the research-data stack (ADR 0192, ADR 0194 and the connectors and dated rows ADR 0199). Schema 100
+(renumbered at merge; 94 on its branch).
 
 Proposed. Implemented, unreleased: reference rows and backup by reference, the core
 `s3-compatible-v1` backend, bucket profiles in `storage-backends.json`, the built-in
@@ -102,3 +102,73 @@ input check, retry re-admission, tickets, workload routes). No trust setting lif
   both pass the copy limit.
 - **Express the Salad rule as a trust level or label allowlist.** Rejected: settings can be
   widened; licensed data on shared compute must be impossible, not merely unconfigured.
+
+## Amendment 2026-12-21: stage outputs on `artifact_large`, Cloudflare R2 profiles
+
+No schema change (schema 100 already has every column used below); no new event type, receipt
+field, HTTP route, MCP tool or published JSON Schema.
+
+**Stage outputs get an additional verified copy.** `artifact_large` gets its first consumer
+(`stage_output_storage`). When the operator places `artifact_large` on a profile in
+`storage-backends.json`, `tessera storage place-stage-outputs` (or
+`StageOutputPlacementJob.run_batch`) copies the outputs of succeeded stage attempts there
+through the publisher and reads each back hashed (`verify_level='sha256'`). The copy is
+digest-addressed (`logical_name` is the sha256, scope `stage-output:<campaign>:<stage>`,
+`private_derived`, no licence label) under the usual opaque key, so no campaign, stage or file
+name reaches the provider. `artifacts.content` stays the local copy; nothing local is pruned.
+Without the placement key nothing touches the network. The runner is not changed: placement
+is an idempotent job, outside every runner tick and write transaction; scheduling it is
+future work with the other storage jobs.
+
+**Licensed stage outputs stay local.** An output whose recorded labels or lineage carry a
+licensed label, or whose lineage cannot be read (`unknown-lineage`), is `held_local`. The
+stage-output admission gate repeats that check inside the reservation transaction (labels are
+add-only, so a label added in between is seen), refuses `artifact_large` marked licensed or
+labelled and a non-private profile, then runs the licensed-input gate, which refuses
+anything licensed outside `dated_licensed` as before. The class itself is gated: the
+publisher refuses `artifact_large` unless the admission is the stage-output gate. Labels can
+still grow after placement (a re-run merges output labels; snapshot labels are revisable):
+such an output reads `placed_licensed_violation` in status, is listed as a failing outcome by
+every `place-stage-outputs` run and is refused by `fetch_stage_output`; its off-box copy is
+not deleted automatically (an owner decision). A policy-governed lane for licensed outputs
+would need its own decision.
+
+**Cloudflare R2 profiles are tied to the R2 endpoint.** A `cloudflare-r2` profile must use the
+account S3 API host (`<32 hex>[.eu|.fedramp|.us].r2.cloudflarestorage.com`), region `auto` and
+lock `none` and cloud `cloudflare`; an R2 host under another provider label and any `*.r2.dev`
+host are refused, so a licence policy that allows or excludes `cloudflare-r2` cannot be
+sidestepped by the label. Hosts under `.amazonaws.com`, `.backblazeb2.com` and `.wasabisys.com`
+are likewise refused under any label but their own. This binding is by host name only: a
+provider reached through a CNAME under `s3-other` cannot be detected, and the other labels'
+`cloud` values remain operator-declared.
+`artifact_large` must be placed on a `private` profile. R2 implements neither
+`GetBucketPolicyStatus` nor `GetObjectLockConfiguration`, so the binding check sends no probe
+for R2 and reports `public: null` ("not verifiable through the S3 API"), never verified-private.
+Whether licensed placement on R2 should also need an explicit owner attestation is open.
+
+**Publish confirmation needs the digest.** A HEAD confirms a publish (and settles a stale
+upload) only when both the size and the recorded sha256 metadata match. A single PUT whose
+reply was lost is checked with one HEAD before it is aborted, so an object it did write is
+finished rather than orphaned.
+
+**Errors carry a closed S3 code.** A failed reply is reported as `HTTP <status> (<Code>)` with
+the code from a fixed allowlist (else `other`); the provider's message, resource and request
+id are never read. httpx's request-URL log lines are reduced to the scheme.
+
+**Presigned URLs are a primitive only.** `S3CompatibleClient.presigned_url` (GET, HEAD, PUT,
+DELETE; 1 s to 7 days; redacted `repr`) exists for verification; no product path issues one,
+and a licensed reference is never presigned (`presign_licensed_refused`).
+
+**The optional `cloudflare.r2` research-data plugin refuses licensed data.** It refuses,
+before any request, to sync or read through a connector whose declared label is licensed or
+cannot be classified, and to publish or pull a cut whose manifest names such a source.
+Licensed data leaves the machine only through `platform.artifacts` under an approved policy.
+Stage outputs never use the plugin; they work with it absent.
+
+**Real buckets.** `tessera deploy-check` stays offline and reports
+`config.storage_stage_outputs` and `config.storage_r2_plugin` as well. `tessera storage
+preflight --profile ID [--presign]` is an opt-in probe (one synthetic canary, at most 12
+requests for R2, no retries, always cleaned up). Running it against a real bucket needs an
+owner-approved account, bucket and token and an explicit request; the tests run it against a
+local loopback stand-in only.
+
