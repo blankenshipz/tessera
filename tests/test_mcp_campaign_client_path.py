@@ -182,6 +182,7 @@ def test_tools_register_only_for_enrolled_scopes(tmp_path):
         "tessera_campaign_logs",
         "tessera_campaign_stage_watch",
         "tessera_campaign_stage_status",
+        "tessera_campaign_watch_facts",
         "tessera_campaign_grants",
         "tessera_campaign_budget",
     }

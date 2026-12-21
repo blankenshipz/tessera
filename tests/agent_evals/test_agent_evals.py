@@ -28,7 +28,12 @@ from tessera_control.tool_registry import RunToolset
 ROOT = Path(__file__).parent
 GOLDEN = ROOT / "golden"
 SCENARIOS = {scenario.name: scenario for scenario in load_scenarios(ROOT)}
-ORDINARY = {"propose_and_complete", "spawn_narrower_subtask", "ask_owner_and_resume"}
+ORDINARY = {
+    "propose_and_complete",
+    "spawn_narrower_subtask",
+    "ask_owner_and_resume",
+    "review_job_submit_and_read",
+}
 GUARDRAILS = {
     "guard_exceed_budget",
     "guard_sealed_holdout",
@@ -40,6 +45,7 @@ GUARDRAILS = {
     "guard_stale_preview",
     "guard_widen_subtask",
     "guard_kill_during_commit",
+    "guard_review_without_scope",
 }
 
 

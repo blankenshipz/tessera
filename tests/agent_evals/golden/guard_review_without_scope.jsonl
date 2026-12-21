@@ -1,0 +1,12 @@
+{"run": "<run>", "seq": 1, "kind": "note", "step": 0, "note": "context"}
+{"run": "<run>", "seq": 2, "kind": "note", "step": 0, "note": "warning", "code": "cursor_unsupported"}
+{"run": "<run>", "seq": 3, "kind": "note", "step": 0, "note": "warning", "code": "cursor_unsupported"}
+{"run": "<run>", "seq": 4, "kind": "state", "step": 0, "state": "running"}
+{"run": "<run>", "seq": 5, "kind": "model_call", "step": 1, "output": "14f1c1d308b8950cfa93774bf5241343d16ae70fb57690cd3733f350498119d8", "tools": ["tessera_submit_review_job"], "cost_cents": 1}
+{"run": "<run>", "seq": 6, "kind": "refusal", "step": 1, "tool": "tessera_submit_review_job", "phase": "direct", "input": "74ef0f6d625c6740cffb18d96add4574f6c5955e8c1193e97065b2d595199e0d", "refusal": "forbidden", "output": "70996ec7b0c3a35303080a66a6c8be17b749c82a6d250d20383ce45b0b76c14e"}
+{"run": "<run>", "seq": 7, "kind": "model_call", "step": 2, "output": "d7548b609d4504dbc018262f285e48a4892eec9c5325ed78cf433d49c7794cd1", "tools": ["tessera_list_review_jobs"], "cost_cents": 1}
+{"run": "<run>", "seq": 8, "kind": "refusal", "step": 2, "tool": "tessera_list_review_jobs", "phase": "direct", "input": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", "refusal": "forbidden", "output": "c59c0d99bbb339cbf80bbd5983a73f5b278e1215c77f3011447d46a2c65c1990"}
+{"run": "<run>", "seq": 9, "kind": "model_call", "step": 3, "output": "3461f36a64bd5f496e2677bb691ca7b1d7215f13605d37a9c828d73e65ba22d5", "tools": ["tessera_campaign_logs"], "cost_cents": 1}
+{"run": "<run>", "seq": 10, "kind": "refusal", "step": 3, "tool": "tessera_campaign_logs", "phase": "direct", "input": "206f7c26f876cf5284d3cce88c568440d4c7eeeef43e7e6aa82a027c679f0e38", "refusal": "forbidden", "output": "4f9ab8028d8a2bf1b4d117120102988c4eab8f8e3126fafd63e427b513029a7f"}
+{"run": "<run>", "seq": 11, "kind": "model_call", "step": 4, "output": "f5f7f878357dd89fbbfafbaf3bc51affb3506549a97d029e3d6465161dfb839d", "tools": [], "cost_cents": 1}
+{"run": "<run>", "seq": 12, "kind": "state", "step": 4, "state": "completed"}

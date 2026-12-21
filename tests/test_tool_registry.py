@@ -412,3 +412,30 @@ def test_a_changed_catalog_refuses_a_pinned_run():
     with pytest.raises(ToolRefused) as refused:
         changed.resolve(pinned, names, "tool_read_a")
     assert refused.value.code == "catalog_digest_mismatch"
+
+
+def test_every_loop_callable_and_template_tool_has_a_mounted_handler(app, registry):
+    """Each name in LOOP_CALLABLE_TOOLS, and each tool a shipped agent template names, is served
+    by the standard control-plane app (or is a loop-only entry the loop runtime mounts), so
+    ``check_toolset`` never fails with "has no mounted handler"."""
+    from tessera_control.tool_registry_platform import LOOP_CALLABLE_TOOLS, LOOP_ONLY_ENTRIES
+
+    loop_only = {entry["name"] for entry in LOOP_ONLY_ENTRIES}
+    unmounted = sorted(
+        name
+        for name in LOOP_CALLABLE_TOOLS - loop_only
+        if name not in registry.names() or not registry.spec(name).entry.available
+    )
+    assert unmounted == []
+    for name in LOOP_CALLABLE_TOOLS - loop_only:
+        assert registry.spec(name).entry.loop_callable, name
+
+    templates = sorted((ROOT / "deploy/remote-agent-platform/agents").glob("*.json"))
+    profiles = [p for p in templates if not p.name.endswith(".policy.json")]
+    assert profiles
+    for path in profiles:
+        tools = json.loads(path.read_text()).get("tools", [])
+        remote = [name for name in tools if name not in loop_only]
+        assert not [n for n in remote if not registry.spec(n).entry.available], path.name
+        # check_toolset's local step: refuses unmounted or non-loop-callable tools.
+        RunToolset.build(registry, remote)

@@ -14,6 +14,8 @@ from .tool_registry_mcp_table import MCP_TOOLS, McpToolDecl
 
 __all__ = [
     "AS_OF_CURSOR_TOOLS",
+    "LOOP_AGENT_REQUIREMENTS",
+    "LOOP_BOUND_PARAMETERS",
     "LOOP_CALLABLE_TOOLS",
     "LOOP_ONLY_ENTRIES",
     "MCP_TOOLS",
@@ -89,10 +91,21 @@ LOOP_CALLABLE_TOOLS = frozenset(
         "tessera_validate_campaign_spec",
         "tessera_list_approval_delegations",
         "tessera_get_approval_delegation",
-        "tessera_list_program_documents",
-        "tessera_read_program_document",
-        "tessera_program_document_sections",
-        "tessera_read_outcome_ladder",
+        # campaign:logs: recorded attempt diagnostics (status, exit code, failure class); the
+        # control plane serves only the agent's own campaigns in its project (audit O-05)
+        "tessera_campaign_logs",
+        # ADR 0084 research/review jobs (review:read): the job, its state and its receipt
+        # digests, and the findings. Their text is untrusted data, advisory, and authorizes
+        # nothing; deciding a finding or approving a tier stays a person's (owner routes).
+        "tessera_list_review_jobs",
+        "tessera_read_review_job",
+        "tessera_list_review_findings",
+        "tessera_read_review_finding",
+        # The program-document reads (``tessera_list_program_documents``,
+        # ``tessera_read_program_document``, ``tessera_program_document_sections``,
+        # ``tessera_read_outcome_ladder``) are not listed here: this control plane mounts no
+        # program-document routes, so ``PROGRAM_DOCUMENT_MANIFEST`` declares them as a separate
+        # module that the registry lists ``available: false`` until its owner mounts them.
         # propose: launching is the ordinary submit; a person or delegation still approves
         "tessera_submit_campaign",
         # ADR 0281 (narrows ADR 0254): lower only; a person raises limits. The agent host's
@@ -110,6 +123,11 @@ LOOP_CALLABLE_TOOLS = frozenset(
         # minutes (server gate ``hang_gate``); the attempt then takes the unknown/reconcile path
         "tessera_end_hung_live_check",
         "tessera_rerun_campaign",
+        # propose (review:submit): request a review job. The control plane checks the enrolled
+        # destination, tier, data classes, sealed inputs and the job budget against its policy,
+        # and holds an approval-tier job for a person; the agent host first counts the job's
+        # budget_cents against the agent's daily model cap (agent_policy, agent_cap_model_day)
+        "tessera_submit_review_job",
         # decide_delegated: only inside an owner delegation the run carries
         "tessera_delegated_approve_campaign",
         # loop-only (handlers mounted by the loop runtime)
@@ -121,6 +139,19 @@ LOOP_CALLABLE_TOOLS = frozenset(
         "read_agent_budget",
     }
 )
+
+# Path parameters a run never names: the loop's executor binds them (``ControlToolExecutor``
+# fills ``project_id`` with the run's own project and drops any value the model sent), so a
+# loop-callable entry's ``input_schema`` leaves them out.
+LOOP_BOUND_PARAMETERS = frozenset({"project_id"})
+
+# What an agent caller must also send, beyond the route's own model: both the agent host
+# (``agent_policy``) and the control plane (``agent_campaign_ops.check_retry``) refuse a run's
+# stage retry without a reason and an explicit cap, or in another mode (``agent_retry_mode``).
+# Each value: (fields that become required, {field: the only values an agent may send}).
+LOOP_AGENT_REQUIREMENTS: dict[str, tuple[tuple[str, ...], dict[str, tuple[str, ...]]]] = {
+    "tessera_rerun_campaign": (("budget_cap_cents", "reason"), {"mode": ("failed_stages",)}),
+}
 
 # Mutating loop-callable tools that follow preview/commit (``agent_tool_preview``).
 PREVIEW_COMMIT_TOOLS = frozenset({"tessera_submit_campaign", "write_note"})
@@ -171,6 +202,9 @@ TOOL_REFUSAL_CODES: dict[str, tuple[str, ...]] = {
         "hang_too_early",
         "hang_action_in_flight",
     ),
+    # The agent host's cap on a review job's budget (agent_policy); the control plane's own
+    # refusals (destination, tier, budget, inputs) come back with their stable reasons.
+    "tessera_submit_review_job": ("agent_cap_model_day",),
     "tessera_rerun_campaign": (
         *_AGENT_OPS_CODES,
         "agent_retry_mode",

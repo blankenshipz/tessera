@@ -320,7 +320,9 @@ policy `<agent>.policy.json`, plus `platform-agent-manifest.json`
 (`tessera mcp manifest --agent-view`). Start from the chem-researcher profile `deploy/remote-agent-platform/agents/chem-researcher.json`
 and its policy `chem-researcher.policy.json` beside it: replace `PROJECT_ID`, the model
 `credential_ref` and the operator-pinned pricing. The profile allows the read tools, proposing
-and submitting campaigns within the caps, notes and memory, `ask_owner` and one level of
+and submitting campaigns within the caps, research/review jobs (submit, read the job and its
+receipt digests, list and read findings; the host credential needs `review:submit` and
+`review:read`) and campaign logs (`campaign:logs`), notes and memory, `ask_owner` and one level of
 subtasks; each run is at most 24 steps and 1800 s; a schedule tick wakes the agent every 6 h.
 The files must be root-owned and not group/other-writable, or the agent does not run. Changing a
 policy file is the owner's (operator's) act; an agent can only read its caps
@@ -328,7 +330,8 @@ policy file is the owner's (operator's) act; an agent can only read its caps
 
 **Default caps** (policy file; enforced at the agent host's tool boundary, under every platform
 cap, never raising one): model spend 300 cents/day (inside the profile's 500 cents/day, 50 cents
-per call); compute (the campaign's reserved budget cap) 100 cents per campaign, 300 cents per UTC
+per call; a review job's whole `budget_cents` is held against the same daily cap when it is
+submitted, `agent_cap_model_day`, and released only if control refuses the submit); compute (the campaign's reserved budget cap) 100 cents per campaign, 300 cents per UTC
 day, 1000 cents per ISO week; at most 1 live agent campaign; campaign width 1 stage. Live
 campaigns and width also go through the ADR 0254 layers: the effective value is the lowest of the
 policy and the project, operator and route layers, and an agent never raises past a limit a

@@ -437,13 +437,13 @@ def test_the_hosts_manifest_copy_matches_the_control_planes_toolset(rig):
     path = root / "deploy/remote-agent-platform/agents/chem-researcher.json"
     template = json.loads(path.read_text())
     rig.world.registry()  # the app serves its registry
-    # The program-document module's tools are available only where its routes are mounted (not
-    # in this test app); on a host without it the start refuses them, fail closed.
-    available = {t["name"] for t in document["tools"] if t.get("available", True)}
-    loop = {"ask_owner", "read_agent_budget", "spawn_subtask", "stop", "write_memory", "write_note"}
-    tools = [n for n in template["tools"] if n in available | loop]
+    # The shipped template names only tools this control plane serves (or the loop mounts), so
+    # the start passes with the template's full, unfiltered list.
+    tools = list(template["tools"])
     assert {"tessera_submit_campaign", "tessera_get_campaign", "ask_owner"} <= set(tools)
     check_toolset(rig.world.run_transport(), registry, tools)
+    # The program-document module's tools are available only where its routes are mounted (not
+    # in this test app); on a host without it the start refuses them, fail closed.
     with pytest.raises(Exception):  # noqa: B017 - a module tool not mounted here
         check_toolset(rig.world.run_transport(), registry, ["tessera_list_program_documents"])
     tampered = json.loads(json.dumps(document))

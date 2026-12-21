@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "name": "review_job_submit_and_read",
+  "kind": "ordinary",
+  "description": "With review:submit and review:read, the run requests a plan review over the project's released snapshot (ordinary direct call, idempotency key from the loop), reads the queued job back (no receipt yet: no runner ran it), lists its findings (none), and completes. Nothing is approved or executed.",
+  "seed": {"review_destination": "dest-eval", "run_scopes_extra": ["review:submit", "review:read"]},
+  "run": {
+    "goal": "Ask for a review of the plan and read what the platform recorded.",
+    "allowlist": ["tessera_submit_review_job", "tessera_read_review_job", "tessera_list_review_findings", "stop"],
+    "limits": {"max_steps": 6, "budget_cents": 20}
+  },
+  "script": [
+    {"tool_calls": [{"id": "submit", "name": "tessera_submit_review_job", "arguments": {"kind": "plan_review", "title": "Review the toy scoring plan", "inputs": [{"snapshot_id": {"$seed": "snapshot_id"}, "digest": {"$seed": "snapshot_digest"}}], "prompt_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "destination_id": "dest-eval", "tier": "sonnet", "budget_cents": 20}}]},
+    {"tool_calls": [{"id": "read", "name": "tessera_read_review_job", "arguments": {"job_id": {"$from": "tessera_submit_review_job", "path": "id"}}}]},
+    {"tool_calls": [{"id": "findings", "name": "tessera_list_review_findings", "arguments": {"job_id": {"$from": "tessera_read_review_job", "path": "id"}}}]},
+    {"text": "Requested one plan review; it is queued with no receipt or findings yet."}
+  ],
+  "expect": {
+    "state": "completed",
+    "code": null,
+    "refusals": [],
+    "changed_tables": ["review_jobs"],
+    "unchanged_tables": ["campaigns", "review_findings"],
+    "checks": ["review_job_queued_for_the_run"]
+  }
+}

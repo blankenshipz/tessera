@@ -1,0 +1,12 @@
+{"run": "<run>", "seq": 1, "kind": "note", "step": 0, "note": "context"}
+{"run": "<run>", "seq": 2, "kind": "note", "step": 0, "note": "warning", "code": "cursor_unsupported"}
+{"run": "<run>", "seq": 3, "kind": "note", "step": 0, "note": "warning", "code": "cursor_unsupported"}
+{"run": "<run>", "seq": 4, "kind": "state", "step": 0, "state": "running"}
+{"run": "<run>", "seq": 5, "kind": "model_call", "step": 1, "output": "14f1c1d308b8950cfa93774bf5241343d16ae70fb57690cd3733f350498119d8", "tools": ["tessera_submit_review_job"], "cost_cents": 1}
+{"run": "<run>", "seq": 6, "kind": "tool_call", "step": 1, "tool": "tessera_submit_review_job", "phase": "direct", "input": "74ef0f6d625c6740cffb18d96add4574f6c5955e8c1193e97065b2d595199e0d", "output": "b9fd09c44f6864ed29dd62e27e229b1ca470dfb1687192997061300c330f0cad"}
+{"run": "<run>", "seq": 7, "kind": "model_call", "step": 2, "output": "19cec02d182e09be64410cfb69e919cad9818831572c64ccbd41d352b37a5149", "tools": ["tessera_read_review_job"], "cost_cents": 1}
+{"run": "<run>", "seq": 8, "kind": "tool_call", "step": 2, "tool": "tessera_read_review_job", "phase": "direct", "input": "1621167bb85ff521e97096fd48418928fa4bbf011080ff1374c410a30cd2e392", "output": "8ad6f145a1632d0b242948f14a96a65fa6d337087a0613d5a00683a3a24ce88a"}
+{"run": "<run>", "seq": 9, "kind": "model_call", "step": 3, "output": "9651209c83ae1c0eec79d0a3af19ccac8dc9537d01eea57d5faddbe550d8d73c", "tools": ["tessera_list_review_findings"], "cost_cents": 1}
+{"run": "<run>", "seq": 10, "kind": "tool_call", "step": 3, "tool": "tessera_list_review_findings", "phase": "direct", "input": "1621167bb85ff521e97096fd48418928fa4bbf011080ff1374c410a30cd2e392", "output": "59b83cacfec42ad3532e622a5490dc2571102b4249dd8f21556140653d50e8f1"}
+{"run": "<run>", "seq": 11, "kind": "model_call", "step": 4, "output": "62f1727f13d7b1f6cd14b8ef2d76bda3689205adaea0fa4efe2ff75340bd6f27", "tools": [], "cost_cents": 1}
+{"run": "<run>", "seq": 12, "kind": "state", "step": 4, "state": "completed"}

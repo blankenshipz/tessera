@@ -118,15 +118,41 @@ def control_origin(value):
     return f"http://{host}:{port}"
 
 
+# Indirections so a test can present root-owned files without needing root.
+_fstat = os.fstat
+_lstat = os.lstat
+
+
+def _manager_owner_header(path, info):
+    """A service manager's LoadCredential= file: root-owned 0400/0440 (one link, group root's
+    or this service's) directly inside an acceptable ``$CREDENTIALS_DIRECTORY``. The rule is
+    the single one in ``tessera_agent.remote_reasoning_store``; anywhere else it is refused."""
+    from tessera_agent.remote_reasoning_store import manager_directory_ok, manager_file_ok
+
+    value = os.environ.get("CREDENTIALS_DIRECTORY", "")
+    if not value or not os.path.isabs(value) or info.st_uid != 0:
+        return False
+    if Path(os.path.abspath(path)).parent != Path(os.path.abspath(value)):
+        return False
+    try:
+        directory = _lstat(value)
+    except OSError:
+        return False
+    return manager_directory_ok(directory) and manager_file_ok(info)
+
+
 def read_owner_header(path):
+    """Read an owner header file: owned by you and private (no group/other bits), or a
+    root-owned 0400/0440 systemd LoadCredential= file directly inside $CREDENTIALS_DIRECTORY.
+    Symlinks, non-regular files and anything world-accessible are always refused."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
+            info = _fstat(stream.fileno())
+            own = info.st_uid == os.geteuid() and not stat.S_IMODE(info.st_mode) & 0o077
             if (
                 not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.geteuid()
-                or stat.S_IMODE(info.st_mode) & 0o077
+                or not (own or _manager_owner_header(path, info))
                 or info.st_size > 65536
             ):
                 raise ReviewError("Owner header must be a private regular file owned by you")

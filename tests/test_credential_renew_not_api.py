@@ -57,6 +57,7 @@ KNOWN_RENEW_TOOLS = {"tessera_renew_person"}
 # The credential health answer: these keys and nothing else (ADR 0103 §1).
 HEALTH_KEYS = {
     "checked_at",
+    "worker_enrollments",
     "warn_seconds",
     "blocking_states",
     "worst_state",

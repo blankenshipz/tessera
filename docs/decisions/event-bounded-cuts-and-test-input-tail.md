@@ -2,7 +2,7 @@
 
 ## Status
 
-Number: unassigned (the integrator assigns it at merge). Accepted; implemented on this branch. It narrows
+Number: unassigned (the integrator assigns it at merge). Accepted; implemented. It narrows
 the dated-rows cut contract (ADR 0199) and the fold availability rules of the research base
 (ADR 0192, section 12.1). No schema migration.
 

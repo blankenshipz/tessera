@@ -163,4 +163,4 @@ it uses the plan's scoring terms. Refusals (verified):
 An instance stays on one commit for a whole season. Install from `<season-commit>` only, do not
 upgrade mid-season, and record the commit with the season's results. A gate-path fix that lands
 after the season commit is chosen is not in that season; adopting it means a new instance and
-a new season. Schema numbers on this branch are not final until it is merged.
+a new season.

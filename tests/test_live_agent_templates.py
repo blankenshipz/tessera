@@ -25,7 +25,10 @@ def test_chem_researcher_templates_load_with_real_permissions_and_caps(tmp_path)
     assert profile.schedule_seconds == 6 * 3600
     tools = set(profile.tools)
     assert {"tessera_submit_campaign", "ask_owner", "write_note", "write_memory"} <= tools
-    assert {"spawn_subtask", "read_agent_budget", "tessera_read_program_document"} <= tools
+    assert {"spawn_subtask", "read_agent_budget"} <= tools
+    # This control plane mounts no program-document routes; the template must not name them
+    # or check_toolset refuses the start ("has no mounted handler").
+    assert not any("program_document" in name for name in tools)
     assert not any("approve" in name for name in tools)
     # ADR 0281: the agent's operations on its own campaigns are in the allowlist; money, cap,
     # budget, delegation and approval tools stay out.

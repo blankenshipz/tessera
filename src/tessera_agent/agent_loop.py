@@ -63,6 +63,7 @@ from tessera_control.tool_registry import (
 
 from .agent_run_log import RunLog, RunLogCorrupt, digest
 from .model_spend_client import SpendLedger
+from .model_tool_schemas import model_tools
 from .remote_reasoning_store import ReasoningStore
 from .standing_loop import KillSwitch
 
@@ -293,6 +294,10 @@ class ToolOutcome:
     expires_at: str | None = None
     cost_cents: int = 0
     warnings: tuple[str, ...] = ()
+    # The control plane's HTTP status when it answered with a refusal (>= 400); None for a
+    # success, a transport failure (no answer) or a refusal made without asking it. Never shown
+    # to the model: a host policy reads it to tell a definite "not done" from an uncertain one.
+    http_status: int | None = None
 
 
 def _refused(code: str, detail: str) -> ToolOutcome:
@@ -463,7 +468,11 @@ class ControlToolExecutor:
             return None, {}, _refused("tool_transport_failed", "The control plane did not answer.")
         headers = {str(k).lower(): v for k, v in (headers or {}).items()}
         if status >= 400:
-            return status, headers, ToolOutcome(refusal=_refusal_body(status, answer))
+            return (
+                status,
+                headers,
+                ToolOutcome(refusal=_refusal_body(status, answer), http_status=status),
+            )
         return status, headers, answer
 
     def read(self, spec, arguments, *, as_of_cursor, run_id, root_run_id=None) -> ToolOutcome:
@@ -568,9 +577,12 @@ class ControlToolExecutor:
             return _refused("invalid_request", f"Missing path argument: {missing.args[0]}.")
         body = None
         if entry.method == "GET":
-            if remaining:
+            # A null query argument is the parameter's absence (``anyOf: [X, null]``), never
+            # the text "null".
+            query = {k: v for k, v in remaining.items() if v is not None}
+            if query:
                 path += "?" + urlencode(
-                    {k: v if isinstance(v, str) else json.dumps(v) for k, v in remaining.items()}
+                    {k: v if isinstance(v, str) else json.dumps(v) for k, v in query.items()}
                 )
         else:
             body = remaining
@@ -1043,15 +1055,6 @@ def _key(prefix: str, *parts: Any) -> str:
     return f"{prefix}:{digest(list(parts))[:48]}"
 
 
-def _schema(spec: ToolSpec) -> dict:
-    entry = spec.entry
-    return {
-        "name": entry.name,
-        "description": (entry.side_effects or f"{entry.permission} tool")[:1000],
-        "input_schema": dict(entry.input_schema),
-    }
-
-
 class AgentLoop:
     """Runs agent runs from a store. One instance may run many runs (and their subtasks)."""
 
@@ -1408,7 +1411,8 @@ class AgentLoop:
         return True
 
     def _drive(self, st: RunState, toolset: RunToolset) -> None:
-        tools = [_schema(toolset.specs[name]) for name in sorted(toolset.names)]
+        # The model's copy of the argument shapes (ADR 0340): compact, the same every step.
+        tools = model_tools(toolset.specs[name].entry for name in sorted(toolset.names))
         while True:
             if st.pending:
                 self._run_calls(st, toolset)

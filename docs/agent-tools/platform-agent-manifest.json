@@ -1827,50 +1827,6 @@
    "title": "CancelAgentExecution",
    "type": "object"
   },
-  "CancelCampaign": {
-   "additionalProperties": false,
-   "properties": {
-    "expected_revision": {
-     "minimum": 1.0,
-     "title": "Expected Revision",
-     "type": "integer"
-    },
-    "reason": {
-     "maxLength": 1000,
-     "minLength": 1,
-     "title": "Reason",
-     "type": "string"
-    }
-   },
-   "required": [
-    "expected_revision",
-    "reason"
-   ],
-   "title": "CancelCampaign",
-   "type": "object"
-  },
-  "CancelCampaignStage": {
-   "additionalProperties": false,
-   "properties": {
-    "expected_revision": {
-     "minimum": 1.0,
-     "title": "Expected Revision",
-     "type": "integer"
-    },
-    "reason": {
-     "maxLength": 1000,
-     "minLength": 1,
-     "title": "Reason",
-     "type": "string"
-    }
-   },
-   "required": [
-    "expected_revision",
-    "reason"
-   ],
-   "title": "CancelCampaignStage",
-   "type": "object"
-  },
   "CancelSubmissionApproval": {
    "additionalProperties": false,
    "properties": {
@@ -3736,34 +3692,6 @@
    "title": "DeclarationBody",
    "type": "object"
   },
-  "DelegatedApprove": {
-   "additionalProperties": false,
-   "properties": {
-    "delegation_id": {
-     "maxLength": 200,
-     "minLength": 1,
-     "title": "Delegation Id",
-     "type": "string"
-    },
-    "expected_revision": {
-     "minimum": 1.0,
-     "title": "Expected Revision",
-     "type": "integer"
-    },
-    "expected_spec_digest": {
-     "pattern": "^[a-f0-9]{64}$",
-     "title": "Expected Spec Digest",
-     "type": "string"
-    }
-   },
-   "required": [
-    "delegation_id",
-    "expected_revision",
-    "expected_spec_digest"
-   ],
-   "title": "DelegatedApprove",
-   "type": "object"
-  },
   "DelegatedExperimentDecision": {
    "additionalProperties": false,
    "description": "Lock or reject a pending version under an owner-signed experiment_rule.",
@@ -4187,28 +4115,6 @@
     "source"
    ],
    "title": "EgressSource",
-   "type": "object"
-  },
-  "EndHungLiveCheck": {
-   "additionalProperties": false,
-   "properties": {
-    "attempt": {
-     "minimum": 1.0,
-     "title": "Attempt",
-     "type": "integer"
-    },
-    "reason": {
-     "maxLength": 1000,
-     "minLength": 1,
-     "title": "Reason",
-     "type": "string"
-    }
-   },
-   "required": [
-    "attempt",
-    "reason"
-   ],
-   "title": "EndHungLiveCheck",
    "type": "object"
   },
   "EnrolPerson": {
@@ -6275,35 +6181,6 @@
    "title": "LicencePolicyOut",
    "type": "object"
   },
-  "LimitCampaignConcurrency": {
-   "additionalProperties": false,
-   "properties": {
-    "expected_revision": {
-     "minimum": 1.0,
-     "title": "Expected Revision",
-     "type": "integer"
-    },
-    "max_concurrent_stages": {
-     "maximum": 64.0,
-     "minimum": 1.0,
-     "title": "Max Concurrent Stages",
-     "type": "integer"
-    },
-    "reason": {
-     "maxLength": 1000,
-     "minLength": 1,
-     "title": "Reason",
-     "type": "string"
-    }
-   },
-   "required": [
-    "expected_revision",
-    "max_concurrent_stages",
-    "reason"
-   ],
-   "title": "LimitCampaignConcurrency",
-   "type": "object"
-  },
   "LimitsOut": {
    "additionalProperties": true,
    "properties": {
@@ -7917,28 +7794,6 @@
     "reason"
    ],
    "title": "PauseAgentLoop",
-   "type": "object"
-  },
-  "PauseCampaign": {
-   "additionalProperties": false,
-   "properties": {
-    "expected_revision": {
-     "minimum": 1.0,
-     "title": "Expected Revision",
-     "type": "integer"
-    },
-    "reason": {
-     "maxLength": 1000,
-     "minLength": 1,
-     "title": "Reason",
-     "type": "string"
-    }
-   },
-   "required": [
-    "expected_revision",
-    "reason"
-   ],
-   "title": "PauseCampaign",
    "type": "object"
   },
   "PeriodReturnBody": {
@@ -9984,64 +9839,6 @@
    "title": "RequestAgentAuthority",
    "type": "object"
   },
-  "RerunCampaign": {
-   "additionalProperties": false,
-   "properties": {
-    "budget_cap_cents": {
-     "anyOf": [
-      {
-       "maximum": 5000.0,
-       "minimum": 0.0,
-       "type": "integer"
-      },
-      {
-       "type": "null"
-      }
-     ],
-     "title": "Budget Cap Cents"
-    },
-    "mode": {
-     "default": "failed_stages",
-     "enum": [
-      "failed_stages",
-      "identical"
-     ],
-     "title": "Mode",
-     "type": "string"
-    },
-    "reason": {
-     "anyOf": [
-      {
-       "maxLength": 1000,
-       "minLength": 1,
-       "type": "string"
-      },
-      {
-       "type": "null"
-      }
-     ],
-     "title": "Reason"
-    },
-    "stage_keys": {
-     "anyOf": [
-      {
-       "items": {
-        "type": "string"
-       },
-       "maxItems": 64,
-       "minItems": 1,
-       "type": "array"
-      },
-      {
-       "type": "null"
-      }
-     ],
-     "title": "Stage Keys"
-    }
-   },
-   "title": "RerunCampaign",
-   "type": "object"
-  },
   "ResearchProposal": {
    "additionalProperties": false,
    "properties": {
@@ -10151,28 +9948,6 @@
     "expected_digest"
    ],
    "title": "ResolveReviewFinding",
-   "type": "object"
-  },
-  "ResumeCampaign": {
-   "additionalProperties": false,
-   "properties": {
-    "expected_revision": {
-     "minimum": 1.0,
-     "title": "Expected Revision",
-     "type": "integer"
-    },
-    "reason": {
-     "maxLength": 1000,
-     "minLength": 1,
-     "title": "Reason",
-     "type": "string"
-    }
-   },
-   "required": [
-    "expected_revision",
-    "reason"
-   ],
-   "title": "ResumeCampaign",
    "type": "object"
   },
   "RetryPolicy": {
@@ -16584,7 +16359,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "campaign_id": {
@@ -17121,18 +16896,28 @@
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
+    "additionalProperties": false,
     "properties": {
-     "body": {
-      "$ref": "#/$defs/CancelCampaign"
-     },
      "campaign_id": {
       "title": "Campaign Id",
+      "type": "string"
+     },
+     "expected_revision": {
+      "minimum": 1.0,
+      "title": "Expected Revision",
+      "type": "integer"
+     },
+     "reason": {
+      "maxLength": 1000,
+      "minLength": 1,
+      "title": "Reason",
       "type": "string"
      }
     },
     "required": [
      "campaign_id",
-     "body"
+     "expected_revision",
+     "reason"
     ],
     "type": "object"
    },
@@ -17197,12 +16982,21 @@
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
+    "additionalProperties": false,
     "properties": {
-     "body": {
-      "$ref": "#/$defs/CancelCampaignStage"
-     },
      "campaign_id": {
       "title": "Campaign Id",
+      "type": "string"
+     },
+     "expected_revision": {
+      "minimum": 1.0,
+      "title": "Expected Revision",
+      "type": "integer"
+     },
+     "reason": {
+      "maxLength": 1000,
+      "minLength": 1,
+      "title": "Reason",
       "type": "string"
      },
      "stage_key": {
@@ -17213,7 +17007,8 @@
     "required": [
      "campaign_id",
      "stage_key",
-     "body"
+     "expected_revision",
+     "reason"
     ],
     "type": "object"
    },
@@ -19136,18 +18931,34 @@
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
+    "additionalProperties": false,
     "properties": {
-     "body": {
-      "$ref": "#/$defs/DelegatedApprove"
-     },
      "campaign_id": {
       "title": "Campaign Id",
+      "type": "string"
+     },
+     "delegation_id": {
+      "maxLength": 200,
+      "minLength": 1,
+      "title": "Delegation Id",
+      "type": "string"
+     },
+     "expected_revision": {
+      "minimum": 1.0,
+      "title": "Expected Revision",
+      "type": "integer"
+     },
+     "expected_spec_digest": {
+      "pattern": "^[a-f0-9]{64}$",
+      "title": "Expected Spec Digest",
       "type": "string"
      }
     },
     "required": [
      "campaign_id",
-     "body"
+     "delegation_id",
+     "expected_revision",
+     "expected_spec_digest"
     ],
     "type": "object"
    },
@@ -19441,12 +19252,21 @@
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
+    "additionalProperties": false,
     "properties": {
-     "body": {
-      "$ref": "#/$defs/EndHungLiveCheck"
+     "attempt": {
+      "minimum": 1.0,
+      "title": "Attempt",
+      "type": "integer"
      },
      "campaign_id": {
       "title": "Campaign Id",
+      "type": "string"
+     },
+     "reason": {
+      "maxLength": 1000,
+      "minLength": 1,
+      "title": "Reason",
       "type": "string"
      },
      "stage_key": {
@@ -19457,7 +19277,8 @@
     "required": [
      "campaign_id",
      "stage_key",
-     "body"
+     "attempt",
+     "reason"
     ],
     "type": "object"
    },
@@ -20150,14 +19971,9 @@
      "experiment_id": {
       "title": "Experiment Id",
       "type": "string"
-     },
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
      }
     },
     "required": [
-     "project_id",
      "experiment_id"
     ],
     "type": "object"
@@ -21114,17 +20930,12 @@
    "idempotent": true,
    "input_schema": {
     "properties": {
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
-     },
      "snapshot_id": {
       "title": "Snapshot Id",
       "type": "string"
      }
     },
     "required": [
-     "project_id",
      "snapshot_id"
     ],
     "type": "object"
@@ -21404,18 +21215,35 @@
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
+    "additionalProperties": false,
     "properties": {
-     "body": {
-      "$ref": "#/$defs/LimitCampaignConcurrency"
-     },
      "campaign_id": {
       "title": "Campaign Id",
+      "type": "string"
+     },
+     "expected_revision": {
+      "minimum": 1.0,
+      "title": "Expected Revision",
+      "type": "integer"
+     },
+     "max_concurrent_stages": {
+      "maximum": 64.0,
+      "minimum": 1.0,
+      "title": "Max Concurrent Stages",
+      "type": "integer"
+     },
+     "reason": {
+      "maxLength": 1000,
+      "minLength": 1,
+      "title": "Reason",
       "type": "string"
      }
     },
     "required": [
      "campaign_id",
-     "body"
+     "expected_revision",
+     "max_concurrent_stages",
+     "reason"
     ],
     "type": "object"
    },
@@ -21501,10 +21329,6 @@
       "title": "Offset",
       "type": "integer"
      },
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
-     },
      "status": {
       "anyOf": [
        {
@@ -21521,9 +21345,7 @@
       "title": "Status"
      }
     },
-    "required": [
-     "project_id"
-    ],
+    "required": [],
     "type": "object"
    },
    "loop_callable": true,
@@ -21670,15 +21492,9 @@
       "minimum": 0,
       "title": "Offset",
       "type": "integer"
-     },
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
      }
     },
-    "required": [
-     "project_id"
-    ],
+    "required": [],
     "type": "object"
    },
    "loop_callable": true,
@@ -21743,15 +21559,9 @@
       "minimum": 0,
       "title": "Offset",
       "type": "integer"
-     },
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
      }
     },
-    "required": [
-     "project_id"
-    ],
+    "required": [],
     "type": "object"
    },
    "loop_callable": true,
@@ -22186,10 +21996,6 @@
       "title": "Offset",
       "type": "integer"
      },
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
-     },
      "state": {
       "anyOf": [
        {
@@ -22207,12 +22013,10 @@
       "title": "State"
      }
     },
-    "required": [
-     "project_id"
-    ],
+    "required": [],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "job_id": {
@@ -22317,18 +22121,12 @@
       "minimum": 0,
       "title": "Offset",
       "type": "integer"
-     },
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
      }
     },
-    "required": [
-     "project_id"
-    ],
+    "required": [],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "kind": {
@@ -22450,15 +22248,9 @@
       "minimum": 0,
       "title": "Offset",
       "type": "integer"
-     },
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
      }
     },
-    "required": [
-     "project_id"
-    ],
+    "required": [],
     "type": "object"
    },
    "loop_callable": true,
@@ -23340,15 +23132,9 @@
       "minimum": 0,
       "title": "Offset",
       "type": "integer"
-     },
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
      }
     },
-    "required": [
-     "project_id"
-    ],
+    "required": [],
     "type": "object"
    },
    "loop_callable": true,
@@ -23458,18 +23244,28 @@
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
+    "additionalProperties": false,
     "properties": {
-     "body": {
-      "$ref": "#/$defs/PauseCampaign"
-     },
      "campaign_id": {
       "title": "Campaign Id",
+      "type": "string"
+     },
+     "expected_revision": {
+      "minimum": 1.0,
+      "title": "Expected Revision",
+      "type": "integer"
+     },
+     "reason": {
+      "maxLength": 1000,
+      "minLength": 1,
+      "title": "Reason",
       "type": "string"
      }
     },
     "required": [
      "campaign_id",
-     "body"
+     "expected_revision",
+     "reason"
     ],
     "type": "object"
    },
@@ -23693,17 +23489,12 @@
    "idempotent": true,
    "input_schema": {
     "properties": {
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
-     },
      "study_id": {
       "title": "Study Id",
       "type": "string"
      }
     },
     "required": [
-     "project_id",
      "study_id"
     ],
     "type": "object"
@@ -23751,15 +23542,8 @@
    "idempotency_key_required": false,
    "idempotent": true,
    "input_schema": {
-    "properties": {
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
-     }
-    },
-    "required": [
-     "project_id"
-    ],
+    "properties": {},
+    "required": [],
     "type": "object"
    },
    "loop_callable": true,
@@ -25288,7 +25072,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "finding_id": {
@@ -25341,7 +25125,7 @@
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "properties": {
      "job_id": {
@@ -26677,18 +26461,53 @@
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
+    "additionalProperties": false,
     "properties": {
-     "body": {
-      "$ref": "#/$defs/RerunCampaign"
+     "budget_cap_cents": {
+      "maximum": 5000.0,
+      "minimum": 0.0,
+      "title": "Budget Cap Cents",
+      "type": "integer"
      },
      "campaign_id": {
       "title": "Campaign Id",
       "type": "string"
+     },
+     "mode": {
+      "default": "failed_stages",
+      "enum": [
+       "failed_stages"
+      ],
+      "title": "Mode",
+      "type": "string"
+     },
+     "reason": {
+      "maxLength": 1000,
+      "minLength": 1,
+      "title": "Reason",
+      "type": "string"
+     },
+     "stage_keys": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "maxItems": 64,
+        "minItems": 1,
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Stage Keys"
      }
     },
     "required": [
      "campaign_id",
-     "body"
+     "budget_cap_cents",
+     "reason"
     ],
     "type": "object"
    },
@@ -26968,18 +26787,28 @@
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
+    "additionalProperties": false,
     "properties": {
-     "body": {
-      "$ref": "#/$defs/ResumeCampaign"
-     },
      "campaign_id": {
       "title": "Campaign Id",
+      "type": "string"
+     },
+     "expected_revision": {
+      "minimum": 1.0,
+      "title": "Expected Revision",
+      "type": "integer"
+     },
+     "reason": {
+      "maxLength": 1000,
+      "minLength": 1,
+      "title": "Reason",
       "type": "string"
      }
     },
     "required": [
      "campaign_id",
-     "body"
+     "expected_revision",
+     "reason"
     ],
     "type": "object"
    },
@@ -27545,18 +27374,3034 @@
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
-    "properties": {
-     "body": {
-      "$ref": "#/$defs/SubmitCampaign"
+    "$defs": {
+     "ArtifactFolderSource": {
+      "additionalProperties": false,
+      "description": "Several outputs of one stage of a finished campaign, pinned under one input name (ADR 0209).\n\nThe folder mounts each file at ``<name>/<path>``, exactly the layout a ``stage`` input that\nreads several outputs had. Every file is resolved like an ``artifact`` input (succeeded\nattempt listed by a terminal receipt, custody-released and retained manifest, that sha256)\nand its ``path`` must equal the producing stage's declared output path. Always\n``private_derived``. A single output is pinned as an ordinary ``artifact`` input instead.",
+      "properties": {
+       "campaign_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Campaign Id",
+        "type": "string"
+       },
+       "files": {
+        "items": {
+         "$ref": "#/$defs/FolderFile"
+        },
+        "maxItems": 128,
+        "minItems": 2,
+        "title": "Files",
+        "type": "array"
+       },
+       "kind": {
+        "const": "artifact_folder",
+        "title": "Kind",
+        "type": "string"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "name",
+       "campaign_id",
+       "stage",
+       "files"
+      ],
+      "title": "ArtifactFolderSource",
+      "type": "object"
      },
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
+     "ArtifactSource": {
+      "additionalProperties": false,
+      "properties": {
+       "campaign_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Campaign Id",
+        "type": "string"
+       },
+       "data_class": {
+        "default": "private_derived",
+        "enum": [
+         "public",
+         "private_derived"
+        ],
+        "title": "Data Class",
+        "type": "string"
+       },
+       "kind": {
+        "const": "artifact",
+        "title": "Kind",
+        "type": "string"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "output": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Output",
+        "type": "string"
+       },
+       "resolved_from": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/ReceiptLineage"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "sha256": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Sha256",
+        "type": "string"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "name",
+       "campaign_id",
+       "stage",
+       "output",
+       "sha256"
+      ],
+      "title": "ArtifactSource",
+      "type": "object"
+     },
+     "BuildSpec": {
+      "additionalProperties": false,
+      "description": "What an image-build stage builds (ADR 0123).",
+      "properties": {
+       "base_images": {
+        "items": {
+         "maxLength": 330,
+         "pattern": "^[a-z0-9][a-z0-9._/:-]{0,254}@sha256:[0-9a-f]{64}$",
+         "type": "string"
+        },
+        "maxItems": 8,
+        "minItems": 1,
+        "title": "Base Images",
+        "type": "array"
+       },
+       "context_input": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Context Input",
+        "type": "string"
+       },
+       "dockerfile": {
+        "default": "Dockerfile",
+        "maxLength": 200,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,198}$",
+        "title": "Dockerfile",
+        "type": "string"
+       },
+       "max_transfer_bytes": {
+        "default": 2147483648,
+        "maximum": 2147483648.0,
+        "minimum": 1.0,
+        "title": "Max Transfer Bytes",
+        "type": "integer"
+       },
+       "push": {
+        "default": true,
+        "title": "Push",
+        "type": "boolean"
+       },
+       "repository": {
+        "maxLength": 255,
+        "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]{1,5})?/[a-z0-9]+(?:[._/-][a-z0-9]+)*$",
+        "title": "Repository",
+        "type": "string"
+       }
+      },
+      "required": [
+       "context_input",
+       "base_images",
+       "repository"
+      ],
+      "title": "BuildSpec",
+      "type": "object"
+     },
+     "CampaignSpec": {
+      "additionalProperties": false,
+      "description": "Spec version 1: unchanged shape and digests (ADR 0038).",
+      "properties": {
+       "budget_cap_cents": {
+        "default": 2500,
+        "maximum": 5000.0,
+        "minimum": 0.0,
+        "title": "Budget Cap Cents",
+        "type": "integer"
+       },
+       "currency": {
+        "const": "USD",
+        "default": "USD",
+        "title": "Currency",
+        "type": "string"
+       },
+       "deadline_seconds": {
+        "maximum": 604800.0,
+        "minimum": 60.0,
+        "title": "Deadline Seconds",
+        "type": "integer"
+       },
+       "max_parallel_stages": {
+        "anyOf": [
+         {
+          "maximum": 64.0,
+          "minimum": 1.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Max Parallel Stages"
+       },
+       "name": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Name",
+        "type": "string"
+       },
+       "stages": {
+        "items": {
+         "$ref": "#/$defs/StageSpec"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "title": "Stages",
+        "type": "array"
+       },
+       "version": {
+        "const": 1,
+        "title": "Version",
+        "type": "integer"
+       },
+       "worker_principal_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Worker Principal Id",
+        "type": "string"
+       }
+      },
+      "required": [
+       "version",
+       "name",
+       "deadline_seconds",
+       "worker_principal_id",
+       "stages"
+      ],
+      "title": "CampaignSpec",
+      "type": "object"
+     },
+     "CampaignSpecV2": {
+      "additionalProperties": false,
+      "properties": {
+       "as_of": {
+        "anyOf": [
+         {
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "As Of"
+       },
+       "budget_cap_cents": {
+        "default": 2500,
+        "maximum": 5000.0,
+        "minimum": 0.0,
+        "title": "Budget Cap Cents",
+        "type": "integer"
+       },
+       "config_digest": {
+        "anyOf": [
+         {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Config Digest"
+       },
+       "currency": {
+        "const": "USD",
+        "default": "USD",
+        "title": "Currency",
+        "type": "string"
+       },
+       "deadline_seconds": {
+        "maximum": 604800.0,
+        "minimum": 60.0,
+        "title": "Deadline Seconds",
+        "type": "integer"
+       },
+       "experiments": {
+        "anyOf": [
+         {
+          "items": {
+           "$ref": "#/$defs/ExperimentBinding"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Experiments"
+       },
+       "forbid_providers": {
+        "default": [],
+        "items": {
+         "pattern": "^[a-z][a-z0-9-]{0,63}$",
+         "type": "string"
+        },
+        "maxItems": 16,
+        "title": "Forbid Providers",
+        "type": "array"
+       },
+       "max_parallel_stages": {
+        "anyOf": [
+         {
+          "maximum": 64.0,
+          "minimum": 1.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Max Parallel Stages"
+       },
+       "module_digest": {
+        "anyOf": [
+         {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Module Digest"
+       },
+       "module_id": {
+        "anyOf": [
+         {
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Module Id"
+       },
+       "name": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Name",
+        "type": "string"
+       },
+       "not_before": {
+        "anyOf": [
+         {
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Not Before"
+       },
+       "on_stage_failure": {
+        "anyOf": [
+         {
+          "enum": [
+           "continue",
+           "stop"
+          ],
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "On Stage Failure"
+       },
+       "preflight": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/PreflightPolicy"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "preflight_of": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/PreflightMark"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "seals": {
+        "anyOf": [
+         {
+          "items": {
+           "$ref": "#/$defs/SealSpec"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Seals"
+       },
+       "stages": {
+        "items": {
+         "$ref": "#/$defs/StageV2"
+        },
+        "maxItems": 64,
+        "minItems": 1,
+        "title": "Stages",
+        "type": "array"
+       },
+       "version": {
+        "const": 2,
+        "title": "Version",
+        "type": "integer"
+       }
+      },
+      "required": [
+       "version",
+       "name",
+       "deadline_seconds",
+       "stages"
+      ],
+      "title": "CampaignSpecV2",
+      "type": "object"
+     },
+     "CompletionCheck": {
+      "additionalProperties": false,
+      "description": "ADR 0239: one clause of a stage's completion predicate, over its recorded metrics.\n\n``metric <op> value`` or ``metric <op> other`` (another metric of the stage), for example\n``epochs_completed ge epochs_expected``. Every clause must hold for the stage to succeed;\na clause over a metric that was not recorded does not hold.",
+      "properties": {
+       "metric": {
+        "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+        "title": "Metric",
+        "type": "string"
+       },
+       "op": {
+        "enum": [
+         "lt",
+         "le",
+         "gt",
+         "ge",
+         "eq"
+        ],
+        "title": "Op",
+        "type": "string"
+       },
+       "other": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Other"
+       },
+       "value": {
+        "anyOf": [
+         {
+          "type": "number"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Value"
+       }
+      },
+      "required": [
+       "metric",
+       "op"
+      ],
+      "title": "CompletionCheck",
+      "type": "object"
+     },
+     "Destination": {
+      "additionalProperties": false,
+      "properties": {
+       "host": {
+        "maxLength": 253,
+        "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)*$",
+        "title": "Host",
+        "type": "string"
+       },
+       "port": {
+        "maximum": 65535.0,
+        "minimum": 1.0,
+        "title": "Port",
+        "type": "integer"
+       }
+      },
+      "required": [
+       "host",
+       "port"
+      ],
+      "title": "Destination",
+      "type": "object"
+     },
+     "Egress": {
+      "additionalProperties": false,
+      "properties": {
+       "fetches": {
+        "items": {
+         "$ref": "#/$defs/Fetch"
+        },
+        "maxItems": 128,
+        "title": "Fetches",
+        "type": "array"
+       },
+       "kind": {
+        "const": "provider_broad",
+        "title": "Kind",
+        "type": "string"
+       },
+       "redirect_hosts": {
+        "default": [],
+        "items": {
+         "maxLength": 253,
+         "type": "string"
+        },
+        "maxItems": 16,
+        "title": "Redirect Hosts",
+        "type": "array"
+       }
+      },
+      "required": [
+       "kind",
+       "fetches"
+      ],
+      "title": "Egress",
+      "type": "object"
+     },
+     "EgressPolicy": {
+      "additionalProperties": false,
+      "description": "Plan-frozen allowlist; the workload never gets direct network access.",
+      "properties": {
+       "destinations": {
+        "items": {
+         "$ref": "#/$defs/Destination"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "title": "Destinations",
+        "type": "array"
+       },
+       "max_egress_bytes": {
+        "maximum": 2147483648.0,
+        "minimum": 1.0,
+        "title": "Max Egress Bytes",
+        "type": "integer"
+       },
+       "profile": {
+        "const": "allowlist-proxy-v1",
+        "title": "Profile",
+        "type": "string"
+       },
+       "sources": {
+        "anyOf": [
+         {
+          "items": {
+           "$ref": "#/$defs/EgressSource"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Sources"
+       }
+      },
+      "required": [
+       "profile",
+       "destinations",
+       "max_egress_bytes"
+      ],
+      "title": "EgressPolicy",
+      "type": "object"
+     },
+     "EgressSource": {
+      "additionalProperties": false,
+      "description": "A human-approved declaration of where an allowlisted host's content comes from.\n\nIt is part of the digest-bound plan and is recorded on the campaign receipt as a\ndeclaration. Tessera does not verify the license; it never makes outputs public.",
+      "properties": {
+       "host": {
+        "maxLength": 253,
+        "minLength": 1,
+        "title": "Host",
+        "type": "string"
+       },
+       "license": {
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9.+-]{0,127}$",
+        "title": "License",
+        "type": "string"
+       },
+       "source": {
+        "pattern": "^[\\x21-\\x7e]{1,2048}$",
+        "title": "Source",
+        "type": "string"
+       }
+      },
+      "required": [
+       "host",
+       "license",
+       "source"
+      ],
+      "title": "EgressSource",
+      "type": "object"
+     },
+     "EvaluationSpec": {
+      "additionalProperties": false,
+      "description": "An evaluation stage: it runs the spec's scorer image on custody inputs (ADR 0068).\n\n``final`` marks the stage the spec designates as final: no other stage may consume its\noutputs, so a score on a sealed partition can never feed back into selection. Only a\nfinal stage may declare ``holdout``. The scored values are the stage's ``metrics``.",
+      "properties": {
+       "final": {
+        "default": false,
+        "title": "Final",
+        "type": "boolean"
+       },
+       "holdout": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/HoldoutClaimSpec"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       }
+      },
+      "title": "EvaluationSpec",
+      "type": "object"
+     },
+     "EvidenceRowsSpec": {
+      "additionalProperties": false,
+      "description": "The pre-registered grid an ``evidence_rows`` output must fill exactly (ADR 0052).\n\nThe human approves the split lock, the variants, the seeds, the metrics (with their\nunits) and the partitions with the spec digest. The platform ingests the stage's rows only\nif they cover this grid with no gap and no extra cell, so a result can neither be\ncherry-picked nor padded after it is seen.",
+      "properties": {
+       "metrics": {
+        "maxProperties": 8,
+        "minProperties": 1,
+        "patternProperties": {
+         "^[a-z][a-z0-9_.]{0,63}$": {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+         }
+        },
+        "title": "Metrics",
+        "type": "object"
+       },
+       "partitions": {
+        "items": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "maxItems": 8,
+        "minItems": 1,
+        "title": "Partitions",
+        "type": "array"
+       },
+       "seeds": {
+        "items": {
+         "maximum": 9.223372036854776e+18,
+         "minimum": 0.0,
+         "type": "integer"
+        },
+        "maxItems": 64,
+        "minItems": 1,
+        "title": "Seeds",
+        "type": "array"
+       },
+       "split_lock_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Split Lock Id",
+        "type": "string"
+       },
+       "variants": {
+        "items": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "maxItems": 8,
+        "minItems": 1,
+        "title": "Variants",
+        "type": "array"
+       }
+      },
+      "required": [
+       "split_lock_id",
+       "variants",
+       "seeds",
+       "metrics",
+       "partitions"
+      ],
+      "title": "EvidenceRowsSpec",
+      "type": "object"
+     },
+     "ExperimentBinding": {
+      "additionalProperties": false,
+      "description": "A campaign spec's binding to a locked experiment version (ADR 0194).\n\n``role`` must equal the experiment's kind. A gate binding may name the stages (each with\n``gate_evidence``) the gate experiment governs. ``on_superseded`` is the admission policy when a\nnewer version of the experiment has been locked since: ``refuse`` (default) or ``allow``.",
+      "properties": {
+       "content_digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Content Digest",
+        "type": "string"
+       },
+       "experiment_id": {
+        "pattern": "^rexp_[0-9a-f]{32}$",
+        "title": "Experiment Id",
+        "type": "string"
+       },
+       "on_superseded": {
+        "default": "refuse",
+        "enum": [
+         "refuse",
+         "allow"
+        ],
+        "title": "On Superseded",
+        "type": "string"
+       },
+       "role": {
+        "enum": [
+         "plan",
+         "gate"
+        ],
+        "title": "Role",
+        "type": "string"
+       },
+       "stage_keys": {
+        "anyOf": [
+         {
+          "items": {
+           "maxLength": 128,
+           "minLength": 1,
+           "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Stage Keys"
+       }
+      },
+      "required": [
+       "experiment_id",
+       "content_digest",
+       "role"
+      ],
+      "title": "ExperimentBinding",
+      "type": "object"
+     },
+     "Fetch": {
+      "additionalProperties": false,
+      "properties": {
+       "max_bytes": {
+        "maximum": 8589934592.0,
+        "minimum": 1.0,
+        "title": "Max Bytes",
+        "type": "integer"
+       },
+       "sha256": {
+        "pattern": "^[a-f0-9]{64}$",
+        "title": "Sha256",
+        "type": "string"
+       },
+       "url": {
+        "maxLength": 512,
+        "title": "Url",
+        "type": "string"
+       }
+      },
+      "required": [
+       "url",
+       "sha256",
+       "max_bytes"
+      ],
+      "title": "Fetch",
+      "type": "object"
+     },
+     "FolderFile": {
+      "additionalProperties": false,
+      "description": "One file of an ``artifact_folder`` input: the producing stage's output, its declared\nrelative path (the mount is ``<input name>/<path>``) and its digest (ADR 0209).",
+      "properties": {
+       "output": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Output",
+        "type": "string"
+       },
+       "path": {
+        "maxLength": 4000,
+        "title": "Path",
+        "type": "string"
+       },
+       "sha256": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Sha256",
+        "type": "string"
+       }
+      },
+      "required": [
+       "output",
+       "path",
+       "sha256"
+      ],
+      "title": "FolderFile",
+      "type": "object"
+     },
+     "GateEvidenceSpec": {
+      "additionalProperties": false,
+      "description": "Pre-registered split lock, seed and metrics a stage's attempt is bound to (ADR 0049).\n\nThe human approves these with the spec digest, so a seed, partition or unit can never be\nrelabelled after results are seen. The split lock must already exist in the project.\n\nExactly one of ``split_lock_id`` (one fold) or ``split_lock_ids`` (a stage that measures\nevery fold: 2 to 64 ids, unique and ascending, so each set has one canonical form) is\nset. The absent one is omitted from the dump, so a single-lock spec keeps its digest.\nReaders use ``lock_ids``; ``anchor_lock_id`` is the first listed lock.\n\n``test_inputs`` (optional, single-lock stages only, 1 to 8 unique names) names the\nstage's snapshot inputs that hold this fold's test-window rows, for evaluation. Each is\nbounded by the fold's test end instead of its training end, and it is omitted from the\ndump when absent, so a spec that does not use it keeps its digest.",
+      "properties": {
+       "metrics": {
+        "items": {
+         "$ref": "#/$defs/GateMetricDeclaration"
+        },
+        "maxItems": 16,
+        "minItems": 1,
+        "title": "Metrics",
+        "type": "array"
+       },
+       "seed": {
+        "maximum": 9.223372036854776e+18,
+        "minimum": 0.0,
+        "title": "Seed",
+        "type": "integer"
+       },
+       "split_lock_id": {
+        "anyOf": [
+         {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Split Lock Id"
+       },
+       "split_lock_ids": {
+        "anyOf": [
+         {
+          "items": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          },
+          "maxItems": 64,
+          "minItems": 2,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Split Lock Ids"
+       },
+       "test_inputs": {
+        "anyOf": [
+         {
+          "items": {
+           "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+           "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Test Inputs"
+       }
+      },
+      "required": [
+       "seed",
+       "metrics"
+      ],
+      "title": "GateEvidenceSpec",
+      "type": "object"
+     },
+     "GateMetricDeclaration": {
+      "additionalProperties": false,
+      "description": "A stage metric (by name) that becomes a gate metric record on a pre-registered split.",
+      "properties": {
+       "name": {
+        "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "partition": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Partition",
+        "type": "string"
+       },
+       "unit": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Unit",
+        "type": "string"
+       }
+      },
+      "required": [
+       "name",
+       "partition",
+       "unit"
+      ],
+      "title": "GateMetricDeclaration",
+      "type": "object"
+     },
+     "HeavyRemoteRecord": {
+      "additionalProperties": false,
+      "properties": {
+       "added": {
+        "title": "Added",
+        "type": "boolean"
+       },
+       "cause": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Cause"
+       },
+       "data_class": {
+        "anyOf": [
+         {
+          "enum": [
+           "public",
+           "private_code_approved",
+           "private_derived"
+          ],
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Data Class"
+       },
+       "detail": {
+        "anyOf": [
+         {
+          "maxLength": 500,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Detail"
+       },
+       "labels": {
+        "anyOf": [
+         {
+          "items": {
+           "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+           "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Labels"
+       },
+       "max_exposure_cents": {
+        "anyOf": [
+         {
+          "maximum": 5000.0,
+          "minimum": 0.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Max Exposure Cents"
+       },
+       "profile": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Profile"
+       },
+       "provider": {
+        "pattern": "^[a-z][a-z0-9-]{0,63}$",
+        "title": "Provider",
+        "type": "string"
+       },
+       "reason": {
+        "pattern": "^[a-z][a-z0-9_]{0,63}$",
+        "title": "Reason",
+        "type": "string"
+       },
+       "signals": {
+        "items": {
+         "maxLength": 64,
+         "type": "string"
+        },
+        "maxItems": 16,
+        "title": "Signals",
+        "type": "array"
+       }
+      },
+      "required": [
+       "added",
+       "reason",
+       "provider",
+       "signals"
+      ],
+      "title": "HeavyRemoteRecord",
+      "type": "object"
+     },
+     "HoldoutClaimSpec": {
+      "additionalProperties": false,
+      "description": "A sealed partition the stage opens once (ADR 0068).\n\n``input`` names one of the stage's own inputs: a ``snapshot`` or ``artifact`` input whose\npinned digest equals ``partition_digest``. The platform records at most one claim per\n(project, ``partition_digest``, ``claim_scope``) and refuses every later one.",
+      "properties": {
+       "claim_scope": {
+        "pattern": "^[a-z0-9][a-z0-9._:/-]{0,127}$",
+        "title": "Claim Scope",
+        "type": "string"
+       },
+       "input": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Input",
+        "type": "string"
+       },
+       "partition_digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Partition Digest",
+        "type": "string"
+       }
+      },
+      "required": [
+       "input",
+       "partition_digest",
+       "claim_scope"
+      ],
+      "title": "HoldoutClaimSpec",
+      "type": "object"
+     },
+     "ImageFromSource": {
+      "additionalProperties": false,
+      "description": "A reference to the image a finished build stage's receipt reports (ADR 0123).\n\nAccepted only in a submit request, in place of a literal ``image``: submit resolves it, before\nthe spec is digested, to the predecessor's succeeded build-stage receipt (the provider-reported\n``produced_image``) and records ``image_resolved_from``. The stored spec never holds it. The\nresolved image is not thereby runnable: dispatch still checks it against the operator's\nworker ``--allowed-image`` and Salad profile allowlists.",
+      "properties": {
+       "campaign_id": {
+        "anyOf": [
+         {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Campaign Id"
+       },
+       "kind": {
+        "const": "receipt_image",
+        "title": "Kind",
+        "type": "string"
+       },
+       "predecessor": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Predecessor"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "stage"
+      ],
+      "title": "ImageFromSource",
+      "type": "object"
+     },
+     "ImageLineage": {
+      "additionalProperties": false,
+      "description": "Where a resolved ``image_from`` came from: the build stage and the receipt digest read.",
+      "properties": {
+       "campaign_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Campaign Id",
+        "type": "string"
+       },
+       "source_receipt_sha256": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Source Receipt Sha256",
+        "type": "string"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "campaign_id",
+       "stage",
+       "source_receipt_sha256"
+      ],
+      "title": "ImageLineage",
+      "type": "object"
+     },
+     "InputSnapshot": {
+      "additionalProperties": false,
+      "description": "A reviewed declaration that the workload expects a staged input snapshot.\n\n``snapshot_digest`` must equal the route's ``manifests.data`` (enforced by the\nexecution selection) and, for gpu_runtime_v1, the argv ``input:`` token; the\nruntime fetches and verifies against it. ``max_bytes`` is the reviewed cap on\nthe snapshot's total size.",
+      "properties": {
+       "kind": {
+        "const": "staged_snapshot",
+        "title": "Kind",
+        "type": "string"
+       },
+       "max_bytes": {
+        "maximum": 8589934592.0,
+        "minimum": 1.0,
+        "title": "Max Bytes",
+        "type": "integer"
+       },
+       "snapshot_digest": {
+        "pattern": "^[a-f0-9]{64}$",
+        "title": "Snapshot Digest",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "snapshot_digest",
+       "max_bytes"
+      ],
+      "title": "InputSnapshot",
+      "type": "object"
+     },
+     "MetricSpec": {
+      "additionalProperties": false,
+      "properties": {
+       "json_pointer": {
+        "maxLength": 512,
+        "pattern": "^(/[^/]*)*$",
+        "title": "Json Pointer",
+        "type": "string"
+       },
+       "maximum": {
+        "anyOf": [
+         {
+          "type": "number"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Maximum"
+       },
+       "minimum": {
+        "anyOf": [
+         {
+          "type": "number"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Minimum"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "path": {
+        "maxLength": 4000,
+        "title": "Path",
+        "type": "string"
+       },
+       "required": {
+        "anyOf": [
+         {
+          "type": "boolean"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Required"
+       }
+      },
+      "required": [
+       "name",
+       "path",
+       "json_pointer"
+      ],
+      "title": "MetricSpec",
+      "type": "object"
+     },
+     "OutputFile": {
+      "additionalProperties": false,
+      "properties": {
+       "max_bytes": {
+        "maximum": 67108864.0,
+        "minimum": 1.0,
+        "title": "Max Bytes",
+        "type": "integer"
+       },
+       "name": {
+        "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+        "title": "Name",
+        "type": "string"
+       }
+      },
+      "required": [
+       "name",
+       "max_bytes"
+      ],
+      "title": "OutputFile",
+      "type": "object"
+     },
+     "OutputSpec": {
+      "additionalProperties": false,
+      "properties": {
+       "evidence": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/EvidenceRowsSpec"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "kind": {
+        "default": "other",
+        "enum": [
+         "dataset",
+         "model",
+         "cache",
+         "metrics",
+         "code",
+         "log",
+         "evidence_rows",
+         "other"
+        ],
+        "title": "Kind",
+        "type": "string"
+       },
+       "max_bytes": {
+        "maximum": 1099511627776.0,
+        "minimum": 1.0,
+        "title": "Max Bytes",
+        "type": "integer"
+       },
+       "media_type": {
+        "anyOf": [
+         {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Media Type"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "path": {
+        "maxLength": 4000,
+        "title": "Path",
+        "type": "string"
+       }
+      },
+      "required": [
+       "name",
+       "path",
+       "max_bytes"
+      ],
+      "title": "OutputSpec",
+      "type": "object"
+     },
+     "PreflightCover": {
+      "additionalProperties": false,
+      "properties": {
+       "covers": {
+        "items": {
+         "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+         "type": "string"
+        },
+        "maxItems": 64,
+        "minItems": 1,
+        "title": "Covers",
+        "type": "array"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "stage",
+       "covers"
+      ],
+      "title": "PreflightCover",
+      "type": "object"
+     },
+     "PreflightExcluded": {
+      "additionalProperties": false,
+      "properties": {
+       "reason": {
+        "enum": [
+         "evaluation",
+         "sealed",
+         "build",
+         "upstream_excluded"
+        ],
+        "title": "Reason",
+        "type": "string"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "stage",
+       "reason"
+      ],
+      "title": "PreflightExcluded",
+      "type": "object"
+     },
+     "PreflightMark": {
+      "additionalProperties": false,
+      "description": "Marks a campaign as the preflight of another spec. Written by the derivation only; such a\ncampaign can never be scored: it may not declare seals, evaluation, gate evidence or roles,\nand its outputs may not be referenced by another campaign.",
+      "properties": {
+       "excluded": {
+        "default": [],
+        "items": {
+         "$ref": "#/$defs/PreflightExcluded"
+        },
+        "maxItems": 64,
+        "title": "Excluded",
+        "type": "array"
+       },
+       "seconds": {
+        "maximum": 900.0,
+        "minimum": 60.0,
+        "title": "Seconds",
+        "type": "integer"
+       },
+       "source_spec_digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Source Spec Digest",
+        "type": "string"
+       },
+       "stages": {
+        "items": {
+         "$ref": "#/$defs/PreflightCover"
+        },
+        "maxItems": 64,
+        "minItems": 1,
+        "title": "Stages",
+        "type": "array"
+       }
+      },
+      "required": [
+       "source_spec_digest",
+       "seconds",
+       "stages"
+      ],
+      "title": "PreflightMark",
+      "type": "object"
+     },
+     "PreflightPolicy": {
+      "additionalProperties": false,
+      "description": "A campaign that asks for a preflight (opt-in): it is admitted only after a preflight\ncampaign derived from its exact stored spec digest has succeeded. Each distinct stage type\nruns once for at most ``seconds`` with ``append_argv`` added to its argv, under a campaign cap\nof ``budget_cap_cents`` (counted against the same program budget as any campaign).",
+      "properties": {
+       "append_argv": {
+        "items": {
+         "maxLength": 4000,
+         "type": "string"
+        },
+        "maxItems": 16,
+        "title": "Append Argv",
+        "type": "array"
+       },
+       "budget_cap_cents": {
+        "default": 50,
+        "maximum": 5000.0,
+        "minimum": 1.0,
+        "title": "Budget Cap Cents",
+        "type": "integer"
+       },
+       "seconds": {
+        "default": 120,
+        "maximum": 900.0,
+        "minimum": 60.0,
+        "title": "Seconds",
+        "type": "integer"
+       },
+       "split_by_argv": {
+        "default": false,
+        "title": "Split By Argv",
+        "type": "boolean"
+       }
+      },
+      "title": "PreflightPolicy",
+      "type": "object"
+     },
+     "ProviderCandidate": {
+      "additionalProperties": false,
+      "description": "One more place a stage may run (ADR 0060). Approved with the spec digest.\n\n``max_exposure_cents`` is this candidate's cost estimate, held while it runs; absent, the\nstage's own ``max_exposure_cents`` is used. It may never exceed the stage's value, which\nstays the per-run cap a person approved.",
+      "properties": {
+       "max_exposure_cents": {
+        "anyOf": [
+         {
+          "maximum": 5000.0,
+          "minimum": 0.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Max Exposure Cents"
+       },
+       "provider": {
+        "pattern": "^[a-z][a-z0-9-]{0,63}$",
+        "title": "Provider",
+        "type": "string"
+       },
+       "provider_config": {
+        "additionalProperties": true,
+        "default": {},
+        "title": "Provider Config",
+        "type": "object"
+       },
+       "runtime": {
+        "pattern": "^[a-z][a-z0-9-]{0,63}$",
+        "title": "Runtime",
+        "type": "string"
+       }
+      },
+      "required": [
+       "provider",
+       "runtime"
+      ],
+      "title": "ProviderCandidate",
+      "type": "object"
+     },
+     "PublicArtifactSource": {
+      "additionalProperties": false,
+      "description": "Pinned public files fetched on the executing provider (ADR 0097).\n\n``redirect_hosts`` are the only other hosts a download may be redirected to (a content\nnetwork behind the pinned host); ``cache`` lets the provider keep the verified bytes by\ndigest so a rerun does not refetch (the digest is still verified on every use).",
+      "properties": {
+       "cache": {
+        "default": false,
+        "title": "Cache",
+        "type": "boolean"
+       },
+       "files": {
+        "items": {
+         "$ref": "#/$defs/PublicFile"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "title": "Files",
+        "type": "array"
+       },
+       "kind": {
+        "const": "public_artifact",
+        "title": "Kind",
+        "type": "string"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "redirect_hosts": {
+        "items": {
+         "maxLength": 253,
+         "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)*$",
+         "type": "string"
+        },
+        "maxItems": 8,
+        "title": "Redirect Hosts",
+        "type": "array"
+       }
+      },
+      "required": [
+       "kind",
+       "name",
+       "files"
+      ],
+      "title": "PublicArtifactSource",
+      "type": "object"
+     },
+     "PublicFile": {
+      "additionalProperties": false,
+      "properties": {
+       "max_bytes": {
+        "maximum": 8589934592.0,
+        "minimum": 1.0,
+        "title": "Max Bytes",
+        "type": "integer"
+       },
+       "name": {
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "sha256": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Sha256",
+        "type": "string"
+       },
+       "url": {
+        "maxLength": 2048,
+        "title": "Url",
+        "type": "string"
+       }
+      },
+      "required": [
+       "name",
+       "url",
+       "sha256",
+       "max_bytes"
+      ],
+      "title": "PublicFile",
+      "type": "object"
+     },
+     "ReceiptLineage": {
+      "additionalProperties": false,
+      "description": "Where a pinned artifact input came from (ADR 0080), recorded by submit.\n\n``predecessor`` is the chain name the author used (absent when the source campaign was\nnamed by id); ``source_receipt_sha256`` is the digest of the predecessor's terminal\nreceipt as read at submit. It is part of the spec the approver reviews.",
+      "properties": {
+       "predecessor": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Predecessor"
+       },
+       "source_receipt_sha256": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Source Receipt Sha256",
+        "type": "string"
+       }
+      },
+      "required": [
+       "source_receipt_sha256"
+      ],
+      "title": "ReceiptLineage",
+      "type": "object"
+     },
+     "ReceiptOutputSource": {
+      "additionalProperties": false,
+      "description": "A reference to an output a finished campaign's receipt lists (ADR 0080).\n\nAccepted only in a submit request: submit resolves it to a pinned ``artifact`` input\n(campaign id and sha256 read from the predecessor's succeeded receipt) before the spec\nis digested, stored or approved, so approval binds the exact bytes. Name the source\ncampaign by ``campaign_id`` or, within a submit that carries ``predecessors``, by the\n``predecessor`` name.",
+      "properties": {
+       "campaign_id": {
+        "anyOf": [
+         {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Campaign Id"
+       },
+       "kind": {
+        "const": "receipt_output",
+        "title": "Kind",
+        "type": "string"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "output": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Output",
+        "type": "string"
+       },
+       "predecessor": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Predecessor"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "name",
+       "stage",
+       "output"
+      ],
+      "title": "ReceiptOutputSource",
+      "type": "object"
+     },
+     "RetryPolicy": {
+      "additionalProperties": false,
+      "properties": {
+       "infra_exit_codes": {
+        "default": [
+         137
+        ],
+        "items": {
+         "maximum": 255.0,
+         "minimum": 1.0,
+         "type": "integer"
+        },
+        "maxItems": 8,
+        "minItems": 1,
+        "title": "Infra Exit Codes",
+        "type": "array"
+       },
+       "infra_retries": {
+        "default": 0,
+        "maximum": 3.0,
+        "minimum": 0.0,
+        "title": "Infra Retries",
+        "type": "integer"
+       },
+       "max_attempts": {
+        "default": 1,
+        "maximum": 5.0,
+        "minimum": 1.0,
+        "title": "Max Attempts",
+        "type": "integer"
+       },
+       "max_class_fallbacks": {
+        "default": 0,
+        "maximum": 4.0,
+        "minimum": 0.0,
+        "title": "Max Class Fallbacks",
+        "type": "integer"
+       },
+       "max_reallocation_retries": {
+        "default": 2,
+        "maximum": 3.0,
+        "minimum": 0.0,
+        "title": "Max Reallocation Retries",
+        "type": "integer"
+       },
+       "reroute_providers": {
+        "default": [],
+        "items": {
+         "pattern": "^[a-z][a-z0-9-]{0,63}$",
+         "type": "string"
+        },
+        "maxItems": 4,
+        "title": "Reroute Providers",
+        "type": "array"
+       },
+       "resource_limit_metrics": {
+        "default": [],
+        "items": {
+         "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+         "type": "string"
+        },
+        "maxItems": 4,
+        "title": "Resource Limit Metrics",
+        "type": "array"
+       },
+       "retry_salad_stopped_no_output": {
+        "default": false,
+        "title": "Retry Salad Stopped No Output",
+        "type": "boolean"
+       },
+       "startup_retries": {
+        "default": 0,
+        "maximum": 3.0,
+        "minimum": 0.0,
+        "title": "Startup Retries",
+        "type": "integer"
+       },
+       "transient_exit_codes": {
+        "default": [],
+        "items": {
+         "maximum": 255.0,
+         "minimum": 1.0,
+         "type": "integer"
+        },
+        "maxItems": 16,
+        "title": "Transient Exit Codes",
+        "type": "array"
+       },
+       "wait_for_person_on_declined_review": {
+        "default": false,
+        "title": "Wait For Person On Declined Review",
+        "type": "boolean"
+       }
+      },
+      "title": "RetryPolicy",
+      "type": "object"
+     },
+     "SaladBriefTemplate": {
+      "additionalProperties": false,
+      "description": "Program brief fields a spec supplies; the runner fills compute and source ids.",
+      "properties": {
+       "dataset_recommendation": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Dataset Recommendation",
+        "type": "string"
+       },
+       "failure_gate": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Failure Gate",
+        "type": "string"
+       },
+       "hypothesis": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Hypothesis",
+        "type": "string"
+       },
+       "metric_recommendation": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Metric Recommendation",
+        "type": "string"
+       },
+       "objective": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Objective",
+        "type": "string"
+       },
+       "provenance_policy": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Provenance Policy",
+        "type": "string"
+       },
+       "representation_recommendation": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Representation Recommendation",
+        "type": "string"
+       },
+       "split_recommendation": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Split Recommendation",
+        "type": "string"
+       },
+       "stop_gate": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Stop Gate",
+        "type": "string"
+       },
+       "success_gate": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Success Gate",
+        "type": "string"
+       },
+       "target_domain": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Target Domain",
+        "type": "string"
+       },
+       "uncertainty": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Uncertainty",
+        "type": "string"
+       }
+      },
+      "required": [
+       "objective",
+       "hypothesis",
+       "success_gate",
+       "failure_gate",
+       "stop_gate",
+       "target_domain",
+       "provenance_policy",
+       "dataset_recommendation",
+       "representation_recommendation",
+       "split_recommendation",
+       "metric_recommendation",
+       "uncertainty"
+      ],
+      "title": "SaladBriefTemplate",
+      "type": "object"
+     },
+     "SaladGateTemplate": {
+      "additionalProperties": false,
+      "description": "Version-2 bound gate fields; the runner fills every id, split and variant binding.",
+      "properties": {
+       "allowed_sources": {
+        "default": [
+         "derived"
+        ],
+        "items": {
+         "enum": [
+          "derived",
+          "human_entered"
+         ],
+         "type": "string"
+        },
+        "maxItems": 2,
+        "minItems": 1,
+        "title": "Allowed Sources",
+        "type": "array"
+       },
+       "category": {
+        "enum": [
+         "teacher_imitation",
+         "experimental_ground_truth",
+         "scaffold_ood",
+         "counterfactual_direction",
+         "calibration",
+         "capability_retention",
+         "few_shot_curve",
+         "ingredient_holdout",
+         "family_holdout",
+         "domain_holdout",
+         "leakage_check"
+        ],
+        "title": "Category",
+        "type": "string"
+       },
+       "comparison": {
+        "enum": [
+         "ge",
+         "gt",
+         "le",
+         "lt",
+         "eq"
+        ],
+        "title": "Comparison",
+        "type": "string"
+       },
+       "metric": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Metric",
+        "type": "string"
+       },
+       "minimum_replicates": {
+        "maximum": 1000.0,
+        "minimum": 2.0,
+        "title": "Minimum Replicates",
+        "type": "integer"
+       },
+       "minimum_samples": {
+        "maximum": 1000000000.0,
+        "minimum": 1.0,
+        "title": "Minimum Samples",
+        "type": "integer"
+       },
+       "procedure": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Procedure",
+        "type": "string"
+       },
+       "statistic": {
+        "enum": [
+         "mean",
+         "ci_low",
+         "ci_high"
+        ],
+        "title": "Statistic",
+        "type": "string"
+       },
+       "threshold": {
+        "title": "Threshold",
+        "type": "number"
+       },
+       "unit": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Unit",
+        "type": "string"
+       }
+      },
+      "required": [
+       "category",
+       "metric",
+       "unit",
+       "procedure",
+       "comparison",
+       "threshold",
+       "statistic",
+       "minimum_replicates",
+       "minimum_samples"
+      ],
+      "title": "SaladGateTemplate",
+      "type": "object"
+     },
+     "SaladProgramTemplate": {
+      "additionalProperties": false,
+      "properties": {
+       "brief": {
+        "$ref": "#/$defs/SaladBriefTemplate"
+       },
+       "gate": {
+        "$ref": "#/$defs/SaladGateTemplate"
+       },
+       "outcome": {
+        "maxLength": 64,
+        "minLength": 1,
+        "pattern": "^[a-z][a-z0-9_]{0,63}$",
+        "title": "Outcome",
+        "type": "string"
+       },
+       "source": {
+        "$ref": "#/$defs/SaladSourceTemplate"
+       }
+      },
+      "required": [
+       "outcome",
+       "brief",
+       "source",
+       "gate"
+      ],
+      "title": "SaladProgramTemplate",
+      "type": "object"
+     },
+     "SaladSourceTemplate": {
+      "additionalProperties": false,
+      "properties": {
+       "content_digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Content Digest",
+        "type": "string"
+       },
+       "locator": {
+        "anyOf": [
+         {
+          "maxLength": 1000,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Locator"
+       },
+       "quoted_passage": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Quoted Passage",
+        "type": "string"
+       },
+       "uri": {
+        "maxLength": 2000,
+        "minLength": 1,
+        "title": "Uri",
+        "type": "string"
+       }
+      },
+      "required": [
+       "uri",
+       "quoted_passage",
+       "content_digest"
+      ],
+      "title": "SaladSourceTemplate",
+      "type": "object"
+     },
+     "SaladStageSpec": {
+      "additionalProperties": false,
+      "description": "Salad-specific stage fields; every policy value comes from the operator profile.",
+      "properties": {
+       "adapted": {
+        "default": false,
+        "title": "Adapted",
+        "type": "boolean"
+       },
+       "alternate_profiles": {
+        "anyOf": [
+         {
+          "items": {
+           "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+           "type": "string"
+          },
+          "maxItems": 4,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Alternate Profiles"
+       },
+       "gpu": {
+        "default": true,
+        "title": "Gpu",
+        "type": "boolean"
+       },
+       "grant_ttl_seconds": {
+        "default": 21600,
+        "maximum": 43200.0,
+        "minimum": 3600.0,
+        "title": "Grant Ttl Seconds",
+        "type": "integer"
+       },
+       "profile": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Profile",
+        "type": "string"
+       },
+       "program": {
+        "$ref": "#/$defs/SaladProgramTemplate"
+       },
+       "worker_principal_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Worker Principal Id",
+        "type": "string"
+       },
+       "workload": {
+        "$ref": "#/$defs/WorkloadContractV1"
+       }
+      },
+      "required": [
+       "profile",
+       "worker_principal_id",
+       "workload",
+       "program"
+      ],
+      "title": "SaladStageSpec",
+      "type": "object"
+     },
+     "SealSpec": {
+      "additionalProperties": false,
+      "description": "Data a v2 spec seals for one role (ADR 0164).\n\nName exactly one target: ``digest``, the pinned digest of a ``snapshot`` or ``artifact``\ninput (sealed wherever any stage mounts it), or ``stage`` and ``output``, one output of a\nstage in this spec. Only a stage whose ``roles`` include ``role`` may mount the sealed data\nor anything derived from it inside the spec; parsing refuses every other stage.",
+      "properties": {
+       "digest": {
+        "anyOf": [
+         {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Digest"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "output": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Output"
+       },
+       "role": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Role",
+        "type": "string"
+       },
+       "stage": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Stage"
+       }
+      },
+      "required": [
+       "name",
+       "role"
+      ],
+      "title": "SealSpec",
+      "type": "object"
+     },
+     "SnapshotSource": {
+      "additionalProperties": false,
+      "properties": {
+       "data_class": {
+        "enum": [
+         "public",
+         "private_derived"
+        ],
+        "title": "Data Class",
+        "type": "string"
+       },
+       "digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Digest",
+        "type": "string"
+       },
+       "kind": {
+        "const": "snapshot",
+        "title": "Kind",
+        "type": "string"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "snapshot_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Snapshot Id",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "name",
+       "snapshot_id",
+       "digest",
+       "data_class"
+      ],
+      "title": "SnapshotSource",
+      "type": "object"
+     },
+     "StageOutputSource": {
+      "additionalProperties": false,
+      "properties": {
+       "kind": {
+        "const": "stage",
+        "title": "Kind",
+        "type": "string"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "outputs": {
+        "items": {
+         "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+         "type": "string"
+        },
+        "maxItems": 128,
+        "minItems": 1,
+        "title": "Outputs",
+        "type": "array"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "name",
+       "stage",
+       "outputs"
+      ],
+      "title": "StageOutputSource",
+      "type": "object"
+     },
+     "StageSource": {
+      "additionalProperties": false,
+      "properties": {
+       "kind": {
+        "const": "stage",
+        "title": "Kind",
+        "type": "string"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "paths": {
+        "items": {
+         "maxLength": 4000,
+         "type": "string"
+        },
+        "maxItems": 128,
+        "minItems": 1,
+        "title": "Paths",
+        "type": "array"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "name",
+       "stage",
+       "paths"
+      ],
+      "title": "StageSource",
+      "type": "object"
+     },
+     "StageSpec": {
+      "additionalProperties": false,
+      "properties": {
+       "argv": {
+        "items": {
+         "maxLength": 4000,
+         "type": "string"
+        },
+        "maxItems": 128,
+        "minItems": 1,
+        "title": "Argv",
+        "type": "array"
+       },
+       "backend": {
+        "enum": [
+         "docker-local-cpu-v1",
+         "salad-gpu-v1"
+        ],
+        "title": "Backend",
+        "type": "string"
+       },
+       "completion": {
+        "default": [],
+        "items": {
+         "$ref": "#/$defs/CompletionCheck"
+        },
+        "maxItems": 8,
+        "title": "Completion",
+        "type": "array"
+       },
+       "egress": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/EgressPolicy"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "env": {
+        "anyOf": [
+         {
+          "additionalProperties": {
+           "maxLength": 4000,
+           "type": "string"
+          },
+          "type": "object"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Env"
+       },
+       "grant_ttl_seconds": {
+        "default": 900,
+        "maximum": 43200.0,
+        "minimum": 60.0,
+        "title": "Grant Ttl Seconds",
+        "type": "integer"
+       },
+       "image": {
+        "maxLength": 330,
+        "pattern": "^[a-z0-9][a-z0-9._/:-]{0,254}@sha256:[0-9a-f]{64}$",
+        "title": "Image",
+        "type": "string"
+       },
+       "inputs": {
+        "items": {
+         "discriminator": {
+          "mapping": {
+           "snapshot": "#/$defs/SnapshotSource",
+           "stage": "#/$defs/StageSource"
+          },
+          "propertyName": "kind"
+         },
+         "oneOf": [
+          {
+           "$ref": "#/$defs/SnapshotSource"
+          },
+          {
+           "$ref": "#/$defs/StageSource"
+          }
+         ]
+        },
+        "maxItems": 8,
+        "minItems": 1,
+        "title": "Inputs",
+        "type": "array"
+       },
+       "key": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Key",
+        "type": "string"
+       },
+       "max_duration_seconds": {
+        "maximum": 86400.0,
+        "minimum": 1.0,
+        "title": "Max Duration Seconds",
+        "type": "integer"
+       },
+       "max_exposure_cents": {
+        "default": 0,
+        "maximum": 5000.0,
+        "minimum": 0.0,
+        "title": "Max Exposure Cents",
+        "type": "integer"
+       },
+       "max_output_bytes": {
+        "maximum": 1099511627776.0,
+        "minimum": 1.0,
+        "title": "Max Output Bytes",
+        "type": "integer"
+       },
+       "metrics": {
+        "default": [],
+        "items": {
+         "$ref": "#/$defs/MetricSpec"
+        },
+        "maxItems": 16,
+        "title": "Metrics",
+        "type": "array"
+       },
+       "output_data_class": {
+        "const": "private_derived",
+        "default": "private_derived",
+        "title": "Output Data Class",
+        "type": "string"
+       },
+       "output_paths": {
+        "items": {
+         "maxLength": 4000,
+         "type": "string"
+        },
+        "maxItems": 128,
+        "minItems": 1,
+        "title": "Output Paths",
+        "type": "array"
+       },
+       "retry": {
+        "$ref": "#/$defs/RetryPolicy",
+        "default": {
+         "max_attempts": 1,
+         "transient_exit_codes": []
+        }
+       },
+       "salad": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/SaladStageSpec"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "scratch_bytes": {
+        "anyOf": [
+         {
+          "maximum": 68719476736.0,
+          "minimum": 1048576.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Scratch Bytes"
+       },
+       "stop_when": {
+        "default": [],
+        "items": {
+         "$ref": "#/$defs/StopRule"
+        },
+        "maxItems": 8,
+        "title": "Stop When",
+        "type": "array"
+       }
+      },
+      "required": [
+       "key",
+       "backend",
+       "image",
+       "argv",
+       "output_paths",
+       "max_output_bytes",
+       "max_duration_seconds",
+       "inputs"
+      ],
+      "title": "StageSpec",
+      "type": "object"
+     },
+     "StageV2": {
+      "additionalProperties": false,
+      "properties": {
+       "alternate_providers": {
+        "anyOf": [
+         {
+          "items": {
+           "$ref": "#/$defs/ProviderCandidate"
+          },
+          "maxItems": 4,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Alternate Providers"
+       },
+       "argv": {
+        "items": {
+         "maxLength": 4000,
+         "type": "string"
+        },
+        "maxItems": 128,
+        "minItems": 1,
+        "title": "Argv",
+        "type": "array"
+       },
+       "build": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/BuildSpec"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "checkpoint_every_seconds": {
+        "anyOf": [
+         {
+          "maximum": 3600.0,
+          "minimum": 60.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Checkpoint Every Seconds"
+       },
+       "code_input": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Code Input"
+       },
+       "completion": {
+        "default": [],
+        "items": {
+         "$ref": "#/$defs/CompletionCheck"
+        },
+        "maxItems": 8,
+        "title": "Completion",
+        "type": "array"
+       },
+       "egress": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/EgressPolicy"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "env": {
+        "anyOf": [
+         {
+          "additionalProperties": {
+           "maxLength": 4000,
+           "type": "string"
+          },
+          "type": "object"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Env"
+       },
+       "evaluation": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/EvaluationSpec"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "expected_duration_seconds": {
+        "anyOf": [
+         {
+          "maximum": 604800.0,
+          "minimum": 1.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Expected Duration Seconds"
+       },
+       "gate_evidence": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/GateEvidenceSpec"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "grant_ttl_seconds": {
+        "default": 900,
+        "maximum": 43200.0,
+        "minimum": 60.0,
+        "title": "Grant Ttl Seconds",
+        "type": "integer"
+       },
+       "heavy_remote_candidate": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/HeavyRemoteRecord"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "image": {
+        "anyOf": [
+         {
+          "maxLength": 330,
+          "pattern": "^[a-z0-9][a-z0-9._/:-]{0,254}@sha256:[0-9a-f]{64}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Image"
+       },
+       "image_from": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/ImageFromSource"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "image_resolved_from": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/ImageLineage"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "inputs": {
+        "items": {
+         "discriminator": {
+          "mapping": {
+           "artifact": "#/$defs/ArtifactSource",
+           "artifact_folder": "#/$defs/ArtifactFolderSource",
+           "public_artifact": "#/$defs/PublicArtifactSource",
+           "receipt_output": "#/$defs/ReceiptOutputSource",
+           "snapshot": "#/$defs/SnapshotSource",
+           "stage": "#/$defs/StageOutputSource"
+          },
+          "propertyName": "kind"
+         },
+         "oneOf": [
+          {
+           "$ref": "#/$defs/SnapshotSource"
+          },
+          {
+           "$ref": "#/$defs/StageOutputSource"
+          },
+          {
+           "$ref": "#/$defs/ArtifactSource"
+          },
+          {
+           "$ref": "#/$defs/ArtifactFolderSource"
+          },
+          {
+           "$ref": "#/$defs/ReceiptOutputSource"
+          },
+          {
+           "$ref": "#/$defs/PublicArtifactSource"
+          }
+         ]
+        },
+        "maxItems": 9,
+        "minItems": 1,
+        "title": "Inputs",
+        "type": "array"
+       },
+       "key": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Key",
+        "type": "string"
+       },
+       "max_duration_seconds": {
+        "maximum": 86400.0,
+        "minimum": 1.0,
+        "title": "Max Duration Seconds",
+        "type": "integer"
+       },
+       "max_exposure_cents": {
+        "default": 0,
+        "maximum": 5000.0,
+        "minimum": 0.0,
+        "title": "Max Exposure Cents",
+        "type": "integer"
+       },
+       "memory_bytes": {
+        "anyOf": [
+         {
+          "maximum": 2199023255552.0,
+          "minimum": 1048576.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Memory Bytes"
+       },
+       "metrics": {
+        "default": [],
+        "items": {
+         "$ref": "#/$defs/MetricSpec"
+        },
+        "maxItems": 16,
+        "title": "Metrics",
+        "type": "array"
+       },
+       "on_stage_failure": {
+        "anyOf": [
+         {
+          "enum": [
+           "continue",
+           "stop"
+          ],
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "On Stage Failure"
+       },
+       "outputs": {
+        "items": {
+         "$ref": "#/$defs/OutputSpec"
+        },
+        "maxItems": 128,
+        "minItems": 1,
+        "title": "Outputs",
+        "type": "array"
+       },
+       "placement_tags": {
+        "anyOf": [
+         {
+          "items": {
+           "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+           "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Placement Tags"
+       },
+       "provider": {
+        "pattern": "^[a-z][a-z0-9-]{0,63}$",
+        "title": "Provider",
+        "type": "string"
+       },
+       "provider_config": {
+        "additionalProperties": true,
+        "default": {},
+        "title": "Provider Config",
+        "type": "object"
+       },
+       "retry": {
+        "$ref": "#/$defs/RetryPolicy",
+        "default": {
+         "max_attempts": 1,
+         "transient_exit_codes": []
+        }
+       },
+       "roles": {
+        "anyOf": [
+         {
+          "items": {
+           "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+           "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Roles"
+       },
+       "runtime": {
+        "pattern": "^[a-z][a-z0-9-]{0,63}$",
+        "title": "Runtime",
+        "type": "string"
+       },
+       "scratch_bytes": {
+        "anyOf": [
+         {
+          "maximum": 68719476736.0,
+          "minimum": 1048576.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Scratch Bytes"
+       },
+       "send_classes": {
+        "anyOf": [
+         {
+          "items": {
+           "enum": [
+            "public",
+            "private_code_approved",
+            "private_derived"
+           ],
+           "type": "string"
+          },
+          "maxItems": 3,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Send Classes"
+       },
+       "stop_when": {
+        "default": [],
+        "items": {
+         "$ref": "#/$defs/StopRule"
+        },
+        "maxItems": 8,
+        "title": "Stop When",
+        "type": "array"
+       }
+      },
+      "required": [
+       "key",
+       "provider",
+       "runtime",
+       "argv",
+       "max_duration_seconds",
+       "inputs",
+       "outputs"
+      ],
+      "title": "StageV2",
+      "type": "object"
+     },
+     "StopRule": {
+      "additionalProperties": false,
+      "properties": {
+       "metric": {
+        "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+        "title": "Metric",
+        "type": "string"
+       },
+       "op": {
+        "enum": [
+         "lt",
+         "le",
+         "gt",
+         "ge",
+         "eq"
+        ],
+        "title": "Op",
+        "type": "string"
+       },
+       "value": {
+        "title": "Value",
+        "type": "number"
+       }
+      },
+      "required": [
+       "metric",
+       "op",
+       "value"
+      ],
+      "title": "StopRule",
+      "type": "object"
+     },
+     "WorkloadContractV1": {
+      "additionalProperties": false,
+      "properties": {
+       "argv_template": {
+        "items": {
+         "maxLength": 256,
+         "minLength": 1,
+         "pattern": "^[\\x20-\\x7e]+$",
+         "type": "string"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "title": "Argv Template",
+        "type": "array"
+       },
+       "contract": {
+        "const": "tessera.salad.workload.v1",
+        "title": "Contract",
+        "type": "string"
+       },
+       "custody_host": {
+        "maxLength": 64,
+        "minLength": 1,
+        "title": "Custody Host",
+        "type": "string"
+       },
+       "egress": {
+        "$ref": "#/$defs/Egress"
+       },
+       "env": {
+        "additionalProperties": {
+         "type": "string"
+        },
+        "title": "Env",
+        "type": "object"
+       },
+       "input": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/InputSnapshot"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "outputs": {
+        "items": {
+         "$ref": "#/$defs/OutputFile"
+        },
+        "maxItems": 16,
+        "minItems": 1,
+        "title": "Outputs",
+        "type": "array"
+       },
+       "runtime": {
+        "anyOf": [
+         {
+          "const": "gpu_runtime_v1",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Runtime"
+       },
+       "workload_seconds": {
+        "maximum": 3600.0,
+        "minimum": 1.0,
+        "title": "Workload Seconds",
+        "type": "integer"
+       }
+      },
+      "required": [
+       "contract",
+       "argv_template",
+       "env",
+       "workload_seconds",
+       "outputs",
+       "egress",
+       "custody_host"
+      ],
+      "title": "WorkloadContractV1",
+      "type": "object"
+     }
+    },
+    "additionalProperties": false,
+    "properties": {
+     "predecessors": {
+      "maxProperties": 16,
+      "patternProperties": {
+       "^[a-z][a-z0-9_-]{0,31}$": {
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+       }
+      },
+      "title": "Predecessors",
+      "type": "object"
+     },
+     "spec": {
+      "discriminator": {
+       "mapping": {
+        "1": "#/$defs/CampaignSpec",
+        "2": "#/$defs/CampaignSpecV2"
+       },
+       "propertyName": "version"
+      },
+      "oneOf": [
+       {
+        "$ref": "#/$defs/CampaignSpec"
+       },
+       {
+        "$ref": "#/$defs/CampaignSpecV2"
+       }
+      ],
+      "title": "Spec"
      }
     },
     "required": [
-     "project_id",
-     "body"
+     "spec"
     ],
     "type": "object"
    },
@@ -31004,22 +33849,155 @@
    "idempotency_key_required": true,
    "idempotent": true,
    "input_schema": {
-    "properties": {
-     "body": {
-      "$ref": "#/$defs/SubmitReviewJob"
+    "$defs": {
+     "CodeReviewSubject": {
+      "additionalProperties": false,
+      "description": "A content-addressed code snapshot (or base..head diff) and a pinned rubric (ADR 0092).\n\nOnly digests: code and rubric text never reach control.",
+      "properties": {
+       "base_digest": {
+        "anyOf": [
+         {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Base Digest"
+       },
+       "head_digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Head Digest",
+        "type": "string"
+       },
+       "mode": {
+        "enum": [
+         "snapshot",
+         "diff"
+        ],
+        "title": "Mode",
+        "type": "string"
+       },
+       "rubric_digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Rubric Digest",
+        "type": "string"
+       }
+      },
+      "required": [
+       "mode",
+       "head_digest",
+       "rubric_digest"
+      ],
+      "title": "CodeReviewSubject",
+      "type": "object"
      },
-     "project_id": {
-      "title": "Project Id",
+     "ReviewInput": {
+      "additionalProperties": false,
+      "properties": {
+       "digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Digest",
+        "type": "string"
+       },
+       "snapshot_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Snapshot Id",
+        "type": "string"
+       }
+      },
+      "required": [
+       "snapshot_id",
+       "digest"
+      ],
+      "title": "ReviewInput",
+      "type": "object"
+     }
+    },
+    "additionalProperties": false,
+    "properties": {
+     "budget_cents": {
+      "maximum": 10000.0,
+      "minimum": 0.0,
+      "title": "Budget Cents",
+      "type": "integer"
+     },
+     "code_review": {
+      "anyOf": [
+       {
+        "$ref": "#/$defs/CodeReviewSubject"
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "destination_id": {
+      "maxLength": 200,
+      "minLength": 1,
+      "title": "Destination Id",
+      "type": "string"
+     },
+     "egress": {
+      "default": "none",
+      "enum": [
+       "none",
+       "model_runtime"
+      ],
+      "title": "Egress",
+      "type": "string"
+     },
+     "inputs": {
+      "items": {
+       "$ref": "#/$defs/ReviewInput"
+      },
+      "maxItems": 16,
+      "minItems": 1,
+      "title": "Inputs",
+      "type": "array"
+     },
+     "kind": {
+      "enum": [
+       "plan_review",
+       "dataset_scout",
+       "technique_scout",
+       "pre_gate_review",
+       "code_review"
+      ],
+      "title": "Kind",
+      "type": "string"
+     },
+     "prompt_digest": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Prompt Digest",
+      "type": "string"
+     },
+     "tier": {
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "title": "Tier",
+      "type": "string"
+     },
+     "title": {
+      "maxLength": 200,
+      "minLength": 1,
+      "title": "Title",
       "type": "string"
      }
     },
     "required": [
-     "project_id",
-     "body"
+     "kind",
+     "title",
+     "inputs",
+     "prompt_digest",
+     "destination_id",
+     "tier",
+     "budget_cents"
     ],
     "type": "object"
    },
-   "loop_callable": false,
+   "loop_callable": true,
    "mcp_input_schema": {
     "$defs": {
      "CodeReviewSubject": {
@@ -31205,6 +34183,7 @@
    "permission": "propose",
    "preview_commit": false,
    "refusal_codes": [
+    "agent_cap_model_day",
     "forbidden",
     "invalid",
     "invalid_request",
@@ -31222,18 +34201,3034 @@
    "idempotency_key_required": false,
    "idempotent": true,
    "input_schema": {
-    "properties": {
-     "body": {
-      "$ref": "#/$defs/SubmitCampaign"
+    "$defs": {
+     "ArtifactFolderSource": {
+      "additionalProperties": false,
+      "description": "Several outputs of one stage of a finished campaign, pinned under one input name (ADR 0209).\n\nThe folder mounts each file at ``<name>/<path>``, exactly the layout a ``stage`` input that\nreads several outputs had. Every file is resolved like an ``artifact`` input (succeeded\nattempt listed by a terminal receipt, custody-released and retained manifest, that sha256)\nand its ``path`` must equal the producing stage's declared output path. Always\n``private_derived``. A single output is pinned as an ordinary ``artifact`` input instead.",
+      "properties": {
+       "campaign_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Campaign Id",
+        "type": "string"
+       },
+       "files": {
+        "items": {
+         "$ref": "#/$defs/FolderFile"
+        },
+        "maxItems": 128,
+        "minItems": 2,
+        "title": "Files",
+        "type": "array"
+       },
+       "kind": {
+        "const": "artifact_folder",
+        "title": "Kind",
+        "type": "string"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "name",
+       "campaign_id",
+       "stage",
+       "files"
+      ],
+      "title": "ArtifactFolderSource",
+      "type": "object"
      },
-     "project_id": {
-      "title": "Project Id",
-      "type": "string"
+     "ArtifactSource": {
+      "additionalProperties": false,
+      "properties": {
+       "campaign_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Campaign Id",
+        "type": "string"
+       },
+       "data_class": {
+        "default": "private_derived",
+        "enum": [
+         "public",
+         "private_derived"
+        ],
+        "title": "Data Class",
+        "type": "string"
+       },
+       "kind": {
+        "const": "artifact",
+        "title": "Kind",
+        "type": "string"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "output": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Output",
+        "type": "string"
+       },
+       "resolved_from": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/ReceiptLineage"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "sha256": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Sha256",
+        "type": "string"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "name",
+       "campaign_id",
+       "stage",
+       "output",
+       "sha256"
+      ],
+      "title": "ArtifactSource",
+      "type": "object"
+     },
+     "BuildSpec": {
+      "additionalProperties": false,
+      "description": "What an image-build stage builds (ADR 0123).",
+      "properties": {
+       "base_images": {
+        "items": {
+         "maxLength": 330,
+         "pattern": "^[a-z0-9][a-z0-9._/:-]{0,254}@sha256:[0-9a-f]{64}$",
+         "type": "string"
+        },
+        "maxItems": 8,
+        "minItems": 1,
+        "title": "Base Images",
+        "type": "array"
+       },
+       "context_input": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Context Input",
+        "type": "string"
+       },
+       "dockerfile": {
+        "default": "Dockerfile",
+        "maxLength": 200,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,198}$",
+        "title": "Dockerfile",
+        "type": "string"
+       },
+       "max_transfer_bytes": {
+        "default": 2147483648,
+        "maximum": 2147483648.0,
+        "minimum": 1.0,
+        "title": "Max Transfer Bytes",
+        "type": "integer"
+       },
+       "push": {
+        "default": true,
+        "title": "Push",
+        "type": "boolean"
+       },
+       "repository": {
+        "maxLength": 255,
+        "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]{1,5})?/[a-z0-9]+(?:[._/-][a-z0-9]+)*$",
+        "title": "Repository",
+        "type": "string"
+       }
+      },
+      "required": [
+       "context_input",
+       "base_images",
+       "repository"
+      ],
+      "title": "BuildSpec",
+      "type": "object"
+     },
+     "CampaignSpec": {
+      "additionalProperties": false,
+      "description": "Spec version 1: unchanged shape and digests (ADR 0038).",
+      "properties": {
+       "budget_cap_cents": {
+        "default": 2500,
+        "maximum": 5000.0,
+        "minimum": 0.0,
+        "title": "Budget Cap Cents",
+        "type": "integer"
+       },
+       "currency": {
+        "const": "USD",
+        "default": "USD",
+        "title": "Currency",
+        "type": "string"
+       },
+       "deadline_seconds": {
+        "maximum": 604800.0,
+        "minimum": 60.0,
+        "title": "Deadline Seconds",
+        "type": "integer"
+       },
+       "max_parallel_stages": {
+        "anyOf": [
+         {
+          "maximum": 64.0,
+          "minimum": 1.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Max Parallel Stages"
+       },
+       "name": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Name",
+        "type": "string"
+       },
+       "stages": {
+        "items": {
+         "$ref": "#/$defs/StageSpec"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "title": "Stages",
+        "type": "array"
+       },
+       "version": {
+        "const": 1,
+        "title": "Version",
+        "type": "integer"
+       },
+       "worker_principal_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Worker Principal Id",
+        "type": "string"
+       }
+      },
+      "required": [
+       "version",
+       "name",
+       "deadline_seconds",
+       "worker_principal_id",
+       "stages"
+      ],
+      "title": "CampaignSpec",
+      "type": "object"
+     },
+     "CampaignSpecV2": {
+      "additionalProperties": false,
+      "properties": {
+       "as_of": {
+        "anyOf": [
+         {
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "As Of"
+       },
+       "budget_cap_cents": {
+        "default": 2500,
+        "maximum": 5000.0,
+        "minimum": 0.0,
+        "title": "Budget Cap Cents",
+        "type": "integer"
+       },
+       "config_digest": {
+        "anyOf": [
+         {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Config Digest"
+       },
+       "currency": {
+        "const": "USD",
+        "default": "USD",
+        "title": "Currency",
+        "type": "string"
+       },
+       "deadline_seconds": {
+        "maximum": 604800.0,
+        "minimum": 60.0,
+        "title": "Deadline Seconds",
+        "type": "integer"
+       },
+       "experiments": {
+        "anyOf": [
+         {
+          "items": {
+           "$ref": "#/$defs/ExperimentBinding"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Experiments"
+       },
+       "forbid_providers": {
+        "default": [],
+        "items": {
+         "pattern": "^[a-z][a-z0-9-]{0,63}$",
+         "type": "string"
+        },
+        "maxItems": 16,
+        "title": "Forbid Providers",
+        "type": "array"
+       },
+       "max_parallel_stages": {
+        "anyOf": [
+         {
+          "maximum": 64.0,
+          "minimum": 1.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Max Parallel Stages"
+       },
+       "module_digest": {
+        "anyOf": [
+         {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Module Digest"
+       },
+       "module_id": {
+        "anyOf": [
+         {
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Module Id"
+       },
+       "name": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Name",
+        "type": "string"
+       },
+       "not_before": {
+        "anyOf": [
+         {
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Not Before"
+       },
+       "on_stage_failure": {
+        "anyOf": [
+         {
+          "enum": [
+           "continue",
+           "stop"
+          ],
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "On Stage Failure"
+       },
+       "preflight": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/PreflightPolicy"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "preflight_of": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/PreflightMark"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "seals": {
+        "anyOf": [
+         {
+          "items": {
+           "$ref": "#/$defs/SealSpec"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Seals"
+       },
+       "stages": {
+        "items": {
+         "$ref": "#/$defs/StageV2"
+        },
+        "maxItems": 64,
+        "minItems": 1,
+        "title": "Stages",
+        "type": "array"
+       },
+       "version": {
+        "const": 2,
+        "title": "Version",
+        "type": "integer"
+       }
+      },
+      "required": [
+       "version",
+       "name",
+       "deadline_seconds",
+       "stages"
+      ],
+      "title": "CampaignSpecV2",
+      "type": "object"
+     },
+     "CompletionCheck": {
+      "additionalProperties": false,
+      "description": "ADR 0239: one clause of a stage's completion predicate, over its recorded metrics.\n\n``metric <op> value`` or ``metric <op> other`` (another metric of the stage), for example\n``epochs_completed ge epochs_expected``. Every clause must hold for the stage to succeed;\na clause over a metric that was not recorded does not hold.",
+      "properties": {
+       "metric": {
+        "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+        "title": "Metric",
+        "type": "string"
+       },
+       "op": {
+        "enum": [
+         "lt",
+         "le",
+         "gt",
+         "ge",
+         "eq"
+        ],
+        "title": "Op",
+        "type": "string"
+       },
+       "other": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Other"
+       },
+       "value": {
+        "anyOf": [
+         {
+          "type": "number"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Value"
+       }
+      },
+      "required": [
+       "metric",
+       "op"
+      ],
+      "title": "CompletionCheck",
+      "type": "object"
+     },
+     "Destination": {
+      "additionalProperties": false,
+      "properties": {
+       "host": {
+        "maxLength": 253,
+        "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)*$",
+        "title": "Host",
+        "type": "string"
+       },
+       "port": {
+        "maximum": 65535.0,
+        "minimum": 1.0,
+        "title": "Port",
+        "type": "integer"
+       }
+      },
+      "required": [
+       "host",
+       "port"
+      ],
+      "title": "Destination",
+      "type": "object"
+     },
+     "Egress": {
+      "additionalProperties": false,
+      "properties": {
+       "fetches": {
+        "items": {
+         "$ref": "#/$defs/Fetch"
+        },
+        "maxItems": 128,
+        "title": "Fetches",
+        "type": "array"
+       },
+       "kind": {
+        "const": "provider_broad",
+        "title": "Kind",
+        "type": "string"
+       },
+       "redirect_hosts": {
+        "default": [],
+        "items": {
+         "maxLength": 253,
+         "type": "string"
+        },
+        "maxItems": 16,
+        "title": "Redirect Hosts",
+        "type": "array"
+       }
+      },
+      "required": [
+       "kind",
+       "fetches"
+      ],
+      "title": "Egress",
+      "type": "object"
+     },
+     "EgressPolicy": {
+      "additionalProperties": false,
+      "description": "Plan-frozen allowlist; the workload never gets direct network access.",
+      "properties": {
+       "destinations": {
+        "items": {
+         "$ref": "#/$defs/Destination"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "title": "Destinations",
+        "type": "array"
+       },
+       "max_egress_bytes": {
+        "maximum": 2147483648.0,
+        "minimum": 1.0,
+        "title": "Max Egress Bytes",
+        "type": "integer"
+       },
+       "profile": {
+        "const": "allowlist-proxy-v1",
+        "title": "Profile",
+        "type": "string"
+       },
+       "sources": {
+        "anyOf": [
+         {
+          "items": {
+           "$ref": "#/$defs/EgressSource"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Sources"
+       }
+      },
+      "required": [
+       "profile",
+       "destinations",
+       "max_egress_bytes"
+      ],
+      "title": "EgressPolicy",
+      "type": "object"
+     },
+     "EgressSource": {
+      "additionalProperties": false,
+      "description": "A human-approved declaration of where an allowlisted host's content comes from.\n\nIt is part of the digest-bound plan and is recorded on the campaign receipt as a\ndeclaration. Tessera does not verify the license; it never makes outputs public.",
+      "properties": {
+       "host": {
+        "maxLength": 253,
+        "minLength": 1,
+        "title": "Host",
+        "type": "string"
+       },
+       "license": {
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9.+-]{0,127}$",
+        "title": "License",
+        "type": "string"
+       },
+       "source": {
+        "pattern": "^[\\x21-\\x7e]{1,2048}$",
+        "title": "Source",
+        "type": "string"
+       }
+      },
+      "required": [
+       "host",
+       "license",
+       "source"
+      ],
+      "title": "EgressSource",
+      "type": "object"
+     },
+     "EvaluationSpec": {
+      "additionalProperties": false,
+      "description": "An evaluation stage: it runs the spec's scorer image on custody inputs (ADR 0068).\n\n``final`` marks the stage the spec designates as final: no other stage may consume its\noutputs, so a score on a sealed partition can never feed back into selection. Only a\nfinal stage may declare ``holdout``. The scored values are the stage's ``metrics``.",
+      "properties": {
+       "final": {
+        "default": false,
+        "title": "Final",
+        "type": "boolean"
+       },
+       "holdout": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/HoldoutClaimSpec"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       }
+      },
+      "title": "EvaluationSpec",
+      "type": "object"
+     },
+     "EvidenceRowsSpec": {
+      "additionalProperties": false,
+      "description": "The pre-registered grid an ``evidence_rows`` output must fill exactly (ADR 0052).\n\nThe human approves the split lock, the variants, the seeds, the metrics (with their\nunits) and the partitions with the spec digest. The platform ingests the stage's rows only\nif they cover this grid with no gap and no extra cell, so a result can neither be\ncherry-picked nor padded after it is seen.",
+      "properties": {
+       "metrics": {
+        "maxProperties": 8,
+        "minProperties": 1,
+        "patternProperties": {
+         "^[a-z][a-z0-9_.]{0,63}$": {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+         }
+        },
+        "title": "Metrics",
+        "type": "object"
+       },
+       "partitions": {
+        "items": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "maxItems": 8,
+        "minItems": 1,
+        "title": "Partitions",
+        "type": "array"
+       },
+       "seeds": {
+        "items": {
+         "maximum": 9.223372036854776e+18,
+         "minimum": 0.0,
+         "type": "integer"
+        },
+        "maxItems": 64,
+        "minItems": 1,
+        "title": "Seeds",
+        "type": "array"
+       },
+       "split_lock_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Split Lock Id",
+        "type": "string"
+       },
+       "variants": {
+        "items": {
+         "maxLength": 200,
+         "minLength": 1,
+         "type": "string"
+        },
+        "maxItems": 8,
+        "minItems": 1,
+        "title": "Variants",
+        "type": "array"
+       }
+      },
+      "required": [
+       "split_lock_id",
+       "variants",
+       "seeds",
+       "metrics",
+       "partitions"
+      ],
+      "title": "EvidenceRowsSpec",
+      "type": "object"
+     },
+     "ExperimentBinding": {
+      "additionalProperties": false,
+      "description": "A campaign spec's binding to a locked experiment version (ADR 0194).\n\n``role`` must equal the experiment's kind. A gate binding may name the stages (each with\n``gate_evidence``) the gate experiment governs. ``on_superseded`` is the admission policy when a\nnewer version of the experiment has been locked since: ``refuse`` (default) or ``allow``.",
+      "properties": {
+       "content_digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Content Digest",
+        "type": "string"
+       },
+       "experiment_id": {
+        "pattern": "^rexp_[0-9a-f]{32}$",
+        "title": "Experiment Id",
+        "type": "string"
+       },
+       "on_superseded": {
+        "default": "refuse",
+        "enum": [
+         "refuse",
+         "allow"
+        ],
+        "title": "On Superseded",
+        "type": "string"
+       },
+       "role": {
+        "enum": [
+         "plan",
+         "gate"
+        ],
+        "title": "Role",
+        "type": "string"
+       },
+       "stage_keys": {
+        "anyOf": [
+         {
+          "items": {
+           "maxLength": 128,
+           "minLength": 1,
+           "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Stage Keys"
+       }
+      },
+      "required": [
+       "experiment_id",
+       "content_digest",
+       "role"
+      ],
+      "title": "ExperimentBinding",
+      "type": "object"
+     },
+     "Fetch": {
+      "additionalProperties": false,
+      "properties": {
+       "max_bytes": {
+        "maximum": 8589934592.0,
+        "minimum": 1.0,
+        "title": "Max Bytes",
+        "type": "integer"
+       },
+       "sha256": {
+        "pattern": "^[a-f0-9]{64}$",
+        "title": "Sha256",
+        "type": "string"
+       },
+       "url": {
+        "maxLength": 512,
+        "title": "Url",
+        "type": "string"
+       }
+      },
+      "required": [
+       "url",
+       "sha256",
+       "max_bytes"
+      ],
+      "title": "Fetch",
+      "type": "object"
+     },
+     "FolderFile": {
+      "additionalProperties": false,
+      "description": "One file of an ``artifact_folder`` input: the producing stage's output, its declared\nrelative path (the mount is ``<input name>/<path>``) and its digest (ADR 0209).",
+      "properties": {
+       "output": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Output",
+        "type": "string"
+       },
+       "path": {
+        "maxLength": 4000,
+        "title": "Path",
+        "type": "string"
+       },
+       "sha256": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Sha256",
+        "type": "string"
+       }
+      },
+      "required": [
+       "output",
+       "path",
+       "sha256"
+      ],
+      "title": "FolderFile",
+      "type": "object"
+     },
+     "GateEvidenceSpec": {
+      "additionalProperties": false,
+      "description": "Pre-registered split lock, seed and metrics a stage's attempt is bound to (ADR 0049).\n\nThe human approves these with the spec digest, so a seed, partition or unit can never be\nrelabelled after results are seen. The split lock must already exist in the project.\n\nExactly one of ``split_lock_id`` (one fold) or ``split_lock_ids`` (a stage that measures\nevery fold: 2 to 64 ids, unique and ascending, so each set has one canonical form) is\nset. The absent one is omitted from the dump, so a single-lock spec keeps its digest.\nReaders use ``lock_ids``; ``anchor_lock_id`` is the first listed lock.\n\n``test_inputs`` (optional, single-lock stages only, 1 to 8 unique names) names the\nstage's snapshot inputs that hold this fold's test-window rows, for evaluation. Each is\nbounded by the fold's test end instead of its training end, and it is omitted from the\ndump when absent, so a spec that does not use it keeps its digest.",
+      "properties": {
+       "metrics": {
+        "items": {
+         "$ref": "#/$defs/GateMetricDeclaration"
+        },
+        "maxItems": 16,
+        "minItems": 1,
+        "title": "Metrics",
+        "type": "array"
+       },
+       "seed": {
+        "maximum": 9.223372036854776e+18,
+        "minimum": 0.0,
+        "title": "Seed",
+        "type": "integer"
+       },
+       "split_lock_id": {
+        "anyOf": [
+         {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Split Lock Id"
+       },
+       "split_lock_ids": {
+        "anyOf": [
+         {
+          "items": {
+           "maxLength": 200,
+           "minLength": 1,
+           "type": "string"
+          },
+          "maxItems": 64,
+          "minItems": 2,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Split Lock Ids"
+       },
+       "test_inputs": {
+        "anyOf": [
+         {
+          "items": {
+           "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+           "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Test Inputs"
+       }
+      },
+      "required": [
+       "seed",
+       "metrics"
+      ],
+      "title": "GateEvidenceSpec",
+      "type": "object"
+     },
+     "GateMetricDeclaration": {
+      "additionalProperties": false,
+      "description": "A stage metric (by name) that becomes a gate metric record on a pre-registered split.",
+      "properties": {
+       "name": {
+        "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "partition": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Partition",
+        "type": "string"
+       },
+       "unit": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Unit",
+        "type": "string"
+       }
+      },
+      "required": [
+       "name",
+       "partition",
+       "unit"
+      ],
+      "title": "GateMetricDeclaration",
+      "type": "object"
+     },
+     "HeavyRemoteRecord": {
+      "additionalProperties": false,
+      "properties": {
+       "added": {
+        "title": "Added",
+        "type": "boolean"
+       },
+       "cause": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Cause"
+       },
+       "data_class": {
+        "anyOf": [
+         {
+          "enum": [
+           "public",
+           "private_code_approved",
+           "private_derived"
+          ],
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Data Class"
+       },
+       "detail": {
+        "anyOf": [
+         {
+          "maxLength": 500,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Detail"
+       },
+       "labels": {
+        "anyOf": [
+         {
+          "items": {
+           "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+           "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Labels"
+       },
+       "max_exposure_cents": {
+        "anyOf": [
+         {
+          "maximum": 5000.0,
+          "minimum": 0.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Max Exposure Cents"
+       },
+       "profile": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Profile"
+       },
+       "provider": {
+        "pattern": "^[a-z][a-z0-9-]{0,63}$",
+        "title": "Provider",
+        "type": "string"
+       },
+       "reason": {
+        "pattern": "^[a-z][a-z0-9_]{0,63}$",
+        "title": "Reason",
+        "type": "string"
+       },
+       "signals": {
+        "items": {
+         "maxLength": 64,
+         "type": "string"
+        },
+        "maxItems": 16,
+        "title": "Signals",
+        "type": "array"
+       }
+      },
+      "required": [
+       "added",
+       "reason",
+       "provider",
+       "signals"
+      ],
+      "title": "HeavyRemoteRecord",
+      "type": "object"
+     },
+     "HoldoutClaimSpec": {
+      "additionalProperties": false,
+      "description": "A sealed partition the stage opens once (ADR 0068).\n\n``input`` names one of the stage's own inputs: a ``snapshot`` or ``artifact`` input whose\npinned digest equals ``partition_digest``. The platform records at most one claim per\n(project, ``partition_digest``, ``claim_scope``) and refuses every later one.",
+      "properties": {
+       "claim_scope": {
+        "pattern": "^[a-z0-9][a-z0-9._:/-]{0,127}$",
+        "title": "Claim Scope",
+        "type": "string"
+       },
+       "input": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Input",
+        "type": "string"
+       },
+       "partition_digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Partition Digest",
+        "type": "string"
+       }
+      },
+      "required": [
+       "input",
+       "partition_digest",
+       "claim_scope"
+      ],
+      "title": "HoldoutClaimSpec",
+      "type": "object"
+     },
+     "ImageFromSource": {
+      "additionalProperties": false,
+      "description": "A reference to the image a finished build stage's receipt reports (ADR 0123).\n\nAccepted only in a submit request, in place of a literal ``image``: submit resolves it, before\nthe spec is digested, to the predecessor's succeeded build-stage receipt (the provider-reported\n``produced_image``) and records ``image_resolved_from``. The stored spec never holds it. The\nresolved image is not thereby runnable: dispatch still checks it against the operator's\nworker ``--allowed-image`` and Salad profile allowlists.",
+      "properties": {
+       "campaign_id": {
+        "anyOf": [
+         {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Campaign Id"
+       },
+       "kind": {
+        "const": "receipt_image",
+        "title": "Kind",
+        "type": "string"
+       },
+       "predecessor": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Predecessor"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "stage"
+      ],
+      "title": "ImageFromSource",
+      "type": "object"
+     },
+     "ImageLineage": {
+      "additionalProperties": false,
+      "description": "Where a resolved ``image_from`` came from: the build stage and the receipt digest read.",
+      "properties": {
+       "campaign_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Campaign Id",
+        "type": "string"
+       },
+       "source_receipt_sha256": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Source Receipt Sha256",
+        "type": "string"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "campaign_id",
+       "stage",
+       "source_receipt_sha256"
+      ],
+      "title": "ImageLineage",
+      "type": "object"
+     },
+     "InputSnapshot": {
+      "additionalProperties": false,
+      "description": "A reviewed declaration that the workload expects a staged input snapshot.\n\n``snapshot_digest`` must equal the route's ``manifests.data`` (enforced by the\nexecution selection) and, for gpu_runtime_v1, the argv ``input:`` token; the\nruntime fetches and verifies against it. ``max_bytes`` is the reviewed cap on\nthe snapshot's total size.",
+      "properties": {
+       "kind": {
+        "const": "staged_snapshot",
+        "title": "Kind",
+        "type": "string"
+       },
+       "max_bytes": {
+        "maximum": 8589934592.0,
+        "minimum": 1.0,
+        "title": "Max Bytes",
+        "type": "integer"
+       },
+       "snapshot_digest": {
+        "pattern": "^[a-f0-9]{64}$",
+        "title": "Snapshot Digest",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "snapshot_digest",
+       "max_bytes"
+      ],
+      "title": "InputSnapshot",
+      "type": "object"
+     },
+     "MetricSpec": {
+      "additionalProperties": false,
+      "properties": {
+       "json_pointer": {
+        "maxLength": 512,
+        "pattern": "^(/[^/]*)*$",
+        "title": "Json Pointer",
+        "type": "string"
+       },
+       "maximum": {
+        "anyOf": [
+         {
+          "type": "number"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Maximum"
+       },
+       "minimum": {
+        "anyOf": [
+         {
+          "type": "number"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Minimum"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "path": {
+        "maxLength": 4000,
+        "title": "Path",
+        "type": "string"
+       },
+       "required": {
+        "anyOf": [
+         {
+          "type": "boolean"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Required"
+       }
+      },
+      "required": [
+       "name",
+       "path",
+       "json_pointer"
+      ],
+      "title": "MetricSpec",
+      "type": "object"
+     },
+     "OutputFile": {
+      "additionalProperties": false,
+      "properties": {
+       "max_bytes": {
+        "maximum": 67108864.0,
+        "minimum": 1.0,
+        "title": "Max Bytes",
+        "type": "integer"
+       },
+       "name": {
+        "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+        "title": "Name",
+        "type": "string"
+       }
+      },
+      "required": [
+       "name",
+       "max_bytes"
+      ],
+      "title": "OutputFile",
+      "type": "object"
+     },
+     "OutputSpec": {
+      "additionalProperties": false,
+      "properties": {
+       "evidence": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/EvidenceRowsSpec"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "kind": {
+        "default": "other",
+        "enum": [
+         "dataset",
+         "model",
+         "cache",
+         "metrics",
+         "code",
+         "log",
+         "evidence_rows",
+         "other"
+        ],
+        "title": "Kind",
+        "type": "string"
+       },
+       "max_bytes": {
+        "maximum": 1099511627776.0,
+        "minimum": 1.0,
+        "title": "Max Bytes",
+        "type": "integer"
+       },
+       "media_type": {
+        "anyOf": [
+         {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Media Type"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "path": {
+        "maxLength": 4000,
+        "title": "Path",
+        "type": "string"
+       }
+      },
+      "required": [
+       "name",
+       "path",
+       "max_bytes"
+      ],
+      "title": "OutputSpec",
+      "type": "object"
+     },
+     "PreflightCover": {
+      "additionalProperties": false,
+      "properties": {
+       "covers": {
+        "items": {
+         "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+         "type": "string"
+        },
+        "maxItems": 64,
+        "minItems": 1,
+        "title": "Covers",
+        "type": "array"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "stage",
+       "covers"
+      ],
+      "title": "PreflightCover",
+      "type": "object"
+     },
+     "PreflightExcluded": {
+      "additionalProperties": false,
+      "properties": {
+       "reason": {
+        "enum": [
+         "evaluation",
+         "sealed",
+         "build",
+         "upstream_excluded"
+        ],
+        "title": "Reason",
+        "type": "string"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "stage",
+       "reason"
+      ],
+      "title": "PreflightExcluded",
+      "type": "object"
+     },
+     "PreflightMark": {
+      "additionalProperties": false,
+      "description": "Marks a campaign as the preflight of another spec. Written by the derivation only; such a\ncampaign can never be scored: it may not declare seals, evaluation, gate evidence or roles,\nand its outputs may not be referenced by another campaign.",
+      "properties": {
+       "excluded": {
+        "default": [],
+        "items": {
+         "$ref": "#/$defs/PreflightExcluded"
+        },
+        "maxItems": 64,
+        "title": "Excluded",
+        "type": "array"
+       },
+       "seconds": {
+        "maximum": 900.0,
+        "minimum": 60.0,
+        "title": "Seconds",
+        "type": "integer"
+       },
+       "source_spec_digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Source Spec Digest",
+        "type": "string"
+       },
+       "stages": {
+        "items": {
+         "$ref": "#/$defs/PreflightCover"
+        },
+        "maxItems": 64,
+        "minItems": 1,
+        "title": "Stages",
+        "type": "array"
+       }
+      },
+      "required": [
+       "source_spec_digest",
+       "seconds",
+       "stages"
+      ],
+      "title": "PreflightMark",
+      "type": "object"
+     },
+     "PreflightPolicy": {
+      "additionalProperties": false,
+      "description": "A campaign that asks for a preflight (opt-in): it is admitted only after a preflight\ncampaign derived from its exact stored spec digest has succeeded. Each distinct stage type\nruns once for at most ``seconds`` with ``append_argv`` added to its argv, under a campaign cap\nof ``budget_cap_cents`` (counted against the same program budget as any campaign).",
+      "properties": {
+       "append_argv": {
+        "items": {
+         "maxLength": 4000,
+         "type": "string"
+        },
+        "maxItems": 16,
+        "title": "Append Argv",
+        "type": "array"
+       },
+       "budget_cap_cents": {
+        "default": 50,
+        "maximum": 5000.0,
+        "minimum": 1.0,
+        "title": "Budget Cap Cents",
+        "type": "integer"
+       },
+       "seconds": {
+        "default": 120,
+        "maximum": 900.0,
+        "minimum": 60.0,
+        "title": "Seconds",
+        "type": "integer"
+       },
+       "split_by_argv": {
+        "default": false,
+        "title": "Split By Argv",
+        "type": "boolean"
+       }
+      },
+      "title": "PreflightPolicy",
+      "type": "object"
+     },
+     "ProviderCandidate": {
+      "additionalProperties": false,
+      "description": "One more place a stage may run (ADR 0060). Approved with the spec digest.\n\n``max_exposure_cents`` is this candidate's cost estimate, held while it runs; absent, the\nstage's own ``max_exposure_cents`` is used. It may never exceed the stage's value, which\nstays the per-run cap a person approved.",
+      "properties": {
+       "max_exposure_cents": {
+        "anyOf": [
+         {
+          "maximum": 5000.0,
+          "minimum": 0.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Max Exposure Cents"
+       },
+       "provider": {
+        "pattern": "^[a-z][a-z0-9-]{0,63}$",
+        "title": "Provider",
+        "type": "string"
+       },
+       "provider_config": {
+        "additionalProperties": true,
+        "default": {},
+        "title": "Provider Config",
+        "type": "object"
+       },
+       "runtime": {
+        "pattern": "^[a-z][a-z0-9-]{0,63}$",
+        "title": "Runtime",
+        "type": "string"
+       }
+      },
+      "required": [
+       "provider",
+       "runtime"
+      ],
+      "title": "ProviderCandidate",
+      "type": "object"
+     },
+     "PublicArtifactSource": {
+      "additionalProperties": false,
+      "description": "Pinned public files fetched on the executing provider (ADR 0097).\n\n``redirect_hosts`` are the only other hosts a download may be redirected to (a content\nnetwork behind the pinned host); ``cache`` lets the provider keep the verified bytes by\ndigest so a rerun does not refetch (the digest is still verified on every use).",
+      "properties": {
+       "cache": {
+        "default": false,
+        "title": "Cache",
+        "type": "boolean"
+       },
+       "files": {
+        "items": {
+         "$ref": "#/$defs/PublicFile"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "title": "Files",
+        "type": "array"
+       },
+       "kind": {
+        "const": "public_artifact",
+        "title": "Kind",
+        "type": "string"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "redirect_hosts": {
+        "items": {
+         "maxLength": 253,
+         "pattern": "^[a-z0-9]+(?:[.-][a-z0-9]+)*$",
+         "type": "string"
+        },
+        "maxItems": 8,
+        "title": "Redirect Hosts",
+        "type": "array"
+       }
+      },
+      "required": [
+       "kind",
+       "name",
+       "files"
+      ],
+      "title": "PublicArtifactSource",
+      "type": "object"
+     },
+     "PublicFile": {
+      "additionalProperties": false,
+      "properties": {
+       "max_bytes": {
+        "maximum": 8589934592.0,
+        "minimum": 1.0,
+        "title": "Max Bytes",
+        "type": "integer"
+       },
+       "name": {
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "sha256": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Sha256",
+        "type": "string"
+       },
+       "url": {
+        "maxLength": 2048,
+        "title": "Url",
+        "type": "string"
+       }
+      },
+      "required": [
+       "name",
+       "url",
+       "sha256",
+       "max_bytes"
+      ],
+      "title": "PublicFile",
+      "type": "object"
+     },
+     "ReceiptLineage": {
+      "additionalProperties": false,
+      "description": "Where a pinned artifact input came from (ADR 0080), recorded by submit.\n\n``predecessor`` is the chain name the author used (absent when the source campaign was\nnamed by id); ``source_receipt_sha256`` is the digest of the predecessor's terminal\nreceipt as read at submit. It is part of the spec the approver reviews.",
+      "properties": {
+       "predecessor": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Predecessor"
+       },
+       "source_receipt_sha256": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Source Receipt Sha256",
+        "type": "string"
+       }
+      },
+      "required": [
+       "source_receipt_sha256"
+      ],
+      "title": "ReceiptLineage",
+      "type": "object"
+     },
+     "ReceiptOutputSource": {
+      "additionalProperties": false,
+      "description": "A reference to an output a finished campaign's receipt lists (ADR 0080).\n\nAccepted only in a submit request: submit resolves it to a pinned ``artifact`` input\n(campaign id and sha256 read from the predecessor's succeeded receipt) before the spec\nis digested, stored or approved, so approval binds the exact bytes. Name the source\ncampaign by ``campaign_id`` or, within a submit that carries ``predecessors``, by the\n``predecessor`` name.",
+      "properties": {
+       "campaign_id": {
+        "anyOf": [
+         {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Campaign Id"
+       },
+       "kind": {
+        "const": "receipt_output",
+        "title": "Kind",
+        "type": "string"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "output": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Output",
+        "type": "string"
+       },
+       "predecessor": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Predecessor"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "name",
+       "stage",
+       "output"
+      ],
+      "title": "ReceiptOutputSource",
+      "type": "object"
+     },
+     "RetryPolicy": {
+      "additionalProperties": false,
+      "properties": {
+       "infra_exit_codes": {
+        "default": [
+         137
+        ],
+        "items": {
+         "maximum": 255.0,
+         "minimum": 1.0,
+         "type": "integer"
+        },
+        "maxItems": 8,
+        "minItems": 1,
+        "title": "Infra Exit Codes",
+        "type": "array"
+       },
+       "infra_retries": {
+        "default": 0,
+        "maximum": 3.0,
+        "minimum": 0.0,
+        "title": "Infra Retries",
+        "type": "integer"
+       },
+       "max_attempts": {
+        "default": 1,
+        "maximum": 5.0,
+        "minimum": 1.0,
+        "title": "Max Attempts",
+        "type": "integer"
+       },
+       "max_class_fallbacks": {
+        "default": 0,
+        "maximum": 4.0,
+        "minimum": 0.0,
+        "title": "Max Class Fallbacks",
+        "type": "integer"
+       },
+       "max_reallocation_retries": {
+        "default": 2,
+        "maximum": 3.0,
+        "minimum": 0.0,
+        "title": "Max Reallocation Retries",
+        "type": "integer"
+       },
+       "reroute_providers": {
+        "default": [],
+        "items": {
+         "pattern": "^[a-z][a-z0-9-]{0,63}$",
+         "type": "string"
+        },
+        "maxItems": 4,
+        "title": "Reroute Providers",
+        "type": "array"
+       },
+       "resource_limit_metrics": {
+        "default": [],
+        "items": {
+         "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+         "type": "string"
+        },
+        "maxItems": 4,
+        "title": "Resource Limit Metrics",
+        "type": "array"
+       },
+       "retry_salad_stopped_no_output": {
+        "default": false,
+        "title": "Retry Salad Stopped No Output",
+        "type": "boolean"
+       },
+       "startup_retries": {
+        "default": 0,
+        "maximum": 3.0,
+        "minimum": 0.0,
+        "title": "Startup Retries",
+        "type": "integer"
+       },
+       "transient_exit_codes": {
+        "default": [],
+        "items": {
+         "maximum": 255.0,
+         "minimum": 1.0,
+         "type": "integer"
+        },
+        "maxItems": 16,
+        "title": "Transient Exit Codes",
+        "type": "array"
+       },
+       "wait_for_person_on_declined_review": {
+        "default": false,
+        "title": "Wait For Person On Declined Review",
+        "type": "boolean"
+       }
+      },
+      "title": "RetryPolicy",
+      "type": "object"
+     },
+     "SaladBriefTemplate": {
+      "additionalProperties": false,
+      "description": "Program brief fields a spec supplies; the runner fills compute and source ids.",
+      "properties": {
+       "dataset_recommendation": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Dataset Recommendation",
+        "type": "string"
+       },
+       "failure_gate": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Failure Gate",
+        "type": "string"
+       },
+       "hypothesis": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Hypothesis",
+        "type": "string"
+       },
+       "metric_recommendation": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Metric Recommendation",
+        "type": "string"
+       },
+       "objective": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Objective",
+        "type": "string"
+       },
+       "provenance_policy": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Provenance Policy",
+        "type": "string"
+       },
+       "representation_recommendation": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Representation Recommendation",
+        "type": "string"
+       },
+       "split_recommendation": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Split Recommendation",
+        "type": "string"
+       },
+       "stop_gate": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Stop Gate",
+        "type": "string"
+       },
+       "success_gate": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Success Gate",
+        "type": "string"
+       },
+       "target_domain": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Target Domain",
+        "type": "string"
+       },
+       "uncertainty": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Uncertainty",
+        "type": "string"
+       }
+      },
+      "required": [
+       "objective",
+       "hypothesis",
+       "success_gate",
+       "failure_gate",
+       "stop_gate",
+       "target_domain",
+       "provenance_policy",
+       "dataset_recommendation",
+       "representation_recommendation",
+       "split_recommendation",
+       "metric_recommendation",
+       "uncertainty"
+      ],
+      "title": "SaladBriefTemplate",
+      "type": "object"
+     },
+     "SaladGateTemplate": {
+      "additionalProperties": false,
+      "description": "Version-2 bound gate fields; the runner fills every id, split and variant binding.",
+      "properties": {
+       "allowed_sources": {
+        "default": [
+         "derived"
+        ],
+        "items": {
+         "enum": [
+          "derived",
+          "human_entered"
+         ],
+         "type": "string"
+        },
+        "maxItems": 2,
+        "minItems": 1,
+        "title": "Allowed Sources",
+        "type": "array"
+       },
+       "category": {
+        "enum": [
+         "teacher_imitation",
+         "experimental_ground_truth",
+         "scaffold_ood",
+         "counterfactual_direction",
+         "calibration",
+         "capability_retention",
+         "few_shot_curve",
+         "ingredient_holdout",
+         "family_holdout",
+         "domain_holdout",
+         "leakage_check"
+        ],
+        "title": "Category",
+        "type": "string"
+       },
+       "comparison": {
+        "enum": [
+         "ge",
+         "gt",
+         "le",
+         "lt",
+         "eq"
+        ],
+        "title": "Comparison",
+        "type": "string"
+       },
+       "metric": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Metric",
+        "type": "string"
+       },
+       "minimum_replicates": {
+        "maximum": 1000.0,
+        "minimum": 2.0,
+        "title": "Minimum Replicates",
+        "type": "integer"
+       },
+       "minimum_samples": {
+        "maximum": 1000000000.0,
+        "minimum": 1.0,
+        "title": "Minimum Samples",
+        "type": "integer"
+       },
+       "procedure": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Procedure",
+        "type": "string"
+       },
+       "statistic": {
+        "enum": [
+         "mean",
+         "ci_low",
+         "ci_high"
+        ],
+        "title": "Statistic",
+        "type": "string"
+       },
+       "threshold": {
+        "title": "Threshold",
+        "type": "number"
+       },
+       "unit": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Unit",
+        "type": "string"
+       }
+      },
+      "required": [
+       "category",
+       "metric",
+       "unit",
+       "procedure",
+       "comparison",
+       "threshold",
+       "statistic",
+       "minimum_replicates",
+       "minimum_samples"
+      ],
+      "title": "SaladGateTemplate",
+      "type": "object"
+     },
+     "SaladProgramTemplate": {
+      "additionalProperties": false,
+      "properties": {
+       "brief": {
+        "$ref": "#/$defs/SaladBriefTemplate"
+       },
+       "gate": {
+        "$ref": "#/$defs/SaladGateTemplate"
+       },
+       "outcome": {
+        "maxLength": 64,
+        "minLength": 1,
+        "pattern": "^[a-z][a-z0-9_]{0,63}$",
+        "title": "Outcome",
+        "type": "string"
+       },
+       "source": {
+        "$ref": "#/$defs/SaladSourceTemplate"
+       }
+      },
+      "required": [
+       "outcome",
+       "brief",
+       "source",
+       "gate"
+      ],
+      "title": "SaladProgramTemplate",
+      "type": "object"
+     },
+     "SaladSourceTemplate": {
+      "additionalProperties": false,
+      "properties": {
+       "content_digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Content Digest",
+        "type": "string"
+       },
+       "locator": {
+        "anyOf": [
+         {
+          "maxLength": 1000,
+          "minLength": 1,
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Locator"
+       },
+       "quoted_passage": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Quoted Passage",
+        "type": "string"
+       },
+       "uri": {
+        "maxLength": 2000,
+        "minLength": 1,
+        "title": "Uri",
+        "type": "string"
+       }
+      },
+      "required": [
+       "uri",
+       "quoted_passage",
+       "content_digest"
+      ],
+      "title": "SaladSourceTemplate",
+      "type": "object"
+     },
+     "SaladStageSpec": {
+      "additionalProperties": false,
+      "description": "Salad-specific stage fields; every policy value comes from the operator profile.",
+      "properties": {
+       "adapted": {
+        "default": false,
+        "title": "Adapted",
+        "type": "boolean"
+       },
+       "alternate_profiles": {
+        "anyOf": [
+         {
+          "items": {
+           "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+           "type": "string"
+          },
+          "maxItems": 4,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Alternate Profiles"
+       },
+       "gpu": {
+        "default": true,
+        "title": "Gpu",
+        "type": "boolean"
+       },
+       "grant_ttl_seconds": {
+        "default": 21600,
+        "maximum": 43200.0,
+        "minimum": 3600.0,
+        "title": "Grant Ttl Seconds",
+        "type": "integer"
+       },
+       "profile": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Profile",
+        "type": "string"
+       },
+       "program": {
+        "$ref": "#/$defs/SaladProgramTemplate"
+       },
+       "worker_principal_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Worker Principal Id",
+        "type": "string"
+       },
+       "workload": {
+        "$ref": "#/$defs/WorkloadContractV1"
+       }
+      },
+      "required": [
+       "profile",
+       "worker_principal_id",
+       "workload",
+       "program"
+      ],
+      "title": "SaladStageSpec",
+      "type": "object"
+     },
+     "SealSpec": {
+      "additionalProperties": false,
+      "description": "Data a v2 spec seals for one role (ADR 0164).\n\nName exactly one target: ``digest``, the pinned digest of a ``snapshot`` or ``artifact``\ninput (sealed wherever any stage mounts it), or ``stage`` and ``output``, one output of a\nstage in this spec. Only a stage whose ``roles`` include ``role`` may mount the sealed data\nor anything derived from it inside the spec; parsing refuses every other stage.",
+      "properties": {
+       "digest": {
+        "anyOf": [
+         {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Digest"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "output": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Output"
+       },
+       "role": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Role",
+        "type": "string"
+       },
+       "stage": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Stage"
+       }
+      },
+      "required": [
+       "name",
+       "role"
+      ],
+      "title": "SealSpec",
+      "type": "object"
+     },
+     "SnapshotSource": {
+      "additionalProperties": false,
+      "properties": {
+       "data_class": {
+        "enum": [
+         "public",
+         "private_derived"
+        ],
+        "title": "Data Class",
+        "type": "string"
+       },
+       "digest": {
+        "pattern": "^[0-9a-f]{64}$",
+        "title": "Digest",
+        "type": "string"
+       },
+       "kind": {
+        "const": "snapshot",
+        "title": "Kind",
+        "type": "string"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "snapshot_id": {
+        "maxLength": 200,
+        "minLength": 1,
+        "title": "Snapshot Id",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "name",
+       "snapshot_id",
+       "digest",
+       "data_class"
+      ],
+      "title": "SnapshotSource",
+      "type": "object"
+     },
+     "StageOutputSource": {
+      "additionalProperties": false,
+      "properties": {
+       "kind": {
+        "const": "stage",
+        "title": "Kind",
+        "type": "string"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "outputs": {
+        "items": {
+         "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+         "type": "string"
+        },
+        "maxItems": 128,
+        "minItems": 1,
+        "title": "Outputs",
+        "type": "array"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "name",
+       "stage",
+       "outputs"
+      ],
+      "title": "StageOutputSource",
+      "type": "object"
+     },
+     "StageSource": {
+      "additionalProperties": false,
+      "properties": {
+       "kind": {
+        "const": "stage",
+        "title": "Kind",
+        "type": "string"
+       },
+       "name": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Name",
+        "type": "string"
+       },
+       "paths": {
+        "items": {
+         "maxLength": 4000,
+         "type": "string"
+        },
+        "maxItems": 128,
+        "minItems": 1,
+        "title": "Paths",
+        "type": "array"
+       },
+       "stage": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Stage",
+        "type": "string"
+       }
+      },
+      "required": [
+       "kind",
+       "name",
+       "stage",
+       "paths"
+      ],
+      "title": "StageSource",
+      "type": "object"
+     },
+     "StageSpec": {
+      "additionalProperties": false,
+      "properties": {
+       "argv": {
+        "items": {
+         "maxLength": 4000,
+         "type": "string"
+        },
+        "maxItems": 128,
+        "minItems": 1,
+        "title": "Argv",
+        "type": "array"
+       },
+       "backend": {
+        "enum": [
+         "docker-local-cpu-v1",
+         "salad-gpu-v1"
+        ],
+        "title": "Backend",
+        "type": "string"
+       },
+       "completion": {
+        "default": [],
+        "items": {
+         "$ref": "#/$defs/CompletionCheck"
+        },
+        "maxItems": 8,
+        "title": "Completion",
+        "type": "array"
+       },
+       "egress": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/EgressPolicy"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "env": {
+        "anyOf": [
+         {
+          "additionalProperties": {
+           "maxLength": 4000,
+           "type": "string"
+          },
+          "type": "object"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Env"
+       },
+       "grant_ttl_seconds": {
+        "default": 900,
+        "maximum": 43200.0,
+        "minimum": 60.0,
+        "title": "Grant Ttl Seconds",
+        "type": "integer"
+       },
+       "image": {
+        "maxLength": 330,
+        "pattern": "^[a-z0-9][a-z0-9._/:-]{0,254}@sha256:[0-9a-f]{64}$",
+        "title": "Image",
+        "type": "string"
+       },
+       "inputs": {
+        "items": {
+         "discriminator": {
+          "mapping": {
+           "snapshot": "#/$defs/SnapshotSource",
+           "stage": "#/$defs/StageSource"
+          },
+          "propertyName": "kind"
+         },
+         "oneOf": [
+          {
+           "$ref": "#/$defs/SnapshotSource"
+          },
+          {
+           "$ref": "#/$defs/StageSource"
+          }
+         ]
+        },
+        "maxItems": 8,
+        "minItems": 1,
+        "title": "Inputs",
+        "type": "array"
+       },
+       "key": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Key",
+        "type": "string"
+       },
+       "max_duration_seconds": {
+        "maximum": 86400.0,
+        "minimum": 1.0,
+        "title": "Max Duration Seconds",
+        "type": "integer"
+       },
+       "max_exposure_cents": {
+        "default": 0,
+        "maximum": 5000.0,
+        "minimum": 0.0,
+        "title": "Max Exposure Cents",
+        "type": "integer"
+       },
+       "max_output_bytes": {
+        "maximum": 1099511627776.0,
+        "minimum": 1.0,
+        "title": "Max Output Bytes",
+        "type": "integer"
+       },
+       "metrics": {
+        "default": [],
+        "items": {
+         "$ref": "#/$defs/MetricSpec"
+        },
+        "maxItems": 16,
+        "title": "Metrics",
+        "type": "array"
+       },
+       "output_data_class": {
+        "const": "private_derived",
+        "default": "private_derived",
+        "title": "Output Data Class",
+        "type": "string"
+       },
+       "output_paths": {
+        "items": {
+         "maxLength": 4000,
+         "type": "string"
+        },
+        "maxItems": 128,
+        "minItems": 1,
+        "title": "Output Paths",
+        "type": "array"
+       },
+       "retry": {
+        "$ref": "#/$defs/RetryPolicy",
+        "default": {
+         "max_attempts": 1,
+         "transient_exit_codes": []
+        }
+       },
+       "salad": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/SaladStageSpec"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "scratch_bytes": {
+        "anyOf": [
+         {
+          "maximum": 68719476736.0,
+          "minimum": 1048576.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Scratch Bytes"
+       },
+       "stop_when": {
+        "default": [],
+        "items": {
+         "$ref": "#/$defs/StopRule"
+        },
+        "maxItems": 8,
+        "title": "Stop When",
+        "type": "array"
+       }
+      },
+      "required": [
+       "key",
+       "backend",
+       "image",
+       "argv",
+       "output_paths",
+       "max_output_bytes",
+       "max_duration_seconds",
+       "inputs"
+      ],
+      "title": "StageSpec",
+      "type": "object"
+     },
+     "StageV2": {
+      "additionalProperties": false,
+      "properties": {
+       "alternate_providers": {
+        "anyOf": [
+         {
+          "items": {
+           "$ref": "#/$defs/ProviderCandidate"
+          },
+          "maxItems": 4,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Alternate Providers"
+       },
+       "argv": {
+        "items": {
+         "maxLength": 4000,
+         "type": "string"
+        },
+        "maxItems": 128,
+        "minItems": 1,
+        "title": "Argv",
+        "type": "array"
+       },
+       "build": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/BuildSpec"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "checkpoint_every_seconds": {
+        "anyOf": [
+         {
+          "maximum": 3600.0,
+          "minimum": 60.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Checkpoint Every Seconds"
+       },
+       "code_input": {
+        "anyOf": [
+         {
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Code Input"
+       },
+       "completion": {
+        "default": [],
+        "items": {
+         "$ref": "#/$defs/CompletionCheck"
+        },
+        "maxItems": 8,
+        "title": "Completion",
+        "type": "array"
+       },
+       "egress": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/EgressPolicy"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "env": {
+        "anyOf": [
+         {
+          "additionalProperties": {
+           "maxLength": 4000,
+           "type": "string"
+          },
+          "type": "object"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Env"
+       },
+       "evaluation": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/EvaluationSpec"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "expected_duration_seconds": {
+        "anyOf": [
+         {
+          "maximum": 604800.0,
+          "minimum": 1.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Expected Duration Seconds"
+       },
+       "gate_evidence": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/GateEvidenceSpec"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "grant_ttl_seconds": {
+        "default": 900,
+        "maximum": 43200.0,
+        "minimum": 60.0,
+        "title": "Grant Ttl Seconds",
+        "type": "integer"
+       },
+       "heavy_remote_candidate": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/HeavyRemoteRecord"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "image": {
+        "anyOf": [
+         {
+          "maxLength": 330,
+          "pattern": "^[a-z0-9][a-z0-9._/:-]{0,254}@sha256:[0-9a-f]{64}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Image"
+       },
+       "image_from": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/ImageFromSource"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "image_resolved_from": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/ImageLineage"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "inputs": {
+        "items": {
+         "discriminator": {
+          "mapping": {
+           "artifact": "#/$defs/ArtifactSource",
+           "artifact_folder": "#/$defs/ArtifactFolderSource",
+           "public_artifact": "#/$defs/PublicArtifactSource",
+           "receipt_output": "#/$defs/ReceiptOutputSource",
+           "snapshot": "#/$defs/SnapshotSource",
+           "stage": "#/$defs/StageOutputSource"
+          },
+          "propertyName": "kind"
+         },
+         "oneOf": [
+          {
+           "$ref": "#/$defs/SnapshotSource"
+          },
+          {
+           "$ref": "#/$defs/StageOutputSource"
+          },
+          {
+           "$ref": "#/$defs/ArtifactSource"
+          },
+          {
+           "$ref": "#/$defs/ArtifactFolderSource"
+          },
+          {
+           "$ref": "#/$defs/ReceiptOutputSource"
+          },
+          {
+           "$ref": "#/$defs/PublicArtifactSource"
+          }
+         ]
+        },
+        "maxItems": 9,
+        "minItems": 1,
+        "title": "Inputs",
+        "type": "array"
+       },
+       "key": {
+        "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+        "title": "Key",
+        "type": "string"
+       },
+       "max_duration_seconds": {
+        "maximum": 86400.0,
+        "minimum": 1.0,
+        "title": "Max Duration Seconds",
+        "type": "integer"
+       },
+       "max_exposure_cents": {
+        "default": 0,
+        "maximum": 5000.0,
+        "minimum": 0.0,
+        "title": "Max Exposure Cents",
+        "type": "integer"
+       },
+       "memory_bytes": {
+        "anyOf": [
+         {
+          "maximum": 2199023255552.0,
+          "minimum": 1048576.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Memory Bytes"
+       },
+       "metrics": {
+        "default": [],
+        "items": {
+         "$ref": "#/$defs/MetricSpec"
+        },
+        "maxItems": 16,
+        "title": "Metrics",
+        "type": "array"
+       },
+       "on_stage_failure": {
+        "anyOf": [
+         {
+          "enum": [
+           "continue",
+           "stop"
+          ],
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "On Stage Failure"
+       },
+       "outputs": {
+        "items": {
+         "$ref": "#/$defs/OutputSpec"
+        },
+        "maxItems": 128,
+        "minItems": 1,
+        "title": "Outputs",
+        "type": "array"
+       },
+       "placement_tags": {
+        "anyOf": [
+         {
+          "items": {
+           "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+           "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Placement Tags"
+       },
+       "provider": {
+        "pattern": "^[a-z][a-z0-9-]{0,63}$",
+        "title": "Provider",
+        "type": "string"
+       },
+       "provider_config": {
+        "additionalProperties": true,
+        "default": {},
+        "title": "Provider Config",
+        "type": "object"
+       },
+       "retry": {
+        "$ref": "#/$defs/RetryPolicy",
+        "default": {
+         "max_attempts": 1,
+         "transient_exit_codes": []
+        }
+       },
+       "roles": {
+        "anyOf": [
+         {
+          "items": {
+           "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+           "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Roles"
+       },
+       "runtime": {
+        "pattern": "^[a-z][a-z0-9-]{0,63}$",
+        "title": "Runtime",
+        "type": "string"
+       },
+       "scratch_bytes": {
+        "anyOf": [
+         {
+          "maximum": 68719476736.0,
+          "minimum": 1048576.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Scratch Bytes"
+       },
+       "send_classes": {
+        "anyOf": [
+         {
+          "items": {
+           "enum": [
+            "public",
+            "private_code_approved",
+            "private_derived"
+           ],
+           "type": "string"
+          },
+          "maxItems": 3,
+          "minItems": 1,
+          "type": "array"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Send Classes"
+       },
+       "stop_when": {
+        "default": [],
+        "items": {
+         "$ref": "#/$defs/StopRule"
+        },
+        "maxItems": 8,
+        "title": "Stop When",
+        "type": "array"
+       }
+      },
+      "required": [
+       "key",
+       "provider",
+       "runtime",
+       "argv",
+       "max_duration_seconds",
+       "inputs",
+       "outputs"
+      ],
+      "title": "StageV2",
+      "type": "object"
+     },
+     "StopRule": {
+      "additionalProperties": false,
+      "properties": {
+       "metric": {
+        "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+        "title": "Metric",
+        "type": "string"
+       },
+       "op": {
+        "enum": [
+         "lt",
+         "le",
+         "gt",
+         "ge",
+         "eq"
+        ],
+        "title": "Op",
+        "type": "string"
+       },
+       "value": {
+        "title": "Value",
+        "type": "number"
+       }
+      },
+      "required": [
+       "metric",
+       "op",
+       "value"
+      ],
+      "title": "StopRule",
+      "type": "object"
+     },
+     "WorkloadContractV1": {
+      "additionalProperties": false,
+      "properties": {
+       "argv_template": {
+        "items": {
+         "maxLength": 256,
+         "minLength": 1,
+         "pattern": "^[\\x20-\\x7e]+$",
+         "type": "string"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "title": "Argv Template",
+        "type": "array"
+       },
+       "contract": {
+        "const": "tessera.salad.workload.v1",
+        "title": "Contract",
+        "type": "string"
+       },
+       "custody_host": {
+        "maxLength": 64,
+        "minLength": 1,
+        "title": "Custody Host",
+        "type": "string"
+       },
+       "egress": {
+        "$ref": "#/$defs/Egress"
+       },
+       "env": {
+        "additionalProperties": {
+         "type": "string"
+        },
+        "title": "Env",
+        "type": "object"
+       },
+       "input": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/InputSnapshot"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "outputs": {
+        "items": {
+         "$ref": "#/$defs/OutputFile"
+        },
+        "maxItems": 16,
+        "minItems": 1,
+        "title": "Outputs",
+        "type": "array"
+       },
+       "runtime": {
+        "anyOf": [
+         {
+          "const": "gpu_runtime_v1",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Runtime"
+       },
+       "workload_seconds": {
+        "maximum": 3600.0,
+        "minimum": 1.0,
+        "title": "Workload Seconds",
+        "type": "integer"
+       }
+      },
+      "required": [
+       "contract",
+       "argv_template",
+       "env",
+       "workload_seconds",
+       "outputs",
+       "egress",
+       "custody_host"
+      ],
+      "title": "WorkloadContractV1",
+      "type": "object"
+     }
+    },
+    "additionalProperties": false,
+    "properties": {
+     "predecessors": {
+      "maxProperties": 16,
+      "patternProperties": {
+       "^[a-z][a-z0-9_-]{0,31}$": {
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+       }
+      },
+      "title": "Predecessors",
+      "type": "object"
+     },
+     "spec": {
+      "discriminator": {
+       "mapping": {
+        "1": "#/$defs/CampaignSpec",
+        "2": "#/$defs/CampaignSpecV2"
+       },
+       "propertyName": "version"
+      },
+      "oneOf": [
+       {
+        "$ref": "#/$defs/CampaignSpec"
+       },
+       {
+        "$ref": "#/$defs/CampaignSpecV2"
+       }
+      ],
+      "title": "Spec"
      }
     },
     "required": [
-     "project_id",
-     "body"
+     "spec"
     ],
     "type": "object"
    },

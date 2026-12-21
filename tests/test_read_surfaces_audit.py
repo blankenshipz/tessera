@@ -63,7 +63,7 @@ def _new_routes() -> set[tuple[str, str]]:
 
 
 def _calls(env) -> list[tuple[str, str, dict | None]]:
-    """One authenticated-shape call per new route (the split reads predate this lane)."""
+    """One authenticated-shape call per new route (the split reads predate these routes)."""
     return [
         ("GET", _path(env), None),
         ("POST", "/experiment-definitions/validate", {"content": plan()}),

@@ -38,6 +38,8 @@ from .tool_registry_models import (
 )
 from .tool_registry_platform import (
     AS_OF_CURSOR_TOOLS,
+    LOOP_AGENT_REQUIREMENTS,
+    LOOP_BOUND_PARAMETERS,
     LOOP_CALLABLE_TOOLS,
     LOOP_ONLY_ENTRIES,
     MCP_TOOLS,
@@ -579,6 +581,105 @@ def _input_schema(operation: dict[str, Any] | None) -> dict[str, Any]:
     return _refs({"type": "object", "properties": properties, "required": required})
 
 
+_DEF_REF = "#/$defs/"
+
+
+def _def_names(node: Any, found: set[str]) -> None:
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith(_DEF_REF):
+            found.add(ref[len(_DEF_REF) :])
+        for value in node.values():
+            _def_names(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            _def_names(value, found)
+
+
+def _def_closure(node: Any, defs: Mapping[str, Any]) -> dict[str, Any]:
+    """The shared definitions ``node`` uses, directly or through other definitions."""
+    needed: set[str] = set()
+    _def_names(node, needed)
+    queue = sorted(needed)
+    while queue:
+        more: set[str] = set()
+        _def_names(defs.get(queue.pop()), more)
+        for name in sorted(more - needed):
+            needed.add(name)
+            queue.append(name)
+    missing = sorted(needed - set(defs))
+    if missing:
+        raise ValueError(f"schema definitions not found: {', '.join(missing)}")
+    return {name: defs[name] for name in sorted(needed)}
+
+
+def _not_null(schema: Any) -> Any:
+    """``schema`` without its ``null`` branch (``anyOf: [X, null]`` becomes ``X``)."""
+    if not isinstance(schema, dict) or "anyOf" not in schema:
+        return schema
+    kept = [s for s in schema["anyOf"] if s != {"type": "null"}]
+    rest = {k: v for k, v in schema.items() if k not in ("anyOf", "default")}
+    return {**rest, **kept[0]} if len(kept) == 1 else {**rest, "anyOf": kept}
+
+
+def _loop_input_schema(name: str, operation: dict[str, Any], defs: Mapping[str, Any]) -> dict:
+    """A loop-callable route's arguments exactly as a run passes them (ADR 0339).
+
+    ``ControlToolExecutor.direct`` fills path parameters by name, sends the rest of a GET as
+    its query and the rest of any other call as the JSON body itself; the ``read``, ``preview``
+    and ``commit`` routes hand the arguments to the same models. So: path and query
+    parameters, the body's fields at the top level (never under ``body``), no parameter the
+    loop binds (``project_id``), and the definitions it uses inlined as ``$defs`` so the
+    schema a model receives is whole. An agent caller's extra requirements
+    (``LOOP_AGENT_REQUIREMENTS``) are applied on top.
+    """
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+    for parameter in operation.get("parameters", []):
+        if parameter.get("in") not in ("path", "query"):
+            continue
+        if parameter["name"] in LOOP_BOUND_PARAMETERS:
+            if parameter.get("in") != "path":
+                raise ValueError(f"{name}: {parameter['name']} is bound only as a path parameter")
+            continue
+        properties[parameter["name"]] = _refs(parameter.get("schema", {}))
+        if parameter.get("required"):
+            required.append(parameter["name"])
+    closed = False
+    content = (operation.get("requestBody") or {}).get("content", {}).get("application/json")
+    if content is not None:
+        body = _refs(content.get("schema", {}))
+        ref = body.get("$ref")
+        if isinstance(ref, str) and ref.startswith(_DEF_REF):
+            body = defs.get(ref[len(_DEF_REF) :], {})
+        fields = body.get("properties")
+        if body.get("type") != "object" or not isinstance(fields, dict):
+            raise ValueError(f"{name}: a loop-callable body must be a JSON object with fields")
+        clash = sorted(set(fields) & (set(properties) | LOOP_BOUND_PARAMETERS))
+        if clash:
+            raise ValueError(f"{name}: body fields clash with parameters: {', '.join(clash)}")
+        properties.update(fields)
+        required.extend(field for field in body.get("required", []) if field not in required)
+        closed = body.get("additionalProperties") is False
+    extra_required, only = LOOP_AGENT_REQUIREMENTS.get(name, ((), {}))
+    for field_name in extra_required:
+        properties[field_name] = _not_null(properties[field_name])
+        if field_name not in required:
+            required.append(field_name)
+    for field_name, values in only.items():
+        narrowed = {k: v for k, v in properties[field_name].items() if k != "enum"}
+        if narrowed.get("default", values[0]) not in values:
+            narrowed.pop("default")
+        properties[field_name] = {**narrowed, "enum": list(values)}
+    schema: dict[str, Any] = {"type": "object", "properties": properties, "required": required}
+    if closed:
+        schema["additionalProperties"] = False
+    used = _def_closure(properties, defs)
+    if used:
+        schema["$defs"] = used
+    return schema
+
+
 def _output_schema(operation: dict[str, Any] | None) -> dict[str, Any] | None:
     if operation is None:
         return None
@@ -695,24 +796,28 @@ def _entry(
     mcp_tool: str | None = None,
     mcp_scope: str | None = None,
     mcp_input_schema: dict[str, Any] | None = None,
+    defs: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     read_like = permission == "read"
     mutates = not read_like and method != "GET"
+    loop_callable = name in LOOP_CALLABLE_TOOLS and permission != "owner"
+    if method == "LOCAL":
+        input_schema = mcp_input_schema or {"type": "object"}
+    elif loop_callable and operation is not None:
+        input_schema = _loop_input_schema(name, operation, defs or {})
+    else:
+        input_schema = _input_schema(operation)
     return {
         "name": name,
         "method": method,
         "path": path,
         "aliases": [],
         "permission": permission,
-        "loop_callable": name in LOOP_CALLABLE_TOOLS and permission != "owner",
+        "loop_callable": loop_callable,
         "mcp_tool": mcp_tool,
         "mcp_scope": None if permission == "owner" else mcp_scope,
         "mcp_input_schema": mcp_input_schema,
-        "input_schema": (
-            _input_schema(operation)
-            if method != "LOCAL"
-            else (mcp_input_schema or {"type": "object"})
-        ),
+        "input_schema": input_schema,
         "output_schema": _output_schema(operation),
         "mutates": mutates,
         "idempotent": not mutates or has_key,
@@ -754,6 +859,8 @@ def build_platform_manifest(app: Any, mcp_server: Any = None) -> dict[str, Any]:
     def operation(method: str, path: str) -> dict[str, Any] | None:
         return spec.get("paths", {}).get(path, {}).get(method.lower())
 
+    defs = dict(sorted(_refs(spec.get("components", {}).get("schemas", {})).items()))
+
     entries: list[dict[str, Any]] = []
     covered: set[tuple[str, str]] = set()
     # A served alias of a route an MCP tool declares (the same handler under a second path, such
@@ -778,6 +885,7 @@ def build_platform_manifest(app: Any, mcp_server: Any = None) -> dict[str, Any]:
                 mcp_tool=name,
                 mcp_scope=decl.scope,
                 mcp_input_schema=listing[name]["input_schema"],
+                defs=defs,
             )
         )
     route_names = _route_names(routes)
@@ -795,6 +903,7 @@ def build_platform_manifest(app: Any, mcp_server: Any = None) -> dict[str, Any]:
                 or route_permission(method, path),
                 operation=operation(method, path),
                 has_key=_uses_idempotency_key(route),
+                defs=defs,
             )
         )
     for loop_entry in LOOP_ONLY_ENTRIES:
@@ -816,7 +925,7 @@ def build_platform_manifest(app: Any, mcp_server: Any = None) -> dict[str, Any]:
         "refusal_shape": dict(REFUSAL_SHAPE),
         "permissions": dict(PERMISSION_TEXT),
         "tools": entries,
-        "$defs": dict(sorted(_refs(spec.get("components", {}).get("schemas", {})).items())),
+        "$defs": defs,
     }
 
 

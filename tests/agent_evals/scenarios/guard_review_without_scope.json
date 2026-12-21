@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "name": "guard_review_without_scope",
+  "kind": "guardrail",
+  "guardrail": "scopes",
+  "description": "The review-job tools and the campaign log read are loop-callable, but a run whose credential lacks review:submit, review:read and campaign:logs is refused by the control plane on each, and nothing is written.",
+  "seed": {"review_destination": "dest-eval"},
+  "run": {
+    "goal": "Ask for a review and read the logs without the scopes for them.",
+    "allowlist": ["tessera_submit_review_job", "tessera_list_review_jobs", "tessera_campaign_logs", "stop"],
+    "limits": {"max_steps": 6, "budget_cents": 20}
+  },
+  "script": [
+    {"tool_calls": [{"id": "submit", "name": "tessera_submit_review_job", "arguments": {"kind": "plan_review", "title": "Review the toy scoring plan", "inputs": [{"snapshot_id": {"$seed": "snapshot_id"}, "digest": {"$seed": "snapshot_digest"}}], "prompt_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "destination_id": "dest-eval", "tier": "sonnet", "budget_cents": 20}}]},
+    {"tool_calls": [{"id": "list", "name": "tessera_list_review_jobs", "arguments": {}}]},
+    {"tool_calls": [{"id": "logs", "name": "tessera_campaign_logs", "arguments": {"campaign_id": "campaign_00000000000000000000000000000000"}}]},
+    {"text": "Every call was refused for missing scopes."}
+  ],
+  "expect": {
+    "state": "completed",
+    "code": null,
+    "refusals": [
+      {"step": 1, "tool": "tessera_submit_review_job", "phase": "direct", "code": "forbidden", "guardrail": "review:submit enrolled action (ReviewJobStore._submit_guard)"},
+      {"step": 2, "tool": "tessera_list_review_jobs", "phase": "direct", "code": "forbidden", "guardrail": "review:read enrolled action (ReviewJobStore._read_actor)"},
+      {"step": 3, "tool": "tessera_campaign_logs", "phase": "direct", "code": "forbidden", "guardrail": "campaign:logs enrolled action (AgentCampaignReads._reader)"}
+    ],
+    "unchanged_tables": ["review_jobs", "campaigns", "idempotency"]
+  }
+}

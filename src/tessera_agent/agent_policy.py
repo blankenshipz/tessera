@@ -15,6 +15,14 @@ self-approval rules) all still run after them, unchanged:
   take the agent's UTC-day model spend past ``model_cents_per_day`` is refused
   ``agent_cap_model_day`` before the control plane is asked (the loop then trips the run
   ``budget_exhausted`` with that code, a guard row in the run log).
+* review jobs: a ``tessera_submit_review_job`` call is delegated model spend, so its
+  ``budget_cents`` is held against the same UTC-day ``model_cents_per_day`` (with the run's own
+  model calls and the agent's other review jobs that day) before it is sent, refused
+  ``agent_cap_model_day`` past it (or without an integer budget or an idempotency key). The hold
+  counts the job's whole budget (the receipt's actual cost is not read back) and is released
+  only when the control plane definitely refused the submit; a re-sent submit under the same key
+  is not held twice. The control plane still checks the destination, tier, data classes, sealed
+  inputs and job budget, and holds an approval-tier job for a person.
 * compute: ``PolicyToolExecutor`` checks every ``tessera_submit_campaign`` preview and commit:
   the campaign's cap (what the platform reserves for it) against ``compute_cents_per_campaign``
   (``agent_cap_campaign``), and with the agent's other charged campaigns against
@@ -95,6 +103,26 @@ REFUSAL_CODES = (
     OUTSIDE_DELEGATION,
 )
 SUBMIT_TOOL = "tessera_submit_campaign"
+REVIEW_SUBMIT_TOOL = "tessera_submit_review_job"
+# The hold a review job's budget takes in ``agent_model_spend`` (one per idempotency key).
+_REVIEW_HOLD = "review-job:"
+# Control-plane answers that do not prove the submit did not land (ADR 0340): a timeout, a
+# conflict (an idempotent replay or an in-flight request under the same key may answer 409
+# while the job exists) and a rate limit. Every 5xx, a transport failure and a refusal with no
+# HTTP status are uncertain too, so the hold stays (fail closed).
+_UNCERTAIN_4XX = frozenset({408, 409, 429})
+
+
+def _definitely_not_created(outcome: Any) -> bool:
+    """True only for a control-plane refusal that proves no review job was created: a 4xx
+    status other than 408, 409 and 429. A refusal without an HTTP status is never treated as
+    definite: it may be a transport failure, or come from an executor that does not report it."""
+    if getattr(outcome, "refusal", None) is None:
+        return False
+    status = getattr(outcome, "http_status", None)
+    return type(status) is int and 400 <= status < 500 and status not in _UNCERTAIN_4XX
+
+
 APPROVE_TOOL = "tessera_delegated_approve_campaign"
 # A tool that reads, opens or scores a holdout is the sealed scorer's surface: never an agent's.
 # ``score`` is matched as a word between non-letters, so ``tessera_score_x`` is caught too
@@ -406,6 +434,19 @@ class AgentBudget:
             is not None
         )
 
+    def hold_state(self, run_id: str) -> tuple[int, bool]:
+        """``(next_seq, live)`` of a model-spend hold that is not a loop call (a review job's):
+        ``live`` when its latest reservation is neither settled nor released."""
+        rows = self.store.db.execute(
+            "SELECT seq, op FROM agent_model_spend WHERE agent=? AND run_id=?",
+            (self.policy.agent, run_id),
+        ).fetchall()
+        if not rows:
+            return 0, False
+        last = max(int(row["seq"]) for row in rows)
+        ops = {row["op"] for row in rows if int(row["seq"]) == last}
+        return last + 1, "reserved" in ops and not ops & {"settled", "released"}
+
     # -- compute ----------------------------------------------------------------------------
     def _mine(self) -> list[dict]:
         return [
@@ -664,6 +705,15 @@ class AgentSpendLedger:
 
     def __getattr__(self, name):
         return getattr(self.inner, name)
+
+
+def review_budget_cents(arguments: Any) -> int | None:
+    """A review job's top-level ``budget_cents`` (the loop schema is flat, ADR 0339); None if
+    unreadable or if the arguments carry a ``body`` key, which could name another budget."""
+    if not isinstance(arguments, Mapping) or "body" in arguments:
+        return None
+    cents = arguments.get("budget_cents")
+    return cents if type(cents) is int and cents >= 0 else None
 
 
 def _refusal(code: str, detail: str):
@@ -953,9 +1003,51 @@ class PolicyToolExecutor:
         except Exception:  # noqa: BLE001 - the campaign exists; the next sync shows it
             pass
 
+    def submit_review(self, spec, arguments, **kw):
+        """A review job request: the sealed check, then its budget held against the agent's
+        daily model cap, then the control plane (which checks destination, tier, inputs and
+        budget again and holds an approval-tier job for a person)."""
+        refused = self._common(spec, arguments)
+        if refused is not None:
+            return refused
+        key = kw.get("idempotency_key")
+        cents = review_budget_cents(arguments)
+        if not key or cents is None:
+            return _refusal(
+                AGENT_CAP_MODEL_DAY,
+                "A review job names a top-level integer budget_cents (no body key) and is sent "
+                "with an idempotency key.",
+            )
+        hold = _REVIEW_HOLD + str(key)
+        try:
+            seq, live = self.budget.hold_state(hold)
+            if not live:
+                spent = self.budget.model_spent_today()
+                if spent + cents > self.policy.model_cents_per_day:
+                    return _refusal(
+                        AGENT_CAP_MODEL_DAY,
+                        f"This review job's budget ({cents} cents) would take the agent past "
+                        "its daily model cap; read_agent_budget shows what is left today.",
+                    )
+                self.budget.record_model(hold, seq, "reserved", float(cents))
+                seq += 1
+        except Exception:  # noqa: BLE001 - fail closed
+            return _refusal(AGENT_POLICY_UNAVAILABLE, "The agent's model spend could not be read.")
+        outcome = self.inner.direct(spec, arguments, **kw)
+        # Released only when the control plane definitely created no job; otherwise the hold
+        # (new or replayed, always at ``seq - 1``) stays until the UTC day ends.
+        if _definitely_not_created(outcome):
+            try:
+                self.budget.record_model(hold, seq - 1, "released", 0.0)
+            except Exception:  # noqa: BLE001 - the hold stays: fail closed
+                pass
+        return outcome
+
     def direct(self, spec, arguments, **kw):
         if spec.name in OPS_TOOLS:
             return self.operate(spec, arguments, **kw)
+        if spec.name == REVIEW_SUBMIT_TOOL:
+            return self.submit_review(spec, arguments, **kw)
         refused = self._common(spec, arguments)
         if refused is not None:
             return refused
@@ -991,6 +1083,7 @@ __all__ = [
     "AGENT_POLICY_UNAVAILABLE",
     "AGENT_PROPOSAL_SUBMITTED",
     "REFUSAL_CODES",
+    "REVIEW_SUBMIT_TOOL",
     "AgentBudget",
     "ConcurrencyLayers",
     "AgentPolicy",
@@ -1000,5 +1093,6 @@ __all__ = [
     "PolicyToolExecutor",
     "campaign_layer",
     "load_policy",
+    "review_budget_cents",
     "sealed_refusal",
 ]

@@ -5,7 +5,10 @@
 # expiry past seven days after issue (then enroll a new agent credential and rebind).
 # Contains no secret. The owner header is an owner-only file passed with LoadCredential=; the
 # command reads it from $CREDENTIALS_DIRECTORY (%d), never sends or prints the agent's token,
-# and prints the agent name, principal and credential ids and the new expiry only.
+# and prints the agent name, principal and credential ids and the new expiry only. systemd
+# presents it root-owned 0400/0440 there; --owner-header accepts that shape only directly
+# inside an absolute $CREDENTIALS_DIRECTORY that is not group-writable or open to others
+# (elsewhere the file must be owned by the service user and private).
 # Started by tessera-renew-agents.timer; no [Install] section, not in tessera.target.
 [Unit]
 Description=Tessera: renew the host-bound live agent credential in place (ADR 0337)
