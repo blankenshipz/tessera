@@ -45,7 +45,13 @@ MAX_CIKS_PER_REQUEST = 200
 DEFAULT_MAX_BYTES = 128 * 1024 * 1024
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
-_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+# Real us-gaap concept names run to at least 167 characters.
+MAX_CONCEPT_CHARS = 220
+MAX_FIELD_CHARS = 256  # the dated-row limit on ``field``
+_TAXONOMY = re.compile(r"\A[A-Za-z0-9_.-]{1,128}\Z")
+_CONCEPT = re.compile(rf"\A[A-Za-z0-9_.-]{{1,{MAX_CONCEPT_CHARS}}}\Z")
+# The dated-row character rule: no control characters ("USD/shares" is a normal unit).
+_UNIT = re.compile(r"\A[^\x00-\x1f\x7f]+\Z")
 NEW_YORK = ZoneInfo("America/New_York")
 KNOWN_AT_POLICIES = ("filing_day_end", "acceptance")
 DEFAULT_KNOWN_AT_POLICY = "filing_day_end"
@@ -259,19 +265,25 @@ class EdgarCompanyFactsConnector(Connector):
             raise ConnectorError("EDGAR company facts payload has no facts object")
         entity = f"sec-cik:{_cik(document.get('cik')):010d}"
         for taxonomy, concepts in sorted(document["facts"].items()):
-            if not _NAME.match(str(taxonomy)) or not isinstance(concepts, dict):
+            if not _TAXONOMY.match(str(taxonomy)) or not isinstance(concepts, dict):
                 raise ConnectorError("unexpected taxonomy in EDGAR company facts")
             for concept, body in sorted(concepts.items()):
                 units = body.get("units") if isinstance(body, dict) else None
-                if not _NAME.match(str(concept)) or not isinstance(units, dict):
+                if not _CONCEPT.match(str(concept)) or not isinstance(units, dict):
                     raise ConnectorError(f"unexpected concept {concept!r} in company facts")
                 for unit, facts in sorted(units.items()):
+                    if not _UNIT.match(str(unit)):
+                        raise ConnectorError(f"unexpected unit {unit!r} for {concept}")
+                    field = f"{taxonomy}/{concept}/{unit}"
+                    if len(field) > MAX_FIELD_CHARS:
+                        raise ConnectorError(
+                            f"the field for {taxonomy}/{concept} is longer than "
+                            f"{MAX_FIELD_CHARS} characters with its unit"
+                        )
                     if not isinstance(facts, list):
                         raise ConnectorError(f"facts for {concept}/{unit} are not a list")
                     for fact in facts:
-                        yield _observation(
-                            entity, f"{taxonomy}/{concept}/{unit}", fact, payload.retrieved_at
-                        )
+                        yield _observation(entity, field, fact, payload.retrieved_at)
 
 
 def _observation(entity: str, field: str, fact: Any, retrieved_at: str) -> Observation:

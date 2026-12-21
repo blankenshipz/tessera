@@ -3,6 +3,10 @@
 Tessera remains a developer alpha. Git history records source changes; this page
 does not create release tags, a supported binary release or compatibility promises.
 
+## 0.152.1 (2026-12-21)
+
+- EDGAR company-facts fix: concept names of up to 220 characters are now accepted. The old 128-character cap halted live ingests with `unexpected concept`, because real US-GAAP names run to 167 characters. Allowed characters and the 128-character taxonomy limit are unchanged. The combined `taxonomy/concept/unit` field is now checked in the connector against the 256-character dated-row limit, and an empty unit or one with control characters halts the ingest with a clear error. Rows for previously accepted company facts whose unit is non-empty and free of control characters are unchanged.
+
 ## 0.152.0 (2026-12-21)
 
 - Upgrade notes: platform storage moves from schema 100 to 102 (101 holdout statistic typing, then 102 gate-compute records; both additive, run in order on migrate). The agent-tool manifest (`docs/agent-tools/platform-agent-manifest.json`) is regenerated with new data and attempt-ledger tools; redeploy it with the control plane, since the agent host's copy must match (`catalog_digest_mismatch`). Do not roll the Trading module back past this release once a locked plan uses `sealed_holdout.connectors`, `sealed_holdout.statistic` or `scoring.prerequisites`; an older module would make every plan seal unreadable.

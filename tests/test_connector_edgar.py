@@ -13,7 +13,11 @@ EDGAR_SRC = Path(__file__).resolve().parents[1] / "packages" / "tessera-connecto
 if str(EDGAR_SRC) not in sys.path:
     sys.path.insert(0, str(EDGAR_SRC))
 
-from tessera_connector_edgar import EdgarCompanyFactsConnector, filing_known_at  # noqa: E402
+from tessera_connector_edgar import (  # noqa: E402
+    MAX_CONCEPT_CHARS,
+    EdgarCompanyFactsConnector,
+    filing_known_at,
+)
 
 from tessera_control.connector_kit import ConnectorError, RawCustody, ingest  # noqa: E402
 from tessera_control.dated_rows import DatedRowLog, write_cut  # noqa: E402
@@ -232,6 +236,82 @@ def test_http_refusals_and_bad_payloads_halt_with_no_rows(tmp_path):
     report = ingest(bad, {"ciks": [1]}, log=log, custody=RawCustody(tmp_path / "r"), clock=Clock())
     assert report.status == "halted" and "bad period" in report.error
     assert len(log) == 0
+
+
+# A real us-gaap concept name (167 characters); the facts under it here are made up.
+LONG_CONCEPT = (
+    "QualitativeAndQuantitativeInformationAssetsOrLiabilitiesForTransferorsContinuing"
+    "InvolvementInSecuritizationOrAssetbackedFinancingArrangementPrincipalAmountsOutstanding"
+)
+
+
+def _ingest_names(tmp_path, *, taxonomy="us-gaap", concept="Revenues", unit="USD"):
+    """Ingest one synthetic fact under the given names; return the report and row fields."""
+    body = {"cik": 1234567, "facts": {taxonomy: {concept: {"units": {unit: [ORIGINAL]}}}}}
+    connector, _, _ = _connector(body)
+    log = DatedRowLog(tmp_path / "l.jsonl")
+    report = ingest(
+        connector, {"ciks": [1234567]}, log=log, custody=RawCustody(tmp_path / "r"), clock=Clock()
+    )
+    return report, [row.field for row in log.rows()]
+
+
+def test_a_real_167_character_concept_name_is_accepted(tmp_path):
+    assert len(LONG_CONCEPT) == 167
+    report, fields = _ingest_names(tmp_path, concept=LONG_CONCEPT)
+    assert report.status == "appended"
+    assert fields == [f"us-gaap/{LONG_CONCEPT}/USD"]
+
+
+def test_name_length_limits(tmp_path):
+    assert MAX_CONCEPT_CHARS == 220
+    longest = "C" * MAX_CONCEPT_CHARS
+    report, fields = _ingest_names(tmp_path / "a", concept=longest)
+    assert report.status == "appended" and fields == [f"us-gaap/{longest}/USD"]
+    report, fields = _ingest_names(tmp_path / "b", concept=longest + "C")
+    assert report.status == "halted" and "unexpected concept" in report.error
+    assert fields == []
+    # Taxonomy names keep their 128 limit.
+    report, fields = _ingest_names(tmp_path / "c", taxonomy="t" * 128)
+    assert report.status == "appended" and fields == ["t" * 128 + "/Revenues/USD"]
+    report, fields = _ingest_names(tmp_path / "d", taxonomy="t" * 129)
+    assert report.status == "halted" and "unexpected taxonomy" in report.error
+    assert fields == []
+
+
+@pytest.mark.parametrize("name", ["", "Net Sales", "Net/Sales", "Net\x01Sales", "Revenues\n"])
+def test_invalid_names_halt_with_no_rows(tmp_path, name):
+    report, fields = _ingest_names(tmp_path / "concept", concept=name)
+    assert report.status == "halted" and "unexpected concept" in report.error
+    assert fields == []
+    report, fields = _ingest_names(tmp_path / "taxonomy", taxonomy=name)
+    assert report.status == "halted" and "unexpected taxonomy" in report.error
+    assert fields == []
+
+
+def test_the_combined_field_is_held_to_the_dated_row_limit(tmp_path):
+    unit = "u" * (256 - len(f"us-gaap/{LONG_CONCEPT}/"))
+    report, fields = _ingest_names(tmp_path / "a", concept=LONG_CONCEPT, unit=unit)
+    assert report.status == "appended"
+    assert fields == [f"us-gaap/{LONG_CONCEPT}/{unit}"] and len(fields[0]) == 256
+    report, fields = _ingest_names(tmp_path / "b", concept=LONG_CONCEPT, unit=unit + "u")
+    assert report.status == "halted" and "longer than 256 characters" in report.error
+    assert fields == []
+
+
+@pytest.mark.parametrize("unit", ["USD/shares", "USD/PartnershipUnit", "pure", "per share é"])
+def test_units_have_no_character_rule_beyond_the_dated_row_one(tmp_path, unit):
+    report, fields = _ingest_names(tmp_path, unit=unit)
+    assert report.status == "appended" and fields == [f"us-gaap/Revenues/{unit}"]
+
+
+# An empty unit halts: a value with no unit cannot be interpreted, and the real documents
+# checked name one even for ratios ("pure").
+@pytest.mark.parametrize("unit", ["", "US\x00D", "USD\x7f", "USD\n"])
+def test_an_empty_or_control_character_unit_halts_with_no_rows(tmp_path, unit):
+    report, fields = _ingest_names(tmp_path, unit=unit)
+    assert report.status == "halted" and "unexpected unit" in report.error
+    assert fields == []
 
 
 def test_the_package_is_separate_and_registers_its_public_connectors():
