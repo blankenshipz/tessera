@@ -40,8 +40,8 @@ _PUBLIC_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 MAX_CAPTURE_BYTES = 2 * 1024 * 1024
 # Historical default bound; the operator-configurable bound is DockerCpuAdapter.max_input_bytes.
 MAX_INPUT_BYTES = 16 * 1024 * 1024
-MAX_INPUT_FILES = 1000
-MAX_INPUT_MANIFEST_BYTES = 1024 * 1024
+MAX_INPUT_FILES = 10_000
+MAX_INPUT_MANIFEST_BYTES = 4 * 1024 * 1024
 _DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 
 

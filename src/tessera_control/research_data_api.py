@@ -85,6 +85,8 @@ DATA_CONFLICT_CODES: dict[str, str] = {
     **POLICY_CONFLICT_CODES,  # licence policies
     "plan_unresolvable": "the module's locked plan, split policy, test-input tail or pinned "
     "inputs cannot be read",
+    "scoring_terms_not_enforced": "the locked plan sets a scoring term core does not enforce yet",
+    "plan_terms_not_enforced": "the locked plan sets another term core does not enforce yet",
     "fold_cut_lock_not_policy_fold": "a split lock, checked on its own against the plan's "
     "split policy, is not a valid purged walk-forward fold (or declares a different "
     "test-input tail)",
@@ -782,6 +784,8 @@ _FOLD = {
         "connector_unknown",
         "connector_broken",
         "plan_unresolvable",
+        "scoring_terms_not_enforced",
+        "plan_terms_not_enforced",
         "fold_cut_lock_not_policy_fold",
         "fold_cut_sessions_mismatch",
         "fold_cut_sessions_unpinned",

@@ -9,6 +9,7 @@ import pytest
 from pydantic import ValidationError
 from test_score_binding import _terms_of
 from test_trading_lock_requires_seal import SNAPSHOT, _holdout
+from test_trading_plan_format_v103 import NEW_TERMS
 from trading_package import trading, trading_plan_content
 
 from tessera_control.score_terms import (
@@ -84,10 +85,10 @@ def test_the_core_refuses_a_marker_that_is_not_true(monkeypatch, value):
     assert "scoring.unscored" in str(refused.value)
 
 
-@pytest.mark.parametrize("key", sorted(EXCLUDED))
+@pytest.mark.parametrize("key", sorted(EXCLUDED | NEW_TERMS))
 def test_the_core_refuses_a_marker_beside_a_score_key(monkeypatch, key):
     with pytest.raises(ScoreTermsRefused) as refused:
-        _terms_of(monkeypatch, {**BASE, "unscored": True, key: EXCLUDED[key]})
+        _terms_of(monkeypatch, {**BASE, "unscored": True, key: (EXCLUDED | NEW_TERMS)[key]})
     assert refused.value.code == SCORING_TERMS_MISSING
     assert "scoring.unscored" in str(refused.value)
 
@@ -95,4 +96,5 @@ def test_the_core_refuses_a_marker_beside_a_score_key(monkeypatch, key):
 def test_the_core_and_trading_exclude_the_same_scoring_keys():
     """The package keeps its own copy (it does not import core internals); they must agree."""
     assert trading().UNSCORED_EXCLUDES == UNSCORED_EXCLUDES
-    assert set(UNSCORED_EXCLUDES) == set(EXCLUDED)
+    # ``test_trading_plan_format_v103`` checks the module's side of ``NEW_TERMS``.
+    assert set(UNSCORED_EXCLUDES) == set(EXCLUDED | NEW_TERMS)

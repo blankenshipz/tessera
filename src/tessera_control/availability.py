@@ -130,9 +130,12 @@ def snapshot_available_at(connection, snapshot_id: str) -> str | None:
     wins. A snapshot with neither file is unchanged: None. A declared value that is not a
     real UTC time refuses with ``available_at_invalid`` (L-1). Dated-rows files must be inline
     snapshot files: a snapshot that lists them but stores either one chunked, or lists only
-    one of them, refuses with ``dated_rows_invalid`` in every mode (L-2)."""
+    one of them, refuses with ``dated_rows_invalid`` in every mode (L-2), unless
+    ``dated_rows_segments`` answers for the manifest (a segmented cut)."""
     import json
 
+    from . import dated_rows_segments
+    from .cut_manifest_reader import CutManifestUnreadable
     from .dated_rows import CUT_MANIFEST, CUT_ROWS, DatedRowError, cut_available_at
 
     rows = dict(
@@ -142,8 +145,17 @@ def snapshot_available_at(connection, snapshot_id: str) -> str | None:
             (snapshot_id, CUT_MANIFEST, CUT_ROWS),
         ).fetchall()
     )
+    try:
+        manifest = _verified_cut_manifest(connection, snapshot_id)
+    except CutManifestUnreadable as failure:
+        raise AvailabilityRefused(DATED_ROWS_INVALID, str(failure)) from None
+    segmented = (
+        None
+        if manifest is None
+        else dated_rows_segments.available_at(connection, snapshot_id, manifest)
+    )
     listed = _listed_dated_rows_files(connection, snapshot_id)
-    if listed - set(rows):
+    if segmented is None and listed - set(rows):
         # L-2: dated-rows files must be inline. A chunked (over 16 MiB) or partial dated-rows
         # snapshot is refused in every mode rather than read as undeclared.
         raise AvailabilityRefused(
@@ -159,7 +171,9 @@ def snapshot_available_at(connection, snapshot_id: str) -> str | None:
             value = None
         if isinstance(value, dict) and value.get("available_at") is not None:
             found.append(_valid(value["available_at"], snapshot_id))
-    if CUT_MANIFEST in rows:
+    if segmented is not None:
+        found.append(_valid(segmented, snapshot_id))
+    elif CUT_MANIFEST in rows:
         rows_bytes = rows.get(CUT_ROWS)
         try:
             derived = cut_available_at(
@@ -175,6 +189,20 @@ def snapshot_available_at(connection, snapshot_id: str) -> str | None:
     if not found:
         return None
     return max(found, key=parse_available_at)
+
+
+def _verified_cut_manifest(connection, snapshot_id: str) -> bytes | None:
+    """The snapshot's cut manifest through the shared reader, or None when it holds none or its
+    inventory cannot say what the file must be; the callers' v1 rules then decide alone, as
+    before the reader existed. A stored file that does not match its inventory raises."""
+    from .cut_manifest_reader import CutManifestUnreadable, read_cut_manifest
+
+    try:
+        return read_cut_manifest(connection, snapshot_id)
+    except CutManifestUnreadable as failure:
+        if failure.inventory:
+            return None
+        raise
 
 
 def _listed_dated_rows_files(connection, snapshot_id: str) -> set[str]:
@@ -300,15 +328,28 @@ def check_spec_availability(connection, spec: Any, required_checks: Iterable[str
     stage with no lock. There is no date exemption: the plan-pinned sealed holdout snapshot is
     governed by ``campaign_holdout``. Without ``as_of`` and without such a module, nothing
     changes. Availability here is declared by uploads and
-    specs, not proven by a control-plane-held log."""
+    specs, not proven by a control-plane-held log.
+
+    Two seams: ``holdout_admission`` may exempt a planned holdout spec from the sealed-window
+    ceiling and rule 5 only, and ``data_contract_checks`` runs last.
+
+    Before any of it, with or without ``as_of``, a spec whose module's locked plan sets a term
+    core does not enforce yet is refused (``plan_enforcement``)."""
+    from . import data_contract_checks, holdout_admission
+    from .plan_enforcement import plan_enforcement_problem
+
+    unenforced = plan_enforcement_problem(connection, getattr(spec, "module_id", None))
+    if unenforced is not None:
+        raise AvailabilityRefused(*unenforced)
     as_of = getattr(spec, "as_of", None)
     strict = LOOKAHEAD_CHECK in set(required_checks)
     if as_of is None:
         if strict:
             raise AvailabilityRefused(AS_OF_REQUIRED, "the pinned module requires as_of")
         return
+    exempt = strict and holdout_admission.exemption_applies(connection, spec)
     unbound_cap, sealed_start = (
-        _check_plan_window(connection, spec, as_of) if strict else (None, None)
+        _check_plan_window(connection, spec, as_of, exempt=exempt) if strict else (None, None)
     )
     _check_inputs(
         connection,
@@ -320,6 +361,7 @@ def check_spec_availability(connection, spec: Any, required_checks: Iterable[str
         unbound_cap=unbound_cap,
         sealed_start=sealed_start,
     )
+    data_contract_checks.check_spec(connection, spec)
 
 
 def _check_inputs(
@@ -520,7 +562,9 @@ def _tail_admits(
     bound, lock or snapshot file list that cannot be read refuses with
     ``as_of_after_fold_test_end``; a bound reaching the sealed window refuses with
     ``as_of_after_sealed_window_start``."""
+    from . import dated_rows_segments
     from .campaign_models import SnapshotSource
+    from .cut_manifest_reader import CutManifestUnreadable
     from .dated_rows import CUT_MANIFEST, CUT_ROWS, DatedRowError, cut_event_coverage
     from .fold_input_tail import MAX_TAIL_DAYS, label_limit, policy_tail_days, tail_refusal
 
@@ -545,24 +589,35 @@ def _tail_admits(
             AS_OF_AFTER_FOLD_TEST_END,
             f"stage {stage_key!r}: the declared tail {tail} exceeds {MAX_TAIL_DAYS} days",
         )
-    cut = {CUT_MANIFEST, CUT_ROWS}
     paths = _snapshot_paths(connection, item.snapshot_id)
     if paths is None:
         raise AvailabilityRefused(
             AS_OF_AFTER_FOLD_TEST_END,
             f"stage {stage_key!r} test input {name!r}: the snapshot's file list cannot be read",
         )
-    if not paths >= cut:
+    if CUT_MANIFEST not in paths:
         return False  # not a dated-rows cut: today's refusal
-    row = connection.execute(
-        "SELECT content FROM snapshot_files WHERE snapshot_id=? AND relative_path=?",
-        (item.snapshot_id, CUT_MANIFEST),
-    ).fetchone()
-    if row is None:
-        return False
     try:
-        claim = cut_event_coverage(_as_bytes(row[0]))
-    except DatedRowError as error:
+        manifest = _verified_cut_manifest(connection, item.snapshot_id)
+        segmented = (
+            None
+            if manifest is None
+            else dated_rows_segments.bare_cut_paths(connection, item.snapshot_id, manifest)
+        )
+        cut = {CUT_MANIFEST, CUT_ROWS} if segmented is None else set(segmented)
+        if not paths >= cut:
+            return False
+        if manifest is None:
+            # The inventory lists the file without pinning it: the inline row, as before.
+            row = connection.execute(
+                "SELECT content FROM snapshot_files WHERE snapshot_id=? AND relative_path=?",
+                (item.snapshot_id, CUT_MANIFEST),
+            ).fetchone()
+            if row is None:
+                return False
+            manifest = _as_bytes(row[0])
+        claim = cut_event_coverage(manifest)
+    except (CutManifestUnreadable, DatedRowError) as error:
         raise AvailabilityRefused(
             AS_OF_AFTER_FOLD_TEST_END, f"stage {stage_key!r} test input {name!r}: {error}"
         ) from None
@@ -898,14 +953,17 @@ def plan_first_test_day(connection, module_id: str) -> str:
     return _first_test_day(days, policy)
 
 
-def _check_plan_window(connection, spec: Any, as_of: str) -> tuple[str | None, str | None]:
+def _check_plan_window(
+    connection, spec: Any, as_of: str, *, exempt: bool = False
+) -> tuple[str | None, str | None]:
     """H-2: a locked plan bound through the module's instance config bounds ``as_of``.
 
     With a declared split policy, ``as_of`` may reach the first day of its sealed window (plus
     the test-input tail the plan itself declares, if any), and the plan's first
     test day (``YYYY-MM-DD``) is returned as the cap for stages with no fold
     bound, with the sealed window's first day. Without one, ``as_of`` may not pass the first
-    test day and ``(None, None)`` is returned (no cap)."""
+    test day and ``(None, None)`` is returned (no cap). An ``exempt`` spec
+    (``holdout_admission``) needs a readable policy but gets neither the ceiling nor the cap."""
     module_id = getattr(spec, "module_id", None)
     if module_id is None:
         return None, None
@@ -917,6 +975,8 @@ def _check_plan_window(connection, spec: Any, as_of: str) -> tuple[str | None, s
     if policy is not None:
         first_day = _first_test_day(days, policy)
         sealed = _sealed_window_start(policy)
+        if exempt:
+            return None, None
         if _instant(as_of) > _instant(f"{sealed}T00:00:00Z") and not _within_tail(
             connection, spec, as_of, sealed
         ):

@@ -365,7 +365,6 @@ def test_remeasure_leaves_a_genuine_miss_incomplete(tmp_path):
     assert _spend(world, cid) == spend
 
 
-
 def test_schema_95_migration_adds_receipt_revisions_idempotently(tmp_path):
     from tessera_control.campaign_receipt_revisions import RECEIPT_REVISIONS_TABLE
     from tessera_control.migrations import LATEST_SCHEMA_VERSION, migrate_database
@@ -374,7 +373,7 @@ def test_schema_95_migration_adds_receipt_revisions_idempotently(tmp_path):
     state = tmp_path / "state"
     initialize_state(state)
     path = state / "tessera.sqlite3"
-    assert LATEST_SCHEMA_VERSION == 102
+    assert LATEST_SCHEMA_VERSION == 103
     connection = _connect(path)
     try:
         assert connection.execute(

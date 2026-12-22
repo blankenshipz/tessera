@@ -53,6 +53,9 @@ FRESH_SCHEMA_FINGERPRINTS: dict[int, str] = {
     101: "b1d083b444afc9f1888f91d6a5add5e87e658efb760a3363683f0f290d157525",
     # 102: the gate-compute record (ADR 0344; numbered 101 on its branch).
     102: "b18285edb1c15eb945eb5de42b851caed09b1f933a8f32c5ac333a449afaa629",
+    # 103: external snapshot files, cut verifications, sealed-window releases, the holdout
+    # release stamp and live-claim index, and the attempt program's slice labels.
+    103: "ec90def6e6d3d064c708af81357aac1659255a5f9f194e3fedca6cf5832accde",
 }
 
 

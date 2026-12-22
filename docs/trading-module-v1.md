@@ -262,6 +262,7 @@ the attempt fails with failure class `holdout_already_claimed` itself and an unp
 |---|---|
 | `plan_sealed_input_refused` | a sealed snapshot, its bytes or its id reach a stage that is not the authorised holdout stage |
 | `holdout_claim_not_planned` | a holdout stage on a sealed snapshot that the current LOCKED plan of the campaign's module does not authorise (no or another `claim_scope`, another module, no module) |
+| `scoring_terms_not_enforced`, `plan_terms_not_enforced` | the plan sets a term core does not enforce yet (see "Format-only plan terms") |
 | `holdout_stage_is_fold_stage` | that holdout stage carries a split lock |
 | `holdout_statistic_not_planned` | the plan declares `sealed_holdout.statistic` and that holdout stage's `metrics` are not exactly its `metric` and `report`, or one of them is `required: false` ([ADR 0343](decisions/0343-holdout-statistic-typing.md)) |
 | `holdout_inputs_not_planned` | the plan declares `sealed_holdout.statistic` and that holdout stage's inputs are not exactly the holdout input, its `model_inputs` and inputs whose digest is a plan pin, or a model input holds more than one file |
@@ -680,6 +681,22 @@ which was admitted before and could take diagnostic scores, must now also carry 
 stage. A plan without `gate_stage`, or whose
 scoring terms cannot be read, is admitted as before; the gate score still applies both rules
 above. Test: `tests/test_planned_stage_admission.py`.
+
+## Format-only plan terms
+
+The plan format accepts these fields before core enforces them. Until it does, core refuses a
+locked plan that sets one (a null counts as unset) rather than act as if the rule had run:
+
+| Fields | Code |
+|---|---|
+| `scoring.cost`, `stress`, `capacity`, `min_dsr_probability`, `effective_trials`, `concentration` | `scoring_terms_not_enforced` |
+| `sealed_holdout.gate_card`, `data_contract`, `error_budget_allocation` | `plan_terms_not_enforced` |
+
+The refusal (409) covers gate scores and labelled diagnostics, campaign admission (submit,
+approval, standing starts, the availability dry run), the sealed-holdout claim and the fold-cut
+builder. The `planned_test` and `diebold_mariano` criteria and the `trial_count` declaration are
+format only too, and are refused as `scoring_terms_missing` when a score is proposed.
+Test: `tests/test_plan_terms_fail_closed.py`.
 
 ## Unscored plan
 

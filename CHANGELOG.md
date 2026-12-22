@@ -3,6 +3,15 @@
 Tessera remains a developer alpha. Git history records source changes; this page
 does not create release tags, a supported binary release or compatibility promises.
 
+## 0.154.0 (2026-12-22)
+
+- Upgrade notes: the control database moves from schema 102 to 103 (`tessera migrate` or `tessera deploy-upgrade`). The step rebuilds the holdout claims table and keeps every claim row. A claim may now be `voided` and may carry a release stamp (`released_at`, `released_attempt`) that is written once. A partial unique index allows one live claim per project, partition and claim scope, and voided claims do not count. The migration runs in one transaction, so a failure leaves the database at its old schema, and it marks the last backup stale. The other changes are additive: three new tables and one new column, which nothing uses yet. Nothing voids or releases a claim yet either.
+- Rollback floor: `plan_feature_floor.py` gains schema 103 entries for a voided or released holdout claim and for the new plan terms (`scoring.cost`, `stress`, `capacity`, `min_dsr_probability`, `effective_trials`, `concentration`, a `trial_count` declaration, `sealed_holdout.gate_card`, `data_contract` and `error_budget_allocation`). Once the database holds a voided or released claim, or a locked plan that sets one of these plan terms or a `trial_count` declaration, `tessera deploy-rollback` refuses a snapshot below schema 103 (`rollback_below_plan_feature_floor`).
+- Cut manifest reader: one reader now reads a cut snapshot's manifest (`dated-rows.json`), whether it is stored inline or as chunks. Every consumer uses it, so a manifest the snapshot lists is returned verified or the read fails; it no longer looks absent. Licence labels fail closed as unknown lineage when a listed manifest cannot be read.
+- Trading plan format: a plan may now carry `scoring.cost`, `stress`, `capacity`, `min_dsr_probability`, `effective_trials` and `concentration`, plus `sealed_holdout.gate_card`, `data_contract` and `error_budget_allocation`. These fields are format only: core does not enforce them yet, so it refuses to score, admit, open the holdout of or build fold cuts for a locked plan that sets one (`scoring_terms_not_enforced`, `plan_terms_not_enforced`). Plans without them are unaffected.
+- Placeholders for later trading work: no-op seams for dated-row segments, data contract checks, holdout admission, the input attestation report and the sealed-window release API. They change no behaviour yet.
+- Worker input limits are raised to 10,000 files, a 4 MiB manifest and a 16 MiB descriptor.
+
 ## 0.153.0 (2026-12-22)
 
 - Upgrade notes: the control database stays at schema 102, so there is no migration. The agent-tool manifest (`docs/agent-tools/platform-agent-manifest.json`) is regenerated with the new campaign results and wave tools; redeploy it with the control plane, since the agent host's copy must match (`catalog_digest_mismatch`). A Salad width above four now needs the control database in WAL mode, and `tessera-mcp` now refuses unknown argument names. Read [Upgrading to v0.153.0](docs/operations/upgrade-to-0.153.md) for the checks, the restart order and rollback.

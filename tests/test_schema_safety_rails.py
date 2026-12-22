@@ -16,6 +16,7 @@ from pathlib import Path
 import conftest
 import pytest
 from test_deploy_upgrade import Fakes, make_plan, run
+from test_schema_103_migration import undo_103
 from test_schema_fingerprint import FRESH_SCHEMA_FINGERPRINTS, fingerprint
 
 from tessera_control import deploy_upgrade, migrations
@@ -125,13 +126,17 @@ UNDO = {
     100: [("table", "storage_object_refs|storage_uploads|storage_licence_policies")],
     101: [("column", "campaign_holdout_claims.statistic_json")],
     102: [("table", "research_attempt_score_computes")],
+    # 103 rebuilt the claims table, which no drop can undo.
+    103: [("call", undo_103)],
 }
 
 
 def _downgrade(db: sqlite3.Connection, version: int) -> None:
     for current in range(LATEST_SCHEMA_VERSION, version, -1):
         for kind, pattern in UNDO[current]:
-            if kind == "column":
+            if kind == "call":
+                pattern(db)
+            elif kind == "column":
                 table, column = pattern.split(".")
                 db.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
             else:
@@ -376,6 +381,16 @@ def _typed_claim(db):
     db.execute("UPDATE campaign_holdout_claims SET statistic_json='{}'")
 
 
+def _voided_claim(db):
+    db.execute(CLAIM)
+    db.execute("UPDATE campaign_holdout_claims SET status='voided', closed_at='t'")
+
+
+def _released_claim(db):
+    db.execute(CLAIM)
+    db.execute("UPDATE campaign_holdout_claims SET released_at='t', released_attempt=1")
+
+
 def _compute(db):
     db.execute("PRAGMA ignore_check_constraints=ON")
     columns = [
@@ -406,6 +421,24 @@ def _plan(extension, status="locked"):
 
 
 CONNECTORS = {"sealed_holdout": {"connectors": ["example.rows"]}}
+# Schema 103 plan terms: (feature, an extension that sets only that term).
+TERMS_103 = [
+    ("sealed_plan_cost", {"scoring": {"cost": {"quoted_bps": 5.0}}}),
+    ("sealed_plan_stress", {"scoring": {"stress": [{"label": "s"}]}}),
+    ("sealed_plan_capacity", {"scoring": {"capacity": {"adv_sessions": 20}}}),
+    ("sealed_plan_min_dsr_probability", {"scoring": {"min_dsr_probability": 0.95}}),
+    ("sealed_plan_effective_trials", {"scoring": {"effective_trials": {"basis": "ledger"}}}),
+    ("sealed_plan_concentration", {"scoring": {"concentration": {"max_share": 0.5}}}),
+    ("sealed_plan_trial_count", {"scoring": {"declarations": [{"kind": "trial_count"}]}}),
+    ("sealed_plan_gate_card", {"sealed_holdout": {"gate_card": {"min_periods": 2}}}),
+    ("sealed_plan_data_contract", {"data_contract": {"cut_mode": "vintages"}}),
+    ("sealed_plan_error_budget_allocation", {"error_budget_allocation": {"total_alpha": 0.05}}),
+]
+UNSET_103 = {
+    "scoring": {"cost": None, "declarations": [{"kind": "row_exclusion"}]},
+    "sealed_holdout": {"gate_card": None},
+    "data_contract": None,
+}
 
 
 @pytest.mark.parametrize(
@@ -416,6 +449,11 @@ CONNECTORS = {"sealed_holdout": {"connectors": ["example.rows"]}}
         (_plan({"sealed_holdout": {"statistic": {"metric": "m"}}}), "sealed_plan_statistic", 101),
         (_plan(CONNECTORS), "sealed_plan_connectors", 102),
         (_plan({"scoring": {"prerequisites": [{}]}}), "sealed_plan_prerequisites", 102),
+        (_voided_claim, "holdout_claim_voided", 103),
+        (_released_claim, "holdout_claim_released", 103),
+        *((_plan(extension), feature, 103) for feature, extension in TERMS_103),
+        (_plan(TERMS_103[0][1], "proposed"), None, 0),
+        (_plan(UNSET_103), None, 0),
         (_plan(CONNECTORS, "proposed"), None, 0),
         (_plan({"sealed_holdout": {"connectors": None}}), None, 0),
         (lambda db: db.execute(CLAIM), None, 0),
@@ -587,6 +625,8 @@ def test_deploy_rollback_refuses_below_the_floor_and_changes_nothing(
     tmp_path, monkeypatch, capsys, source
 ):
     plan, plan_path, state = make_plan(tmp_path, with_config=False)
+    with closing(sqlite3.connect(state / DATABASE_NAME)) as db:
+        _downgrade(db, 101)
     document = run(plan, Fakes(), execute=True)
     assert document["result"] == "ok"
     receipt = deploy_upgrade.write_receipt(plan, document)
@@ -630,6 +670,8 @@ def test_deploy_rollback_above_the_floor_and_its_own_errors_are_unchanged(
 @pytest.mark.parametrize("needs_floor", [False, True])
 def test_deploy_rollback_after_a_killed_migration(tmp_path, monkeypatch, capsys, needs_floor):
     plan, plan_path, state = make_plan(tmp_path, with_config=False)
+    with closing(sqlite3.connect(state / DATABASE_NAME)) as db:
+        _downgrade(db, 101)
     receipt = deploy_upgrade.write_receipt(plan, run(plan, Fakes(), execute=True))
     database = state / DATABASE_NAME
     if needs_floor:

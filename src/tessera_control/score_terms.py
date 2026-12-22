@@ -26,6 +26,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
+from .plan_enforcement import plan_enforcement_problem
 from .scoring_harness import SERIES_KINDS, StatisticCriterion
 
 SCORING_KEY = "scoring"
@@ -65,6 +66,12 @@ UNSCORED_EXCLUDES = (
     "declarations",
     "diagnostics",
     "prerequisites",
+    "cost",
+    "stress",
+    "capacity",
+    "min_dsr_probability",
+    "effective_trials",
+    "concentration",
 )
 
 
@@ -1343,7 +1350,8 @@ def plan_unscored(connection, module_id: str | None) -> bool:
 def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
     """The locked plan's scoring terms for a campaign pinned to ``module_id``; refuses when the
     campaign names no module, the module's config binds no locked plan, the plan was superseded
-    since, or its extension carries no ``scoring`` terms."""
+    since, or its extension carries no ``scoring`` terms. A scored plan setting a term core does
+    not enforce yet is refused too (``plan_enforcement``)."""
     experiment_id, digest, terms = plan_scoring_object(connection, module_id)
     evidence = terms.get("evidence_class")
     if evidence not in PLAN_EVIDENCE_CLASSES:
@@ -1382,7 +1390,13 @@ def plan_scoring_terms(connection, module_id: str | None) -> PlanScoringTerms:
             "output it names",
         )
     # Read after ``unscored``, so an unscored plan that sets it is refused as unscored first.
-    return replace(read, prerequisites=_plan_prerequisites(terms, read.diagnostics))
+    read = replace(read, prerequisites=_plan_prerequisites(terms, read.diagnostics))
+    if not read.unscored:
+        # Last, for the same reason: terms no code applies yet must not look applied.
+        problem = plan_enforcement_problem(connection, module_id)
+        if problem is not None:
+            raise ScoreTermsRefused(*problem)
+    return read
 
 
 def resolve_terms(requested: Mapping[str, Any], plan: PlanScoringTerms) -> dict[str, Any]:

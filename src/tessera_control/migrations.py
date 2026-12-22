@@ -9,11 +9,11 @@ from pathlib import Path
 from typing import Any
 
 CAMPAIGN_SUBMISSIONS_SCHEMA_VERSION = 76
-# Literal: must equal the highest registered constant (GATE_COMPUTE_RECORD_SCHEMA_VERSION,
+# Literal: must equal the highest registered constant (PANEL_AND_HOLDOUT_SCHEMA_VERSION,
 # below); ``validate_migration_chain`` checks it when this module is imported. A fresh database
 # is stamped from this constant (store.py), so older notes below that name "the fresh-database
 # INSERT in store.py" need no edit there any more.
-LATEST_SCHEMA_VERSION = 102
+LATEST_SCHEMA_VERSION = 103
 LOCAL_ORG_ID = "org_local"
 
 
@@ -2250,6 +2250,29 @@ def migrate_gate_compute_record_schema(connection: sqlite3.Connection) -> None:
 
 
 claim_schema_version(GATE_COMPUTE_RECORD_SCHEMA_VERSION - 1, migrate_gate_compute_record_schema)
+
+
+# Panel-scale cuts and the holdout lifecycle (schema 103): external snapshot files, cut
+# verifications, sealed-window releases, the holdout release stamp and ``voided`` status, and
+# the attempt program's slice labels. ``schema_103`` holds the DDL and the claim-table rebuild
+# (additive otherwise; idempotent). Renumber if another change owns 103: raise
+# PANEL_AND_HOLDOUT_SCHEMA_VERSION and LATEST_SCHEMA_VERSION, and append (never edit) the
+# fingerprint in tests/test_schema_fingerprint.py.
+PANEL_AND_HOLDOUT_SCHEMA_VERSION = 103
+
+
+def migrate_panel_and_holdout_schema(connection: sqlite3.Connection) -> None:
+    from .schema_103 import upgrade_to_schema_103
+
+    upgrade_to_schema_103(connection)
+    _mark_last_backup_stale(connection)
+    connection.execute(
+        "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
+        (PANEL_AND_HOLDOUT_SCHEMA_VERSION,),
+    )
+
+
+claim_schema_version(PANEL_AND_HOLDOUT_SCHEMA_VERSION - 1, migrate_panel_and_holdout_schema)
 
 
 def validate_migration_chain() -> None:

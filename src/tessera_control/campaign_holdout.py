@@ -27,6 +27,11 @@ from typing import Any
 
 from .campaign_models import NormalSpec, normalize, required_metric_names
 from .campaign_read_scope import own_clause
+from .plan_enforcement import (
+    PLAN_TERMS_NOT_ENFORCED,
+    SCORING_TERMS_NOT_ENFORCED,
+    plan_enforcement_problem,
+)
 from .plan_seals import (
     PLAN_SEAL_UNREADABLE,
     PlanSealRefused,
@@ -52,6 +57,8 @@ _REASON_CODES = (
     HOLDOUT_STATISTIC_NOT_PLANNED,
     HOLDOUT_INPUTS_NOT_PLANNED,
     HOLDOUT_ALREADY_CLAIMED,
+    SCORING_TERMS_NOT_ENFORCED,
+    PLAN_TERMS_NOT_ENFORCED,
 )
 # The refusal codes docs/trading-module-v1.md documents on a plain-HTTP admission 409.
 # ``sealed_partition`` (ADR 0068's ordinary refusal) is not one: that 409 stays {detail}.
@@ -80,15 +87,22 @@ def create_holdout_schema(connection: sqlite3.Connection) -> None:
         input_name TEXT NOT NULL,
         approval_id TEXT NOT NULL REFERENCES campaign_approvals(id),
         spec_digest TEXT NOT NULL,
-        status TEXT NOT NULL CHECK(status IN ('opened','scored','spent')),
+        status TEXT NOT NULL CHECK(status IN ('opened','scored','spent','voided')),
         opened_at TEXT NOT NULL,
         closed_at TEXT,
         close_reason TEXT,
         scored_attempt INTEGER,
         metrics_json TEXT,
         statistic_json TEXT,
-        UNIQUE(project_id, partition_digest, claim_scope),
+        released_at TEXT,
+        released_attempt INTEGER,
+        CHECK ((released_at IS NULL) = (released_attempt IS NULL)),
+        CHECK (status <> 'voided' OR (released_at IS NULL AND closed_at IS NOT NULL)),
         UNIQUE(campaign_id, stage_key))""",
+        # Schema 103: one live claim per partition and scope; a voided claim consumed nothing.
+        """CREATE UNIQUE INDEX IF NOT EXISTS campaign_holdout_claims_live
+        ON campaign_holdout_claims(project_id, partition_digest, claim_scope)
+        WHERE status <> 'voided'""",
         # Durable: a claim is never deleted, and a closed claim never changes again.
         """CREATE TRIGGER IF NOT EXISTS campaign_holdout_claims_no_delete
         BEFORE DELETE ON campaign_holdout_claims
@@ -103,6 +117,11 @@ def create_holdout_schema(connection: sqlite3.Connection) -> None:
             OR NEW.claim_scope IS NOT OLD.claim_scope OR NEW.campaign_id IS NOT OLD.campaign_id
             OR NEW.stage_key IS NOT OLD.stage_key OR NEW.opened_at IS NOT OLD.opened_at
         BEGIN SELECT RAISE(ABORT, 'a holdout claim keeps its identity'); END""",
+        """CREATE TRIGGER IF NOT EXISTS campaign_holdout_claims_released_once
+        BEFORE UPDATE ON campaign_holdout_claims WHEN OLD.released_at IS NOT NULL AND
+            (NEW.released_at IS NOT OLD.released_at
+             OR NEW.released_attempt IS NOT OLD.released_attempt)
+        BEGIN SELECT RAISE(ABORT, 'a holdout release is recorded once'); END""",
     ):
         connection.execute(statement)
 
@@ -238,7 +257,8 @@ def plan_claim_problem(
     ``sealed_holdout.statistic`` (ADR 0343) bounds the opening: the stage's metrics are exactly
     the statistic and its report (``holdout_statistic_not_planned``), and its inputs exactly the
     holdout input, the plan's model inputs and inputs the plan pins
-    (``holdout_inputs_not_planned``). Anything unreadable refuses (fail closed). Only called
+    (``holdout_inputs_not_planned``). A plan setting a term core does not enforce yet opens
+    nothing (``plan_enforcement``). Anything unreadable refuses (fail closed). Only called
     for a stage whose holdout is plan-sealed."""
     from . import research_split_checks
     from .score_terms import plan_unscored
@@ -267,6 +287,9 @@ def plan_claim_problem(
         declared = research_split_checks.declared_split_policy(connection, module_id)
     except Exception:  # noqa: BLE001 - a plan that cannot be read authorises nobody
         return not_planned(f"module {module_id}'s plan cannot be read")
+    unenforced = plan_enforcement_problem(connection, module_id, declared=declared)
+    if unenforced is not None:
+        return unenforced[0], f"Stage {stage.key}: {unenforced[1]}; its holdout stays sealed"
     item = _holdout_item(stage)
     if item is None or item.kind != "snapshot":
         return not_planned("the holdout input is not a snapshot")

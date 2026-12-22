@@ -11,6 +11,7 @@ from dataclasses import asdict
 from typing import Any
 
 from .approval_trust import decision_provenance, require_decision_actor
+from .artifact_limits import operator_limits
 from .input_limits import (
     ABSOLUTE_MAX_INLINE_SNAPSHOT_BYTES,
     ENV_MAX_INLINE_SNAPSHOT,
@@ -236,7 +237,7 @@ class SnapshotStore(Store):
         # ADR 0037: chunked snapshots carry larger manifests; legacy bounds are unchanged.
         max_manifest = 4 * 1024 * 1024 if chunked else 1024 * 1024
         max_files = 10_000 if chunked else MAX_SNAPSHOT_FILES
-        max_bytes = 2 * 1024**3 if chunked else MAX_SNAPSHOT_BYTES
+        max_bytes = operator_limits().max_artifact_bytes if chunked else MAX_SNAPSHOT_BYTES
         # Retained under a higher limit than this process has: say so, not "integrity failed".
         over_limit = False
         try:

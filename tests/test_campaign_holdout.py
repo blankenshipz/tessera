@@ -784,10 +784,11 @@ def test_migration_71_to_72_adds_the_claim_table_and_its_triggers(tmp_path):
     path = env.state / "tessera.sqlite3"
     query = "SELECT name, sql FROM sqlite_schema WHERE tbl_name='campaign_holdout_claims'"
     fresh = dict(sqlite3.connect(path).execute(query).fetchall())
-    assert len(fresh) >= 4  # table, its unique indexes and three triggers
+    assert len(fresh) >= 4  # table, its unique indexes and its triggers
     with sqlite3.connect(path) as db:
-        for name in fresh:
-            if name.startswith("campaign_holdout_claims_") and "autoindex" not in name:
+        for name, sql in fresh.items():
+            # Triggers only: the live-claim index (schema 103) goes with its table.
+            if name.startswith("campaign_holdout_claims_") and sql.startswith("CREATE TRIGGER"):
                 db.execute(f"DROP TRIGGER {name}")
         db.execute("DROP TABLE campaign_holdout_claims")
         db.execute("UPDATE schema_meta SET schema_version=71")
@@ -1685,9 +1686,7 @@ def test_open_claim_refuses_a_copy_of_a_sealed_snapshot_inside_the_transaction(
     assert env.query(claims) == []
 
 
-def test_open_claim_refuses_a_copy_before_a_same_project_claim_on_it(
-    tmp_path, _synthetic_module
-):
+def test_open_claim_refuses_a_copy_before_a_same_project_claim_on_it(tmp_path, _synthetic_module):
     """The documented claim-transaction order: for a holdout stage that is not on a pinned
     snapshot, the copy check runs before the same-project, same-scope claim lookup. So a copy
     of a sealed snapshot that another campaign of this project already claimed is refused
@@ -1707,9 +1706,7 @@ def test_open_claim_refuses_a_copy_before_a_same_project_claim_on_it(
     )
     _lock_plan_pinning(world, *labels)
     project_id = env.project["id"]
-    _insert_claim_row(
-        world, "campaign_first", composed[1], stage.holdout.claim_scope, "scored"
-    )
+    _insert_claim_row(world, "campaign_first", composed[1], stage.holdout.claim_scope, "scored")
     campaign = {
         "id": "campaign_copy",
         "org_id": "org_local",
@@ -1720,9 +1717,12 @@ def test_open_claim_refuses_a_copy_before_a_same_project_claim_on_it(
     try:
         connection.execute("BEGIN IMMEDIATE")
         # The same-project claim is there for the lookup to find, had it run first.
-        assert campaign_holdout.existing_claim(
-            connection, project_id, composed[1], stage.holdout.claim_scope
-        )["campaign_id"] == "campaign_first"
+        assert (
+            campaign_holdout.existing_claim(
+                connection, project_id, composed[1], stage.holdout.claim_scope
+            )["campaign_id"]
+            == "campaign_first"
+        )
         with pytest.raises(PlanSealRefused) as refused:
             campaign_holdout.open_claim(
                 connection, campaign, {"id": "approval_x"}, stage, "2026-01-02T00:00:00Z"
@@ -1735,9 +1735,7 @@ def test_open_claim_refuses_a_copy_before_a_same_project_claim_on_it(
     assert env.query(claims) == []
 
 
-def test_a_re_approval_of_the_claiming_campaign_is_not_refused_by_its_own_claim(
-    tmp_path, _modules
-):
+def test_a_re_approval_of_the_claiming_campaign_is_not_refused_by_its_own_claim(tmp_path, _modules):
     world, labels, recorded = _plan_world(tmp_path)
     _insert_claim_row(world, "campaign_first", labels[1], PLANNED_SCOPE, "scored")
     spec = _pinned(world.env, labels, recorded)
@@ -1818,9 +1816,7 @@ def _shared_readme_world(tmp_path, **claim_project):
     return world, own, other, recorded
 
 
-def test_an_ordinary_claim_sharing_only_a_common_file_blocks_the_pinned_holdout(
-    tmp_path, _modules
-):
+def test_an_ordinary_claim_sharing_only_a_common_file_blocks_the_pinned_holdout(tmp_path, _modules):
     """The other claim need not be on a sealed snapshot: one shared non-empty file (a README)
     is enough. In the same project the reason still names the claiming campaign."""
     world, own, _other, recorded = _shared_readme_world(tmp_path)
@@ -1842,9 +1838,7 @@ def test_a_claim_in_another_project_is_not_named_in_the_refusal(tmp_path, _modul
         assert leaked not in message
 
 
-def test_an_exact_digest_claim_in_another_project_is_not_named_in_the_refusal(
-    tmp_path, _modules
-):
+def test_an_exact_digest_claim_in_another_project_is_not_named_in_the_refusal(tmp_path, _modules):
     world, labels, recorded = _plan_world(tmp_path)
     _insert_claim_row(
         world,
@@ -2148,8 +2142,7 @@ def _campaign_record(world: World, campaign_id: str) -> str:
         )
     ]
     events = [
-        json.dumps(e, sort_keys=True, default=str)
-        for e in world.env.query("SELECT * FROM events")
+        json.dumps(e, sort_keys=True, default=str) for e in world.env.query("SELECT * FROM events")
     ]
     return "\n".join(details + receipts + events)
 
@@ -2178,9 +2171,10 @@ def test_the_runner_recheck_redacts_a_claim_in_another_project(
     assert final["failure_detail"].startswith("holdout_already_claimed:")
     assert "another project" in final["failure_detail"]
     assert final["release_id"] is None and final["grant_id"] is None
-    assert world.env.query(
-        "SELECT 1 FROM campaign_holdout_claims WHERE campaign_id=?", campaign["id"]
-    ) == []
+    assert (
+        world.env.query("SELECT 1 FROM campaign_holdout_claims WHERE campaign_id=?", campaign["id"])
+        == []
+    )
     _assert_not_leaked(_campaign_record(world, campaign["id"]), final["failure_detail"])
     assert labels[1][:12] not in final["failure_detail"]
 

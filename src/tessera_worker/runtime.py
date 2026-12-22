@@ -35,7 +35,7 @@ from .provider import Provider, ProviderDispatch
 from .public_fetch import PublicFetchError, fetch_public_files
 from .supervisor import CpuSupervisor, DriverResult, Lease, SupervisorError
 
-MAX_DESCRIPTOR_BYTES = 2 * 1024 * 1024
+MAX_DESCRIPTOR_BYTES = 16 * 1024 * 1024
 EGRESS_REPORT_STATE = "egress_journal"
 PUBLIC_FETCH_REPORT_STATE = "public_fetch"
 IMAGE_BUILD_REPORT_STATE = "image_build"

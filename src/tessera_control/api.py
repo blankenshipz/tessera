@@ -393,6 +393,9 @@ def create_app(
 
     app.state.research_data = ConfiguredResearchDataStore(state_dir)
     app.include_router(research_data_router)
+    from .sealed_window_release_api import router as sealed_window_release_router
+
+    app.include_router(sealed_window_release_router)
     from .trading_plugins import mount_trading_routers
 
     # Installed Trading plugin routers (tessera.trading.routers); each refuses with
@@ -522,6 +525,9 @@ def create_app(
     app.include_router(egress_journal_router)
     app.include_router(stage_watch_router)
     app.include_router(public_fetch_router)
+    from .input_attestation_report import router as input_attestation_router
+
+    app.include_router(input_attestation_router)
     app.include_router(image_build_router)
     app.include_router(dataset_staging_router)
     app.include_router(snapshot_chunks_router)

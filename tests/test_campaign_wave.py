@@ -405,7 +405,7 @@ def test_template_structure_problems_are_named(tmp_path):
 
 
 def test_metadata_is_omitted_when_absent_and_needs_no_schema_change(tmp_path):
-    assert LATEST_SCHEMA_VERSION == 102
+    assert LATEST_SCHEMA_VERSION == 103
     env = make_env(tmp_path)
     (item, *_), _ = expand(wave_body(env))
     labelled = parse_spec(item.spec)

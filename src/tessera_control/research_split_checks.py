@@ -39,12 +39,14 @@ Everything else fails closed with ``required_check_failed: purged_walk_forward: 
 
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
 from typing import Any
 
 from .campaign_models import KEY_PATTERN
 from .gate_evidence_splits import verified_lock_members
+from .plan_enforcement import plan_enforcement_problem
 from .research_checks import (
     PURGED_WALK_FORWARD,
     REQUIRED_CHECK_FAILED,
@@ -128,6 +130,133 @@ def _holdout_statistic(value: Any) -> dict[str, Any] | None:
     return {"metric": metric, "report": report, "model_inputs": models}
 
 
+_SLICE_LABEL = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_GATE_CARD_REQUIRED = {
+    "version",
+    "statistic",
+    "periods_metric",
+    "min_periods",
+    "alpha_slice",
+    "frozen_from",
+    "on_fail",
+    "on_fail_text",
+    "on_pass_text",
+}
+
+
+def _real(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _error_budget_allocation(value: Any) -> dict[str, Any] | None:
+    """The plan's optional ``error_budget_allocation``: ``total_alpha`` and 1-32 labelled
+    slices that do not add up to more than it. Absent is None; malformed fails closed."""
+    if value is None:
+        return None
+    malformed = _fail("split_policy_unavailable", "the error budget allocation is malformed")
+    if not isinstance(value, dict) or set(value) != {"total_alpha", "slices"}:
+        raise malformed
+    total, slices = value["total_alpha"], value["slices"]
+    if (
+        not _real(total)
+        or not 0 < total < 1
+        or not isinstance(slices, list)
+        or not 1 <= len(slices) <= 32
+    ):
+        raise malformed
+    for item in slices:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"label", "alpha"}
+            or not isinstance(item["label"], str)
+            or _SLICE_LABEL.fullmatch(item["label"]) is None
+            or not _real(item["alpha"])
+            or not 0 < item["alpha"] < 1
+        ):
+            raise malformed
+    if (
+        len({item["label"] for item in slices}) != len(slices)
+        or math.fsum(item["alpha"] for item in slices) > total + 1e-12
+    ):
+        raise malformed
+    return value
+
+
+def _data_contract(value: Any) -> dict[str, Any] | None:
+    """The plan's optional ``data_contract``: how its cuts are made. Absent is None; an unknown
+    key or a malformed value fails closed."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise _fail("split_policy_unavailable", "the data contract is malformed")
+    lookback = value.get("test_lookback_sessions", 1)
+    excluded = value.get("excluded_fields", {})
+    if (
+        set(value)
+        - {
+            "cut_mode",
+            "cut_format",
+            "test_lookback_sessions",
+            "excluded_fields",
+            "replay_policy",
+        }
+        or value.get("cut_mode") not in ("vintages", "latest")
+        or value.get("cut_format") not in ("inline", "segmented")
+        or type(lookback) is not int
+        or lookback < 1
+        or not isinstance(value.get("replay_policy", ""), str)
+        or not isinstance(excluded, dict)
+        or not all(
+            isinstance(names, list) and names and all(isinstance(name, str) for name in names)
+            for names in excluded.values()
+        )
+    ):
+        raise _fail("split_policy_unavailable", "the data contract is malformed")
+    return value
+
+
+def _holdout_gate_card(
+    value: Any, statistic: dict[str, Any] | None, allocation: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """The plan's optional sealed-holdout gate card, consistent with the statistic and the
+    error budget it names. Absent is None; anything malformed or inconsistent fails closed.
+    The module validates the full format; core re-checks what a verdict depends on."""
+    if value is None:
+        return None
+    malformed = _fail("split_policy_unavailable", "the sealed holdout gate card is malformed")
+    if (
+        not isinstance(value, dict)
+        or statistic is None
+        or allocation is None
+        or not _GATE_CARD_REQUIRED <= set(value)
+        or set(value) - _GATE_CARD_REQUIRED - {"frozen_code", "post_score_release"}
+        or value["version"] != "tessera-holdout-gate-card-v1"
+    ):
+        raise malformed
+    rule, periods, frozen = value["statistic"], value["min_periods"], value["frozen_from"]
+    if (
+        not isinstance(rule, dict)
+        or set(rule) != {"metric", "definition", "comparison", "threshold"}
+        or rule["metric"] != statistic["metric"]
+        or rule["comparison"] != "gt"
+        or not _real(rule["threshold"])
+        or value["periods_metric"] not in statistic["report"]
+        or type(periods) is not int
+        or periods < 2
+        or value["alpha_slice"] not in [item["label"] for item in allocation["slices"]]
+        or not isinstance(frozen, dict)
+        or set(frozen) != set(statistic["model_inputs"])
+        or not all(
+            isinstance(source, dict)
+            and set(source) == {"stage", "output"}
+            and all(isinstance(part, str) and part for part in source.values())
+            for source in frozen.values()
+        )
+    ):
+        raise malformed
+    return value
+
+
 def _policy_hook_output(connection: sqlite3.Connection, module_id: str | None) -> Any:
     """The raw output of the pinned module's ``split_policy`` hook over its locked plan."""
     from .research_experiments import locked_experiment_extension
@@ -206,11 +335,19 @@ def declared_split_policy(connection: sqlite3.Connection, module_id: str | None)
         ) from None
     if not years or not window[0] <= window[1] or not first <= last:
         raise _fail("split_policy_unavailable", "the declared policy ranges are inconsistent")
+    statistic = _holdout_statistic(policy["holdout"].get("statistic"))
+    allocation = _error_budget_allocation(policy.get("error_budget_allocation"))
     return {
         "holdout_snapshot": _holdout_snapshot_pin(policy["holdout"].get("snapshot")),
         "holdout_claim_scope": _holdout_claim_scope(policy["holdout"].get("claim_scope")),
         # None unless the plan declares ``sealed_holdout.statistic`` (ADR 0343).
-        "holdout_statistic": _holdout_statistic(policy["holdout"].get("statistic")),
+        "holdout_statistic": statistic,
+        # None unless the plan declares each one.
+        "holdout_gate_card": _holdout_gate_card(
+            policy["holdout"].get("gate_card"), statistic, allocation
+        ),
+        "data_contract": _data_contract(policy.get("data_contract")),
+        "error_budget_allocation": allocation,
         "embargo_sessions": embargo,
         "label_horizon_sessions": horizon,
         "holdout_window": window,
@@ -330,6 +467,11 @@ def unscored_plan_admitted(connection: sqlite3.Connection, spec: Any, check: str
 
 
 def verify_purged_walk_forward(connection: sqlite3.Connection, spec: Any) -> None:
+    # ``check_spec_availability`` refuses this first at admission; repeated here because
+    # ``planned_gate_stage`` reads refused scoring terms as "no planned stage".
+    unenforced = plan_enforcement_problem(connection, getattr(spec, "module_id", None))
+    if unenforced is not None:
+        raise RequiredCheckRefused(unenforced[0], PURGED_WALK_FORWARD, unenforced[1])
     if unscored_plan_admitted(connection, spec, PURGED_WALK_FORWARD):
         # No gate stage means no fold locks: only the split policy itself is checked.
         declared_split_policy(connection, getattr(spec, "module_id", None))

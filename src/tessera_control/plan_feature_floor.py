@@ -50,12 +50,38 @@ FEATURE_FLOORS: dict[str, int] = {
     # refuses. Both were first released with schema 102.
     "sealed_plan_prerequisites": 102,
     "sealed_plan_connectors": 102,
+    # Schema 103: a voided claim, and a claim carrying its release stamp. The 102 claims table
+    # has neither.
+    "holdout_claim_voided": 103,
+    "holdout_claim_released": 103,
+    # Plan terms first released with schema 103, which an older plan model refuses. They keep
+    # their floor once core enforces them (``plan_enforcement``).
+    "sealed_plan_cost": 103,
+    "sealed_plan_stress": 103,
+    "sealed_plan_capacity": 103,
+    "sealed_plan_min_dsr_probability": 103,
+    "sealed_plan_effective_trials": 103,
+    "sealed_plan_concentration": 103,
+    "sealed_plan_trial_count": 103,
+    "sealed_plan_gate_card": 103,
+    "sealed_plan_data_contract": 103,
+    # Also covers the planned_test and diebold_mariano criteria, which need an allocation.
+    "sealed_plan_error_budget_allocation": 103,
 }
 # (feature, path inside a locked version's extension)
 _PLAN_KEYS = (
     ("sealed_plan_statistic", ("sealed_holdout", "statistic")),
     ("sealed_plan_connectors", ("sealed_holdout", "connectors")),
     ("sealed_plan_prerequisites", ("scoring", "prerequisites")),
+    ("sealed_plan_cost", ("scoring", "cost")),
+    ("sealed_plan_stress", ("scoring", "stress")),
+    ("sealed_plan_capacity", ("scoring", "capacity")),
+    ("sealed_plan_min_dsr_probability", ("scoring", "min_dsr_probability")),
+    ("sealed_plan_effective_trials", ("scoring", "effective_trials")),
+    ("sealed_plan_concentration", ("scoring", "concentration")),
+    ("sealed_plan_gate_card", ("sealed_holdout", "gate_card")),
+    ("sealed_plan_data_contract", ("data_contract",)),
+    ("sealed_plan_error_budget_allocation", ("error_budget_allocation",)),
 )
 
 
@@ -171,28 +197,51 @@ def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
 
 
+def _plan_value(extension: Any, path: tuple[str, ...]) -> Any:
+    """The value at ``path``, or ``None`` when any part of it is unset."""
+    value = extension
+    for key in path:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value
+
+
 def _plan_features(content_json: str) -> set[str]:
     """The one-way-door keys a locked experiment version sets, in any module's extension. Read
     from the stored JSON, not through the owning module, which may not be installed here."""
     extensions = json.loads(content_json).get("extensions") or {}
     found = set()
     for extension in extensions.values():
-        for feature, (outer, inner) in _PLAN_KEYS:
-            section = extension.get(outer) if isinstance(extension, dict) else None
-            if isinstance(section, dict) and section.get(inner) is not None:
+        for feature, path in _PLAN_KEYS:
+            if _plan_value(extension, path) is not None:
                 found.add(feature)
+        # ``scoring.declarations`` is older; only this kind of entry is new.
+        declarations = _plan_value(extension, ("scoring", "declarations"))
+        if isinstance(declarations, list) and any(
+            _plan_value(item, ("kind",)) == "trial_count" for item in declarations
+        ):
+            found.add("sealed_plan_trial_count")
     return found
 
 
 def _features_in_use(connection: sqlite3.Connection) -> set[str]:
     found: set[str] = set()
+    claim_columns = _columns(connection, "campaign_holdout_claims")
     if (
-        "statistic_json" in _columns(connection, "campaign_holdout_claims")
+        "statistic_json" in claim_columns
         and connection.execute(
             "SELECT 1 FROM campaign_holdout_claims WHERE statistic_json IS NOT NULL LIMIT 1"
         ).fetchone()
     ):
         found.add("holdout_statistic_json")
+    if "released_at" in claim_columns:  # the schema 103 claims table
+        for feature, condition in (
+            ("holdout_claim_voided", "status = 'voided'"),
+            ("holdout_claim_released", "released_at IS NOT NULL"),
+        ):
+            if connection.execute(
+                f"SELECT 1 FROM campaign_holdout_claims WHERE {condition} LIMIT 1"
+            ).fetchone():
+                found.add(feature)
     if (
         _columns(connection, "research_attempt_score_computes")
         and connection.execute("SELECT 1 FROM research_attempt_score_computes LIMIT 1").fetchone()

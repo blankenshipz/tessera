@@ -579,6 +579,9 @@ def _create_schema(connection: sqlite3.Connection) -> None:
     from .storage_refs import create_platform_storage_schema
 
     create_platform_storage_schema(connection)
+    from .schema_103 import create_schema_103_tables
+
+    create_schema_103_tables(connection)
 
 
 def command_write_detail(

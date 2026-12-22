@@ -114,7 +114,6 @@ class AttemptLedgerCorrupt(Conflict, ValueError):  # noqa: N818 - matches Confli
         super().__init__(f"{CHAIN_BROKEN}: {detail}")
 
 
-
 # -- actor checks (enforced in these functions, not only at the HTTP layer) -------------------
 
 READ_SCOPE = "experiments:read"
@@ -175,9 +174,7 @@ def require_ledger_owner(connection: sqlite3.Connection, actor: Mapping[str, Any
     _require_instance_org(actor)
     require_decision_actor(dict(actor), forbidden=Forbidden)
     if actor.get("kind") == "local_owner":
-        if actor.get("parent_id") is not None or actor.get(AUTOMATION_KEY) != (
-            DESKTOP_OWNER_LABEL
-        ):
+        if actor.get("parent_id") is not None or actor.get(AUTOMATION_KEY) != (DESKTOP_OWNER_LABEL):
             raise Forbidden(
                 "An attempt-ledger decision by the root owner credential must come "
                 "from the desktop (automation label desktop-owner) or a human_session."
@@ -202,18 +199,18 @@ RESEARCH_ATTEMPT_PROGRAMS_TABLE_SQL = """CREATE TABLE research_attempt_programs 
             family TEXT,
             created_at TEXT NOT NULL,
             created_by TEXT NOT NULL,
+            slice_labels_json TEXT,
             UNIQUE (org_id, name)
         )"""
 
-RESEARCH_ATTEMPT_PROGRAM_EXPERIMENTS_TABLE_SQL = (
-    """CREATE TABLE research_attempt_program_experiments (
+RESEARCH_ATTEMPT_PROGRAM_EXPERIMENTS_TABLE_SQL = """\
+CREATE TABLE research_attempt_program_experiments (
             program_id TEXT NOT NULL REFERENCES research_attempt_programs(id),
             experiment_id TEXT NOT NULL REFERENCES experiment_definitions(id),
             enrolled_at TEXT NOT NULL,
             enrolled_by TEXT NOT NULL,
             PRIMARY KEY (program_id, experiment_id)
         )"""
-)
 
 RESEARCH_ATTEMPT_ENTRIES_TABLE_SQL = """CREATE TABLE research_attempt_entries (
             id TEXT PRIMARY KEY CHECK (id GLOB 'rattempt_*'),
@@ -239,8 +236,8 @@ RESEARCH_ATTEMPT_ENTRIES_TABLE_SQL = """CREATE TABLE research_attempt_entries (
             UNIQUE (program_id, seq)
         )"""
 
-RESEARCH_ATTEMPT_ENROLLMENT_PROPOSALS_TABLE_SQL = (
-    """CREATE TABLE research_attempt_enrollment_proposals (
+RESEARCH_ATTEMPT_ENROLLMENT_PROPOSALS_TABLE_SQL = """\
+CREATE TABLE research_attempt_enrollment_proposals (
             id TEXT PRIMARY KEY CHECK (id GLOB 'renroll_*'),
             program_id TEXT NOT NULL REFERENCES research_attempt_programs(id),
             experiment_id TEXT NOT NULL REFERENCES experiment_definitions(id),
@@ -252,7 +249,6 @@ RESEARCH_ATTEMPT_ENROLLMENT_PROPOSALS_TABLE_SQL = (
             decided_by TEXT,
             CHECK ((status = 'proposed') = (decided_at IS NULL))
         )"""
-)
 
 RESEARCH_ATTEMPT_PROGRAM_SCORES_TABLE_SQL = """CREATE TABLE research_attempt_program_scores (
             id TEXT PRIMARY KEY CHECK (id GLOB 'rscore_*'),
@@ -2109,4 +2105,3 @@ def record_run_attempt(
             )
         )
     return written
-

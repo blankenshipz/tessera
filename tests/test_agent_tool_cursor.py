@@ -13,6 +13,7 @@ from test_agent_results_summary import world as research_fixture  # noqa: F401
 from tessera_control import agent_tool_cursor as cursor_module
 from tessera_control.agent_research_results import AgentResultStore
 from tessera_control.api import create_app
+from tessera_control.migrations import LATEST_SCHEMA_VERSION
 from tessera_control.store import Store, StoreError, migrate_state
 
 
@@ -272,12 +273,15 @@ def test_schema_92_database_migrates_to_93_with_triggers(tmp_path):
         db.close()
     assert _trigger_count(state) == 0
     # Salad true-up (97), the Salad claim nonce index (98), research modules (99), platform
-    # storage (100) and holdout statistic typing (101) follow; the chain runs to the end.
-    assert migrate_state(state) == 101
+    # storage (100), holdout statistic typing (101), the gate-compute record (102) and the
+    # holdout lifecycle (103) follow; the chain runs to the end.
+    assert migrate_state(state) == LATEST_SCHEMA_VERSION
     assert _trigger_count(state) == cursor_module.EXPECTED_TRIGGERS
     with sqlite3.connect(state / "tessera.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM agent_state_clocks").fetchone() == (0,)
-        assert db.execute("SELECT schema_version FROM schema_meta").fetchone() == (101,)
+        assert db.execute("SELECT schema_version FROM schema_meta").fetchone() == (
+            LATEST_SCHEMA_VERSION,
+        )
     # Fresh-versus-upgraded parity for every table, index and trigger schema 96 adds.
     from tessera_control.recovery import _table_shapes
     from tessera_control.store import _create_schema

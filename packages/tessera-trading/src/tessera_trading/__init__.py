@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Callable
 from datetime import date
 from importlib.resources import files
@@ -65,6 +66,7 @@ from tessera_trading.scoring import (  # noqa: F401 - re-export
     write_periods_output,
     write_series_output,
 )
+from tessera_trading.turnover import check_cost_declaration
 
 MODULE_ID = "tessera.trading"
 TRADING_METRIC_CATEGORIES: dict[str, tuple[str, str]] = {
@@ -102,6 +104,12 @@ ConnectorId = Annotated[
         pattern=r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$", min_length=1, max_length=128
     ),
 ]
+# A dated-row field name (``tessera_control.dated_rows``).
+FieldName = Annotated[str, StringConstraints(pattern=r"^[^\x00-\x1f\x7f]{1,256}$")]
+OutputPath = Annotated[str, StringConstraints(min_length=1, max_length=4000)]
+Bps = Annotated[float, Field(ge=0, le=100_000, allow_inf_nan=False)]
+Alpha = Annotated[float, Field(gt=0, lt=1, allow_inf_nan=False)]
+Multiplier = Annotated[float, Field(gt=0, le=1000, allow_inf_nan=False)]
 EXPERIMENT_EXTENSION_NAMESPACE = "trading"
 # Refusal code of every plan read while the module is enabled ``data_only``.
 PLAN_NOT_CONFIGURED_DATA_ONLY = "plan_not_configured_data_only"
@@ -158,6 +166,16 @@ class _OmitNone(_Card):
         return {key: value for key, value in handler(self).items() if value is not None}
 
 
+def _plan_output_path(value: str, what: str) -> str:
+    """A plan output path is compared exactly with a declared one, so it keeps one spelling."""
+    problem = folder_path_problem(value)
+    if problem is None and value != value.strip():
+        problem = "must not start or end with whitespace"
+    if problem is not None:
+        raise ValueError(f"{what} {problem}")
+    return value
+
+
 class HoldoutSnapshot(_Card):
     """A reference to the snapshot cut for the sealed window: its id and digest, never data."""
 
@@ -198,6 +216,66 @@ class HoldoutStatistic(_OmitNone):
         return self
 
 
+class GateCardStatistic(_Card):
+    """The pass rule: ``metric`` ``comparison`` ``threshold``. ``definition`` is text."""
+
+    metric: MetricName
+    definition: Text
+    comparison: Literal["gt"]
+    threshold: Annotated[float, Field(allow_inf_nan=False)]
+
+
+class FrozenSource(_Card):
+    """The stage and output path one model input must come from. It holds no digest: the plan
+    locks before any model exists, and the approved holdout spec pins the sha256."""
+
+    stage: Key
+    output: OutputPath
+
+    @field_validator("output")
+    @classmethod
+    def _relative_output(cls, value: str) -> str:
+        return _plan_output_path(value, "sealed_holdout.gate_card.frozen_from output")
+
+
+class PostScoreRelease(_Card):
+    """Which connectors' sealed window may be released, once, after the claim closes."""
+
+    connectors: Annotated[list[ConnectorId], Field(min_length=1, max_length=16)]
+    after: Literal["scored", "scored_or_spent"]
+
+
+class HoldoutGateCard(_OmitNone):
+    """The pre-registered verdict of the one holdout opening.
+
+    ``frozen_from`` names, for every ``statistic.model_inputs`` entry, where the model must
+    come from. ``frozen_code`` names ``pinned_inputs`` entries. ``alpha_slice`` is a label of
+    ``error_budget_allocation``. An opening with fewer than ``min_periods`` periods, read from
+    ``periods_metric``, does not pass."""
+
+    version: Literal["tessera-holdout-gate-card-v1"]
+    statistic: GateCardStatistic
+    periods_metric: MetricName
+    min_periods: Annotated[StrictInt, Field(ge=2, le=1_000_000)]
+    alpha_slice: Identifier
+    frozen_from: Annotated[dict[Key, FrozenSource], Field(min_length=1, max_length=8)]
+    frozen_code: Annotated[list[Identifier], Field(min_length=1, max_length=32)] | None = None
+    on_fail: Literal["programme_stop"]
+    on_fail_text: Text
+    on_pass_text: Text
+    post_score_release: PostScoreRelease | None = None
+
+    @model_validator(mode="after")
+    def _distinct(self) -> HoldoutGateCard:
+        code = self.frozen_code or []
+        if len(set(code)) != len(code):
+            raise ValueError("sealed_holdout.gate_card.frozen_code repeats a name")
+        release = self.post_score_release
+        if release is not None and len(set(release.connectors)) != len(release.connectors):
+            raise ValueError("sealed_holdout.gate_card.post_score_release repeats a connector")
+        return self
+
+
 class SealedHoldout(_Card):
     """The sealed window, cut out at ingest and claimed at most once. The core check requires
     every walk-forward lock to carry a holdout partition inside this window.
@@ -223,7 +301,10 @@ class SealedHoldout(_Card):
 
     ``statistic`` (optional, needs ``claim_scope``) types the holdout statistic and bounds what
     the one opening reports and reads (``HoldoutStatistic``, ADR 0343). It is left out of the
-    dump when unset, so a plan without it keeps its digest and its split policy."""
+    dump when unset, so a plan without it keeps its digest and its split policy.
+
+    ``gate_card`` (optional, needs ``claim_scope`` and ``statistic``) pre-registers the verdict
+    (``HoldoutGateCard``). It too is left out of the dump when unset."""
 
     description: Text
     start: Day
@@ -239,6 +320,7 @@ class SealedHoldout(_Card):
         | None
     ) = None
     statistic: HoldoutStatistic | None = None
+    gate_card: HoldoutGateCard | None = None
 
     @model_validator(mode="after")
     def _claim_needs_snapshot(self) -> SealedHoldout:
@@ -264,12 +346,40 @@ class SealedHoldout(_Card):
                 ) from None
             if start > end:
                 raise ValueError("sealed_holdout.connectors needs start on or before end")
+        if self.gate_card is not None:
+            self._check_gate_card(self.gate_card)
         return self
+
+    def _check_gate_card(self, card: HoldoutGateCard) -> None:
+        if self.claim_scope is None or self.statistic is None:
+            raise ValueError(
+                "sealed_holdout.gate_card requires sealed_holdout.claim_scope and"
+                " sealed_holdout.statistic"
+            )
+        if card.statistic.metric != self.statistic.metric:
+            raise ValueError(
+                "sealed_holdout.gate_card.statistic.metric must be sealed_holdout.statistic.metric"
+            )
+        if card.periods_metric not in (self.statistic.report or ()):
+            raise ValueError(
+                "sealed_holdout.gate_card.periods_metric must be in sealed_holdout.statistic.report"
+            )
+        if set(card.frozen_from) != set(self.statistic.model_inputs):
+            raise ValueError(
+                "sealed_holdout.gate_card.frozen_from must name exactly"
+                " sealed_holdout.statistic.model_inputs"
+            )
+        release = card.post_score_release
+        if release is not None and not set(release.connectors) <= set(self.connectors or ()):
+            raise ValueError(
+                "sealed_holdout.gate_card.post_score_release.connectors must be among"
+                " sealed_holdout.connectors"
+            )
 
     @model_serializer(mode="wrap")
     def _omit_absent_claim(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         data = handler(self)
-        for key in ("claim_scope", "seal_waiver", "connectors", "statistic"):
+        for key in ("claim_scope", "seal_waiver", "connectors", "statistic", "gate_card"):
             if data.get(key) is None:
                 data.pop(key, None)
         return data
@@ -296,6 +406,52 @@ class ScoringCriterion(_OmitNone):
     threshold: Annotated[float, Field(allow_inf_nan=False)]
 
 
+class PlannedTestCriterion(_OmitNone):
+    """A pre-registered group-sequential test that the series ``name`` plus ``margin`` has a
+    mean above zero, at the alpha of the error-budget slice ``alpha_slice``. ``look_sizes``
+    are cumulative period counts."""
+
+    name: Identifier
+    statistic: Literal["planned_test"]
+    alpha_slice: Identifier
+    look_sizes: Annotated[
+        list[Annotated[StrictInt, Field(ge=1, le=1_000_000)]], Field(min_length=1, max_length=32)
+    ]
+    spending: Literal["pocock", "obrien_fleming"]
+    margin: Annotated[float, Field(allow_inf_nan=False)] = 0.0
+    hac_lags: Annotated[StrictInt, Field(ge=0, le=10_000)] | None = None
+
+    @model_validator(mode="after")
+    def _increasing(self) -> PlannedTestCriterion:
+        sizes = self.look_sizes
+        if any(later <= earlier for earlier, later in zip(sizes, sizes[1:], strict=False)):
+            raise ValueError("scoring.criteria look_sizes must be strictly increasing")
+        return self
+
+
+class DieboldMarianoCriterion(_OmitNone):
+    """A pre-registered Diebold-Mariano test that the loss series ``name`` is below the loss
+    series ``loss_b``, at the alpha of the error-budget slice ``alpha_slice``."""
+
+    name: Identifier
+    statistic: Literal["diebold_mariano"]
+    loss_b: Identifier
+    horizon: Annotated[StrictInt, Field(ge=1, le=10_000)]
+    alpha_slice: Identifier
+
+    @model_validator(mode="after")
+    def _two_series(self) -> DieboldMarianoCriterion:
+        if self.loss_b == self.name:
+            raise ValueError("scoring.criteria loss_b must be a different series from name")
+        return self
+
+
+Criterion = Annotated[
+    ScoringCriterion | PlannedTestCriterion | DieboldMarianoCriterion,
+    Field(discriminator="statistic"),
+]
+
+
 class ScoringDeclaration(_OmitNone):
     """A declaration file every gate stage must write and bind as an output. ``basis``
     optionally names the pinned input the rule read."""
@@ -304,6 +460,19 @@ class ScoringDeclaration(_OmitNone):
     kind: Literal["row_exclusion"]
     rule_id: Annotated[str, StringConstraints(min_length=1, max_length=200)]
     basis: Identifier | None = None
+
+
+class TrialCountDeclaration(_OmitNone):
+    """A declaration of how many configurations each gate stage tried, at most
+    ``max_configurations``. The count is declared by stage code, not observed."""
+
+    name: Identifier
+    kind: Literal["trial_count"]
+    rule_id: Annotated[str, StringConstraints(min_length=1, max_length=200)]
+    max_configurations: Annotated[StrictInt, Field(ge=1, le=1_000_000)]
+
+
+Declaration = Annotated[ScoringDeclaration | TrialCountDeclaration, Field(discriminator="kind")]
 
 
 class ScoringDiagnostic(_OmitNone):
@@ -328,12 +497,100 @@ class ScoringPrerequisite(_OmitNone):
     @field_validator("output")
     @classmethod
     def _relative_output(cls, value: str) -> str:
-        problem = folder_path_problem(value)
-        if problem is None and value != value.strip():
-            problem = "must not start or end with whitespace"
-        if problem is not None:
-            raise ValueError(f"scoring.prerequisites output {problem}")
-        return value
+        return _plan_output_path(value, "scoring.prerequisites output")
+
+
+class CostLegs(_Card):
+    """The evidence series holding each period's buys and sells (sums of absolute weight)."""
+
+    buys: Identifier
+    sells: Identifier
+
+
+class CostBucket(_Card):
+    """A cost bucket (such as a liquidity quantile), used by stress results only."""
+
+    id: Identifier
+    bps_per_side: Bps
+
+
+class ScoringCost(_OmitNone):
+    """What ``scoring.bps_per_turn`` means: the quoted cost, its basis and the turnover
+    convention, which must imply it (``turnover_cost_mismatch``). The scored cost stays
+    ``turnover * bps_per_turn``; ``buckets`` and ``period_multipliers`` (by year) serve
+    ``scoring.stress`` only, and ``turnover_basis`` is declared text for auditors."""
+
+    quoted_bps: Bps
+    basis: Literal["per_side", "round_trip"]
+    convention: Literal["half_sum", "sum_abs"]
+    turnover_basis: Literal["previous_target", "drifted_pre_trade"]
+    legs: CostLegs
+    buckets: Annotated[list[CostBucket], Field(min_length=1, max_length=32)] | None = None
+    period_multipliers: (
+        Annotated[
+            dict[Annotated[str, StringConstraints(pattern=r"^[0-9]{4}$")], Multiplier],
+            Field(min_length=1, max_length=200),
+        ]
+        | None
+    ) = None
+
+    @model_validator(mode="after")
+    def _distinct(self) -> ScoringCost:
+        if self.legs.buys == self.legs.sells:
+            raise ValueError("scoring.cost.legs must name two different series")
+        _unique([bucket.id for bucket in self.buckets or ()], "cost.buckets")
+        return self
+
+
+class ScoringStress(_OmitNone):
+    """A bucketed cost stress. ``required`` says what the stressed result must satisfy;
+    ``report`` only records it."""
+
+    label: Identifier
+    all_multiplier: Multiplier | None = None
+    bucket_multiplier: (
+        Annotated[dict[Identifier, Multiplier], Field(min_length=1, max_length=32)] | None
+    ) = None
+    required: Literal["not_killed", "detects_edge", "report"]
+
+    @model_validator(mode="after")
+    def _multiplies(self) -> ScoringStress:
+        if self.all_multiplier is None and self.bucket_multiplier is None:
+            raise ValueError("a scoring.stress entry needs all_multiplier or bucket_multiplier")
+        return self
+
+
+class ScoringCapacity(_Card):
+    """Declared capacity: the gate is killed when more than ``breach_fraction_max`` of the
+    periods have a ``max_participation`` above ``max_participation_rate``."""
+
+    min_capital_usd: Annotated[float, Field(gt=0, allow_inf_nan=False)]
+    max_participation_rate: Annotated[float, Field(gt=0, le=1, allow_inf_nan=False)]
+    adv_sessions: Annotated[StrictInt, Field(ge=1, le=10_000)]
+    breach_fraction_max: Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+
+
+class EffectiveTrials(_OmitNone):
+    """How the deflated Sharpe's trial count is set; ``declared_min`` is a floor on it."""
+
+    basis: Literal["ledger", "ledger_or_declared_min"]
+    declared_min: Annotated[StrictInt, Field(ge=1, le=1_000_000)] | None = None
+
+    @model_validator(mode="after")
+    def _floor(self) -> EffectiveTrials:
+        if (self.declared_min is not None) != (self.basis == "ledger_or_declared_min"):
+            raise ValueError(
+                "scoring.effective_trials.declared_min goes with basis ledger_or_declared_min only"
+            )
+        return self
+
+
+class ScoringConcentration(_Card):
+    """Kills a gate whose net return comes from too few calendar years."""
+
+    group: Literal["calendar_year"]
+    max_share: Annotated[float, Field(gt=0, le=1, allow_inf_nan=False)]
+    min_positive_groups: Annotated[StrictInt, Field(ge=1, le=200)]
 
 
 def _unique(values: list[str], what: str) -> None:
@@ -352,6 +609,12 @@ UNSCORED_EXCLUDES = (
     "declarations",
     "diagnostics",
     "prerequisites",
+    "cost",
+    "stress",
+    "capacity",
+    "min_dsr_probability",
+    "effective_trials",
+    "concentration",
 )
 
 
@@ -369,10 +632,8 @@ class Scoring(_OmitNone):
     seed: Annotated[int, Field(ge=0, le=2**32 - 1)]
     # Optional, and omitted from the dump when unset (the plan digest does not move).
     series: ScoringSeries | None = None
-    criteria: Annotated[list[ScoringCriterion], Field(min_length=1, max_length=8)] | None = None
-    declarations: Annotated[list[ScoringDeclaration], Field(min_length=1, max_length=8)] | None = (
-        None
-    )
+    criteria: Annotated[list[Criterion], Field(min_length=1, max_length=8)] | None = None
+    declarations: Annotated[list[Declaration], Field(min_length=1, max_length=8)] | None = None
     diagnostics: Annotated[list[ScoringDiagnostic], Field(min_length=1, max_length=32)] | None = (
         None
     )
@@ -380,6 +641,13 @@ class Scoring(_OmitNone):
     prerequisites: (
         Annotated[list[ScoringPrerequisite], Field(min_length=1, max_length=8)] | None
     ) = None
+    cost: ScoringCost | None = None
+    stress: Annotated[list[ScoringStress], Field(min_length=1, max_length=4)] | None = None
+    capacity: ScoringCapacity | None = None
+    # The gate is killed when the deflated-Sharpe probability is below this.
+    min_dsr_probability: Annotated[float, Field(ge=0.5, le=1, allow_inf_nan=False)] | None = None
+    effective_trials: EffectiveTrials | None = None
+    concentration: ScoringConcentration | None = None
     # The campaign stage whose output is the gate score's returns; absent means any gate stage.
     gate_stage: Key | None = None
     # The output path on the scored stage that must hold the returns; absent means any output.
@@ -430,7 +698,43 @@ class Scoring(_OmitNone):
         _unique(required, "prerequisites")
         if not set(required) <= set(labels):
             raise ValueError("scoring.prerequisites names a label not in scoring.diagnostics")
+        self._check_cost()
+        # A slice is spent once, so two tests cannot share its alpha.
+        _unique(self.alpha_slices(), "criteria alpha_slice")
         return self
+
+    def _check_cost(self) -> None:
+        if self.cost is not None:
+            # ``TurnoverCostMismatch`` is a ValueError carrying ``turnover_cost_mismatch``.
+            check_cost_declaration(
+                convention=self.cost.convention,
+                basis=self.cost.basis,
+                quoted_bps=self.cost.quoted_bps,
+                bps_per_turn=self.bps_per_turn,
+            )
+        if self.stress is None:
+            return
+        _unique([item.label for item in self.stress], "stress")
+        buckets = {b.id for b in (self.cost.buckets if self.cost else None) or ()}
+        if not buckets:
+            raise ValueError("scoring.stress requires scoring.cost.buckets")
+        if any(not set(item.bucket_multiplier or ()) <= buckets for item in self.stress):
+            raise ValueError("scoring.stress names a bucket not in scoring.cost.buckets")
+
+    def alpha_slices(self) -> list[str]:
+        """The error-budget slice each planned criterion spends, in declared order."""
+        return [
+            item.alpha_slice
+            for item in self.criteria or ()
+            if not isinstance(item, ScoringCriterion)
+        ]
+
+    def gated_diagnostic(self, label: str) -> ScoringPrerequisite | None:
+        """The prerequisite that gates the diagnostic ``label`` on ``detects_edge: true``."""
+        return next(
+            (p for p in self.prerequisites or () if p.label == label and p.detects_edge is True),
+            None,
+        )
 
 
 class DelistingPolicyRef(_OmitNone):
@@ -446,6 +750,57 @@ class DelistingPolicyRef(_OmitNone):
     policy_digest: Sha256
     accept_assumed: StrictBool = False
     bounds: Literal["dual"] | None = None
+
+
+STRICT_SETTLED = "strict_settled"
+
+
+class DataContract(_OmitNone):
+    """How the plan's fold cuts are made. ``vintages`` keeps every release known at the cut;
+    ``test_lookback_sessions`` is the history a test cut carries before its first test key;
+    ``excluded_fields`` lists, by connector, fields no fold input may hold. A provisional
+    ``replay_policy`` also needs a gated ``strict_settled`` diagnostic."""
+
+    cut_mode: Literal["vintages", "latest"]
+    cut_format: Literal["inline", "segmented"]
+    test_lookback_sessions: Annotated[StrictInt, Field(ge=1, le=10_000)] | None = None
+    excluded_fields: (
+        Annotated[
+            dict[ConnectorId, Annotated[list[FieldName], Field(min_length=1, max_length=1000)]],
+            Field(min_length=1, max_length=16),
+        ]
+        | None
+    ) = None
+    replay_policy: Literal["strict_settled", "provisional_events", "provisional_all"] | None = None
+
+    @model_validator(mode="after")
+    def _distinct(self) -> DataContract:
+        for connector, names in (self.excluded_fields or {}).items():
+            if len(set(names)) != len(names):
+                raise ValueError(f"data_contract.excluded_fields.{connector} repeats a field")
+        return self
+
+
+class ErrorBudgetSlice(_Card):
+    label: Identifier
+    alpha: Alpha
+
+
+class ErrorBudgetAllocation(_Card):
+    """The pre-registered split of the programme's error budget into labelled slices. What
+    the slices leave of ``total_alpha`` is unallocated and can never be spent."""
+
+    total_alpha: Alpha
+    slices: Annotated[list[ErrorBudgetSlice], Field(min_length=1, max_length=32)]
+
+    @model_validator(mode="after")
+    def _within_total(self) -> ErrorBudgetAllocation:
+        labels = [item.label for item in self.slices]
+        if len(set(labels)) != len(labels):
+            raise ValueError("error_budget_allocation.slices repeats a label")
+        if math.fsum(item.alpha for item in self.slices) > self.total_alpha + 1e-12:
+            raise ValueError("error_budget_allocation.slices add up to more than total_alpha")
+        return self
 
 
 class TestInputTailDeclaration(_Card):
@@ -499,6 +854,8 @@ class TradingExperiment(_Card):
     # or empty, so a plan without it keeps its digest.
     pinned_inputs: Annotated[dict[Identifier, Sha256], Field(max_length=32)] | None = None
     test_input_tail: TestInputTailDeclaration | None = None
+    data_contract: DataContract | None = None
+    error_budget_allocation: ErrorBudgetAllocation | None = None
 
     @model_validator(mode="after")
     def _coherent(self) -> TradingExperiment:
@@ -539,7 +896,41 @@ class TradingExperiment(_Card):
         )
         if problem is not None:
             raise ValueError(f"{DELISTING_BOUNDS_NOT_PLANNED}: {problem}")
+        self._check_slices_and_code()
+        self._check_replay_policy()
         return self
+
+    def _check_slices_and_code(self) -> None:
+        card = self.sealed_holdout.gate_card
+        criteria = self.scoring.alpha_slices()
+        used = [*criteria, *([] if card is None else [card.alpha_slice])]
+        allocation = self.error_budget_allocation
+        labels = set() if allocation is None else {item.label for item in allocation.slices}
+        unknown = sorted(set(used) - labels)
+        if unknown:
+            raise ValueError(
+                f"alpha_slice {unknown[0]!r} is not a label of error_budget_allocation.slices"
+            )
+        if card is None:
+            return
+        if card.alpha_slice in criteria:
+            raise ValueError(
+                f"sealed_holdout.gate_card.alpha_slice {card.alpha_slice!r} is already a"
+                " scoring criterion's; a slice is spent once"
+            )
+        if not set(card.frozen_code or ()) <= set(self.pinned_inputs or ()):
+            raise ValueError("sealed_holdout.gate_card.frozen_code names no pinned_inputs entry")
+
+    def _check_replay_policy(self) -> None:
+        policy = None if self.data_contract is None else self.data_contract.replay_policy
+        if policy in (None, STRICT_SETTLED):
+            return
+        gated = self.scoring.gated_diagnostic(STRICT_SETTLED)
+        if gated is None or gated.stage != self.scoring.gate_stage:
+            raise ValueError(
+                f"data_contract.replay_policy {policy} requires a scoring.prerequisites entry"
+                f" for a {STRICT_SETTLED} diagnostic on scoring.gate_stage with detects_edge true"
+            )
 
     @model_serializer(mode="wrap")
     def _omit_absent_optionals(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
@@ -548,8 +939,9 @@ class TradingExperiment(_Card):
         data = handler(self)
         if not data.get("pinned_inputs"):
             data.pop("pinned_inputs", None)
-        if data.get("test_input_tail") is None:
-            data.pop("test_input_tail", None)
+        for key in ("test_input_tail", "data_contract", "error_budget_allocation"):
+            if data.get(key) is None:
+                data.pop(key, None)
         return data
 
 
@@ -741,12 +1133,13 @@ def split_policy(
     ``tessera_control.split_policy.purged_walk_forward`` from these values. A declared
     ``test_input_tail`` adds core's ``test_input_tail_days`` entry; unset, nothing is added.
     A declared ``sealed_holdout.statistic`` adds ``holdout.statistic`` (ADR 0343); unset,
-    nothing is added.
+    nothing is added. ``sealed_holdout.gate_card``, ``data_contract`` and
+    ``error_budget_allocation`` are added the same way, only when declared.
     """
     experiment = load_experiment(config, resolve=resolve)
     walk = experiment["walk_forward"]
     tail = split_policy_entries(parse_test_input_tail(experiment.get("test_input_tail")))
-    statistic = experiment["sealed_holdout"].get("statistic")
+    holdout = experiment["sealed_holdout"]
     return {
         "kind": "purged_walk_forward",
         "key": "trading_day",
@@ -756,13 +1149,18 @@ def split_policy(
         "end": walk["end"],
         "test_years": walk["test_years"],
         "holdout": {
-            "start": experiment["sealed_holdout"]["start"],
-            "end": experiment["sealed_holdout"]["end"],
-            "snapshot": experiment["sealed_holdout"].get("snapshot"),
-            "claim_scope": experiment["sealed_holdout"].get("claim_scope"),
-            **({} if statistic is None else {"statistic": statistic}),
+            "start": holdout["start"],
+            "end": holdout["end"],
+            "snapshot": holdout.get("snapshot"),
+            "claim_scope": holdout.get("claim_scope"),
+            **{key: holdout[key] for key in ("statistic", "gate_card") if key in holdout},
         },
         **tail,
+        **{
+            key: experiment[key]
+            for key in ("data_contract", "error_budget_allocation")
+            if key in experiment
+        },
     }
 
 

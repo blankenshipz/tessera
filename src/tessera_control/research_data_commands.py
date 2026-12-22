@@ -842,6 +842,7 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
         from . import fold_cut_builder as builder
         from .availability import _lock_window, plan_first_test_day
         from .gate_evidence_splits import SplitLockMixin, verified_lock_members
+        from .plan_enforcement import plan_enforcement_problem
         from .research_checks import RequiredCheckRefused
         from .research_split_checks import declared_split_policy, declared_test_input_tail
         from .score_terms import ScoreTermsRefused, plan_pinned_inputs
@@ -871,6 +872,10 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             if detail.startswith(prefix):
                 detail = detail[len(prefix) :]
             raise Conflict(f"{prefix}{detail[:300]}") from None
+        # The cuts would look built to a contract the builder does not apply yet.
+        unenforced = plan_enforcement_problem(connection, module_id, declared=declared)
+        if unenforced is not None:
+            raise Conflict(": ".join(unenforced))
         sessions = body["sessions"]
         roles = builder.ordered_roles(body.get("roles"))
         try:

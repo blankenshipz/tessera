@@ -518,7 +518,7 @@ def test_receipts_are_rotated_and_bounds_are_checked(world, monkeypatch, capsys)
 
 
 def test_no_schema_change():
-    assert LATEST_SCHEMA_VERSION == 102
+    assert LATEST_SCHEMA_VERSION == 103
 
 
 # -- the example units ---------------------------------------------------------------------------

@@ -1,6 +1,139 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
+    "CostBucket": {
+      "additionalProperties": false,
+      "description": "A cost bucket (such as a liquidity quantile), used by stress results only.",
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "bps_per_side": {
+          "maximum": 100000,
+          "minimum": 0,
+          "title": "Bps Per Side",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "bps_per_side"
+      ],
+      "title": "CostBucket",
+      "type": "object"
+    },
+    "CostLegs": {
+      "additionalProperties": false,
+      "description": "The evidence series holding each period's buys and sells (sums of absolute weight).",
+      "properties": {
+        "buys": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Buys",
+          "type": "string"
+        },
+        "sells": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Sells",
+          "type": "string"
+        }
+      },
+      "required": [
+        "buys",
+        "sells"
+      ],
+      "title": "CostLegs",
+      "type": "object"
+    },
+    "DataContract": {
+      "additionalProperties": false,
+      "description": "How the plan's fold cuts are made. ``vintages`` keeps every release known at the cut;\n``test_lookback_sessions`` is the history a test cut carries before its first test key;\n``excluded_fields`` lists, by connector, fields no fold input may hold. A provisional\n``replay_policy`` also needs a gated ``strict_settled`` diagnostic.",
+      "properties": {
+        "cut_mode": {
+          "enum": [
+            "vintages",
+            "latest"
+          ],
+          "title": "Cut Mode",
+          "type": "string"
+        },
+        "cut_format": {
+          "enum": [
+            "inline",
+            "segmented"
+          ],
+          "title": "Cut Format",
+          "type": "string"
+        },
+        "test_lookback_sessions": {
+          "anyOf": [
+            {
+              "maximum": 10000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Test Lookback Sessions"
+        },
+        "excluded_fields": {
+          "anyOf": [
+            {
+              "maxProperties": 16,
+              "minProperties": 1,
+              "patternProperties": {
+                "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$": {
+                  "items": {
+                    "pattern": "^[^\\x00-\\x1f\\x7f]{1,256}$",
+                    "type": "string"
+                  },
+                  "maxItems": 1000,
+                  "minItems": 1,
+                  "type": "array"
+                }
+              },
+              "propertyNames": {
+                "maxLength": 128,
+                "minLength": 1
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Excluded Fields"
+        },
+        "replay_policy": {
+          "anyOf": [
+            {
+              "enum": [
+                "strict_settled",
+                "provisional_events",
+                "provisional_all"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Replay Policy"
+        }
+      },
+      "required": [
+        "cut_mode",
+        "cut_format"
+      ],
+      "title": "DataContract",
+      "type": "object"
+    },
     "DeflatedSharpe": {
       "additionalProperties": false,
       "properties": {
@@ -63,6 +196,286 @@
         "policy_digest"
       ],
       "title": "DelistingPolicyRef",
+      "type": "object"
+    },
+    "DieboldMarianoCriterion": {
+      "additionalProperties": false,
+      "description": "A pre-registered Diebold-Mariano test that the loss series ``name`` is below the loss\nseries ``loss_b``, at the alpha of the error-budget slice ``alpha_slice``.",
+      "properties": {
+        "name": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "statistic": {
+          "const": "diebold_mariano",
+          "title": "Statistic",
+          "type": "string"
+        },
+        "loss_b": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Loss B",
+          "type": "string"
+        },
+        "horizon": {
+          "maximum": 10000,
+          "minimum": 1,
+          "title": "Horizon",
+          "type": "integer"
+        },
+        "alpha_slice": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Alpha Slice",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "statistic",
+        "loss_b",
+        "horizon",
+        "alpha_slice"
+      ],
+      "title": "DieboldMarianoCriterion",
+      "type": "object"
+    },
+    "EffectiveTrials": {
+      "additionalProperties": false,
+      "description": "How the deflated Sharpe's trial count is set; ``declared_min`` is a floor on it.",
+      "properties": {
+        "basis": {
+          "enum": [
+            "ledger",
+            "ledger_or_declared_min"
+          ],
+          "title": "Basis",
+          "type": "string"
+        },
+        "declared_min": {
+          "anyOf": [
+            {
+              "maximum": 1000000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Declared Min"
+        }
+      },
+      "required": [
+        "basis"
+      ],
+      "title": "EffectiveTrials",
+      "type": "object"
+    },
+    "ErrorBudgetAllocation": {
+      "additionalProperties": false,
+      "description": "The pre-registered split of the programme's error budget into labelled slices. What\nthe slices leave of ``total_alpha`` is unallocated and can never be spent.",
+      "properties": {
+        "total_alpha": {
+          "exclusiveMaximum": 1,
+          "exclusiveMinimum": 0,
+          "title": "Total Alpha",
+          "type": "number"
+        },
+        "slices": {
+          "items": {
+            "$ref": "#/$defs/ErrorBudgetSlice"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "title": "Slices",
+          "type": "array"
+        }
+      },
+      "required": [
+        "total_alpha",
+        "slices"
+      ],
+      "title": "ErrorBudgetAllocation",
+      "type": "object"
+    },
+    "ErrorBudgetSlice": {
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Label",
+          "type": "string"
+        },
+        "alpha": {
+          "exclusiveMaximum": 1,
+          "exclusiveMinimum": 0,
+          "title": "Alpha",
+          "type": "number"
+        }
+      },
+      "required": [
+        "label",
+        "alpha"
+      ],
+      "title": "ErrorBudgetSlice",
+      "type": "object"
+    },
+    "FrozenSource": {
+      "additionalProperties": false,
+      "description": "The stage and output path one model input must come from. It holds no digest: the plan\nlocks before any model exists, and the approved holdout spec pins the sha256.",
+      "properties": {
+        "stage": {
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "title": "Stage",
+          "type": "string"
+        },
+        "output": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Output",
+          "type": "string"
+        }
+      },
+      "required": [
+        "stage",
+        "output"
+      ],
+      "title": "FrozenSource",
+      "type": "object"
+    },
+    "GateCardStatistic": {
+      "additionalProperties": false,
+      "description": "The pass rule: ``metric`` ``comparison`` ``threshold``. ``definition`` is text.",
+      "properties": {
+        "metric": {
+          "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+          "title": "Metric",
+          "type": "string"
+        },
+        "definition": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Definition",
+          "type": "string"
+        },
+        "comparison": {
+          "const": "gt",
+          "title": "Comparison",
+          "type": "string"
+        },
+        "threshold": {
+          "title": "Threshold",
+          "type": "number"
+        }
+      },
+      "required": [
+        "metric",
+        "definition",
+        "comparison",
+        "threshold"
+      ],
+      "title": "GateCardStatistic",
+      "type": "object"
+    },
+    "HoldoutGateCard": {
+      "additionalProperties": false,
+      "description": "The pre-registered verdict of the one holdout opening.\n\n``frozen_from`` names, for every ``statistic.model_inputs`` entry, where the model must\ncome from. ``frozen_code`` names ``pinned_inputs`` entries. ``alpha_slice`` is a label of\n``error_budget_allocation``. An opening with fewer than ``min_periods`` periods, read from\n``periods_metric``, does not pass.",
+      "properties": {
+        "version": {
+          "const": "tessera-holdout-gate-card-v1",
+          "title": "Version",
+          "type": "string"
+        },
+        "statistic": {
+          "$ref": "#/$defs/GateCardStatistic"
+        },
+        "periods_metric": {
+          "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+          "title": "Periods Metric",
+          "type": "string"
+        },
+        "min_periods": {
+          "maximum": 1000000,
+          "minimum": 2,
+          "title": "Min Periods",
+          "type": "integer"
+        },
+        "alpha_slice": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Alpha Slice",
+          "type": "string"
+        },
+        "frozen_from": {
+          "maxProperties": 8,
+          "minProperties": 1,
+          "patternProperties": {
+            "^[a-z][a-z0-9_-]{0,31}$": {
+              "$ref": "#/$defs/FrozenSource"
+            }
+          },
+          "title": "Frozen From",
+          "type": "object"
+        },
+        "frozen_code": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^[a-z][a-z0-9_]{0,63}$",
+                "type": "string"
+              },
+              "maxItems": 32,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Frozen Code"
+        },
+        "on_fail": {
+          "const": "programme_stop",
+          "title": "On Fail",
+          "type": "string"
+        },
+        "on_fail_text": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "On Fail Text",
+          "type": "string"
+        },
+        "on_pass_text": {
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "On Pass Text",
+          "type": "string"
+        },
+        "post_score_release": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PostScoreRelease"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "version",
+        "statistic",
+        "periods_metric",
+        "min_periods",
+        "alpha_slice",
+        "frozen_from",
+        "on_fail",
+        "on_fail_text",
+        "on_pass_text"
+      ],
+      "title": "HoldoutGateCard",
       "type": "object"
     },
     "HoldoutSnapshot": {
@@ -223,6 +636,74 @@
       "title": "Models",
       "type": "object"
     },
+    "PlannedTestCriterion": {
+      "additionalProperties": false,
+      "description": "A pre-registered group-sequential test that the series ``name`` plus ``margin`` has a\nmean above zero, at the alpha of the error-budget slice ``alpha_slice``. ``look_sizes``\nare cumulative period counts.",
+      "properties": {
+        "name": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "statistic": {
+          "const": "planned_test",
+          "title": "Statistic",
+          "type": "string"
+        },
+        "alpha_slice": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Alpha Slice",
+          "type": "string"
+        },
+        "look_sizes": {
+          "items": {
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "title": "Look Sizes",
+          "type": "array"
+        },
+        "spending": {
+          "enum": [
+            "pocock",
+            "obrien_fleming"
+          ],
+          "title": "Spending",
+          "type": "string"
+        },
+        "margin": {
+          "default": 0.0,
+          "title": "Margin",
+          "type": "number"
+        },
+        "hac_lags": {
+          "anyOf": [
+            {
+              "maximum": 10000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Hac Lags"
+        }
+      },
+      "required": [
+        "name",
+        "statistic",
+        "alpha_slice",
+        "look_sizes",
+        "spending"
+      ],
+      "title": "PlannedTestCriterion",
+      "type": "object"
+    },
     "Portfolio": {
       "additionalProperties": false,
       "properties": {
@@ -277,6 +758,38 @@
         "turnover_definition"
       ],
       "title": "Portfolio",
+      "type": "object"
+    },
+    "PostScoreRelease": {
+      "additionalProperties": false,
+      "description": "Which connectors' sealed window may be released, once, after the claim closes.",
+      "properties": {
+        "connectors": {
+          "items": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$",
+            "type": "string"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "title": "Connectors",
+          "type": "array"
+        },
+        "after": {
+          "enum": [
+            "scored",
+            "scored_or_spent"
+          ],
+          "title": "After",
+          "type": "string"
+        }
+      },
+      "required": [
+        "connectors",
+        "after"
+      ],
+      "title": "PostScoreRelease",
       "type": "object"
     },
     "Scoring": {
@@ -336,7 +849,25 @@
           "anyOf": [
             {
               "items": {
-                "$ref": "#/$defs/ScoringCriterion"
+                "discriminator": {
+                  "mapping": {
+                    "diebold_mariano": "#/$defs/DieboldMarianoCriterion",
+                    "mean": "#/$defs/ScoringCriterion",
+                    "planned_test": "#/$defs/PlannedTestCriterion"
+                  },
+                  "propertyName": "statistic"
+                },
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/ScoringCriterion"
+                  },
+                  {
+                    "$ref": "#/$defs/PlannedTestCriterion"
+                  },
+                  {
+                    "$ref": "#/$defs/DieboldMarianoCriterion"
+                  }
+                ]
               },
               "maxItems": 8,
               "minItems": 1,
@@ -353,7 +884,21 @@
           "anyOf": [
             {
               "items": {
-                "$ref": "#/$defs/ScoringDeclaration"
+                "discriminator": {
+                  "mapping": {
+                    "row_exclusion": "#/$defs/ScoringDeclaration",
+                    "trial_count": "#/$defs/TrialCountDeclaration"
+                  },
+                  "propertyName": "kind"
+                },
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/ScoringDeclaration"
+                  },
+                  {
+                    "$ref": "#/$defs/TrialCountDeclaration"
+                  }
+                ]
               },
               "maxItems": 8,
               "minItems": 1,
@@ -399,6 +944,81 @@
           ],
           "default": null,
           "title": "Prerequisites"
+        },
+        "cost": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScoringCost"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "stress": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ScoringStress"
+              },
+              "maxItems": 4,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stress"
+        },
+        "capacity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScoringCapacity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "min_dsr_probability": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0.5,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Dsr Probability"
+        },
+        "effective_trials": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EffectiveTrials"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "concentration": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScoringConcentration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "gate_stage": {
           "anyOf": [
@@ -449,6 +1069,159 @@
         "seed"
       ],
       "title": "Scoring",
+      "type": "object"
+    },
+    "ScoringCapacity": {
+      "additionalProperties": false,
+      "description": "Declared capacity: the gate is killed when more than ``breach_fraction_max`` of the\nperiods have a ``max_participation`` above ``max_participation_rate``.",
+      "properties": {
+        "min_capital_usd": {
+          "exclusiveMinimum": 0,
+          "title": "Min Capital Usd",
+          "type": "number"
+        },
+        "max_participation_rate": {
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "title": "Max Participation Rate",
+          "type": "number"
+        },
+        "adv_sessions": {
+          "maximum": 10000,
+          "minimum": 1,
+          "title": "Adv Sessions",
+          "type": "integer"
+        },
+        "breach_fraction_max": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Breach Fraction Max",
+          "type": "number"
+        }
+      },
+      "required": [
+        "min_capital_usd",
+        "max_participation_rate",
+        "adv_sessions",
+        "breach_fraction_max"
+      ],
+      "title": "ScoringCapacity",
+      "type": "object"
+    },
+    "ScoringConcentration": {
+      "additionalProperties": false,
+      "description": "Kills a gate whose net return comes from too few calendar years.",
+      "properties": {
+        "group": {
+          "const": "calendar_year",
+          "title": "Group",
+          "type": "string"
+        },
+        "max_share": {
+          "exclusiveMinimum": 0,
+          "maximum": 1,
+          "title": "Max Share",
+          "type": "number"
+        },
+        "min_positive_groups": {
+          "maximum": 200,
+          "minimum": 1,
+          "title": "Min Positive Groups",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "group",
+        "max_share",
+        "min_positive_groups"
+      ],
+      "title": "ScoringConcentration",
+      "type": "object"
+    },
+    "ScoringCost": {
+      "additionalProperties": false,
+      "description": "What ``scoring.bps_per_turn`` means: the quoted cost, its basis and the turnover\nconvention, which must imply it (``turnover_cost_mismatch``). The scored cost stays\n``turnover * bps_per_turn``; ``buckets`` and ``period_multipliers`` (by year) serve\n``scoring.stress`` only, and ``turnover_basis`` is declared text for auditors.",
+      "properties": {
+        "quoted_bps": {
+          "maximum": 100000,
+          "minimum": 0,
+          "title": "Quoted Bps",
+          "type": "number"
+        },
+        "basis": {
+          "enum": [
+            "per_side",
+            "round_trip"
+          ],
+          "title": "Basis",
+          "type": "string"
+        },
+        "convention": {
+          "enum": [
+            "half_sum",
+            "sum_abs"
+          ],
+          "title": "Convention",
+          "type": "string"
+        },
+        "turnover_basis": {
+          "enum": [
+            "previous_target",
+            "drifted_pre_trade"
+          ],
+          "title": "Turnover Basis",
+          "type": "string"
+        },
+        "legs": {
+          "$ref": "#/$defs/CostLegs"
+        },
+        "buckets": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/CostBucket"
+              },
+              "maxItems": 32,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Buckets"
+        },
+        "period_multipliers": {
+          "anyOf": [
+            {
+              "maxProperties": 200,
+              "minProperties": 1,
+              "patternProperties": {
+                "^[0-9]{4}$": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 1000,
+                  "type": "number"
+                }
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Period Multipliers"
+        }
+      },
+      "required": [
+        "quoted_bps",
+        "basis",
+        "convention",
+        "turnover_basis",
+        "legs"
+      ],
+      "title": "ScoringCost",
       "type": "object"
     },
     "ScoringCriterion": {
@@ -646,9 +1419,70 @@
       "title": "ScoringSeries",
       "type": "object"
     },
+    "ScoringStress": {
+      "additionalProperties": false,
+      "description": "A bucketed cost stress. ``required`` says what the stressed result must satisfy;\n``report`` only records it.",
+      "properties": {
+        "label": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Label",
+          "type": "string"
+        },
+        "all_multiplier": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "maximum": 1000,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "All Multiplier"
+        },
+        "bucket_multiplier": {
+          "anyOf": [
+            {
+              "maxProperties": 32,
+              "minProperties": 1,
+              "patternProperties": {
+                "^[a-z][a-z0-9_]{0,63}$": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 1000,
+                  "type": "number"
+                }
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bucket Multiplier"
+        },
+        "required": {
+          "enum": [
+            "not_killed",
+            "detects_edge",
+            "report"
+          ],
+          "title": "Required",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "required"
+      ],
+      "title": "ScoringStress",
+      "type": "object"
+    },
     "SealedHoldout": {
       "additionalProperties": false,
-      "description": "The sealed window, cut out at ingest and claimed at most once. The core check requires\nevery walk-forward lock to carry a holdout partition inside this window.\n\n``snapshot`` pins the snapshot cut for that window and seals it: only the holdout stage\nthis plan authorises may receive it. The pin exempts no input from the fold-end bound.\n\n``claim_scope`` (optional, needs ``snapshot``) names the one holdout claim this plan\nauthorises on the pinned snapshot. Absent, the plan authorises no claim. It is left out of\nthe dump when unset, so a plan without it keeps its digest; ``snapshot`` dumps as before,\n``null`` included.\n\n``seal_waiver`` (optional, excludes ``snapshot``) states why a LOCKED plan seals nothing.\nWithout it, the instance-config hook refuses a LOCKED plan whose ``snapshot`` is null; the\nplan itself still parses. It is left out of the dump when unset.\n\n``connectors`` (optional, 1-16 distinct connector ids) seals the window by date (ADR\n0345): once a version naming them is LOCKED, no cut or export of those connectors whose\nevent range can meet ``start``..``end`` (inclusive UTC days) leaves the data API, for\nany principal, permanently. With ``connectors`` set, ``start`` and ``end`` must be\ncalendar days, ``start`` on or before ``end``. It is left out of the dump when unset, so\na plan without it keeps its digest and seals no window.\n\n``statistic`` (optional, needs ``claim_scope``) types the holdout statistic and bounds what\nthe one opening reports and reads (``HoldoutStatistic``, ADR 0343). It is left out of the\ndump when unset, so a plan without it keeps its digest and its split policy.",
+      "description": "The sealed window, cut out at ingest and claimed at most once. The core check requires\nevery walk-forward lock to carry a holdout partition inside this window.\n\n``snapshot`` pins the snapshot cut for that window and seals it: only the holdout stage\nthis plan authorises may receive it. The pin exempts no input from the fold-end bound.\n\n``claim_scope`` (optional, needs ``snapshot``) names the one holdout claim this plan\nauthorises on the pinned snapshot. Absent, the plan authorises no claim. It is left out of\nthe dump when unset, so a plan without it keeps its digest; ``snapshot`` dumps as before,\n``null`` included.\n\n``seal_waiver`` (optional, excludes ``snapshot``) states why a LOCKED plan seals nothing.\nWithout it, the instance-config hook refuses a LOCKED plan whose ``snapshot`` is null; the\nplan itself still parses. It is left out of the dump when unset.\n\n``connectors`` (optional, 1-16 distinct connector ids) seals the window by date (ADR\n0345): once a version naming them is LOCKED, no cut or export of those connectors whose\nevent range can meet ``start``..``end`` (inclusive UTC days) leaves the data API, for\nany principal, permanently. With ``connectors`` set, ``start`` and ``end`` must be\ncalendar days, ``start`` on or before ``end``. It is left out of the dump when unset, so\na plan without it keeps its digest and seals no window.\n\n``statistic`` (optional, needs ``claim_scope``) types the holdout statistic and bounds what\nthe one opening reports and reads (``HoldoutStatistic``, ADR 0343). It is left out of the\ndump when unset, so a plan without it keeps its digest and its split policy.\n\n``gate_card`` (optional, needs ``claim_scope`` and ``statistic``) pre-registers the verdict\n(``HoldoutGateCard``). It too is left out of the dump when unset.",
       "properties": {
         "description": {
           "maxLength": 4000,
@@ -739,6 +1573,17 @@
             }
           ],
           "default": null
+        },
+        "gate_card": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HoldoutGateCard"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -771,6 +1616,42 @@
         "horizon_sessions"
       ],
       "title": "TestInputTailDeclaration",
+      "type": "object"
+    },
+    "TrialCountDeclaration": {
+      "additionalProperties": false,
+      "description": "A declaration of how many configurations each gate stage tried, at most\n``max_configurations``. The count is declared by stage code, not observed.",
+      "properties": {
+        "name": {
+          "pattern": "^[a-z][a-z0-9_]{0,63}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "kind": {
+          "const": "trial_count",
+          "title": "Kind",
+          "type": "string"
+        },
+        "rule_id": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Rule Id",
+          "type": "string"
+        },
+        "max_configurations": {
+          "maximum": 1000000,
+          "minimum": 1,
+          "title": "Max Configurations",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "rule_id",
+        "max_configurations"
+      ],
+      "title": "TrialCountDeclaration",
       "type": "object"
     },
     "WalkForward": {
@@ -1005,6 +1886,28 @@
       "anyOf": [
         {
           "$ref": "#/$defs/TestInputTailDeclaration"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "data_contract": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DataContract"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "error_budget_allocation": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ErrorBudgetAllocation"
         },
         {
           "type": "null"

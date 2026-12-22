@@ -58,28 +58,36 @@ def provider_may_receive_licensed(provider_id: str | None) -> bool:
 
 
 def cut_source_labels(connection: sqlite3.Connection, snapshot_id: str) -> frozenset[str]:
-    """Licence labels connectors declared for the rows of a dated-rows cut snapshot."""
-    row = connection.execute(
-        "SELECT content FROM snapshot_files WHERE snapshot_id=? AND relative_path=?",
-        (snapshot_id, _CUT_MANIFEST),
-    ).fetchone()
-    if row is None or row[0] is None:
-        return frozenset()
-    raw = row[0]
+    """Licence labels connectors declared for the rows of a dated-rows cut snapshot, inline or
+    chunked. A listed manifest that cannot be read is ``unknown-lineage``, never unlabelled."""
+    from .cut_manifest_reader import CutManifestUnreadable, read_cut_manifest
+    from .dated_rows import CUT_VERSION
+
+    unknown = frozenset({license_labels.UNKNOWN_LINEAGE})
     try:
-        document = json.loads(raw if isinstance(raw, str) else bytes(raw))
-    except (TypeError, ValueError):
-        return frozenset({license_labels.UNKNOWN_LINEAGE})  # unreadable: fail closed
+        raw = read_cut_manifest(connection, snapshot_id, _CUT_MANIFEST)
+    except CutManifestUnreadable:
+        return unknown
+    if raw is None:
+        return frozenset()
+    try:
+        document = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return unknown  # unreadable: fail closed
     sources = document.get("sources") if isinstance(document, dict) else None
+    # A v1 manifest may omit its sources; any later version must state them.
+    later = isinstance(document, dict) and document.get("version", CUT_VERSION) != CUT_VERSION
+    if later and not sources:
+        return unknown
     if sources is None:
         return frozenset()
     if not isinstance(sources, list):
-        return frozenset({license_labels.UNKNOWN_LINEAGE})
+        return unknown
     found: set[str] = set()
     for source in sources:
         label = source.get("licence_label") if isinstance(source, dict) else None
-        if not isinstance(label, str):
-            return frozenset({license_labels.UNKNOWN_LINEAGE})
+        if not isinstance(label, str) or (later and not label):
+            return unknown
         found.add(label)
     return frozenset(found)
 

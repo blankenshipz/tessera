@@ -116,6 +116,8 @@ SCORE_REFUSALS = frozenset(
         "campaign_required",
         "campaign_not_in_program",
         "scoring_terms_missing",
+        "scoring_terms_not_enforced",
+        "plan_terms_not_enforced",
         "score_terms_differ_from_plan",
         "score_output_unbound",
         "score_plan_mismatch",
