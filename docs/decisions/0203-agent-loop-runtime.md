@@ -53,10 +53,13 @@ marker); this record generalises them rather than adding a second runtime.
    then charged) and cost budget. Cost is model spend plus tool `cost_cents`; each
    model call's worst case is reserved through `SpendLedger` before it is sent and settled (or
    released when nothing was sent) after it. Stuck detection fires on N identical
-   `(tool, input_sha256)` calls or on M steps with no output digest not seen before.
+   `(tool, input_sha256)` calls or on M steps with no output digest not seen before. A hosted
+   run that may wait for campaigns (ADR 0256) is exempt from the first rule for a wait that
+   parked and for the campaign status reads; the second rule still bounds the reads.
 4. **States.** Terminal: `completed`, `budget_exhausted`, `step_limit`, `stopped`, `killed`,
    `failed` (with a code: `wall_clock`, `stuck`, `catalog_digest_mismatch`,
-   `provider_script_exhausted`, ...). Not terminal: `running`, `waiting_owner`.
+   `provider_script_exhausted`, ...). Not terminal: `running`, `waiting_owner`,
+   `waiting_campaign` (hosted runs only, ADR 0256).
 5. **The run log** (tables in `remote_reasoning_store`, access in `agent_run_log`). `agent_runs`
    holds each run's immutable spec (goal, allowlist, catalog digest, limits, provider, parent,
    depth). `agent_run_events` rows carry run id, parent run id, seq, kind (`model_call`,

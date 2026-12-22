@@ -3,9 +3,16 @@
 At campaign submit and approval, and at the other admission routes that run the same check
 (spec validation, approved-submission and standing-approval creation),
 ``plan_sealed_input_refused``, ``holdout_claim_not_planned``, ``holdout_stage_is_fold_stage``,
-``holdout_already_claimed`` and ``plan_seal_unreadable`` are a 409 whose body is
+``holdout_already_claimed``, ``plan_seal_unreadable``, ``holdout_statistic_not_planned`` and
+``holdout_inputs_not_planned`` are a 409 whose body is
 ``{"detail": ..., "code": ...}``. ADR 0068's ordinary ``sealed_partition`` refusal and every
 other campaign-route 409 stay ``{"detail": ...}``. Synthetic fixtures only.
+
+Spec validation and submit also list every problem found (``problems``, ``problem_count``);
+those additive fields are required there and set aside before the exact body is checked, and each
+listed problem must carry the refusal's own code (or none, for the plain
+``sealed_partition`` refusal).
+Approval and the other admission routes add nothing.
 """
 
 from __future__ import annotations
@@ -97,9 +104,30 @@ def _campaign_count(env) -> int:
     return len(env.query("SELECT id FROM campaigns"))
 
 
-def _assert_coded(response, code: str, *, prefixed: bool = True) -> None:
+_PROBLEM_FIELDS = {"problems", "problem_count", "problems_truncated"}
+
+
+def _without_problems(body: dict, code: str | None, problems: bool) -> dict:
+    """``body`` without the additive problem list of spec validation and submit, once that list
+    is checked. When ``problems`` is true (spec validation and submit) the list is required;
+    approval and
+    the other admission routes add nothing."""
+    if problems:
+        assert "problems" in body, body
+    else:
+        assert not _PROBLEM_FIELDS & set(body), body
+    if "problems" in body:
+        assert body["problem_count"] >= len(body["problems"]) >= 1, body
+        for problem in body["problems"]:
+            assert set(problem) == {"code", "path", "message"}, problem
+            if code is not None:
+                assert problem["code"] == code, body
+    return {key: value for key, value in body.items() if key not in _PROBLEM_FIELDS}
+
+
+def _assert_coded(response, code: str, *, prefixed: bool = True, problems: bool = False) -> None:
     assert response.status_code == 409, response.text
-    body = response.json()
+    body = _without_problems(response.json(), code, problems)
     assert set(body) == {"detail", "code"}, body
     assert body["code"] == code
     if prefixed:
@@ -110,7 +138,7 @@ def _assert_coded(response, code: str, *, prefixed: bool = True) -> None:
 
 def _refused_submit(http: _Http, spec: dict, code: str, *, prefixed: bool = True) -> None:
     before = _campaign_count(http.env)
-    _assert_coded(http.submit(spec), code, prefixed=prefixed)
+    _assert_coded(http.submit(spec), code, prefixed=prefixed, problems=True)
     assert _campaign_count(http.env) == before
 
 
@@ -170,7 +198,7 @@ def test_plan_sealed_holdout_already_claimed_at_submit(tmp_path, _modules, monke
     http = _Http(world.env)
     before = _campaign_count(world.env)
     response = http.submit(_spec(world.env, labels, scope="example/other"))
-    _assert_coded(response, "holdout_already_claimed")
+    _assert_coded(response, "holdout_already_claimed", problems=True)
     assert "plan-sealed partition" in response.json()["detail"]
     assert "opens once in any scope" in response.json()["detail"]
     assert _campaign_count(world.env) == before
@@ -262,6 +290,41 @@ def test_holdout_stage_is_fold_stage_at_approval(tmp_path, _modules):
     assert _status(world.env, campaign["id"]) == "submitted"
 
 
+# -- the planned holdout statistic (ADR 0343) ---------------------------------------------
+
+
+def _mistyped_statistic(code: str) -> dict:
+    """A plan statistic the harness's holdout stage does not match, by the refusal it earns."""
+    if code == "holdout_statistic_not_planned":
+        return {"metric": "another_score", "model_inputs": ["chosen"]}
+    return {"metric": "test_score", "model_inputs": ["another_input"]}
+
+
+STATISTIC_CODES = ["holdout_statistic_not_planned", "holdout_inputs_not_planned"]
+
+
+@pytest.mark.parametrize("code", STATISTIC_CODES)
+def test_holdout_statistic_codes_at_submit(tmp_path, _modules, monkeypatch, code):
+    from test_holdout_statistic import _bypass_admission, _planned, _stat_world
+
+    world, labels, recorded, _ = _stat_world(tmp_path, statistic=_mistyped_statistic(code))
+    _bypass_admission(monkeypatch)
+    _refused_submit(_Http(world.env), _planned(world, labels, recorded), code)
+
+
+@pytest.mark.parametrize("code", STATISTIC_CODES)
+def test_holdout_statistic_codes_at_approval(tmp_path, _modules, monkeypatch, code):
+    from test_holdout_statistic import _bypass_admission, _planned, _retype, _stat_world
+
+    world, labels, recorded, _ = _stat_world(tmp_path)
+    _bypass_admission(monkeypatch)
+    http = _Http(world.env)
+    campaign = http.submitted(_planned(world, labels, recorded))
+    _retype(monkeypatch, _mistyped_statistic(code))
+    _assert_coded(http.approve(campaign), code)
+    assert _status(world.env, campaign["id"]) == "submitted"
+
+
 # -- the other admission routes running the same check (intentional) ---------------------
 
 
@@ -274,7 +337,7 @@ def _plan_sealed_reader(tmp_path) -> tuple:
 
 def test_plan_sealed_input_refused_at_spec_validation(tmp_path, _synthetic_module):
     world, spec = _plan_sealed_reader(tmp_path)
-    _assert_coded(_Http(world.env).validate(spec), "plan_sealed_input_refused")
+    _assert_coded(_Http(world.env).validate(spec), "plan_sealed_input_refused", problems=True)
     assert _campaign_count(world.env) == 0
 
 
@@ -320,7 +383,7 @@ def test_the_plain_sealed_partition_refusal_carries_no_code(tmp_path, monkeypatc
     before = _campaign_count(world.env)
     response = http.submit(_reader(world.env, labels))
     assert response.status_code == 409, response.text
-    body = response.json()
+    body = _without_problems(response.json(), None, problems=True)
     assert set(body) == {"detail"}, body
     assert "is a sealed partition" in body["detail"]
     assert raised == ["sealed_partition"]  # the check_unclaimed path, not an earlier check

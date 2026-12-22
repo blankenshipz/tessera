@@ -31,7 +31,9 @@ from tessera_mcp.steering_smoke import SmokeFailure, _need
 
 CONFIRM_PHRASE = "mcp-steering-running-check-local-docker"
 REPORT_SCHEMA = "tessera.mcp-steering-running-check.v1"
-LIVE_ATTEMPT = frozenset({"reserved", "admitted", "running", "launching"})
+# Only a stage the worker reported running. A pause gives back a grant no worker leased yet
+# (ADR 0167), so pausing at "reserved" or "admitted" would end the attempt as not_started.
+LIVE_ATTEMPT = frozenset({"running"})
 DONE_ATTEMPT = frozenset({"succeeded", "failed_permanent", "failed_transient", "cancelled"})
 STEPS = (
     ("preflight", "tessera_status, tessera_list_snapshots, tessera_validate_campaign_spec"),
@@ -300,12 +302,9 @@ def run_running_check(
     if gate is not None:
         _need(bool(listed), "the gate's go left no decision on the record")
         _need(started is not None, "the gate did not start the follow-on campaign")
-        follow = agent("tessera_get_campaign", campaign_id=started)
-        evidence.update(
-            decision_class=listed[0].get("decision_class"),
-            follow_on_status=follow["status"],
-            follow_on_started=True,
-        )
+        # A standing start is submitted by the approving person, so the agent cannot read the
+        # follow-on campaign (audit O-05); its id is the gate's own report of the start.
+        evidence.update(decision_class=listed[0].get("decision_class"), follow_on_started=True)
     report.record("gate_decision", "tessera_campaign_gate_decisions", **evidence)
 
     receipt = agent("tessera_get_campaign_receipt", campaign_id=campaign_id)["receipt"]

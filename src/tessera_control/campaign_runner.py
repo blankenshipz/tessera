@@ -45,6 +45,7 @@ from . import campaign_startup_retry as startup_retry
 from . import execution_frames as frames
 from . import late_bound_inputs as late_bound
 from . import runner_faults as faults
+from .artifact_lineage import edge_would_cycle
 from .artifact_manifests import grant_manifest_is_partial
 from .campaign_autoreconcile import (
     MAX_AUTO_REQUEUES,
@@ -194,6 +195,7 @@ from .campaign_slot_reclaim import (
 )
 from .campaign_stage_failure_stop import is_stage_failure_stop, keeps_retry
 from .campaign_steps import (
+    GENERATION_WIDTH,
     DelegationLapsed,
     StepExecutor,
     StepFailed,
@@ -273,6 +275,9 @@ RELEASE_SLACK_SECONDS = 120
 RELEASE_MAX_SECONDS = 23 * 3600
 SETTLE_MARGIN_SECONDS = GRANT_SETTLE_MARGIN_SECONDS
 MAX_LINEAGE_EDGES = 256
+# A derived_from edge the runner left out because it would close a loop in the project's lineage.
+LINEAGE_CYCLE_CODE = "lineage_cycle_skipped"
+LINEAGE_CYCLE_EVENT = f"campaign.{LINEAGE_CYCLE_CODE}"
 
 TERMINAL_STAGE = frozenset(
     {"succeeded", "failed", "refused_budget", "blocked_unknown", "cancelled", "skipped"}
@@ -2775,10 +2780,16 @@ class CampaignRunner:
                 return True
             return self._stage_unknown(ctx, key)
         if attempt_status == "failed_transient":
-            if spec_stage.holdout is not None and self._holdout_opened(ctx, key):
-                # ADR 0068: once the claim opened, the sealed partition was (or may have been)
-                # released to a worker. No further attempt, not even a not-started requeue
-                # (ADR 0046), may release it again: the stage fails and the claim is spent.
+            if (
+                spec_stage.holdout is not None
+                and self._holdout_opened(ctx, key)
+                and self._holdout_released(ctx, key, latest)
+            ):
+                # ADR 0068: once the sealed partition was released, it may have reached a
+                # worker. No further attempt, not even a not-started requeue (ADR 0046), may
+                # release it again: the stage fails and the claim is spent. The claim opens
+                # before the release, so an attempt that ended in between released nothing: its
+                # claim stays ``opened`` and the ordinary requeue bounds and holds below apply.
                 return self._stage_failed(ctx, key, f"holdout_spent:{latest['failure_class']}")
             # An attempt that never started uses an attempt number, not a scientific retry.
             # An infrastructure retry (ADR 0058) has its own bound, not a scientific one, and so
@@ -5251,6 +5262,23 @@ class CampaignRunner:
             is not None
         )
 
+    def _holdout_released(self, ctx: _Ctx, key: str, attempt: dict[str, Any]) -> bool:
+        """Whether this attempt's input release (or a grant on it) ever existed.
+
+        ``release_id`` alone is not enough: it is recorded after the release commits, and
+        cleared when a release is renewed. The ``release_snapshot`` intent completes in the
+        release's own transaction, so a completed one proves a release the row does not show."""
+        if attempt["release_id"] is not None or attempt["grant_id"] is not None:
+            return True
+        return (
+            self._one(
+                """SELECT 1 FROM campaign_step_intents WHERE campaign_id=? AND stage_key=?
+                AND attempt=? AND step='release_snapshot' AND status='done' LIMIT 1""",
+                (ctx.campaign["id"], key, attempt["attempt"]),
+            )
+            is not None
+        )
+
     def _open_holdout(self, ctx: _Ctx, spec_stage: NormalStage, attempt: dict[str, Any]) -> bool:
         """ADR 0068: open the stage's one-time holdout claim before any input is released.
 
@@ -7176,6 +7204,74 @@ class CampaignRunner:
                 is not None
             )
 
+    def _skip_cyclic_edge(
+        self,
+        ctx: _Ctx,
+        key: str,
+        attempt: dict[str, Any],
+        ordinal: int,
+        child: tuple[str, str],
+        parent: tuple[str, str],
+    ) -> bool:
+        """True when the edge would close a loop: it is left out and the warning recorded once.
+
+        ``child`` and ``parent`` are (node id, sha256). Nodes are content-addressed, so an output
+        that passes one input through is that input's node, and an edge from it to an input
+        derived from it is a loop; the stage already ran, so that is a warning, not a refusal.
+        Edges are append-only: a replay after a crash reaches the same answer, and the event is
+        written once. A pending intent of the slot (refused by a concurrent edge, or held by an
+        earlier build) committed nothing and is abandoned with the warning, so nothing waits
+        for it."""
+        project = ctx.campaign["project_id"]
+        with self.store.runner_read() as connection:
+            if not edge_would_cycle(connection, project, child[0], parent[0]):
+                return False
+        self.warm_emit_index(ctx, LINEAGE_CYCLE_EVENT)
+        with self.store.runner_connection() as connection:
+            self._hold_lease(connection)
+            if not edge_would_cycle(connection, project, child[0], parent[0]):
+                return False
+            recorded = self._emit_once_in(
+                connection,
+                ctx,
+                LINEAGE_CYCLE_EVENT,
+                {
+                    "stage_key": key,
+                    "attempt": attempt["attempt"],
+                    "child_node_id": child[0],
+                    "parent_node_id": parent[0],
+                },
+                {
+                    "relation": "derived_from",
+                    "code": LINEAGE_CYCLE_CODE,
+                    "child_sha256": child[1],
+                    "parent_sha256": parent[1],
+                },
+            )
+            connection.execute(
+                """UPDATE campaign_step_intents SET status='abandoned', completed_at=?
+                WHERE campaign_id=? AND stage_key=? AND attempt=? AND step='record_lineage_edge'
+                AND (ordinal % ?) = ? AND status='pending'""",
+                (
+                    _iso(self.now()),
+                    ctx.campaign["id"],
+                    key,
+                    attempt["attempt"],
+                    GENERATION_WIDTH,
+                    ordinal,
+                ),
+            )
+        if recorded:
+            log.warning(
+                "campaign %s stage %s: %s child=%s parent=%s",
+                ctx.campaign["id"],
+                key,
+                LINEAGE_CYCLE_CODE,
+                child[0],
+                parent[0],
+            )
+        return True
+
     def _lineage(
         self, ctx: _Ctx, stage: dict[str, Any], spec_stage: NormalStage, attempt: dict[str, Any]
     ) -> bool:
@@ -7259,31 +7355,40 @@ class CampaignRunner:
                 child, parent = node_ids[item["sha256"]], node_ids[sha]
                 if child == parent or edge_ordinal >= MAX_LINEAGE_EDGES:
                     continue
-                if self._edge_exists(child, parent) and not self._edge_step_done(
-                    ctx, key, attempt, edge_ordinal
-                ):
+                exists = self._edge_exists(child, parent)
+                if exists and not self._edge_step_done(ctx, key, attempt, edge_ordinal):
                     # Content-addressed nodes: a rerun with identical bytes repeats an edge.
                     edge_ordinal += 1
                     continue
-                self._step(
-                    ctx,
-                    key,
-                    attempt["attempt"],
-                    "record_lineage_edge",
-                    edge_ordinal,
-                    lambda c=child, p=parent: (
-                        {"project_id": project},
-                        {
-                            "child_node_id": c,
-                            "parent_node_id": p,
-                            "relation": "derived_from",
-                            "rationale": f"Output of campaign {ctx.campaign['id']} stage {key} "
-                            f"attempt {attempt['attempt']}",
-                        },
-                    ),
-                    hold=hold,
-                )
+                # A skipped edge keeps its slot, so every other edge's ordinal is stable.
+                edge = (edge_ordinal, (child, item["sha256"]), (parent, sha))
                 edge_ordinal += 1
+                if not exists and self._skip_cyclic_edge(ctx, key, attempt, *edge):
+                    continue
+                try:
+                    self._step(
+                        ctx,
+                        key,
+                        attempt["attempt"],
+                        "record_lineage_edge",
+                        edge[0],
+                        lambda c=child, p=parent: (
+                            {"project_id": project},
+                            {
+                                "child_node_id": c,
+                                "parent_node_id": p,
+                                "relation": "derived_from",
+                                "rationale": f"Output of campaign {ctx.campaign['id']} stage "
+                                f"{key} attempt {attempt['attempt']}",
+                            },
+                        ),
+                        hold=hold,
+                    )
+                except (StepFailed, StepHeld):
+                    # Another writer's edge may have closed the loop since the check above; the
+                    # graph, not the error text, decides. Any other refusal keeps its handling.
+                    if not self._skip_cyclic_edge(ctx, key, attempt, *edge):
+                        raise
         # Success and the output index rows commit together.
         with self.store.runner_connection() as connection:
             self._touch(

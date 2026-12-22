@@ -42,9 +42,16 @@ providers and records stage metrics on the receipt. What was missing was a durab
    depends on has succeeded (re-checked in that transaction). If another campaign holds the
    claim, the attempt fails permanently with `holdout_already_claimed` and nothing is released.
    Submit and approval also refuse a spec whose holdout is already claimed.
-   An attempt of a holdout stage is never followed by another once the claim is open: a failed
-   attempt, including one reconciled as not started (ADR 0046), fails the stage
+   An attempt of a holdout stage is never followed by another once its input was released: a
+   failed attempt, including one reconciled as not started (ADR 0046), fails the stage
    (`holdout_spent:<class>`) instead of being requeued, so the partition is released at most once.
+   Amended 2026-12-21: the claim opens just before the release, so an attempt that ends
+   `failed_transient` in between, with no release and no grant, exposed nothing. Its claim stays
+   `opened` and the ordinary requeue bounds and holds apply; the retry reuses the same claim. A
+   completed `release_snapshot` step counts as a release even when the attempt row does not
+   show one. Only this requeue keeps the claim open: if the campaign ends first (bounds
+   exhausted, stopped, cancelled or failed for good), rule 6 spends the open claim even though
+   nothing was released.
 5. **Sealed inputs.** A partition is sealed from the first human approval of a spec that names
    it as a holdout (no separate registration step: the approved declaration is the
    registration), and stays sealed once claimed. A submitted but unapproved spec seals nothing,

@@ -320,6 +320,7 @@
     "invalid",
     "invalid_request",
     "not_found",
+    "plan_seal_unreadable",
     "trading_module_disabled"
    ],
    "side_effects": null,
@@ -423,6 +424,7 @@
     "invalid",
     "invalid_request",
     "not_found",
+    "plan_seal_unreadable",
     "plan_unreadable",
     "policy_digest_mismatch",
     "policy_is_resolver_default",
@@ -846,6 +848,8 @@
     "invalid",
     "invalid_request",
     "not_found",
+    "plan_seal_unreadable",
+    "sealed_window_refused",
     "trading_module_disabled"
    ],
    "side_effects": null,
@@ -953,6 +957,7 @@
     "invalid",
     "invalid_request",
     "not_found",
+    "plan_seal_unreadable",
     "trading_module_disabled"
    ],
    "side_effects": null,
@@ -1070,6 +1075,7 @@
     "invalid",
     "invalid_request",
     "not_found",
+    "plan_seal_unreadable",
     "security_unknown",
     "trading_module_disabled"
    ],
@@ -1120,6 +1126,7 @@
     "invalid",
     "invalid_request",
     "not_found",
+    "plan_seal_unreadable",
     "trading_module_disabled"
    ],
    "side_effects": null,
@@ -1188,6 +1195,8 @@
     "invalid",
     "invalid_request",
     "not_found",
+    "plan_seal_unreadable",
+    "sealed_window_refused",
     "trading_module_disabled"
    ],
    "side_effects": null,

@@ -37,7 +37,21 @@ def _submit(rig):
     assert proposal["campaign_id"]
     approved = rig.world.act({"do": "owner_approve", "campaign_id": proposal["campaign_id"]}, None)
     assert approved["status"] in (200, 201), approved
+    # The approval wakes the agent once, on the next tick it may run: that run's one reply.
+    rig.provider.queue.append([{"text": "Approved; I will look when it ends."}])
     return proposal
+
+
+def _only_the_approval_run(rig, proposal, calls):
+    """Since ``calls`` the model was called once, by the approval's own run: every other tick,
+    pause and resume of the watchdog called no model and woke nobody."""
+    wakes = rig.supervisor.book.started(AGENT)
+    assert [w["reasons"] for w in wakes] == [["owner_message"], ["campaign_approved"]]
+    assert rig.supervisor.book.pending(AGENT) is None
+    assert rig.log.last_state(wakes[1]["run_id"])["state"] == "completed"
+    goal = rig.provider.goals[1]
+    assert "[campaign_approved]" in goal and proposal["campaign_id"] in goal
+    assert len(rig.provider.goals) == 2 and rig.provider.calls == calls + 1
 
 
 def _records(rig):
@@ -69,7 +83,7 @@ def test_low_ram_pauses_an_own_campaign_through_the_boundary_audited_and_in_the_
     calls = rig.provider.calls
     rig.tick()
     assert rig.hosted.watchdog.last_tick is not None
-    assert rig.provider.calls == calls  # the tick never called the model
+    _only_the_approval_run(rig, proposal, calls)  # the watchdog never called the model
     pauses = [r for r in _records(rig) if r["action"] == "pause"]
     assert len(pauses) == 1
     (record,) = pauses
@@ -86,6 +100,7 @@ def test_low_ram_pauses_an_own_campaign_through_the_boundary_audited_and_in_the_
     # Cadence: the next tick in the same five minutes does nothing more.
     rig.tick()
     assert len([r for r in _records(rig) if r["action"] == "pause"]) == 1
+    _only_the_approval_run(rig, proposal, calls)
 
 
 def test_the_watchdog_resumes_its_own_pause_after_five_calm_minutes(rig, monkeypatch):
@@ -97,15 +112,16 @@ def test_the_watchdog_resumes_its_own_pause_after_five_calm_minutes(rig, monkeyp
 
     proposal = _submit(rig)
     _memory(rig, (int(0.4 * GB), 0))
+    calls = rig.provider.calls
     rig.tick()
+    _only_the_approval_run(rig, proposal, calls)
     assert [r["action"] for r in _records(rig) if r["by"] == "watchdog"] == ["pause"]
     _memory(rig, (8 * GB, 0))
     later = agent_campaign_ops._now() + timedelta(seconds=400)
     monkeypatch.setattr(agent_campaign_ops, "_now", lambda: later)  # the server's resume guard
     rig.now += 400
-    calls = rig.provider.calls
     rig.tick()
-    assert rig.provider.calls == calls
+    _only_the_approval_run(rig, proposal, calls)  # neither the pause nor the resume woke it
     done = [(r["action"], r["outcome"]) for r in _records(rig) if r["by"] == "watchdog"]
     assert done == [("pause", "done"), ("resume", "done")], _records(rig)
     (row,) = rig.world.env.query(
@@ -115,12 +131,13 @@ def test_the_watchdog_resumes_its_own_pause_after_five_calm_minutes(rig, monkeyp
 
 
 def test_unknown_host_memory_does_nothing(rig):
-    _submit(rig)
+    proposal = _submit(rig)
     _memory(rig, (None, None))
     calls = rig.provider.calls
     rig.tick()
     assert rig.hosted.watchdog.last_tick is not None  # it looked
-    assert _records(rig) == [] and rig.provider.calls == calls
+    assert _records(rig) == []
+    _only_the_approval_run(rig, proposal, calls)
 
 
 def test_a_raising_memory_reader_is_unknown_and_does_nothing(rig):

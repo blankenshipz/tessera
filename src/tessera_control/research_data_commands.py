@@ -12,10 +12,19 @@ Agents and people *propose*; the instance owner *runs*.
   root owner credential labelled ``desktop-owner`` or ``tessera-cli:*``): run a proposed
   ingest or execute a proposed cut. There is no agent tool for this; a delegated rule may
   come later.
+* Validate (owner only): fetch and check an ingest and write no row. The download stays in
+  custody and the journal, no request row is made and no run slot is spent; a declared cost
+  still counts towards the day's cap.
+* Replay (owner only): write the rows of an earlier download from custody, with no vendor
+  request, slot or cost (after a connector fix, or after a validation).
+* Clear stale runs (owner only): close requests a dead process left ``running``.
+* Resync (owner only): copy a connector's local log and custody to the replicating storage
+  again, after an ingest whose ``storage_sync`` failed. It never calls the vendor.
 
 A run is checked against the connector's declared limits, narrowed by the operator config
-(``research-data.json``): runs per day, window length, and declared cost against
-``daily_cost_cents_max``. A connector must be listed in the operator config to run at all.
+(``research-data.json``): runs per day (failed runs and replays do not count), window length,
+and declared cost against ``daily_cost_cents_max``. A connector must be listed in the operator
+config to run at all.
 Vendor keys are named by secret ref there and resolved only at run time; they are never
 stored, logged, journaled or returned (the kit redacts them from errors).
 
@@ -35,8 +44,12 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 import uuid
-from datetime import date
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -50,11 +63,15 @@ from .connector_kit import (
     ConnectorError,
     ConnectorLimits,
     discover_connectors,
+    find_download,
     ingest,
     interrupted_ingests,
     provenance_of,
+    recover_log,
+    replay_ingest,
+    validate_ingest,
 )
-from .dated_data_store import DatedDataStorage
+from .dated_data_store import DatedDataStorage, LocalDatedDataStorage
 from .dated_rows import (
     CUT_MANIFEST,
     CUT_ROWS,
@@ -103,6 +120,8 @@ FOLD_CUT_PLAN_UNRESOLVABLE = "plan_unresolvable"
 _DAY_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _EXPERIMENT_ID = re.compile(r"rexp_[0-9a-f]+")
 MAX_EXPORT_BYTES = 16 * 1024 * 1024
+DEFAULT_STALE_SECONDS = 3600
+MIN_STALE_SECONDS = 60
 BUILTIN_CONNECTORS: dict[str, type[Connector]] = {"local.files": LocalFileConnector}
 
 RESEARCH_DATA_REQUESTS_TABLE_SQL = """CREATE TABLE research_data_requests (
@@ -163,6 +182,40 @@ def _row(row: Any) -> dict[str, Any]:
     raw = value.pop("result_json")
     value["result"] = None if raw is None else json.loads(raw)
     return value
+
+
+# Requests this process is executing now, so clearing stale runs never closes a live one.
+_ACTIVE_RUNS: Counter[str] = Counter()
+_ACTIVE_LOCK = threading.Lock()
+
+
+@contextmanager
+def _active(request_id: str) -> Iterator[None]:
+    with _ACTIVE_LOCK:
+        _ACTIVE_RUNS[request_id] += 1
+    try:
+        yield
+    finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE_RUNS[request_id] -= 1
+            if _ACTIVE_RUNS[request_id] <= 0:
+                del _ACTIVE_RUNS[request_id]
+
+
+def _is_active(request_id: str) -> bool:
+    with _ACTIVE_LOCK:
+        return _ACTIVE_RUNS[request_id] > 0
+
+
+def next_window(last_end: str, today: str, max_window_days: int) -> dict[str, str] | None:
+    """The inclusive window after ``last_end`` through ``today``, at most ``max_window_days``
+    long; None when there is no later day yet."""
+    start = date.fromisoformat(last_end) + timedelta(days=1)
+    through = date.fromisoformat(today)
+    if start > through or max_window_days < 1:
+        return None
+    end = min(through, start + timedelta(days=max_window_days - 1))
+    return {"start": start.isoformat(), "end": end.isoformat()}
 
 
 def _days(window: dict[str, str]) -> int:
@@ -291,6 +344,22 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             return storage.sync_connector(ident)
         return storage.publish_cut(ident)
 
+    def _sync_outcome(
+        self, storage: DatedDataStorage, action: str, ident: str
+    ) -> dict[str, Any] | None:
+        """``_replicate`` as a recorded state. The rows or cut files are already durable
+        locally, so a failed copy never fails the request that produced them."""
+        try:
+            synced = self._replicate(storage, action, ident)
+        except (StorageUnavailable, OSError, ValueError) as error:
+            text = str(error) if isinstance(error, StorageUnavailable) else type(error).__name__
+            return {
+                "ok": False,
+                "error": text[:500],
+                "retryable": bool(getattr(error, "retryable", False)),
+            }
+        return None if synced is None else {"ok": True, **synced}
+
     @staticmethod
     def _connector_class(connector_id: str) -> type[Connector]:
         for cid, cls, error in available_connectors():
@@ -341,7 +410,8 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
         return domain_revision(
             self.database_path,
             DATA_DOMAIN,
-            extra=(config_bytes, installed, files_revision(root), windows),
+            # The UTC day: ``suggested_next_window`` runs through today.
+            extra=(config_bytes, installed, files_revision(root), windows, utc_now()[:10].encode()),
         )
 
     def list_storage(self, principal) -> dict[str, Any]:
@@ -353,7 +423,11 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
 
     def list_connectors(self, principal) -> dict[str, Any]:
         connection, _live = self._read(principal)
-        connection.close()
+        try:
+            furthest = self._furthest_ingests(connection)
+        finally:
+            connection.close()
+        today = utc_now()[:10]
         config = self._config()
         storage = None
         if config is not None:
@@ -365,6 +439,19 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                 continue
             operator = None if config is None else config.connectors.get(cid)
             model = cls.request_model
+            has_log, storage_error = False, None
+            if storage is not None:
+                try:
+                    has_log = storage.has_log(cid)
+                except (StorageUnavailable, OSError) as failure:  # this connector's alone
+                    has_log, storage_error = None, str(failure)[:300]
+            limits = self._limits(cls, operator)
+            suggested = None
+            if cid in furthest:
+                last_end, after = furthest[cid]
+                suggested = next_window(last_end, today, limits.max_window_days)
+                if suggested is not None:
+                    suggested["after_request_id"] = after
             connectors.append(
                 {
                     "connector_id": cid,
@@ -377,10 +464,12 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                     "request_schema": None if model is None else model.model_json_schema(),
                     "secret_names": list(cls.secret_names),
                     "declared_limits": cls.limits.to_json(),
-                    "limits": self._limits(cls, operator).to_json(),
+                    "limits": limits.to_json(),
+                    "suggested_next_window": suggested,
                     "runnable": cls.runnable(),
                     "configured": operator is not None,
-                    "has_log": bool(storage is not None and storage.has_log(cid)),
+                    "has_log": has_log,
+                    "storage_error": storage_error,
                 }
             )
         return {
@@ -388,6 +477,26 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             "configured": config is not None,
             "daily_cost_cents_max": None if config is None else config.daily_cost_cents_max,
         }
+
+    @staticmethod
+    def _furthest_ingests(connection) -> dict[str, tuple[str, str]]:
+        """Per connector, the furthest window end a succeeded ingest reached and its request."""
+        rows = connection.execute(
+            """SELECT id, connector_id, json_extract(request_json, '$.window.end') AS last_end
+               FROM research_data_requests
+               WHERE org_id=? AND kind='ingest' AND status='succeeded'
+               ORDER BY finished_at, id""",
+            (LOCAL_ORG_ID,),
+        ).fetchall()
+        furthest: dict[str, tuple[str, str]] = {}
+        for row in rows:
+            try:
+                last_end = date.fromisoformat(row["last_end"]).isoformat()
+            except (TypeError, ValueError):
+                continue
+            if row["connector_id"] not in furthest or last_end >= furthest[row["connector_id"]][0]:
+                furthest[row["connector_id"]] = (last_end, row["id"])
+        return furthest
 
     def list_requests(self, principal, *, kind=None, status=None) -> dict[str, Any]:
         connection, _live = self._read(principal)
@@ -433,6 +542,8 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             "connector_id": connector_id,
             "ingests": custody.ingests(),
             "interrupted": interrupted,
+            "repairs": custody.repairs(),
+            "validations": custody.validations(),
             "raw_payloads": len(custody.index()),
         }
 
@@ -453,6 +564,9 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             "entries": len(log),
             "head": log.head_digest,
             "knowable_through": log.knowable_through(),
+            # An incomplete last line (a running or killed writer), not counted in entries;
+            # the next ingest or cut repairs it.
+            "torn_tail_bytes": log.torn_tail_bytes,
         }
 
     def sealed_windows_read(self, principal) -> dict[str, Any]:
@@ -652,33 +766,41 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
 
     # -- proposals ---------------------------------------------------------------------------
 
+    @staticmethod
+    def _checked_ingest(cls: type[Connector], body: dict[str, Any], limit: int) -> dict[str, Any]:
+        """The stored form of an ingest, after every check that needs no network."""
+        if not cls.runnable() or cls.request_model is None:
+            raise Conflict(
+                f"connector_not_runnable: {body['connector_id']} has no control-API runner"
+            )
+        try:
+            request = cls.request_model.model_validate(body["request"]).model_dump(mode="json")
+        except ValidationError as error:
+            raise Conflict(f"ingest_request_invalid: {_first_error(error)}") from None
+        _refuse_secret_names(request)
+        window = body["window"]
+        if window["start"] > window["end"]:
+            raise StoreError("window.start must not be after window.end")
+        try:
+            days = _days(window)
+        except ValueError:
+            raise StoreError("window.start and window.end must be real days") from None
+        if days > limit:
+            raise Conflict(f"ingest_window_too_long: at most {limit} days")
+        return {
+            "connector_id": body["connector_id"],
+            "request": request,
+            "window": window,
+            "full_file": bool(body.get("full_file", False)),
+        }
+
     def propose_ingest(self, principal, key, payload: dict[str, Any]):
         body = dict(payload)
 
         def command(connection, live):
             self._require(connection, live, PROPOSE_SCOPE)
             cls = self._connector_class(body["connector_id"])
-            if not cls.runnable() or cls.request_model is None:
-                raise Conflict(
-                    f"connector_not_runnable: {body['connector_id']} has no control-API runner"
-                )
-            try:
-                request = cls.request_model.model_validate(body["request"]).model_dump(mode="json")
-            except ValidationError as error:
-                raise Conflict(f"ingest_request_invalid: {_first_error(error)}") from None
-            _refuse_secret_names(request)
-            window = body["window"]
-            if window["start"] > window["end"]:
-                raise StoreError("window.start must not be after window.end")
-            limit = cls.limits.max_window_days
-            if _days(window) > limit:
-                raise Conflict(f"ingest_window_too_long: at most {limit} days")
-            stored = {
-                "connector_id": body["connector_id"],
-                "request": request,
-                "window": window,
-                "full_file": bool(body.get("full_file", False)),
-            }
+            stored = self._checked_ingest(cls, body, cls.limits.max_window_days)
             return 201, self._insert(connection, live, "ingest", stored)
 
         return self._mutate(principal, key, "POST", "/data/ingests", _digest(body), command)
@@ -986,6 +1108,41 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
         if body.get("expected_request_digest") != row["request_digest"]:
             raise Conflict("data_request_digest_stale: expected_request_digest does not match")
 
+    def _configured(self, connector_id: str):
+        """(config, the connector's operator entry, its class), or the Conflict that says why."""
+        config = self._require_config()
+        operator = config.connectors.get(connector_id)
+        if operator is None:
+            raise Conflict("connector_not_configured: the operator config does not list it")
+        return config, operator, self._connector_class(connector_id)
+
+    def _secrets(self, connector_id: str, operator, cls: type[Connector]) -> dict[str, str]:
+        """The connector's secret values, read before anything is marked, fetched or spent."""
+        try:
+            return resolve_secrets(self.state_dir, operator.secrets, cls.secret_names)
+        except DataConfigError as error:
+            raise Conflict(f"connector_secret_unavailable: {connector_id}: {error}") from None
+
+    @staticmethod
+    def _check_cost(connection, config, limits: ConnectorLimits, today: str) -> None:
+        """Every download of the day counts: runs (failed ones too) and validations."""
+        if not limits.cost_cents_per_run:
+            return
+        runs = connection.execute(
+            """SELECT coalesce(sum(cost_cents), 0) FROM research_data_requests
+               WHERE started_at IS NOT NULL AND substr(started_at,1,10)=?""",
+            (today,),
+        ).fetchone()[0]
+        validations = connection.execute(
+            """SELECT coalesce(sum(json_extract(payload_json, '$.cost_cents')), 0)
+               FROM operator_audit_events
+               WHERE org_id=? AND event_type='research_data.validate'
+               AND substr(created_at,1,10)=?""",
+            (LOCAL_ORG_ID, today),
+        ).fetchone()[0]
+        if runs + validations + limits.cost_cents_per_run > config.daily_cost_cents_max:
+            raise Conflict("ingest_cost_limited: the declared cost would pass daily_cost_cents_max")
+
     def run_ingest(self, principal, key, request_id: str, payload: dict[str, Any]):
         """Owner: check limits, mark running (short transaction), run, record the outcome."""
         body = dict(payload)
@@ -998,41 +1155,34 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                 raise Conflict("data_request_kind_mismatch: not an ingest request")
             self._pending(row, body)
             request = json.loads(row["request_json"])
-            config = self._require_config()
-            operator = config.connectors.get(row["connector_id"])
-            if operator is None:
-                raise Conflict("connector_not_configured: the operator config does not list it")
-            cls = self._connector_class(row["connector_id"])
+            config, operator, cls = self._configured(row["connector_id"])
             limits = self._limits(cls, operator)
             if _days(request["window"]) > limits.max_window_days:
                 raise Conflict(f"ingest_window_too_long: at most {limits.max_window_days} days")
             today = utc_now()[:10]
-            runs = connection.execute(
-                """SELECT count(*) FROM research_data_requests
+            # The operator's limit counts running and succeeded runs. The connector's declared
+            # one protects the vendor, so it also counts a failed run, unless its report shows
+            # that no vendor response arrived. A replay downloads nothing and counts to neither.
+            spent, reached = connection.execute(
+                """SELECT coalesce(sum(status != 'failed'), 0),
+                          coalesce(sum(status != 'failed' OR coalesce(json_extract(
+                              result_json,'$.vendor_response_received'),1) != 0), 0)
+                   FROM research_data_requests
                    WHERE kind='ingest' AND started_at IS NOT NULL AND substr(started_at,1,10)=?
-                   AND connector_id=?""",
+                   AND connector_id=? AND json_extract(request_json,'$.replay_of') IS NULL""",
                 (today, row["connector_id"]),
-            ).fetchone()[0]
-            if runs >= limits.max_runs_per_day:
-                raise Conflict(
-                    f"ingest_rate_limited: {row['connector_id']} may run "
-                    f"{limits.max_runs_per_day} times per UTC day"
-                )
-            total = connection.execute(
-                """SELECT coalesce(sum(cost_cents), 0) FROM research_data_requests
-                   WHERE started_at IS NOT NULL AND substr(started_at,1,10)=?""",
-                (today,),
-            ).fetchone()[0]
-            if limits.cost_cents_per_run and (
-                total + limits.cost_cents_per_run > config.daily_cost_cents_max
+            ).fetchone()
+            for runs, limit in (
+                (spent, limits.max_runs_per_day),
+                (reached, cls.limits.max_runs_per_day),
             ):
-                raise Conflict(
-                    "ingest_cost_limited: the declared cost would pass daily_cost_cents_max"
-                )
-            try:
-                secrets = resolve_secrets(self.state_dir, operator.secrets, cls.secret_names)
-            except DataConfigError as error:
-                raise Conflict(f"connector_secret_unavailable: {error}") from None
+                if runs >= limit:
+                    raise Conflict(
+                        f"ingest_rate_limited: {row['connector_id']} may run "
+                        f"{limit} times per UTC day"
+                    )
+            self._check_cost(connection, config, limits, today)
+            secrets = self._secrets(row["connector_id"], operator, cls)
             prepared.update(
                 cls=cls,
                 settings=dict(operator.settings),
@@ -1065,47 +1215,418 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             )
             return 200, _row(self._request_row(connection, request_id))
 
-        status, response = self._mutate(
-            principal, key, "POST", f"/data/ingests/{request_id}/run", _digest(body), command
-        )
-        if not prepared:  # a replay: the run already happened (read the request)
-            return status, response
-        return 200, self._execute_ingest(request_id, prepared)
+        with _active(request_id):
+            status, response = self._mutate(
+                principal, key, "POST", f"/data/ingests/{request_id}/run", _digest(body), command
+            )
+            if not prepared:  # a replay: the run already happened (read the request)
+                return status, response
+            return 200, self._execute_ingest(request_id, prepared)
 
     def _execute_ingest(self, request_id: str, prepared: dict[str, Any]) -> dict[str, Any]:
+        """Run the vendor ingest, or the replay of ``request["replay_of"]`` from custody."""
         secrets = prepared.pop("secrets")
         request = prepared["request"]
         storage = prepared["storage"]
         connector_id = request["connector_id"]
+        # Until ``ingest`` is called nothing can have reached the vendor.
+        before_fetch: dict[str, Any] = {"vendor_response_received": False}
         try:
             connector = prepared["cls"].from_operator(prepared["settings"], secrets)
             provenance_of(connector)
-            report = ingest(
+            files = {
+                "log": storage.log(connector_id),
+                "custody": storage.custody(connector_id),
+                "redact": tuple(secrets.values()),
+            }
+            if "replay_of" in request:  # never contacts the vendor, so ``before_fetch`` holds
+                done = replay_ingest(connector, ingest_id=request["replay_of"], **files)
+            else:
+                before_fetch = {}
+                done = ingest(
+                    connector,
+                    {**request["request"], "window": request["window"]},
+                    full_file=request["full_file"],
+                    **files,
+                )
+            report = done.to_json()
+            status = "failed" if report["status"] == "halted" else "succeeded"
+            if status == "succeeded":
+                synced = self._sync_outcome(storage, "ingest", connector_id)
+                if synced is not None:
+                    report["storage_sync"] = synced
+        except StorageUnavailable as error:
+            report = {"status": "halted", "error": str(error)[:500], **before_fetch}
+            status = "failed"
+        except (ConnectorError, DatedRowError, ValueError, OSError) as error:
+            report, status = {**_halted(error, secrets), **before_fetch}, "failed"
+        return self._finish(request_id, status, report)
+
+    def validate_connector(self, principal, connector_id: str, key, payload: dict[str, Any]):
+        """Owner: fetch and check an ingest and write no row (no request row, no run slot).
+
+        The payloads and a ``validated`` journal entry are kept, so ``replay_connector`` can
+        write the rows without a second download. A connector that declares a cost pays it
+        here too: it is audited with the call and counts towards ``daily_cost_cents_max``. A
+        same-key retry fetches nothing and returns the ``started`` record; the journal's
+        ``validations`` holds the outcome under its ``ingest_id``."""
+        body = {**payload, "connector_id": connector_id}
+        prepared: dict[str, Any] = {}
+
+        def command(connection, live):
+            self._require_owner(connection, live)
+            config, operator, cls = self._configured(connector_id)
+            limits = self._limits(cls, operator)
+            request = self._checked_ingest(cls, body, limits.max_window_days)
+            now = utc_now()
+            self._check_cost(connection, config, limits, now[:10])
+            secrets = self._secrets(connector_id, operator, cls)
+            ingest_id = uuid.uuid4().hex
+            prepared.update(
+                cls=cls,
+                settings=dict(operator.settings),
+                secrets=secrets,
+                request=request,
+                storage=self._open_storage(config),
+                ingest_id=ingest_id,
+            )
+            _audit(
+                connection,
+                "research_data.validate",
+                "allowed",
+                live["id"],
+                {
+                    "connector_id": connector_id,
+                    "cost_cents": limits.cost_cents_per_run,
+                    "ingest_id": ingest_id,
+                },
+                now,
+            )
+            return 200, {
+                "connector_id": connector_id,
+                "ingest_id": ingest_id,
+                "status": "started",
+                "report": None,
+            }
+
+        path = f"/data/connectors/{connector_id}/validate"
+        status, response = self._mutate(principal, key, "POST", path, _digest(body), command)
+        if not prepared:
+            return status, response
+        secrets, storage = prepared["secrets"], prepared["storage"]
+        request = prepared["request"]
+        try:
+            connector = prepared["cls"].from_operator(prepared["settings"], secrets)
+            report = validate_ingest(
                 connector,
                 {**request["request"], "window": request["window"]},
                 log=storage.log(connector_id),
                 custody=storage.custody(connector_id),
                 full_file=request["full_file"],
                 redact=tuple(secrets.values()),
+                ingest_id=prepared["ingest_id"],
             ).to_json()
-            status = "failed" if report["status"] == "halted" else "succeeded"
-            if status == "succeeded":
-                try:
-                    synced = self._replicate(storage, "ingest", connector_id)
-                except StorageUnavailable as error:
-                    report["storage_sync"] = {"ok": False, "error": str(error)[:500]}
-                    status = "failed"
-                else:
-                    if synced is not None:
-                        report["storage_sync"] = {"ok": True, **synced}
-        except StorageUnavailable as error:
-            report, status = {"status": "halted", "error": str(error)[:500]}, "failed"
+        except StorageUnavailable:
+            raise
         except (ConnectorError, DatedRowError, ValueError, OSError) as error:
-            text = f"{type(error).__name__}: {error}"
-            for value in secrets.values():
-                text = text.replace(value, "[redacted]")
-            report, status = {"status": "halted", "error": text[:500]}, "failed"
-        return self._finish(request_id, status, report)
+            report = _halted(error, secrets)
+        return 200, {**response, "status": report["status"], "report": report}
+
+    def replay_connector(self, principal, connector_id: str, key, payload: dict[str, Any]):
+        """Owner: write the rows of an earlier download from custody. No vendor request, run
+        slot or cost. Recorded as an ordinary ingest request whose ``request`` names the
+        download as ``replay_of``. ``payload`` picks the download by ``ingest_id`` or by its
+        exact ``request`` and ``window``; with neither, the newest complete one."""
+        body = {name: value for name, value in payload.items() if value is not None}
+        self.authorize(principal, "owner")
+        config, operator, cls = self._configured(connector_id)
+        storage = self._open_storage(config)
+        wanted = None
+        if "request" in body:
+            checked = {**body, "connector_id": connector_id}
+            asked = self._checked_ingest(cls, checked, cls.limits.max_window_days)
+            wanted = {**asked["request"], "window": asked["window"]}
+        # Before the write transaction: a replicating storage may read its journal remotely.
+        try:
+            entry = find_download(
+                storage.custody(connector_id),
+                connector_id,
+                request=wanted,
+                ingest_id=body.get("ingest_id"),
+            )
+            public = dict(entry["request"])
+            stored = {
+                "connector_id": connector_id,
+                "window": public.pop("window"),
+                "request": public,
+                "full_file": bool(entry.get("full_file")),
+                "replay_of": entry["ingest_id"],
+            }
+        except StorageUnavailable:
+            raise
+        except ConnectorError as error:
+            raise Conflict(f"connector_replay_unavailable: {str(error)[:300]}") from None
+        except (KeyError, TypeError, ValueError, OSError):
+            raise Conflict(
+                "connector_replay_unavailable: the journal cannot be read, or the entry names "
+                "no request and window"
+            ) from None
+        prepared: dict[str, Any] = {}
+        request_ids: list[str] = []
+
+        def command(connection, live):
+            self._require_owner(connection, live)
+            secrets = self._secrets(connector_id, operator, cls)
+            row = self._insert(connection, live, "ingest", stored)
+            now = utc_now()
+            connection.execute(
+                """UPDATE research_data_requests SET status='running', approval_class=?,
+                   decided_at=?, decided_by=?, rationale=?, started_at=? WHERE id=?""",
+                (decision_class(live), now, live["id"], body.get("rationale"), now, row["id"]),
+            )
+            _audit(
+                connection,
+                "research_data.ingest_replay",
+                "allowed",
+                live["id"],
+                {
+                    "connector_id": connector_id,
+                    "replay_of": stored["replay_of"],
+                    "request_id": row["id"],
+                },
+                now,
+            )
+            prepared.update(
+                cls=cls,
+                settings=dict(operator.settings),
+                secrets=secrets,
+                request=stored,
+                storage=storage,
+            )
+            request_ids.append(row["id"])
+            return 200, _row(self._request_row(connection, row["id"]))
+
+        path = f"/data/connectors/{connector_id}/replay"
+        status, response = self._mutate(principal, key, "POST", path, _digest(body), command)
+        if not prepared:
+            return status, response
+        with _active(request_ids[0]):
+            return 200, self._execute_ingest(request_ids[0], prepared)
+
+    def clear_stale_running(
+        self,
+        principal,
+        key: str | None = None,
+        *,
+        request_id: str | None = None,
+        connector_id: str | None = None,
+        max_age_seconds: int = DEFAULT_STALE_SECONDS,
+    ) -> dict[str, Any]:
+        """Owner: close requests a dead process left ``running`` (they become ``failed``).
+
+        Without ``request_id``, every running request started at least ``max_age_seconds`` ago
+        (of ``connector_id`` when given). A named request is closed whatever its age. A request
+        this process is executing is never closed: named, it is refused; otherwise it is listed
+        under ``active``. Rows an interrupted ingest already wrote stay; see the journal's
+        ``interrupted``."""
+        if max_age_seconds < MIN_STALE_SECONDS:
+            raise StoreError(f"max_age_seconds must be at least {MIN_STALE_SECONDS}")
+        body = {
+            "connector_id": connector_id,
+            "max_age_seconds": max_age_seconds,
+            "request_id": request_id,
+        }
+
+        def command(connection, live):
+            self._require_owner(connection, live)
+            now = utc_now()
+            if request_id is not None:
+                row = self._request_row(connection, request_id)
+                if connector_id is not None and row["connector_id"] != connector_id:
+                    raise NotFound("Data request was not found.")
+                if row["status"] != "running":
+                    raise Conflict("data_request_not_running: the request is not running")
+                if _is_active(request_id):
+                    raise Conflict("data_request_active: this service is still executing it")
+                rows, active = [row], []
+            else:
+                running = connection.execute(
+                    """SELECT * FROM research_data_requests WHERE org_id=? AND status='running'
+                       AND (? IS NULL OR connector_id=?) ORDER BY started_at, id""",
+                    (LOCAL_ORG_ID, connector_id, connector_id),
+                ).fetchall()
+                old = [row for row in running if _age(row["started_at"], now) >= max_age_seconds]
+                active = [row["id"] for row in old if _is_active(row["id"])]
+                rows = [row for row in old if row["id"] not in active]
+            report = {
+                "status": "halted",
+                "error": "cleared_stale_running",
+                "cleared_by": live["id"],
+            }
+            for row in rows:
+                connection.execute(
+                    """UPDATE research_data_requests SET status='failed', finished_at=?,
+                       result_json=? WHERE id=? AND status='running'""",
+                    (now, json.dumps(report, sort_keys=True), row["id"]),
+                )
+                _audit(
+                    connection,
+                    "research_data.stale_run_cleared",
+                    "allowed",
+                    live["id"],
+                    {"connector_id": row["connector_id"], "request_id": row["id"]},
+                    now,
+                )
+            return 200, {"cleared": [row["id"] for row in rows], "active": active}
+
+        _status, response = self._mutate(
+            principal,
+            key or uuid.uuid4().hex,
+            "POST",
+            "/data/requests/clear-stale",
+            _digest(body),
+            command,
+        )
+        return response
+
+    def resync_connector(
+        self, principal, connector_id: str, key: str | None = None
+    ) -> dict[str, Any]:
+        """Owner: copy the connector's local log and custody to the replicating storage again
+        (no vendor call, no run slot, no cost). A failure is ``storage_unavailable``, as for
+        any storage read. A replay of ``key`` is audited once but copies again: the sync itself
+        is idempotent, and its answer is always the current state."""
+        self.authorize(principal, "owner")
+        self._connector_class(connector_id)
+        storage = self.storage()
+        root = getattr(storage, "root", None)
+        # The working copy only: a remote log is nothing to sync from.
+        local = storage if root is None else LocalDatedDataStorage(root)
+        if not local.has_log(connector_id) and not local.custody(connector_id).journal():
+            raise Conflict(f"connector_log_missing: {connector_id} has no local log to sync")
+
+        def command(connection, live):
+            self._require_owner(connection, live)
+            _audit(
+                connection,
+                "research_data.resync",
+                "allowed",
+                live["id"],
+                {"connector_id": connector_id},
+                utc_now(),
+            )
+            return 200, {"connector_id": connector_id}
+
+        path = f"/data/connectors/{connector_id}/resync"
+        self._mutate(principal, key or uuid.uuid4().hex, "POST", path, _digest({}), command)
+        try:
+            if local.has_local_custody(connector_id):
+                # A remote log is append-only: part of a killed batch must not reach it.
+                recover_log(local.log(connector_id), local.custody(connector_id))
+            synced = self._replicate(storage, "ingest", connector_id)
+        except (OSError, ValueError) as error:
+            raise StorageUnavailable(
+                f"the local copy of {connector_id} cannot be read ({type(error).__name__})"
+            ) from None
+        if synced is None:  # plain local files: there is no second copy to update
+            synced = {"skipped": "local_storage"}
+        return {"connector_id": connector_id, "storage_sync": {"ok": True, **synced}}
+
+    def resync_cut(
+        self, principal, connector_id: str, cut_id: str, key: str | None = None
+    ) -> dict[str, Any]:
+        """Owner: publish an executed cut's local files to the replicating storage again, after
+        a cut whose ``storage_publish`` failed (no vendor call, and the cut is not rebuilt).
+
+        Only a succeeded cut of this connector whose local files are still the ones it
+        recorded. The sealed-window check is repeated: publishing is a way out (ADR 0345).
+        Success is recorded in the cut request's ``storage_sync`` and ``storage_publish``; a
+        failure is ``storage_unavailable`` and leaves them as they were. A replay of ``key``
+        is checked in full and publishes again, as ``resync_connector`` does."""
+        self.authorize(principal, "owner")
+        self._connector_class(connector_id)
+        storage = self.storage()
+
+        def checked(connection) -> dict[str, Any]:
+            row = _row(self._request_row(connection, cut_id))
+            if row["connector_id"] != connector_id:
+                raise NotFound("Data request was not found.")
+            if row["kind"] != "cut":
+                raise Conflict("data_request_kind_mismatch: not a cut request")
+            if row["status"] != "succeeded":
+                raise Conflict("cut_not_ready: the request is not an executed cut")
+            sealed_windows.check_request(connection, row["request"])
+            return row
+
+        connection = self._connect()
+        try:
+            row = checked(connection)
+        finally:
+            connection.close()
+        self._check_local_cut(storage, cut_id, row["result"]["manifest"])
+
+        def command(connection, live):
+            self._require_owner(connection, live)
+            checked(connection)
+            _audit(
+                connection,
+                "research_data.resync",
+                "allowed",
+                live["id"],
+                {"connector_id": connector_id, "request_id": cut_id},
+                utc_now(),
+            )
+            return 200, {"connector_id": connector_id, "cut_id": cut_id}
+
+        path = f"/data/connectors/{connector_id}/resync"
+        body = {"cut_id": cut_id}
+        self._mutate(principal, key or uuid.uuid4().hex, "POST", path, _digest(body), command)
+        try:
+            published = self._replicate(storage, "cut", cut_id)
+        except (OSError, ValueError) as error:
+            raise StorageUnavailable(
+                f"the local copy of {cut_id} cannot be read ({type(error).__name__})"
+            ) from None
+        if published is None:  # plain local files: no copy was made, so record nothing
+            state = {"ok": True, "skipped": "local_storage"}
+        else:
+            state = {"ok": True, **published}
+            self._record_publish(cut_id, state)
+        return {"connector_id": connector_id, "cut_id": cut_id, "storage_sync": state}
+
+    @staticmethod
+    def _check_local_cut(storage: DatedDataStorage, cut_id: str, manifest: Any) -> None:
+        """The working copy holds exactly the recorded cut. A remote cut file is write-once, so
+        a damaged one must never be published."""
+        root = getattr(storage, "root", None)
+        local = storage if root is None else LocalDatedDataStorage(root)
+        directory = local.cut_directory(cut_id)
+        try:
+            same = (
+                json.loads((directory / CUT_MANIFEST).read_bytes()) == manifest
+                and _sha256((directory / CUT_ROWS).read_bytes()) == manifest["rows_sha256"]
+            )
+        except FileNotFoundError:
+            raise Conflict(f"cut_files_missing: {cut_id} has no local files to publish") from None
+        except (OSError, ValueError):
+            same = False
+        if not same:
+            raise Conflict(f"cut_files_changed: the local files of {cut_id} are not its cut")
+
+    def _record_publish(self, cut_id: str, state: dict[str, Any]) -> None:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            result = _row(self._request_row(connection, cut_id))["result"]
+            result["storage_sync"] = result["storage_publish"] = state
+            connection.execute(
+                """UPDATE research_data_requests SET result_json=?
+                   WHERE id=? AND kind='cut' AND status='succeeded'""",
+                (json.dumps(result, sort_keys=True), cut_id),
+            )
+            connection.execute("COMMIT")
+        finally:
+            connection.close()
 
     def _finish(self, request_id: str, status: str, result: dict[str, Any]) -> dict[str, Any]:
         connection = self._connect()
@@ -1153,14 +1674,22 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
             )
             return 200, _row(self._request_row(connection, request_id))
 
-        status, response = self._mutate(
-            principal, key, "POST", f"/data/cuts/{request_id}/execute", _digest(body), command
-        )
-        if not prepared:
-            return status, response
+        with _active(request_id):
+            status, response = self._mutate(
+                principal, key, "POST", f"/data/cuts/{request_id}/execute", _digest(body), command
+            )
+            if not prepared:
+                return status, response
+            return 200, self._execute_cut(request_id, prepared)
+
+    def _execute_cut(self, request_id: str, prepared: dict[str, Any]) -> dict[str, Any]:
         request, storage = prepared["request"], prepared["storage"]
         try:
             log = storage.log(request["connector_id"])
+            local = getattr(storage, "has_local_custody", None)
+            if local is not None and local(request["connector_id"]):
+                # A cut must not carry the part of a batch a killed ingest left behind.
+                recover_log(log, storage.custody(request["connector_id"]))
             cls = prepared["cls"]
             sources = [_cut_source(cls)]
             directory = storage.cut_directory(request_id)
@@ -1194,15 +1723,36 @@ class ResearchDataStore(LicencePolicyCommands, ExternalAgentStore):
                 result["event_floor"] = manifest["event_floor"]
             if "fold_cut" in request:
                 result["field_last_dates"] = field_last_event_dates(files[1]["content"])
-            published = self._replicate(storage, "cut", request_id)
+            published = self._sync_outcome(storage, "cut", request_id)
             if published is not None:
-                result["storage_publish"] = {"ok": True, **published}
+                # ``storage_publish`` is the cut's established name for the same state.
+                result["storage_sync"] = result["storage_publish"] = published
             status_text = "succeeded"
         except StorageUnavailable as error:
             result, status_text = {"error": str(error)[:500]}, "failed"
         except (DatedRowError, ValueError, OSError) as error:
             result, status_text = {"error": f"{type(error).__name__}: {error}"[:500]}, "failed"
-        return 200, self._finish(request_id, status_text, result)
+        return self._finish(request_id, status_text, result)
+
+
+def _halted(error: Exception, secrets: dict[str, str]) -> dict[str, Any]:
+    text = f"{type(error).__name__}: {error}"
+    for value in secrets.values():
+        text = text.replace(value, "[redacted]")
+    return {"status": "halted", "error": text[:500]}
+
+
+def _age(started_at: str | None, now: str) -> float:
+    """Seconds since ``started_at``; a time that cannot be read counts as very old."""
+
+    def instant(text: str) -> datetime:
+        value = datetime.fromisoformat(text)
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+    try:
+        return (instant(now) - instant(started_at or "")).total_seconds()
+    except ValueError:
+        return float("inf")
 
 
 def _cut_source(cls: type[Connector]):

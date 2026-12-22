@@ -1,18 +1,21 @@
-# Garage control plane (independent of development and remote-agent profiles)
+# Self-hosted control plane profile (independent of development and remote-agent profiles)
+
+"garage" in the names below is a fixed identifier of this profile: the directory, the Compose
+project, the paths and the `TESSERA_GARAGE_*` variables. It does not describe your host.
 
 This fixed Compose project is `tessera-garage-control`, service `control`, file
 `deploy/garage-control/compose.yaml`. The separate `tessera-garage-operator`
 stdio tool installs these exact bytes at `/srv/tessera-garage/compose.yaml` and
 selects this project and only the `control` service, not root Compose or
 `deploy/remote-agent-platform/docker/compose.yaml`. This source profile has **not**
-been deployed; it does not prove the garage host is reachable or has available ports.
+been deployed; it does not prove the control host is reachable or has available ports.
 The operator's inspect result leaves `state_present` unknown because the SSH
 identity cannot traverse the private 0700 state directory; deploy checks from
 the networkless maintenance container instead.
 
 ## Admission before deployment
 
-Inspect garage Docker/port ownership, the current local `.tessera` state, backup
+Inspect the control host's Docker/port ownership, the current local `.tessera` state, backup
 custody and the existing host-side trusted TLS proxy. Do not replace existing state
 or initialize over a populated directory. On the **server**, create private
 `/srv/tessera-garage` (accessible by the SSH operator),
@@ -31,7 +34,7 @@ reverse proxy **on the Docker host**, forwarding only to that loopback port,
 preserving the exact Host header; it must not expose the HTTP upstream, proxy
 secrets to unrelated clients, or disable TLS verification. Do not start client
 enrollment before HTTPS certificate hostname/CA trust and authenticated API
-readiness are verified from the Mac. `TESSERA_TRUSTED_HOST` is the exact hostname
+readiness are verified from the client machine. `TESSERA_TRUSTED_HOST` is the exact hostname
 (not a wildcard, scheme or port) of the proxy and `TESSERA_PUBLIC_ORIGIN` is its
 HTTPS origin (for example `https://control.example.invalid`). The fixed operator
 sets them to `control-gateway` and `https://control-gateway`, requiring an already-

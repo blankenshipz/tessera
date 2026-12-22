@@ -4,7 +4,7 @@ Pure functions over a split lock's policy record and member keys. A fold's decla
 input may be available after the fold's test end, up to test end + ``test_input_tail_days``
 calendar days, only when it is a dated-rows cut whose ``event_bound`` is no later than the
 fold's label limit and before the sealed window. See
-docs/decisions/event-bounded-cuts-and-test-input-tail.md. Every malformed value raises
+docs/decisions/0348-event-bounded-cuts-and-test-input-tail.md. Every malformed value raises
 ``ValueError``; callers refuse with their existing codes.
 """
 

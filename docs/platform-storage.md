@@ -1,8 +1,8 @@
 # Platform storage: remote objects by reference
 
-Status: developer alpha, not yet released. Nothing here is configured by default; without
+Status: developer alpha. Nothing here is configured by default; without
 `storage-backends.json` every existing path behaves exactly as before. The decision record is
-a pending ADR draft (`docs/decisions/0245-platform-storage.md` in the source tree).
+[ADR 0245](decisions/0245-platform-storage.md).
 
 ## What it adds
 
@@ -45,7 +45,10 @@ a pending ADR draft (`docs/decisions/0245-platform-storage.md` in the source tre
 - **Idempotent, bounded uploads.** Publishing an object that is already placed returns its
   reference. Only a transport or server (5xx) failure leaves an upload open to resume; a
   client (4xx) or integrity failure aborts it. An open upload that goes stale is settled:
-  `completed` when a HEAD proves the object, otherwise `expired`.
+  `completed` when a HEAD proves the object, otherwise `expired`; it stays open while the
+  backend cannot answer. A failed publish whose object can be neither ruled out nor removed is
+  an *unconfirmed abort*: it stays tracked and counts as a licensed copy until
+  `reconcile --settle-uncertain`, a delete or a new publish of the same object resolves it.
 
 ## Configure bucket profiles
 
@@ -62,7 +65,7 @@ a pending ADR draft (`docs/decisions/0245-platform-storage.md` in the source tre
       "region": "region-1",
       "endpoint_host": "s3.region-1.storage.example",
       "bucket": "example-private-bucket",
-      "prefix": "garage",
+      "prefix": "tessera",
       "audience": "private",
       "lock": {"mode": "governance", "retain_days": 365},
       "part_size_mib": 8,
@@ -132,6 +135,11 @@ Gate refusal codes: `licence_label_missing`, `licence_policy_missing`,
 tessera storage backends    --state-dir STATE            # profiles, no private details
 tessera storage verify-refs --state-dir STATE [--level head|sha256] [--release-held]
 tessera storage reconcile   --state-dir STATE --profile ID   # dry run
+tessera storage place-stage-outputs --state-dir STATE [--dry-run] [--limit N] [--cursor C]
+tessera storage placement-run --state-dir STATE [--limit N] [--max-batches N]   # for a timer
+tessera storage stage-outputs --state-dir STATE              # read-only status per output
+tessera storage preflight   --state-dir STATE --profile ID [--presign]   # network probe
+tessera storage reconcile   --state-dir STATE --profile ID --settle-uncertain   # clean up failed publishes
 tessera deploy-check        --state-dir STATE                # also validates the profiles file
 ```
 
@@ -142,4 +150,98 @@ of them verified, so deletions a licence requires can go ahead; a partial pass r
 nothing. `deploy-check` reports `storage-backends.json` as one finding: absent (skipped),
 invalid (fail, naming the field), or valid with any missing credential files (warn). A
 placeholder example is `docs/examples/storage-backends.example.json` in the source tree. `reconcile` compares references with the bucket listing (missing, size
-mismatch, orphans) and changes nothing. No storage job is scheduled.
+mismatch, orphans) and lists unconfirmed aborts. It changes nothing unless
+`--settle-uncertain` is given, which only removes or completes publishes that never became
+live. Nothing is scheduled by default; stage-output placement is the one storage job with a
+timer example.
+
+## Scheduled stage-output placement
+
+`tessera storage placement-run` copies succeeded stage outputs to the `artifact_large` profile
+in one bounded run. It adds to `place-stage-outputs`:
+
+- **Unconfigured is a no-op.** Without an `artifact_large` placement it prints
+  `configured: false` and exits 0. It makes no request, reads no secret and writes no file.
+- **Bounded.** At most `--max-batches` (default 20) batches of `--limit` (default 50) attempts,
+  and no new batch after 30 minutes.
+- **It continues.** The cursor is saved after every batch in `<state>/storage-placement/`, one
+  file per organization and profile. When the index is exhausted, the cursor is cleared and the
+  next run starts again at the oldest output, so failed outputs are tried again. Deleting a
+  cursor file is safe; it only costs a rescan.
+- **One bad output does not block the rest.** A run that a transport or server error stopped is
+  resumed at the output that stopped it. When the same output stops three runs in a row, the
+  third one moves the cursor past it and records `skipped_after_stops: 1`; it still exits 1. The
+  next run continues with the outputs behind it, and the skipped output is tried again after the
+  index wraps. A busy database (`busy`) or a provider that does not confirm size and sha256
+  (`unconfirmed`) is not about one output: those stops do not count and never skip anything.
+- **One at a time.** A second run, or a run during offline maintenance, is `skipped`
+  (`run_busy`, `maintenance_busy`) and exits 0. A restored state directory is skipped too
+  (`held_restore`): a held copy must not write to the live instance's bucket.
+- **A receipt per run** in `<state>/storage-placement/receipts/` (0600, the newest 200 kept):
+  times, `status`, `reason`, `exit_code`, batches, rows scanned, attempts, counts per outcome,
+  closed codes, the cursor before and after, `skipped_after_stops`, and `violations_truncated`
+  (more than 1000 licensed violations exist, so the count is a lower bound). It names no
+  endpoint, bucket, object key, credential, URL, campaign, stage or file. It is written as
+  `running` before the first batch, so a receipt that stays `running` is a run that was killed.
+
+| `status` | Exit | Meaning |
+| --- | --- | --- |
+| `complete` | 0 | no failing outcome |
+| `skipped` | 0 | `run_busy`, `maintenance_busy` or `held_restore` |
+| `failed` | 1 | a failing outcome (`failing_outcomes`), or the configuration, database, state directory or receipt was unusable |
+| `stopped` | 1 | a transport or server error, an unconfirmed publish or a busy database ended the run; the next one starts at the same output, or behind it when `skipped_after_stops` is 1 |
+
+`complete` does not mean that everything was placed: a run that continues behind a skipped
+output does not see that output. Check `counts`: `in_progress` is an upload
+an earlier run left open (it is settled after about six hours), and `refused` and `held_local`
+outputs stay local. `starved: true` means that the run hit the scan cap and attempted nothing,
+for example behind a long stretch of licensed outputs; the cursor still moved, so the next run
+looks further.
+
+**Known limit: large outputs are not placed.** An output uploaded in chunks keeps its bytes in
+the chunk store, not in `artifacts.content`. Placement reads only the latter, so it reports such
+an output as `local_corrupt` although nothing is damaged, and every run that meets one exits 1.
+
+The example units are `tessera-stage-output-placement.service` and `.timer` in
+`deploy/systemd/` in the source tree: hourly, not enabled by default, not part of
+`tessera.target`, and started only when the marker
+`/etc/tessera/stage-output-placement.admitted` exists.
+
+**Do not admit the timer on a live host before retention reads backup format 3.** The first
+placed reference makes every new backup format 3. A retention release that cannot read that
+format does not count those backups as restorable. The same applies to placing by hand.
+
+Placement does not free disk: `artifacts.content` keeps every byte. Eviction is a design only
+([ADR 0351](decisions/0351-local-byte-eviction-and-one-storage-path.md)).
+
+## After a restore
+
+A restore leaves every reference `held` and `unverified` without touching the network.
+`GET /operator/health` then raises `storage_refs_held_after_restore` (warning) while any live
+reference is held. To clear it, run
+`tessera storage verify-refs --state-dir STATE --release-held` on the restored state directory;
+it needs the profiles file and credentials, which a backup does not carry. A verify without
+`--release-held`, or one that finds a missing or mismatched object, releases nothing and the
+alert stays. The alert reads the database only, and a database without the table raises none.
+
+## Checking a real bucket
+
+`tessera storage preflight` is the only command that probes a bucket on purpose. It is never
+run by `deploy-check`, a timer, the default tests or CI. Run it once before the first
+placement, and again after changing a bucket, token or endpoint:
+
+1. Get the owner's approval for the account, the bucket and its cost. Use a private bucket and a
+   token limited to that bucket with object read, write and delete.
+2. Write the profile and the credential files as above, then check them offline with
+   `tessera storage backends` and `tessera deploy-check`.
+3. Run `tessera storage preflight --state-dir STATE --profile ID`. Add `--presign` only to test
+   presigned URLs too.
+4. Exit 0 and `"ok": true` mean that every step passed. Otherwise `failed_step` and its `code`
+   name the first failure. Check that `canary_removed` is `true`. If it is `false`, delete
+   what is left under `<prefix>/v1/_preflight/` in that bucket by hand.
+
+The probe is bounded: one synthetic 1 KiB random object, no research data, no retries and at
+most 12 requests for an R2 profile (two more on other providers). It attempts to delete the
+canary whatever step failed. The report names no host, bucket, key, credential or URL. On R2,
+`public` is `null`: the S3 API cannot show that the bucket is private, so check public access
+in the provider's console. No run against a real bucket is recorded in this repository yet.

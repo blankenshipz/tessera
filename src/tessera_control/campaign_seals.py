@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
+
+from .campaign_problems import Problem
 
 # The placeholder digest a not-yet-resolved ``receipt_output`` reference carries during the
 # structure check of a submit request (ADR 0080); submit re-validates the resolved spec.
@@ -99,58 +102,78 @@ def _stage_reads(spec: Any) -> dict[str, list[SealedRead]]:
         tainted = updated
 
 
-def validate_seals(spec: Any) -> None:
-    """Raise ValueError when a seal is malformed or a stage reads sealed data without its role.
+def seal_problems(spec: Any) -> Iterator[Problem]:
+    """Every malformed seal, and every stage that reads sealed data without its role.
 
-    Called by ``validate_structure``, so it runs whenever a spec is parsed: at submit, at
+    Part of ``validate_structure``, so it runs whenever a spec is parsed: at submit, at
     approval and every time the runner reads the stored spec."""
     seals = tuple(getattr(spec, "seals", ()) or ())
-    for stage in spec.stages:
+    for index, stage in enumerate(spec.stages):
         roles = tuple(getattr(stage, "roles", ()) or ())
         if len(set(roles)) != len(roles):
-            raise ValueError(f"Stage {stage.key} roles must be distinct")
+            yield Problem(
+                "duplicate_role",
+                f"stages[{index}].roles",
+                f"Stage {stage.key} roles must be distinct",
+            )
     if not seals:
         return
     names = [seal.name for seal in seals]
     if len(set(names)) != len(names):
-        raise ValueError("Seal names must be unique")
+        yield Problem("duplicate_seal", "seals", "Seal names must be unique")
     stages = {stage.key: stage for stage in spec.stages}
     pinned = {
         digest for stage in spec.stages for item in stage.inputs for digest in _input_digests(item)
     } - {None}
     unresolved = _UNRESOLVED_DIGEST in pinned
     targets: set[tuple[str, ...]] = set()
-    for seal in seals:
+    for index, seal in enumerate(seals):
+        at = f"seals[{index}]"
         if seal.digest is not None:
             target: tuple[str, ...] = (seal.role, seal.digest)
             # Refuse a seal that protects nothing: a mistyped digest must not look sealed.
             if seal.digest not in pinned and not unresolved:
-                raise ValueError(
-                    f"Seal {seal.name!r}: digest matches no snapshot or artifact input of the spec"
+                yield Problem(
+                    "seal_matches_nothing",
+                    f"{at}.digest",
+                    f"Seal {seal.name!r}: digest matches no snapshot or artifact input of the spec",
                 )
         else:
             target = (seal.role, seal.stage, seal.output)
             producer = stages.get(seal.stage)
             if producer is None:
-                raise ValueError(f"Seal {seal.name!r} names unknown stage {seal.stage}")
-            if seal.output not in {output.name for output in producer.outputs}:
-                raise ValueError(
-                    f"Seal {seal.name!r} names undeclared output {seal.output} of {seal.stage}"
+                yield Problem(
+                    "unknown_stage",
+                    f"{at}.stage",
+                    f"Seal {seal.name!r} names unknown stage {seal.stage}",
+                )
+            elif seal.output not in {output.name for output in producer.outputs}:
+                yield Problem(
+                    "undeclared_output",
+                    f"{at}.output",
+                    f"Seal {seal.name!r} names undeclared output {seal.output} of {seal.stage}",
                 )
         if target in targets:
-            raise ValueError(f"Seal {seal.name!r}: the same data is sealed twice for one role")
+            yield Problem(
+                "duplicate_seal_target",
+                at,
+                f"Seal {seal.name!r}: the same data is sealed twice for one role",
+            )
         targets.add(target)
     reads = _stage_reads(spec)
-    for stage in spec.stages:
+    for index, stage in enumerate(spec.stages):
         roles = set(getattr(stage, "roles", ()) or ())
+        positions = {item.name: position for position, item in enumerate(stage.inputs)}
         for read in reads[stage.key]:
             if read.role in roles:
                 continue
             how = "" if read.via == "direct" else f" (derived through stage {read.via})"
-            raise ValueError(
+            yield Problem(
+                "sealed_input_without_role",
+                f"stages[{index}].inputs[{positions.get(read.input, 0)}]",
                 f"Stage {stage.key}: input {read.input!r} mounts sealed artifact "
                 f"{read.seal!r}{how}, sealed for role {read.role!r}; only a stage that "
-                f"declares roles [{read.role!r}] may read it"
+                f"declares roles [{read.role!r}] may read it",
             )
 
 
@@ -167,7 +190,7 @@ def sealed_access(spec: Any, stage_key: str) -> list[dict[str, str]]:
 def _carried_name(seal_name: str, role: str, sha256: str) -> str:
     """A deterministic Key-safe name for a carried digest seal: a readable prefix of the
     original name plus 12 hex of a hash over (name, role, sha256), so seals whose names share
-    a prefix never collide. validate_seals still refuses any duplicate that remains."""
+    a prefix never collide. validate_structure still refuses any duplicate that remains."""
     blob = json.dumps([seal_name, role, sha256], separators=(",", ":")).encode()
     return f"{seal_name[:19]}-{hashlib.sha256(blob).hexdigest()[:12]}"
 

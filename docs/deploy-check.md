@@ -11,6 +11,7 @@ tessera deploy-check \
   --providers-file PROVIDERS_FILE \
   [--max-backup-bytes N] [--smoke] \
   [--apply drop_removed_keys --apply migrate --backup-confirmed --receipt-dir RECEIPTS] \
+  [--apply refresh_source_pin --source-commit COMMIT] \
   [--format json] [--report-file REPORT]
 ```
 
@@ -23,6 +24,8 @@ not checked. The exit status is 0 when nothing failed, 1 when something did, 2 f
 | `backup.cap` | the estimated backup size against the bound `tessera backup` would use | pass `--max-backup-bytes N` to `tessera backup` and `restore`; the bound has no stored setting |
 | `config.N.keys` | a config's keys: ones a release removed, ones no release defines, and its own validation | `--apply drop_removed_keys` removes only the removed keys; an unknown key is yours to edit |
 | `config.N.source_pin` | an executor config's `source_revision` is the pin the live check accepts for the installed source | `--apply refresh_source_pin --source-commit <40hex>` re-pins it in place (receipted); `deploy-upgrade` does this with the plan's `source_revision`. Only the digest is measured from the install; the commit is operator-asserted. Run from a repository checkout (`tests/` and `src/` in the working directory), the command refuses a commit that is not the checkout's head, before any fix; with no checkout it cannot compare and accepts the commit as given. If a later upgrade step (start, smoke) fails after the re-pin, the config copies from before the fixes are in the upgrade's `<name>-configs` directory beside the backup (made before the first config fix, after a successful migrate) |
+| `config.storage_backends`, `config.storage_stage_outputs` (with `--state-dir`) | `storage-backends.json`: its shape, whether the credential files exist and are private (never their values), and whether stage outputs get a remote copy; skipped when absent | edit the file ([platform storage](platform-storage.md#configure-bucket-profiles)) |
+| `config.connector_secrets` (with `--state-dir`) | the secret files that `research-data.json` names exist and are private, never their values; a problem is a warning | add the file ([research data](research-data.md#configure)) |
 | `providers.file`, `providers.audit` | the providers file and its audit chain (ADR 0081) | register through `tessera providers` |
 | `startup.guardian_labels` | with two or more `--guardian-args`: every guardian reports a distinct `group_label` (ADR 0280) | set a unique `group_label` in each guardian config |
 | `startup.guardian_total_cap` | with a guardian and serve's program budget: the guardians' summed `total_cap_cents` is within the smallest program cap covering the Salad profiles' projects; with several guardians each must set one, and a budget serve could not compute (`error`), a missing `--serve-args` check or an unreadable report fails (no program budget configured only warns; one guardian: warnings only) | lower the guardians' caps or raise the program budget |
@@ -65,6 +68,8 @@ not a failure, because `deploy-upgrade` re-pins it; the start itself still refus
 | --- | --- | --- |
 | `startup.serve.N`, `startup.salad-executor.N`, `startup.salad-guardian.N` | the service's `--check-config` exit code and its one `tessera.config-check.v1` line | edit the file the message names |
 | `startup.route_width` | the widths those checks parsed: control's `salad_max_concurrent_routes` ≤ the executors' `max_concurrent_paid_routes` (summed) ≤ the guardians' `max_open_billable_frames` (summed); every level that is set is compared (an executor wider than its guardians fails even with control unset), a width that is not an integer fails, then an unset control width is a warning | make the three agree |
+| `startup.width_journal_mode` | only when a width is above 4: the control database (`--state-dir`, else `serve`'s own) is in WAL mode; another journal fails, no database or a mode that cannot be read is a warning here, and `serve` and the executor do not start then (ADR 0349) | stop every service and run `tessera db journal-mode --to wal` (also after `tessera init` or a restore), or lower the width |
+| `startup.request_budget` | only when an executor and a guardian are both above 4: both count their Salad requests in the ledger next to the same guardian socket (ADR 0349) | give the guardian a `unix_socket` and the executor's `guardian_socket` the same path |
 | `state.stored_specs`, `state.stored_attempts` (with `--state-dir`) | every non-terminal campaign's stored spec, re-parsed and re-digested with this release (its Salad workload contracts are part of the spec), and the stored guardian finals and live receipts of its unsettled attempts, read-only; skipped until the schema is current, so for a release with a migration it first runs in the post-migrate smoke, after the restart, not before the stop | a person reviews the named campaign; at runtime such a campaign is blocked, not failed |
 
 Exit codes of the services themselves: 2 only when the operator's configuration is refused

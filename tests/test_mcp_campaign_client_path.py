@@ -166,6 +166,9 @@ def test_tools_register_only_for_enrolled_scopes(tmp_path):
         "tessera_list_stuck_campaigns",
         "tessera_campaign_report",
         "tessera_campaign_wave_receipts",
+        "tessera_campaign_results",
+        "tessera_campaign_wave_results",
+        "tessera_campaign_comparison",
         "tessera_campaign_concurrency_limits",
     }
     assert _names(_server(tmp_path, [], ["campaign:submit", "snapshot:read"])) == {
@@ -173,6 +176,8 @@ def test_tools_register_only_for_enrolled_scopes(tmp_path):
         "tessera_validate_campaign_spec",
         "tessera_render_campaign_spec",
         "tessera_submit_rendered_campaign",
+        "tessera_expand_campaign_wave",
+        "tessera_submit_campaign_wave",
         "tessera_list_snapshots",
         "tessera_get_snapshot",
         "tessera_get_snapshot_license_labels",

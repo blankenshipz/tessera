@@ -298,13 +298,25 @@ async def acceptance(root, js_sdk):
             process.wait(timeout=10)
 
 
+def add_temp_root(parser):
+    parser.add_argument(
+        "--temp-root",
+        type=Path,
+        help="existing directory for the private temporary state (default: the system one)",
+    )
+
+
+def temp_root(args) -> Path:
+    """Resolved, because some checks refuse symlinked parents (macOS links /tmp)."""
+    return Path(args.temp_root or tempfile.gettempdir()).resolve(strict=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_temp_root(parser)
     parser.add_argument("--js-sdk", type=Path)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(
-        prefix="tessera-mcp-", dir="/private/tmp/opencode"
-    ) as directory:
+    with tempfile.TemporaryDirectory(prefix="tessera-mcp-", dir=temp_root(args)) as directory:
         asyncio.run(acceptance(Path(directory), args.js_sdk))
 
 

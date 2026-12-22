@@ -15,6 +15,7 @@ import signal
 import sys
 import time
 from pathlib import Path
+from urllib.error import HTTPError
 
 from tessera_control.a2a_store import A2AStore, PeerConflict
 
@@ -25,6 +26,7 @@ from .agent_credential_guard import (
     check_agent_credential,
 )
 from .remote_reasoning_runtime import (
+    CLOSED_STATES,
     EXIT_CONFIG,
     JsonEndpoint,
     OpenCodeV2Reasoning,
@@ -36,6 +38,20 @@ from .remote_reasoning_store import ReasoningStore, private_file
 
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,199}\Z")
 DIGEST = re.compile(r"[a-f0-9]{64}\Z")
+
+
+def authority_unknown(error: BaseException) -> bool:
+    """Whether a failed check means "no answer" (outage), not a recorded denial.
+
+    The peer's verifier marks outages itself. ``JsonEndpoint`` reports every failure with one
+    code and keeps the HTTP reply, if there was one, only as the exception's context.
+    """
+    if getattr(error, "authority_unavailable", False) is True:
+        return True
+    if not isinstance(error, RuntimeBlocked) or str(error) != "endpoint_unavailable_or_invalid":
+        return False
+    reply = error.__context__
+    return not isinstance(reply, HTTPError) or reply.code == 429 or reply.code >= 500
 
 
 class GuardedHarness:
@@ -195,11 +211,13 @@ class A2AReasoningBridge:
                 or hashlib.sha256(text.encode()).hexdigest() != self.profile["prompt_sha256"]
             ):
                 raise RuntimeBlocked("bridge_context_not_approved_or_changed")
-        except RuntimeBlocked:
+        except Exception as error:
+            if authority_unknown(error):
+                # Still fail closed, but never record an outage as a permission denial.
+                raise RuntimeBlocked("bridge_exchange_or_context_unavailable") from None
             self.last_denial = True
-            raise
-        except Exception:
-            self.last_denial = True
+            if isinstance(error, RuntimeBlocked):
+                raise
             raise RuntimeBlocked("bridge_exchange_or_context_denied") from None
 
     def record(self, state, row=None):
@@ -308,7 +326,10 @@ class A2AReasoningBridge:
             model=self.profile["model"]["id"], profile_sha256=self.mapping["profile_sha256"]
         )
         row = self.runtime.bind(self.profile["run_id"], binding, self.clock())
-        if self.shutdown_requested or self.get_task()["status"]["state"] == "TASK_STATE_CANCELED":
+        # A run that already ended keeps its outcome: there is nothing left to interrupt.
+        if row["state"] not in CLOSED_STATES and (
+            self.shutdown_requested or self.get_task()["status"]["state"] == "TASK_STATE_CANCELED"
+        ):
             self.runtime.stop(row["id"])
             self.supervisor.halt(
                 row,

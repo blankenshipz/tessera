@@ -27,6 +27,12 @@ Point-in-time rules (Tessera's, applied to the documented semantics):
   ``day_by_date`` equal the raw columns by design and are not stored.
 * Minute bars: ``known_at`` = minute start + 60 s; quantities and events as above.
 * A blank cell is "not available", never zero: it produces no row (section 3).
+* Beside each settled ``split``, ``dividend``, ``dividend_type``, ``volume`` and ``vwap`` row, a
+  separate ``<field>.provisional`` row carries the same value with ``known_at`` = the bar close
+  and a ``basis`` attribute: ``provisional_observed`` when the file was downloaded within 36
+  hours of the close, else ``provisional_backfilled`` (today's value is *assumed* to be what was
+  shown then). The settled rows are unchanged; the two never supersede each other.
+* A row dated before ``COVERAGE_START`` is refused: the vendor publishes no such coverage.
 """
 
 from __future__ import annotations
@@ -45,7 +51,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from tessera_control.connector_kit import ConnectorError, Observation
-from tessera_control.dated_rows import format_utc, parse_utc
+from tessera_control.dated_rows import MAX_KEY_TEXT, MAX_VALUE_TEXT, format_utc, parse_utc
 
 NEW_YORK = ZoneInfo("America/New_York")
 SOURCE = "historicaldata.net"
@@ -56,6 +62,12 @@ DAY_END = dtime(20, 0)  # end of the extended session, U.S. Eastern
 SETTLE_QUANTITIES = timedelta(days=28)  # "about two trading weeks", 15 trading days refetched
 SETTLE_EVENTS = timedelta(days=90)  # corrections list covers 90 days
 MAX_ROWS = 5_000_000
+# Fields that also get a ``.provisional`` row, known at the bar close.
+PROVISIONAL = ("split", "dividend", "dividend_type", "volume", "vwap")
+PROVISIONAL_SUFFIX = ".provisional"
+PROVISIONAL_FRESH = timedelta(hours=36)  # downloaded this soon after the close: observed
+PROVISIONAL_OBSERVED = "provisional_observed"
+PROVISIONAL_BACKFILLED = "provisional_backfilled"
 
 DAY_COLUMNS = (
     "date",
@@ -362,10 +374,20 @@ def symbols_observations(content: bytes, retrieved_at: str) -> Iterator[Observat
             entity = f"{lifecycle_id(symbol, delisted_at)}@renamed:{ident}"
         else:
             entity = lifecycle_id(symbol, delisted_at)
+        if len(entity) > MAX_KEY_TEXT:
+            raise ConnectorError(
+                f"{where}: the lifecycle entity has {len(entity)} characters, at most "
+                f"{MAX_KEY_TEXT} allowed (figi or cik is too long)"
+            )
         if entity in seen:
             raise ConnectorError(f"{where}: a second row for lifecycle {entity}")
         seen.add(entity)
         for column in SYMBOLS_COLUMNS[1:]:
+            if len(record[column]) > MAX_VALUE_TEXT:
+                raise ConnectorError(
+                    f"{where}: {column} has {len(record[column])} characters, at most "
+                    f"{MAX_VALUE_TEXT} allowed"
+                )
             if record[column] != "":
                 yield Observation(
                     entity,
@@ -454,7 +476,7 @@ def bar_observations(
     A per-security file writes its rows to ``opaque_lifecycle_id(symbol, first row date)``
     and, on the same entity, ``lifecycle.file``, ``lifecycle.symbol`` and (for a delisted
     file) ``lifecycle.delisted_at``, all known at download. Cross-section rows keep their
-    ``xs:`` entity."""
+    ``xs:`` entity. A row before ``COVERAGE_START`` halts the file, whatever the window."""
     named = parse_file_name(path)
     kind = Kind(named.grain, named.day is not None)
     downloaded = parse_utc(retrieved_at, name="retrieved_at")
@@ -493,6 +515,8 @@ def bar_observations(
                 yield from _lifecycle_observations(lifecycle, named, path, day, retrieved_at)
             entity = lifecycle
             order_key = stamp
+        if day < COVERAGE_START:
+            raise ConnectorError(f"{where}: {day} is before the coverage start {COVERAGE_START}")
         if order_key <= previous.get("key", ""):
             raise ConnectorError(f"{where}: rows are not in ascending order without repeats")
         previous["key"] = order_key
@@ -514,6 +538,8 @@ def bar_observations(
         }
         attributes = (("session", session),) if session else ()
         dimension = "1d" if kind.grain == "day" else "1m"
+        fresh = downloaded <= closed + PROVISIONAL_FRESH
+        basis = PROVISIONAL_OBSERVED if fresh else PROVISIONAL_BACKFILLED
         for column, group in (
             *((c, "price") for c in PRICES),
             *((c, "quantity") for c in QUANTITIES),
@@ -536,6 +562,16 @@ def bar_observations(
                 source_known_at=format_utc(known[group]),
                 attributes=attributes,
             )
+            if column in PROVISIONAL:
+                yield Observation(
+                    entity=entity,
+                    field=column + PROVISIONAL_SUFFIX,
+                    event_time=event_time,
+                    value=value,
+                    dimension=dimension,
+                    source_known_at=format_utc(closed),
+                    attributes=(("basis", basis), *attributes),
+                )
 
 
 def _lifecycle_observations(

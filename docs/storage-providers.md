@@ -47,8 +47,9 @@ class StorageReplication(Protocol):               # optional, on the opened stor
   same 0700/0600, no-symlink rules as connector keys.
 - An unknown, broken or misconfigured provider **fails closed** with the refusal code
   `storage_unavailable`; Tessera never falls back to local files silently. A replication
-  failure after an ingest or cut marks the request `failed` (the local working copy keeps
-  the rows; the next successful sync pushes them).
+  failure after an ingest or cut leaves the request `succeeded` (the local working copy keeps
+  the files) with `storage_sync.ok: false`; the owner copies them again with
+  `tessera data resync <connector_id> [--cut <cut_id>]`.
 
 Core also ships `platform.artifacts`: the same local working copy, with objects
 placed by reference on the S3-compatible bucket profiles in `storage-backends.json` and

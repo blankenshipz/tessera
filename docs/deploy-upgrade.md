@@ -183,7 +183,9 @@ snapshot (the database file, same bound, with a manifest of its schema version a
 it with `tessera deploy-rollback --plan PLAN --receipt RECEIPT` (services must be stopped; it
 verifies the digests, keeps the replaced database as `tessera.sqlite3.pre-rollback`, restores the
 configs the upgrade rewrote, writes a receipt and starts nothing), then start the release that
-wrote the snapshot. `tessera restore` does not take it.
+wrote the snapshot. `tessera restore` does not take it. The command refuses with
+`rollback_below_plan_feature_floor` when the state already uses a one-way feature the snapshot's
+schema predates; see [compatibility](compatibility-matrix.md#rollback-floor).
 
 **No migration: a checkpoint, not a copy (ADR 0297).** `backup_mode` defaults to `"full"`.
 `"auto"` is opt-in: set `"backup_mode": "auto"` in the plan, or pass `--auto-backup` for one run

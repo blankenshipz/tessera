@@ -4,6 +4,7 @@ Submission grants nothing: approval is a human-only store check, and cancel is
 reduce-only. Authorization lives in CampaignStore, not in these routes.
 """
 
+import json
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -18,6 +19,7 @@ from .campaign_late_outputs import RejudgeLateOutputs
 from .campaign_models import ApproveCampaign, CancelCampaign, SubmitCampaign, approve_payload
 from .campaign_remeasure import RemeasureCampaign
 from .campaign_rerun import RerunCampaign
+from .campaign_results_digest import read_campaign_digest
 from .campaign_salad_retry_default import request_payload
 from .campaign_standing import CreateStandingApproval, RevokeStandingApproval
 from .campaign_steering import (
@@ -32,6 +34,7 @@ from .campaign_steering import (
 )
 from .campaign_store import CampaignStore
 from .campaign_unclaimed_recovery import ReconcileUnclaimedAttempts
+from .campaign_wave import ExpandWave, ExpandWaveRequest, WaveInvalid, preview_wave, submit_wave
 from .external_agent_api import Actor as external_actor_dep
 from .route_access import declare_routes
 from .store import canonical_digest
@@ -72,6 +75,38 @@ def list_campaigns(
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
     return store.list_campaigns(actor, project_id, offset, limit)
+
+
+@router.post("/projects/{project_id}/campaign-waves/expand")
+def expand_campaign_wave(
+    project_id: str, body: ExpandWaveRequest, actor: Actor, store: Campaigns
+) -> dict[str, Any]:
+    """Dry run: expand a template over arms and seeds and check every campaign as submit would.
+
+    Always 200 for a readable request: ``valid`` is false with every problem in ``errors``."""
+    return preview_wave(store, actor, project_id, body)
+
+
+@router.post("/projects/{project_id}/campaign-waves")
+def submit_campaign_wave(
+    project_id: str, body: ExpandWave, actor: Actor, key: Key, store: Campaigns
+) -> JSONResponse:
+    """Submit every campaign of a wave in one transaction, or none (422 with ``errors``).
+
+    It grants nothing: each campaign waits for its own approval like any submission."""
+    digest = canonical_digest(body.model_dump(mode="json"))
+    try:
+        return result(submit_wave(store, actor, project_id, key, digest, body))
+    except WaveInvalid as error:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": str(error),
+                "code": error.code,
+                "error_count": error.error_count,
+                "errors": error.errors,
+            },
+        )
 
 
 @router.get("/projects/{project_id}/salad-slots")
@@ -371,6 +406,44 @@ def get_campaign_receipt(campaign_id: str, actor: Actor, store: Campaigns) -> di
     return store.get_campaign_receipt(actor, campaign_id)
 
 
+@router.get("/campaigns/{campaign_id}/results-digest")
+def get_campaign_results_digest(campaign_id: str, actor: Actor, store: Campaigns) -> dict[str, Any]:
+    """Per-stage final metrics, failure origin and cost of one campaign, compactly.
+
+    The digest of a whole wave is ``GET /projects/{project_id}/campaign-waves/{wave_label}/
+    results-digest`` (``agent_campaign_reads_api``)."""
+    return read_campaign_digest(store, actor, campaign_id)
+
+
+def _names(values: list[str], field: str, limit: int) -> list[str]:
+    """A repeated query parameter's values, or the one JSON list the agent loop sends for it.
+
+    The loop's GET encoder writes a list argument as one JSON text (``["a","b"]``). No stage,
+    metric or input name starts with ``[``, so the two forms cannot be confused."""
+    if len(values) != 1 or not values[0].startswith("["):
+        return values
+    try:
+        found = json.loads(values[0])
+    except (ValueError, RecursionError):  # not JSON, or nested too deeply to be a list of names
+        found = None
+    if (
+        not isinstance(found, list)
+        or len(found) > limit
+        or not all(isinstance(item, str) for item in found)
+    ):
+        raise RequestValidationError(
+            [
+                {
+                    "type": "list_type",
+                    "loc": ("query", field),
+                    "msg": f"Give at most {limit} names",
+                    "input": None,
+                }
+            ]
+        )
+    return found
+
+
 @router.get("/campaigns/{campaign_id}/comparison")
 def get_campaign_comparison(
     campaign_id: str,
@@ -392,6 +465,13 @@ def get_campaign_comparison(
     With select_by the intervention arm is chosen on validation metrics only; test metrics
     are reported for the baseline and the selected arm alone.
     """
+    intervention = _names(intervention, "intervention", 8)
+    metric = _names(metric, "metric", 16)
+    evaluation_input = _names(evaluation_input, "evaluation_input", 8)
+    validation_metric = _names(validation_metric, "validation_metric", 16)
+    test_metric = _names(test_metric, "test_metric", 16)
+    validation_input = _names(validation_input, "validation_input", 8)
+    test_input = _names(test_input, "test_input", 8)
     if select_by is None and not (metric and evaluation_input):
         missing = "metric" if not metric else "evaluation_input"
         raise RequestValidationError(
@@ -485,7 +565,11 @@ declare_routes(
         "GET /campaigns/{campaign_id}/report": "read",
         "GET /projects/{project_id}/campaign-report": "read",
         "GET /campaigns/{campaign_id}/receipt": "read",
+        "GET /campaigns/{campaign_id}/results-digest": "read",
         "GET /campaigns/{campaign_id}/comparison": "read",
+        # The dry run needs the submit scope, like campaign-specs/validate.
+        "POST /projects/{project_id}/campaign-waves/expand": "propose",
+        "POST /projects/{project_id}/campaign-waves": "propose",
         "POST /projects/{project_id}/standing-approvals": "owner",
         "GET /projects/{project_id}/standing-approvals": "owner",
         "GET /projects/{project_id}/standing-approvals/{standing_id}": "owner",

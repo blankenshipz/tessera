@@ -179,23 +179,32 @@ class IdentityGuard:
         self.master = master
         self.current, self.stale = current_resolutions(report, resolutions)
         self.actions = piece_actions(report) if report is not None else {}
+        self.files = {file["lifecycle"] for file in (report or {}).get("files", [])}
 
     def refusal(self, security: Any) -> tuple[str, str] | None:
         if self.report is None:
             return ("identity_check_missing", "no identity report: run secmaster identity-check")
         if self.report.get("rule_digest") != self.master.identity_rule.digest:
             return ("identity_check_missing", "the stored identity report used another rule")
+        rule = self.master.identity_rule
         for lc in security.lifecycles:
-            if lc.entity not in self.actions:
+            known = self.actions.get(lc.entity)
+            if known is None and self.master.sealed_from and lc.source_entity in self.files:
+                # The report has the file, split otherwise than the date seal shows it.
+                known = {rule.action(flag) for flag in lc.flags}
+            if known is None:
                 if lc.flags or lc.excluded:  # flagged by data newer than the stored report
-                    return ("identity_check_missing", f"the stored report predates {lc.entity}")
+                    return (
+                        "identity_check_missing",
+                        f"the stored report predates {lc.public_entity}",
+                    )
                 continue
-            actions = set(self.actions[lc.entity])
+            actions = set(known)
             if lc.excluded:
                 actions.add("excluded")
             code = _blocked(actions, self.current.get(lc.entity))
             if code is not None:
-                return (code, f"vendor piece {lc.entity}")
+                return (code, f"vendor piece {lc.public_entity}")
         return None
 
     def require(self, security: Any) -> None:

@@ -130,6 +130,25 @@ code applied it.
 
 Prices come from `trading.historicaldata.archive` (`close`, dimension `1d`), read as of `T`.
 
+## Graduation calibration
+
+`calibration.py` is pure. The hand labels are one canonical JSON file
+(`tessera-secmaster-calibration-sample-v1`), each label with a citation. `resolve_sample` asks a
+master for its answers and `calibration_report` compares them:
+
+| Criterion | Passes when (starting values) |
+|---|---|
+| `sample_size` | at least 300 delisted lifecycles |
+| `stratification` | every year 2004-2022 and every terminal class is present, none outside |
+| `terminal_reason_accuracy` | at least 95 % |
+| `cash_merger_return` | within 50 bps for at least 95 % of high-confidence cash terms |
+| `unknown_share_count`, `unknown_share_dollar_volume` | at most 5 % and at most 2 % |
+| `ticker_reuse` | every recycled ticker audited for each holder, with no other security returned |
+
+A criterion with nothing to measure is `not_evaluated` and does not pass. Security-level identity,
+point-in-time reads and verdict sensitivity are listed as `not_measured`. A passing report changes
+nothing by itself; `LICENCE_LABEL` stays `secmaster-experimental`.
+
 ## Authority
 
 * Reads (`data:read`): status, universe, resolve, security (events), final return, audit,

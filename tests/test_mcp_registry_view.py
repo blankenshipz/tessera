@@ -60,6 +60,7 @@ ALL_FLAGS_TOOLS = [
     "tessera_approve_review_job_tier",
     "tessera_authority_status",
     "tessera_campaign_budget",
+    "tessera_campaign_comparison",
     "tessera_campaign_concurrency_limits",
     "tessera_campaign_gate_decisions",
     "tessera_campaign_grants",
@@ -68,12 +69,14 @@ ALL_FLAGS_TOOLS = [
     "tessera_campaign_logs",
     "tessera_campaign_outputs",
     "tessera_campaign_report",
+    "tessera_campaign_results",
     "tessera_campaign_retries",
     "tessera_campaign_stage_status",
     "tessera_campaign_stage_watch",
     "tessera_campaign_standing_status",
     "tessera_campaign_watch_facts",
     "tessera_campaign_wave_receipts",
+    "tessera_campaign_wave_results",
     "tessera_cancel_campaign",
     "tessera_cancel_campaign_stage",
     "tessera_cancel_submission",
@@ -87,6 +90,7 @@ ALL_FLAGS_TOOLS = [
     "tessera_deploy_requests",
     "tessera_end_hung_live_check",
     "tessera_enroll_person",
+    "tessera_expand_campaign_wave",
     "tessera_experiment_results",
     "tessera_export_notebook",
     "tessera_generated_output_metadata",
@@ -149,6 +153,7 @@ ALL_FLAGS_TOOLS = [
     "tessera_storage_retention_plan",
     "tessera_storage_retention_status",
     "tessera_submit_campaign",
+    "tessera_submit_campaign_wave",
     "tessera_submit_cleared_campaign",
     "tessera_submit_code_review",
     "tessera_submit_rendered_campaign",
@@ -158,6 +163,7 @@ ALL_FLAGS_TOOLS = [
 CAMPAIGN_SNAPSHOT = {
     "tessera_acknowledge_stuck": "campaign:cancel",
     "tessera_campaign_budget": "budget:read",
+    "tessera_campaign_comparison": "campaign:read",
     "tessera_campaign_concurrency_limits": "campaign:read",
     "tessera_campaign_gate_decisions": "campaign:read",
     "tessera_campaign_grants": "campaign:logs",
@@ -166,12 +172,14 @@ CAMPAIGN_SNAPSHOT = {
     "tessera_campaign_logs": "campaign:logs",
     "tessera_campaign_outputs": "artifact:read",
     "tessera_campaign_report": "campaign:read",
+    "tessera_campaign_results": "campaign:read",
     "tessera_campaign_retries": "campaign:read",
     "tessera_campaign_stage_status": "campaign:logs",
     "tessera_campaign_stage_watch": "campaign:logs",
     "tessera_campaign_standing_status": "campaign:read",
     "tessera_campaign_watch_facts": "campaign:logs",
     "tessera_campaign_wave_receipts": "campaign:read",
+    "tessera_campaign_wave_results": "campaign:read",
     "tessera_cancel_campaign": "campaign:cancel",
     "tessera_cancel_campaign_stage": "campaign:cancel",
     "tessera_cancel_submission": "campaign:cancel",
@@ -179,6 +187,7 @@ CAMPAIGN_SNAPSHOT = {
     "tessera_delegated_gate_decision": "campaign:decide_delegated",
     "tessera_delegation_escalations": "campaign:read",
     "tessera_end_hung_live_check": "campaign:cancel",
+    "tessera_expand_campaign_wave": "campaign:submit",
     "tessera_get_approval_delegation": "campaign:read",
     "tessera_get_campaign": "campaign:read",
     "tessera_get_campaign_receipt": "campaign:read",
@@ -202,6 +211,7 @@ CAMPAIGN_SNAPSHOT = {
     "tessera_revoke_campaign_release": "campaign:cancel",
     "tessera_steer_campaign_placement": "campaign:cancel",
     "tessera_submit_campaign": "campaign:submit",
+    "tessera_submit_campaign_wave": "campaign:submit",
     "tessera_submit_cleared_campaign": "campaign:submit_cleared",
     "tessera_submit_rendered_campaign": "campaign:submit",
     "tessera_validate_campaign_spec": "campaign:submit",
@@ -258,7 +268,7 @@ def test_all_flags_tool_names(tmp_path):
         agent_talk_tools=True,
     )
     assert _names(server) == ALL_FLAGS_TOOLS
-    assert len(ALL_FLAGS_TOOLS) == 111
+    assert len(ALL_FLAGS_TOOLS) == 116
 
 
 def test_scope_tables_snapshot():

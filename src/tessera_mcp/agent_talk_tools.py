@@ -15,7 +15,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from .client import ControlClient, ControlError, segment
+from .client import ControlClient, ControlError, query_value, segment
 
 TOOLS = (
     "tessera_agents",
@@ -86,7 +86,7 @@ def register_agent_talk_tools(server: FastMCP, client: ControlClient) -> None:
         trips, costs) after a cursor; pass next_after back to follow it."""
         if type(after) is not int or after < 0:
             raise ControlError("after must be a non-negative integer")
-        query = f"?after={after}" + (f"&run_id={segment(run_id)}" if run_id else "")
+        query = f"?after={after}" + (f"&run_id={query_value(run_id)}" if run_id else "")
         return await client._request("GET", f"{base()}/agents/{segment(agent)}/log{query}")
 
     async def tessera_agent_proposals(
@@ -94,7 +94,7 @@ def register_agent_talk_tools(server: FastMCP, client: ControlClient) -> None:
     ) -> dict[str, Any]:
         """The agents' experiment proposals as last reported (optionally one agent / state)."""
         query = "&".join(
-            f"{name}={segment(value)}"
+            f"{name}={query_value(value)}"
             for name, value in (("agent", agent), ("state", state))
             if value
         )

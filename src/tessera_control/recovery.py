@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from . import control_stall
+from .backup_staging import staged_backup
 from .migrations import LATEST_SCHEMA_VERSION
 from .storage_refs import (
     hold_references_after_restore,
@@ -708,19 +709,27 @@ def _record_backup_health(
 
 
 def backup_state(
-    state_dir: Path, output: Path, *, max_bytes: int | None = None, record_health: bool = True
+    state_dir: Path,
+    output: Path,
+    *,
+    max_bytes: int | None = None,
+    record_health: bool = True,
+    in_place: bool = False,
 ) -> dict[str, Any]:
     """Copy one SQLite-consistent snapshot and record best-effort backup health.
 
     ``max_bytes`` is the operator's size bound (default 1 GiB; see backup_byte_limit).
     ``record_health=False`` leaves the health record to a caller that verifies the bundle
-    first (the scheduled backup pass) and then calls ``record_backup_health``."""
+    first (the scheduled backup pass) and then calls ``record_backup_health``.
+    ``output`` appears only complete, by one rename (``backup_staging``). ``in_place=True`` writes
+    into ``output`` directly, for a caller whose ``output`` is its own staging directory and who
+    decides what a failed one becomes (the scheduled pass keeps it as evidence)."""
     require_sqlite_runtime()
     token = _BYTE_LIMIT.set(backup_byte_limit(max_bytes))
     try:
         if not record_health:
-            return _backup_state(state_dir, output)
-        return _backup_with_health(state_dir, output)
+            return _backup_state(state_dir, output, in_place=in_place)
+        return _backup_with_health(state_dir, output, in_place=in_place)
     finally:
         _BYTE_LIMIT.reset(token)
 
@@ -733,9 +742,9 @@ def record_backup_health(
     _record_backup_health(state_dir, manifest=manifest, failure=failure)
 
 
-def _backup_with_health(state_dir: Path, output: Path) -> dict[str, Any]:
+def _backup_with_health(state_dir: Path, output: Path, *, in_place: bool = False) -> dict[str, Any]:
     try:
-        manifest = _backup_state(state_dir, output)
+        manifest = _backup_state(state_dir, output, in_place=in_place)
     except StoreError:
         _record_backup_health(state_dir, manifest=None, failure=True)
         raise
@@ -743,8 +752,11 @@ def _backup_with_health(state_dir: Path, output: Path) -> dict[str, Any]:
     return manifest
 
 
-def _backup_state(state_dir: Path, output: Path) -> dict[str, Any]:
-    """Copy one SQLite-consistent snapshot; source state remains active."""
+def _backup_state(state_dir: Path, output: Path, *, in_place: bool = False) -> dict[str, Any]:
+    """Copy one SQLite-consistent snapshot; source state remains active.
+
+    The bundle is written to a staging directory beside ``output`` and renamed once complete;
+    a failure of any kind leaves neither (``in_place``: see ``backup_state``)."""
     require_sqlite_runtime()
     if state_dir.is_symlink() or not state_dir.is_dir():
         raise StoreError("Source state directory is unsafe.")
@@ -757,8 +769,16 @@ def _backup_state(state_dir: Path, output: Path) -> dict[str, Any]:
         or not output.parent.is_dir()
     ):
         raise StoreError("Backup output must be a new directory under a regular parent.")
-    output.mkdir(mode=0o700)
-    os.chmod(output, 0o700)
+    if in_place:
+        output.mkdir(mode=0o700)
+        os.chmod(output, 0o700)
+        return _write_bundle(state_dir, output)
+    with staged_backup(output, kind="bundle", manifest=BACKUP_MANIFEST) as staging:
+        return _write_bundle(state_dir, staging)
+
+
+def _write_bundle(state_dir: Path, output: Path) -> dict[str, Any]:
+    """Fill the new, empty private directory ``output`` with a bundle, manifest last."""
     snapshot = output / BACKUP_DATABASE
     start = time.monotonic()
     source = sqlite3.connect(

@@ -89,6 +89,8 @@ STATUSES = (
 SCAN_FACTOR = 20
 #: Off-box copies of now-licensed outputs listed per run at most.
 MAX_VIOLATIONS = MAX_LIMIT
+#: Placed outputs read per query while looking for violations (a page size, not a cap).
+VIOLATION_PAGE = 1000
 LICENSED_LOCAL_ONLY = "stage_output_licensed_local_only"
 
 
@@ -374,7 +376,10 @@ def place_stage_outputs(
 ) -> dict[str, Any]:
     """Place up to ``limit`` stage outputs (see the module docstring). Unconfigured is
     ``{"configured": False, "outcomes": []}`` with no backend opened. ``cursor`` continues
-    after the last row a previous batch looked at (``next_cursor``)."""
+    after the last row a previous batch looked at (``next_cursor``). When a row stopped the
+    batch, ``next_cursor`` is before that row and ``stopped_cursor`` is the row itself.
+    ``violations_truncated`` (``True``) is present only when more than ``MAX_VIOLATIONS``
+    violations exist than are listed."""
     from .licensed_admission import LicensedAdmissionRefused
     from .storage_publish import StoragePublisher
 
@@ -394,6 +399,7 @@ def place_stage_outputs(
         "profile_id": profile_id,
         "verify": verify,
         "stopped": None,
+        "stopped_cursor": None,
         "next_cursor": None,
         "scanned": 0,
         "outcomes": [],
@@ -424,9 +430,12 @@ def place_stage_outputs(
                 cursor=cursor,
                 licensed_refused=LicensedAdmissionRefused,
             )
-            report["outcomes"] += _licensed_violations(
+            violations, truncated = _licensed_violations(
                 connection, org_id=org_id, project_id=project_id, campaign_id=campaign_id
             )
+            report["outcomes"] += violations
+            if truncated:
+                report["violations_truncated"] = True
         except sqlite3.OperationalError:
             # Busy or locked: stop with what was collected (no traceback, no lost report).
             report["stopped"] = {"profile_id": profile_id, "error_kind": "busy"}
@@ -502,6 +511,7 @@ def _place_batch(
                 # A transport, server or busy error: no further request this run; the next
                 # batch starts again at this output. Rows already fetched are not attempted.
                 report["next_cursor"] = previous
+                report["stopped_cursor"] = _cursor_of(row)
                 report["not_attempted"] = len(rows) - index - 1
                 return
             previous = _cursor_of(row)
@@ -520,11 +530,15 @@ def _licensed_violations(
     org_id: str,
     project_id: str | None,
     campaign_id: str | None,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
     """Outputs that have a live off-box copy (``artifact_large``, any profile) but whose stage
     classifies as licensed now: labels can grow after placement (a re-run merges output
     labels; snapshot labels are revisable). Reported as ``placed_licensed_violation`` with
-    the reference id; nothing is deleted (an owner decision)."""
+    the reference id; nothing is deleted (an owner decision).
+    ``degraded`` references are reported too, not only ``active`` ones.
+
+    Every placed output is examined, page by page: the cap counts violations, not placed
+    rows. Returns at most ``MAX_VIOLATIONS`` of them, and whether the cap left any out."""
     query = """SELECT io.*, r.ref_id AS placed_ref_id FROM campaign_stage_io io
         JOIN campaign_stage_attempts a ON a.id = io.attempt_id
         JOIN storage_object_refs r ON r.org_id = io.org_id AND r.project_id = io.project_id
@@ -539,21 +553,26 @@ def _licensed_violations(
     if campaign_id is not None:
         query += " AND io.campaign_id=?"
         params.append(campaign_id)
-    query += " ORDER BY io.created_at, io.id, r.ref_id LIMIT ?"
-    params.append(MAX_VIOLATIONS)
+    order = " ORDER BY io.created_at, io.id, r.ref_id LIMIT ?"
+    after = " AND (io.created_at, io.id, r.ref_id) > (?, ?, ?)"
     licensed: dict[tuple[str, str, str], list[str]] = {}
-    found = []
-    for row in connection.execute(query, params).fetchall():
-        key = (row["project_id"], row["campaign_id"], row["stage_key"])
-        if key not in licensed:
-            licensed[key] = classify(
-                connection,
-                org_id=org_id,
-                project_id=row["project_id"],
-                campaign_id=row["campaign_id"],
-                stage_key=row["stage_key"],
-            )
-        if licensed[key]:
+    found: list[dict[str, Any]] = []
+    rows = connection.execute(query + order, [*params, VIOLATION_PAGE]).fetchall()
+    while rows:
+        for row in rows:
+            key = (row["project_id"], row["campaign_id"], row["stage_key"])
+            if key not in licensed:
+                licensed[key] = classify(
+                    connection,
+                    org_id=org_id,
+                    project_id=row["project_id"],
+                    campaign_id=row["campaign_id"],
+                    stage_key=row["stage_key"],
+                )
+            if not licensed[key]:
+                continue
+            if len(found) >= MAX_VIOLATIONS:
+                return found, True
             found.append(
                 _outcome(
                     row,
@@ -562,7 +581,13 @@ def _licensed_violations(
                     code=LICENSED_LOCAL_ONLY,
                 )
             )
-    return found
+        if len(rows) < VIOLATION_PAGE:
+            break
+        last = (rows[-1]["created_at"], rows[-1]["id"], rows[-1]["placed_ref_id"])
+        rows = connection.execute(
+            query + after + order, [*params, *last, VIOLATION_PAGE]
+        ).fetchall()
+    return found, False
 
 
 def _place_one(publisher, row, local, profile_id, verify, report, licensed_refused):

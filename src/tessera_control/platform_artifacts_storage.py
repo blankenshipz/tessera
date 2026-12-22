@@ -282,7 +282,9 @@ class PlatformArtifactsStorage(LocalDatedDataStorage):
                 placement,
             )
         except (StorageRefError, ProjectArtifactStorageError, OSError) as error:
-            raise StorageUnavailable(_fixed(error)) from None
+            raise StorageUnavailable(
+                _fixed(error), retryable=getattr(error, "retryable", False)
+            ) from None
         return {"provider": PROVIDER_ID, **stats}
 
     def publish_cut(self, cut_id: str) -> dict[str, Any]:
@@ -315,7 +317,9 @@ class PlatformArtifactsStorage(LocalDatedDataStorage):
                 stats["objects_written"] += 1
                 stats["bytes_written"] += size
         except (StorageRefError, ProjectArtifactStorageError, OSError) as error:
-            raise StorageUnavailable(_fixed(error)) from None
+            raise StorageUnavailable(
+                _fixed(error), retryable=getattr(error, "retryable", False)
+            ) from None
         return {"provider": PROVIDER_ID, **stats}
 
     def _cut_class(self, directory: Path) -> dict[str, Any]:
@@ -412,7 +416,9 @@ class PlatformArtifactsStorage(LocalDatedDataStorage):
         try:
             self.publisher.read_to(ref, sink)
         except (StorageRefError, ProjectArtifactStorageError) as error:
-            raise StorageUnavailable(_fixed(error)) from None
+            raise StorageUnavailable(
+                _fixed(error), retryable=getattr(error, "retryable", False)
+            ) from None
 
     def _hydrate_file(self, path: Path, refs: list[StorageRef]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

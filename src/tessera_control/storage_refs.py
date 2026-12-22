@@ -58,9 +58,11 @@ RETENTION_CLASSES: Mapping[str, dict[str, bool]] = {
     "artifact_large": {"age_selectable": False, "licence_deletion_obligation": False},
 }
 REF_STATES = (
-    "publishing",  # reservation committed before any network I/O; delete refuses it
+    # Reservation committed before any network I/O; delete refuses it. With an ``aborted``
+    # upload record: the publish failed but its object may still exist (UNCONFIRMED_ABORTS_FROM)
+    "publishing",
     "active",
-    "aborted",  # publication failed; the multipart upload was aborted
+    "aborted",  # publication failed and nothing is left on the backend
     "tombstoned",
     "delete_intent",
     "delete_deferred",  # the backend refused a delete because of a lock (not an incident)
@@ -71,6 +73,12 @@ REF_STATES = (
 BACKUP_REF_STATES = frozenset(REF_STATES)
 #: States whose object must exist on the backend.
 LIVE_REF_STATES = frozenset({"active", "tombstoned", "delete_intent", "delete_deferred"})
+#: ``FROM .. WHERE`` for unconfirmed aborts (``storage_publish``): ``r`` the reference, ``u``
+#: its upload record.
+UNCONFIRMED_ABORTS_FROM = (
+    "FROM storage_object_refs r JOIN storage_uploads u ON u.ref_id = r.ref_id "
+    "WHERE r.state = 'publishing' AND u.state = 'aborted'"
+)
 LOCK_MODES = ("none", "governance", "compliance")
 DATA_CLASSES = ("public", "private_derived", "licensed")
 VERIFY_LEVELS = ("unverified", "head", "sha256")

@@ -47,6 +47,17 @@ from .store import _parse_utc, _utc_string, canonical_digest
 # evidence kind and digest, and the stage I/O index. Version 1 receipts stay as written.
 RECEIPT_VERSION = 2
 
+# Recorded by the runner (``campaign_runner.LINEAGE_CYCLE_EVENT``, which imports this module).
+LINEAGE_CYCLE_EVENT = "campaign.lineage_cycle_skipped"
+LINEAGE_WARNING_KEYS = (
+    "code",
+    "relation",
+    "child_node_id",
+    "parent_node_id",
+    "child_sha256",
+    "parent_sha256",
+)
+
 
 def code_summary(connection: sqlite3.Connection, spec_stage: Any) -> dict[str, Any] | None:
     """The stage's declared code input as recorded: its pinned snapshot, the digest of its files,
@@ -550,6 +561,24 @@ def _image_provenance(
     return None if row is None else image_provenance_closed(json.loads(row["payload_json"]))
 
 
+def recorded_lineage_warnings(
+    connection: sqlite3.Connection, campaign: sqlite3.Row | dict[str, Any]
+) -> dict[tuple[str, int], list[dict[str, Any]]]:
+    """Every lineage edge the runner left out, by (stage_key, attempt), in event order."""
+    rows = connection.execute(
+        """SELECT payload_json FROM events WHERE project_id=? AND event_type=?
+        AND json_extract(payload_json,'$.campaign_id')=? ORDER BY cursor""",
+        (campaign["project_id"], LINEAGE_CYCLE_EVENT, campaign["id"]),
+    ).fetchall()
+    out: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for row in rows:
+        payload = json.loads(row["payload_json"])
+        out.setdefault((payload.get("stage_key"), payload.get("attempt")), []).append(
+            {key: payload.get(key) for key in LINEAGE_WARNING_KEYS}
+        )
+    return out
+
+
 def _attempt_entry(
     connection: sqlite3.Connection,
     attempt: sqlite3.Row,
@@ -562,6 +591,7 @@ def _attempt_entry(
     code_info: dict[str, Any] | None = None,
     guards: dict[tuple[str, int], dict[str, Any]] | None = None,
     pulls: dict[tuple[str, int], dict[str, Any]] | None = None,
+    lineage_warnings: dict[tuple[str, int], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     kind, digest = _evidence(attempt)
     provider_id = attempt["provider_id"] or stage["provider_id"] or spec_stage.provider
@@ -684,6 +714,11 @@ def _attempt_entry(
         # The image pull-size preflight recorded for this attempt (own section; sizes and
         # limits are integers, the reason a closed code).
         entry[IMAGE_PULL_SECTION] = pull
+    skipped_edges = (lineage_warnings or {}).get((attempt["stage_key"], attempt["attempt"]))
+    if skipped_edges:
+        # ADR 0237 amendment: derived_from edges left out because each would close a cycle. The
+        # key is absent when there are none, so other receipts keep their shape and digest.
+        entry["lineage_warnings"] = skipped_edges
     try:
         extra = stage_provider(provider_id).receipt_fields(connection, dict(attempt))
     except KeyError:
@@ -960,6 +995,7 @@ def build_receipt(
         connection, current, stages, {attempt["stage_key"] for attempt in attempts}
     )
     pulls = recorded_image_pulls(connection, current)
+    lineage_warnings = recorded_lineage_warnings(connection, current)
     grants = {
         row["id"]: row["worker_principal_id"]
         for row in connection.execute(
@@ -1020,6 +1056,7 @@ def build_receipt(
                             code_info,
                             guards,
                             pulls,
+                            lineage_warnings,
                         ),
                         # ADR 0151: the profile this attempt ran on (stages with alternates),
                         # only when it ran on a candidate that lists them.

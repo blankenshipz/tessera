@@ -88,3 +88,12 @@ settled. Nothing had a clock or an exit except a person's recovery tool.
   the same count and give it one replay nobody asked for under the new approval. Both are bounded
   (each replay is one call of a step the approval already delegated) and grant, free and settle
   nothing, so neither can spend money.
+
+## Amendment: a lineage edge that would close a cycle is skipped
+
+A cycle in the append-only lineage graph never clears, so holding such an edge could only end in
+"needs operator" with every dependent stage waiting. The runner now checks each edge first and
+leaves a cyclic one out, recording one `campaign.lineage_cycle_skipped` event; a refusal whose
+edge has become cyclic in the meantime is treated the same way, and the slot's pending intent is
+abandoned with the event. Stages already held on a cycle complete on the next pass. Every other
+lineage refusal is held as above, and the human lineage API still refuses a cyclic edge.

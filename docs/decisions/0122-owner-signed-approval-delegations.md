@@ -8,6 +8,8 @@ gate decisions). Builds on the campaign approval and gate decisions of
 [ADR 0045](0045-campaign-gates-program-budget.md), standing approvals
 ([ADR 0042](0042-standing-approvals-and-scheduled-campaign-starts.md)) and approved submissions
 (ADR 0143). It keeps the authority rule of DESIGN §5.3: no credential widens its own authority.
+Amended by [ADR 0353](0353-delegated-approver-service.md): a separate approver service is the
+standing caller for delegated approvals, with a narrow list of the campaigns waiting for one.
 
 ## Context
 

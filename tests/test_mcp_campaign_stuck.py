@@ -66,7 +66,10 @@ def test_descriptions_and_annotations(tmp_path):
     server = _tools(tmp_path, [])
     tools = {t.name: t for t in asyncio.run(server.list_tools())}
     listing, ack = tools["tessera_list_stuck_campaigns"], tools["tessera_acknowledge_stuck"]
-    assert listing.annotations.readOnlyHint is True
+    # scan=True records a detection, and a second scan is a second record.
+    assert listing.annotations.readOnlyHint is False
+    assert listing.annotations.idempotentHint is False
+    assert listing.annotations.destructiveHint is False
     text = " ".join(listing.description.split())
     assert "takes no action on any campaign" in text
     for word in ("reason code", "suggested next action", "receipt digest"):
@@ -145,11 +148,11 @@ def test_list_validates_status_and_limit(tmp_path, status, limit):
 def test_ids_and_notes_are_validated_before_any_request(tmp_path):
     seen: list = []
     client = _client(tmp_path, seen)
-    for finding in ("", "..", "x" * 300):
+    for finding in ("", "..", "x" * 300, "a/b", "a\\b", "a\nb"):
         with pytest.raises(ControlError):
             asyncio.run(client.acknowledge_stuck(finding, "", "k"))
     with pytest.raises(ControlError):
         asyncio.run(client.acknowledge_stuck("stuck_1", "n" * 501, "k"))
     assert seen == []
-    asyncio.run(client.acknowledge_stuck("a/b", "", "k"))  # path-quoted, never a new route
-    assert seen[0][1] == "/projects/proj1/campaign-stuck/a%2Fb/acknowledge"
+    asyncio.run(client.acknowledge_stuck("a b", "", "k"))  # one quoted segment
+    assert seen[0][1] == "/projects/proj1/campaign-stuck/a%20b/acknowledge"

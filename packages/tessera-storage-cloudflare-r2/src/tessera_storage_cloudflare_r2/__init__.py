@@ -21,7 +21,8 @@ through ``platform.artifacts`` and its licence policy.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Annotated, ClassVar, Literal
 
@@ -47,6 +48,8 @@ SECRET_NAMES = ("account_id", "access_key_id", "secret_access_key")
 
 # Test seam: a transport (``httpx.MockTransport``) every client opened by the provider uses.
 TRANSPORT: httpx.BaseTransport | None = None
+# Test seam: how those clients wait between retries.
+SLEEP: Callable[[float], None] = time.sleep
 
 
 class R2Settings(BaseModel):
@@ -123,5 +126,6 @@ class CloudflareR2StorageProvider:
             timeout=float(settings.timeout_seconds),
             transport=TRANSPORT,
             endpoint_override=cls.endpoint_override,
+            sleep=SLEEP,
         )
         return R2DatedDataStorage(root, client, settings.prefix)

@@ -1,0 +1,52 @@
+[Unit]
+Description=Tessera delegated approver: asks for in-delegation campaign approvals (ADR 0353)
+# Separate from tessera-agents.service on purpose: its own user, credential, state and run tree.
+# The control plane decides every request from the owner-signed delegation's written terms.
+After=network-online.target tessera-control.service
+Wants=network-online.target
+ConditionPathExists=/etc/tessera/approver/approver.json
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=tessera-approver
+Group=tessera-approver
+UMask=0077
+StateDirectory=tessera-approver
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/tessera-approver
+# The approver's OWN enrolled agent credential (campaign:decide_delegated and loop:pause only).
+# Never point this at the agent host's token: start-up refuses a credential that can submit, and
+# the control plane refuses the submitting principal (self_approval). It is read only from
+# $CREDENTIALS_DIRECTORY; start-up refuses a token or API key in the environment.
+LoadCredential=approver-token:/etc/tessera/credentials/approver-token
+# /etc/tessera/approver/approver.json: root-owned, not group/other-writable, no secrets.
+ExecStart=/opt/tessera/venv/bin/python -m tessera_agent.delegated_approver serve --config /etc/tessera/approver/approver.json --state-dir /var/lib/tessera-approver --control-url http://127.0.0.1:8000 --destination approver.local --poll-seconds 15
+# 78 (configuration or credential error) never restarts; 75 (control plane not reachable at
+# start) does. A restart repeats an unanswered request under its idempotency key.
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=10
+# SIGTERM: the request in flight finishes and is recorded, no new one starts.
+TimeoutStopSec=60
+KillMode=control-group
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/tessera-approver
+
+# Enable only after the owner has signed the delegation, bound the approver's name and read
+# "The delegated approver" in deploy/remote-agent-platform/README.md:
+#   systemctl enable --now tessera-approver.service
+# Installing the file alone starts nothing. Stop it to return every campaign to the owner.
+[Install]
+WantedBy=multi-user.target

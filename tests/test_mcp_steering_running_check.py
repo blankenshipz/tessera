@@ -9,6 +9,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -84,10 +85,52 @@ def _rig(tmp_path):
 
 
 def _advance(world):
-    def advance(phase):
-        world.runner.tick()
-        if phase != "running":  # the worker holds back until the check has paused the campaign
+    """The runner and the worker side by side, as live: each campaign's first stage stays running
+    (its worker is held after reporting it) until the check has paused that campaign."""
+    post = world.channel.post
+    running, release, errors = threading.Event(), threading.Event(), []
+    worker_thread = None
+    newest = "(SELECT id FROM campaigns ORDER BY rowid DESC LIMIT 1)"
+
+    def held_post(path, body, key):
+        answer = post(path, body, key)
+        if "/worker/observations" in path and body.get("observed_state") == "running":
+            running.set()
+            release.wait(60)
+        return answer
+
+    def work():
+        try:
             world.poller.run(max_cycles=1)
+        except BaseException as error:  # re-raised by the next advance
+            errors.append(error)
+
+    def advance(_phase):
+        nonlocal worker_thread
+        world.runner.tick()
+        paused_once = world.env.query(
+            f"SELECT 1 FROM campaign_steering WHERE campaign_id={newest} AND pause_count>0"
+        )
+        if worker_thread is None:
+            if paused_once:
+                world.poller.run(max_cycles=1)
+                return
+            if not world.env.query(
+                f"SELECT 1 FROM campaign_stage_attempts WHERE campaign_id={newest} "
+                "AND status='admitted'"
+            ):
+                return
+            running.clear()
+            release.clear()
+            world.channel.post = held_post
+            worker_thread = threading.Thread(target=work, daemon=True)
+            worker_thread.start()
+            assert running.wait(60), errors
+        elif paused_once:
+            release.set()
+            worker_thread.join(60)
+            assert not worker_thread.is_alive() and not errors, errors
+            worker_thread, world.channel.post = None, post
 
     return advance
 
@@ -186,6 +229,7 @@ def test_an_agent_steers_a_running_campaign_with_a_gate_over_mcp_only(tmp_path):
     assert len(env.query("SELECT 1 FROM campaign_approvals")) >= 1
     assert env.query("SELECT 1 FROM campaign_receipts WHERE campaign_id=?", next(iter(paused)))
     assert env.query("SELECT * FROM campaign_unlock_evaluations WHERE campaign_id=?", state["b"])
+    assert world.status(state["b"]) in {"approved", "running"}  # the follow-on really started
     # Every agent act was a tool call, and the agent has no tool that records a gate go.
     assert {
         "tessera_submit_campaign",

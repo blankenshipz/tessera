@@ -4,6 +4,8 @@ import json
 
 import pytest
 
+from tessera_agent.a2a_reasoning_bridge import drain_outbox
+from tessera_agent.provenance_client import DeliveryResult
 from tessera_control.a2a_store import A2AStore, PeerConflict, PeerNotFound
 
 
@@ -82,6 +84,33 @@ def test_cancel_proof_frozen_once_and_no_model_or_compute_claim(tmp_path):
     assert record["causation_id"] == "submit_message"
     assert items[-1]["envelope"]["grant_proof"]["expected_epoch"] == 1
     assert items[-1]["envelope"]["links"]["reasoning_exercised"] is False
+
+
+def test_rejected_records_do_not_starve_later_ones_in_bounded_passes(tmp_path):
+    store = A2AStore(tmp_path / "peer.sqlite")
+    task = store.send("tenant", "sender", "submit_message", envelope(), provenance_origin=ORIGIN)
+    store.cancel("tenant", "sender", task["id"], provenance_origin=ORIGIN)
+    order = [
+        item["envelope"]["record"]["record_id"]
+        for item in store.provenance_outbox("tenant", "sender", task["id"])
+    ]
+    seen = []
+
+    class Rejecting:
+        def append(self, project, record, proof, *, idempotency_key):
+            seen.append(record["record_id"])
+            return DeliveryResult("rejected", "collector_rejected", record["record_id"], 409)
+
+    mapping = {
+        "tenant": "tenant",
+        "sender_id": "sender",
+        "task_id": task["id"],
+        "project_id": "project",
+    }
+    for _ in range(4):
+        summary = drain_outbox(store, mapping, Rejecting(), limit=1)
+    assert seen == [*order, order[0]]  # causal first pass, then the oldest again
+    assert summary["pending"] == 3
 
 
 def test_outbox_failure_rolls_back_task_event_and_idempotency(tmp_path, monkeypatch):

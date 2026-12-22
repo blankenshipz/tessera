@@ -18,8 +18,9 @@ the requested start; the previous window holds them with their true dates).
 The API key is a secret: it is a query parameter on the request only, and never part of a
 payload reference, a public config, an error, a report or a log line (``httpx``/``httpcore``
 records are redacted while a request runs). Errors are fixed text. Requests are spaced at
-least 0.5 s apart (FRED allows 120 per minute). Network access goes through an injectable
-``httpx.Client`` so tests never touch the network.
+least 0.5 s apart across the process (FRED allows 120 per minute). A transport error or HTTP
+408, 429 or 5xx is retried a few times with backoff, honouring ``Retry-After``. Network access
+goes through an injectable ``httpx.Client`` so tests never touch the network.
 """
 
 from __future__ import annotations
@@ -38,15 +39,18 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from tessera_control.connector_kit import (
+    VENDOR_RETRY,
     Connector,
     ConnectorError,
     ConnectorLimits,
     FetchContext,
     Observation,
     RawPayload,
+    limiter_for,
     redacted_http_logs,
+    send_with_retry,
 )
-from tessera_control.dated_rows import format_utc, parse_utc
+from tessera_control.dated_rows import MAX_KEY_TEXT, format_utc, parse_utc
 
 __all__ = ["FredAlfredConnector", "FredRequest", "vintage_known_at", "vintage_windows"]
 
@@ -64,7 +68,12 @@ LATEST_REALTIME = "9999-12-31"
 CHICAGO = ZoneInfo("America/Chicago")  # the St. Louis Fed's real-time dates are US Central
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _KEY = re.compile(r"^[a-z0-9]{32}$")
-SeriesId = Annotated[str, StringConstraints(pattern=r"^[A-Z0-9][A-Z0-9_.]{0,63}$")]
+ENTITY_PREFIX = "fred:"
+# The entity is the prefix and the id, so an id can never outgrow a dated-row key.
+MAX_SERIES_CHARS = min(64, MAX_KEY_TEXT - len(ENTITY_PREFIX))
+SeriesId = Annotated[
+    str, StringConstraints(pattern=rf"^[A-Z0-9][A-Z0-9_.]{{0,{MAX_SERIES_CHARS - 1}}}$")
+]
 
 
 def vintage_known_at(realtime_start: str, retrieved_at: str) -> str:
@@ -157,7 +166,8 @@ class FredAlfredConnector(Connector):
         self._client = client
         self._sleep = sleep
         self._monotonic = monotonic
-        self._last_request: float | None = None
+        self._limiter = limiter_for(sleep, monotonic)
+        self.vendor_responses = 0
 
     def __repr__(self) -> str:  # never show the key
         return f"FredAlfredConnector(base_url={self.base_url!r})"
@@ -255,6 +265,19 @@ class FredAlfredConnector(Connector):
             "vintage dates"
         )
 
+    def _count_response(self) -> None:
+        self.vendor_responses += 1
+
+    def _send(self, client: httpx.Client, url: str, query: Mapping[str, str]) -> httpx.Response:
+        # httpx logs each request URL, and the URL carries the key: redact it there.
+        with redacted_http_logs((self._api_key,)):
+            return client.get(
+                url,
+                params={**query, "api_key": self._api_key},
+                headers={"Accept": "application/json"},
+                timeout=self.timeout_seconds,
+            )
+
     def _get(
         self,
         client: httpx.Client,
@@ -262,21 +285,17 @@ class FredAlfredConnector(Connector):
         *,
         endpoint: str = "fred/series/observations",
     ) -> bytes:
-        if self._last_request is not None:
-            wait = self.min_interval_seconds - (self._monotonic() - self._last_request)
-            if wait > 0:
-                self._sleep(wait)
-        self._last_request = self._monotonic()
         url = f"{self.base_url}/{endpoint}"
         try:
-            # httpx logs each request URL, and the URL carries the key: redact it there.
-            with redacted_http_logs((self._api_key,)):
-                response = client.get(
-                    url,
-                    params={**query, "api_key": self._api_key},
-                    headers={"Accept": "application/json"},
-                    timeout=self.timeout_seconds,
-                )
+            response = send_with_retry(
+                lambda: self._send(client, url, query),
+                host=urlsplit(self.base_url).netloc,
+                limiter=self._limiter,
+                min_interval_seconds=self.min_interval_seconds,
+                policy=VENDOR_RETRY,
+                on_response=self._count_response,
+                sleep=self._sleep,
+            )
         except httpx.HTTPError as failure:
             # Fixed text: an httpx error can carry the URL, and the URL carries the key.
             raise ConnectorError(f"FRED request failed: {type(failure).__name__}") from None
@@ -339,7 +358,7 @@ def _document(content: bytes) -> dict[str, Any]:
 
 
 def _series_of(reference: str) -> str:
-    match = re.search(r"[?&]series_id=([A-Z0-9_.]{1,64})(&|$)", reference)
+    match = re.search(rf"[?&]series_id=([A-Z0-9_.]{{1,{MAX_SERIES_CHARS}}})(&|$)", reference)
     if not match:
         raise ConnectorError("FRED payload reference names no series")
     return match.group(1)
@@ -386,7 +405,7 @@ def _observation(series: str, row: Any, retrieved_at: str) -> Observation:
         except ValueError:
             raise ConnectorError(f"a FRED observation for {series} is not a number") from None
     return Observation(
-        entity=f"fred:{series}",
+        entity=f"{ENTITY_PREFIX}{series}",
         field="value",
         event_time=f"{day}T00:00:00Z",
         value=number,

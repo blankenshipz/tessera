@@ -11,17 +11,22 @@ The data API, the connector kit and admission keep working on local files exactl
   remote object must be a byte prefix of the local file (same sha256 over that prefix), and
   the replace is conditional on its ETag, so a diverged or concurrently changed remote fails
   closed instead of being overwritten;
+* **has_log** asks R2 only when there is no local log, with one short request (no retry). The
+  process remembers the answer, or the failure, for ``PROBE_TTL`` seconds, so repeated
+  connector listings do not wait for an R2 outage each time; ``sync_connector`` and a pulled
+  log forget it. Another instance's first sync can therefore go unseen for that long;
 * **publish_cut** (after a cut): every cut file and an ``_index.json`` of their sha256s are
   created write-once; an existing object with a different digest fails closed.
 
-**Licensed data never goes through this provider.** Before any request, ``sync_connector``
-and the read-through of a log or custody directory refuse a connector whose declared licence
-label (``Connector.licence_label``) is licensed or cannot be classified, and ``publish_cut``
-refuses a cut whose manifest is missing, names no source, or names a licensed,
-unclassifiable or unreadable source; a pulled cut is checked the same way before it is
-written locally. ``has_log`` (remote HEAD) and ``verify_connector`` (remote GET) apply the
-same connector check before any request. Licensed data is placed only
-through ``platform.artifacts`` under an owner-approved licence policy.
+**Licensed data never goes through this provider: it stays local.** A connector whose
+declared licence label (``Connector.licence_label``) is licensed or cannot be classified is
+local-only: ``has_log``, ``log`` and ``custody`` answer from the working copy, and
+``sync_connector`` and ``verify_connector`` answer ``{"skipped": "licensed_local_only"}``, all
+without a request. ``publish_cut`` skips a cut whose manifest names such a source in the same
+way, and refuses a cut whose manifest is missing, unreadable or names no source (nothing is
+known about its rows). A pulled cut must name only unlicensed sources before it is written
+locally. Licensed data is placed only through ``platform.artifacts`` under an owner-approved
+licence policy.
 
 Key layout (deterministic, opaque, no secrets)::
 
@@ -39,6 +44,9 @@ import os
 import re
 import shutil
 import tempfile
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +64,16 @@ _FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA = re.compile(r"^[a-f0-9]{64}$")
 JOURNALS = (INGEST_JOURNAL, RAW_INDEX)
 LICENSED_REFUSAL = "licensed data is placed only through platform.artifacts"
+SKIPPED_LICENSED = "licensed_local_only"
+PROBE_TTL = 60.0  # seconds a ``has_log`` answer or failure is remembered
+PROBE_TIMEOUT = 5.0  # seconds; ``has_log`` makes one attempt
+
+# Process-wide, because the data API opens the storage again for every request. Keyed by the
+# client's identity, the prefix, the local root and the connector; the value is the monotonic
+# expiry and the answer, or the failure to raise again.
+_Probe = tuple[float, "bool | R2StorageError"]
+_PROBES: dict[tuple[str, str, str, str], _Probe] = {}
+_PROBES_LOCK = threading.Lock()
 
 
 def _connector_is_unlicensed(connector_id: str) -> bool:
@@ -68,31 +86,31 @@ def _connector_is_unlicensed(connector_id: str) -> bool:
     return not is_licensed_label(label)
 
 
-def _cut_sources_unlicensed(manifest: Path) -> bool:
-    """True only when the cut manifest names at least one source and every source is
-    unlicensed and classifiable. No manifest, no ``sources`` key, an empty ``sources`` list
-    (a cut written through the library API with ``sources=()``, or an older cut), an
-    unreadable or malformed manifest: False (fail closed, nothing is known about the rows)."""
+def _cut_is_licensed(manifest: Path) -> bool | None:
+    """False when every source the cut manifest names is unlicensed, True when one is
+    licensed or unclassifiable. None when nothing is known about the rows: no manifest, an
+    unreadable or malformed one, no ``sources`` key or an empty list (a cut written through
+    the library API with ``sources=()``, or an older cut)."""
     if not manifest.is_file():
-        return False
+        return None
     try:
         document = json.loads(manifest.read_bytes())
     except (OSError, ValueError):
-        return False
-    if not isinstance(document, dict):
-        return False
-    sources = document.get("sources")
+        return None
+    sources = document.get("sources") if isinstance(document, dict) else None
     if not isinstance(sources, list) or not sources:
-        return False
+        return None
+    named = []
     for source in sources:
         if not isinstance(source, dict):
-            return False
+            return None
         cid, label = source.get("connector_id"), source.get("licence_label")
-        if not isinstance(cid, str) or not isinstance(label, str) or is_licensed_label(label):
-            return False
-        if not _connector_is_unlicensed(cid):
-            return False
-    return True
+        if not isinstance(cid, str) or not isinstance(label, str):
+            return None
+        named.append((cid, label))
+    return any(
+        is_licensed_label(label) or not _connector_is_unlicensed(cid) for cid, label in named
+    )
 
 
 def _sha(content: bytes) -> str:
@@ -109,8 +127,16 @@ def _write_atomic(path: Path, content: bytes) -> None:
 class R2DatedDataStorage(LocalDatedDataStorage):
     provider_id = "cloudflare.r2"
 
-    def __init__(self, root: str | Path, client: R2Client, prefix: str = ""):
+    def __init__(
+        self,
+        root: str | Path,
+        client: R2Client,
+        prefix: str = "",
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ):
         super().__init__(root)
+        self._clock = clock
         self.client = client
         self.prefix = prefix.strip("/")
 
@@ -133,27 +159,55 @@ class R2DatedDataStorage(LocalDatedDataStorage):
 
     # -- DatedDataStorage (read-through) -----------------------------------------------------
 
-    def _require_unlicensed(self, op: str, connector_id: str) -> None:
-        if not _connector_is_unlicensed(connector_id):
-            raise R2StorageError(op, connector_id, LICENSED_REFUSAL)
-
     def log(self, connector_id: str) -> DatedRowLog:
         path = self.root / "logs" / self._connector(connector_id) / "rows.jsonl"
-        if not path.exists():
-            self._require_unlicensed("pull", connector_id)
+        if not path.exists() and _connector_is_unlicensed(connector_id):
             if self.client.head(self._log_key(connector_id)) is not None:
                 _write_atomic(path, self.client.get(self._log_key(connector_id)))
+                self._forget_probe(connector_id)
         return super().log(connector_id)
 
     def has_log(self, connector_id: str) -> bool:
         if super().has_log(connector_id):
             return True
-        self._require_unlicensed("head", connector_id)
-        return self.client.head(self._log_key(connector_id)) is not None
+        if not _connector_is_unlicensed(connector_id):
+            return False  # licensed or unclassifiable: no request, nothing is off-box by policy
+        return self._probe_log(connector_id)
+
+    def _probe_key(self, cid: str) -> tuple[str, str, str, str]:
+        return (self.client.identity(), self.prefix, str(self.root), cid)
+
+    def _probe_log(self, cid: str) -> bool:
+        """Whether R2 holds the log, from the last ``PROBE_TTL`` seconds when known."""
+        cache_key = self._probe_key(cid)
+        with _PROBES_LOCK:
+            expires, answer = _PROBES.get(cache_key, (float("-inf"), False))
+        if self._clock() >= expires:
+            try:
+                info = self.client.head(self._log_key(cid), attempts=1, timeout=PROBE_TIMEOUT)
+                answer = info is not None
+            except R2StorageError as failure:
+                answer = failure
+            with _PROBES_LOCK:
+                _PROBES[cache_key] = (self._clock() + PROBE_TTL, answer)
+        if isinstance(answer, R2StorageError):
+            # A new error each time: a cached one would collect every caller's traceback.
+            raise R2StorageError(
+                answer.op,
+                answer.key,
+                answer.why,
+                s3_code=answer.s3_code,
+                retryable=answer.retryable,
+            )
+        return answer
+
+    def _forget_probe(self, cid: str) -> None:
+        with _PROBES_LOCK:
+            _PROBES.pop(self._probe_key(cid), None)
 
     def custody(self, connector_id: str) -> RawCustody:
         directory = self.root / "custody" / self._connector(connector_id)
-        if not directory.exists():
+        if not directory.exists() and _connector_is_unlicensed(connector_id):
             self._pull_custody(connector_id, directory)
         return super().custody(connector_id)
 
@@ -164,7 +218,6 @@ class R2DatedDataStorage(LocalDatedDataStorage):
         return directory
 
     def _pull_custody(self, cid: str, directory: Path) -> None:
-        self._require_unlicensed("pull", cid)
         present = {n: self.client.head(self._custody_key(cid, n)) for n in JOURNALS}
         if not any(present.values()):
             return
@@ -192,7 +245,7 @@ class R2DatedDataStorage(LocalDatedDataStorage):
             for name, digest in files.items():
                 content = self.client.get(self._cut_key(cut_id, name), expected_sha256=digest)
                 (staging / name).write_bytes(content)
-            if not _cut_sources_unlicensed(staging / CUT_MANIFEST):
+            if _cut_is_licensed(staging / CUT_MANIFEST) is not False:
                 raise R2StorageError("pull", cut_id, LICENSED_REFUSAL)
             os.replace(staging, directory)
         except BaseException:
@@ -267,9 +320,17 @@ class R2DatedDataStorage(LocalDatedDataStorage):
 
     def sync_connector(self, connector_id: str) -> dict[str, Any]:
         """Push one connector's custody and row log. Order: blobs, journals, log, so a
-        remote journal or log never references bytes the remote does not hold."""
+        remote journal or log never references bytes the remote does not hold. A no-op for a
+        licensed or unclassifiable connector."""
         cid = self._connector(connector_id)
-        self._require_unlicensed("sync", cid)
+        if not _connector_is_unlicensed(cid):
+            return {"skipped": SKIPPED_LICENSED}
+        try:
+            return self._sync(cid)
+        finally:  # a failed sync may have written the log too
+            self._forget_probe(cid)
+
+    def _sync(self, cid: str) -> dict[str, Any]:
         stats = {"objects_written": 0, "bytes_written": 0}
         directory = self.root / "custody" / cid
         index_path = directory / RAW_INDEX
@@ -303,7 +364,10 @@ class R2DatedDataStorage(LocalDatedDataStorage):
 
     def publish_cut(self, cut_id: str) -> dict[str, Any]:
         directory = super().cut_directory(cut_id)
-        if not _cut_sources_unlicensed(directory / CUT_MANIFEST):
+        licensed = _cut_is_licensed(directory / CUT_MANIFEST)
+        if licensed:
+            return {"skipped": SKIPPED_LICENSED}
+        if licensed is None:
             raise R2StorageError("publish", cut_id, LICENSED_REFUSAL)
         stats = {"objects_written": 0, "bytes_written": 0}
         files = []
@@ -320,9 +384,11 @@ class R2DatedDataStorage(LocalDatedDataStorage):
         return {"provider": self.provider_id, **stats, "index_sha256": _sha(index)}
 
     def verify_connector(self, connector_id: str) -> dict[str, Any]:
-        """Hashed read of the remote log, compared with the local working copy."""
+        """Hashed read of the remote log, compared with the local working copy. Skipped for
+        a licensed or unclassifiable connector, which has no remote copy."""
         cid = self._connector(connector_id)
-        self._require_unlicensed("verify", cid)
+        if not _connector_is_unlicensed(cid):
+            return {"provider": self.provider_id, "skipped": SKIPPED_LICENSED}
         remote = self.client.get(self._log_key(cid))
         local_path = self.root / "logs" / cid / "rows.jsonl"
         local = local_path.read_bytes() if local_path.exists() else b""

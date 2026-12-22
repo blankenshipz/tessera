@@ -18,6 +18,7 @@ generic placeholder: `/etc/tessera` (configuration), `/var/lib/tessera` (state),
 | `tessera.target` | groups the four services |
 | `tessera-health-check@.service` + `tessera-health-check-*.timer` | optional freshness probes |
 | `tessera-renew-agents.service` + `tessera-renew-agents.timer` | `tessera agent renew-host AGENT`: every 8 h, renews the agent credential of the principal bound to a live agent's name in place, at most 24 h ahead and never past seven days after issue ([ADR 0337](../../docs/decisions/0337-host-bound-agent-credential-renewal.md)); owner header via `LoadCredential=`, prints ids and the expiry only; references in `/etc/tessera/renew-agents.env` |
+| `tessera-stage-output-placement.service` + `tessera-stage-output-placement.timer` | `tessera storage placement-run`: hourly, one bounded run that copies succeeded stage outputs to the private `artifact_large` bucket profile and reads them back (admission marker `/etc/tessera/stage-output-placement.admitted` required, not in the target). Do not admit it on a live host before retention reads backup format 3 ([platform storage](../../docs/platform-storage.md#scheduled-stage-output-placement)) |
 
 The executor and guardian are also installed as the console scripts
 `tessera-salad-executor` and `tessera-salad-guardian` (the guardian still needs

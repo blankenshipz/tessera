@@ -61,11 +61,14 @@ no row and is never stored as zero.
 | Daily `open/high/low/close` | `{date}T00:00:00Z` (date label) | 20:00 New York on that date | Daily volume counts extended-hours trades, so the day isn't complete at 16:00 |
 | `volume`, `vwap`, `transactions` (day and minute) | same | min(download, day end + 28 days) | The feed revises these for about two trading weeks; 15 trading days are refetched nightly (§1) |
 | `dividend`, `dividend_type`, `split` | same | min(download, day end + 90 days) | Corrections run for 90 days (§6) |
+| `split.provisional`, `dividend.provisional`, `dividend_type.provisional`, `volume.provisional`, `vwap.provisional` | same | bar close | Separate keys beside the settled rows; `basis` is `provisional_observed` (downloaded within 36 h of the close) or `provisional_backfilled` |
 | `adj_*` (per-security files) | same | download time | Each row is adjusted for every **later** action (§4); a backtest must not see them early |
 | `adj_*` in `day_by_date` | not stored | n/a | Equal to the raw columns by design (§1) |
 | Minute OHLC | minute start (UTC) | minute start + 60 s | Bar close |
 | Minute `event` marker | 00:00 New York | rule for event columns | Not a priced observation |
 | Manifest metadata, `symbols.csv` | day / 2003-10-01 anchor | download time | Only known once the file is fetched |
+
+A row dated before `COVERAGE_START` (2003-10-01) halts its file, whatever the window.
 
 A bar not finished at download time is never stored early: the archive refuses the ingest,
 and HTTP sync drops it by default (`unfinished_bars: refuse` is available).
@@ -159,7 +162,32 @@ and HTTP sync drops it by default (`unfinished_bars: refuse` is available).
   "trading.historicaldata.archive": {"settings": {"local_root": "/srv/historicaldata"}}}}
 ```
 
-## 7. Tests and checks
+## 7. Returns and the corporate-action audit
+
+`returns.py`: `gross_return = (close * share_multiplier + dividend) / prev_close`;
+`event_factor = share_multiplier * prev_close / (prev_close - dividend)`, times `d / n` for
+`ADJ:SPIN:n:d`; `audit_factor = event_factor * close / prev_close`, the `adj_close` ratio the
+vendor's method implies. For MSFT 2004-11-15 they are 1.01668, 1.11454 and 1.01859.
+
+`integrity.py`, per lifecycle and consecutive priced days, with
+`f_t = (adj_close_t / adj_close_{t-1}) / (close_t / close_{t-1})`:
+
+| Code | When | Excluded |
+|---|---|---|
+| `ca_unexplained` | `f_t` is more than 2 % from 1 with no split, cash dividend or `ADJ:SPIN` | yes |
+| `ca_ratio_mismatch` | `event_factor` is more than 2 % from `f_t` | yes |
+| `ca_unverifiable` | the event has no computable factor (`ADJ:UNKNOWN`, `CUR:XXX`, dividend at or above the prior close), so `total_return` refuses the day too | yes |
+| `ca_unadjusted_drop` | raw return at or below -33 % or at or above +50 %, no event, `f_t` near 1 | no |
+| `ca_basis_mixed`, `ca_not_checked` | the two `adj_close` values come from different downloads, or one is missing | counted only |
+
+A label is `settled` when `day + 90 d <= as_of`. Before that it is `provisional` and may be frozen
+only on a clean check. Clean means checked with no finding, so a skipped day and a reported
+`ca_unadjusted_drop` (which looks exactly like a split not entered yet) both wait.
+
+## 8. Tests and checks
+
+* `tests/test_hdnet_provisional_stamps.py`, `tests/test_hdnet_total_return.py` and
+  `tests/test_hdnet_ca_integrity.py` cover provisional rows, returns and the audit.
 
 * `tests/test_trading_historicaldata.py`: 53 tests, all mocked (`httpx.MockTransport`,
   synthetic fixtures in the exact published layout, CRLF), with no network.

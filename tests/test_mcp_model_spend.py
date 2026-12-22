@@ -80,14 +80,15 @@ def test_the_project_and_window_are_passed_and_validated(tmp_path):
 
 
 def test_registration_follows_the_live_scope_and_fails_closed(tmp_path):
-    assert mcp_server._has_model_spend_scope(_client(tmp_path, []))
-    assert not mcp_server._has_model_spend_scope(_client(tmp_path, [], actions=("campaign:read",)))
+    assert mcp_server._live_actions(_client(tmp_path, [])) & mcp_server.MODEL_SPEND_ACTIONS
+    other = mcp_server._live_actions(_client(tmp_path, [], actions=("campaign:read",)))
+    assert not other & mcp_server.MODEL_SPEND_ACTIONS
 
     def broken(request):
         raise httpx.ConnectError("down")
 
     failing = ControlClient(_client(tmp_path, []).config, httpx.MockTransport(broken))
-    assert not mcp_server._has_model_spend_scope(failing)
+    assert mcp_server._live_actions(failing) == frozenset()
 
 
 def test_the_command_line_flag_is_plumbed(tmp_path, monkeypatch):
@@ -110,8 +111,6 @@ def test_the_command_line_flag_is_plumbed(tmp_path, monkeypatch):
     monkeypatch.setenv("TESSERA_AGENT_DESTINATION", "dest")
     monkeypatch.setattr(mcp_server, "create_server", fake_create)
     monkeypatch.setattr(mcp_server, "_live_actions", lambda client: frozenset())
-    monkeypatch.setattr(mcp_server, "_has_provider_trust_scope", lambda client: False)
-    monkeypatch.setattr(mcp_server, "_has_model_spend_scope", lambda client: False)
     assert main(["--model-spend-tools"]) == 0
     assert built[-1].get("model_spend_tools") is True
     assert main([]) == 0
@@ -189,8 +188,6 @@ def test_the_resolve_flag_is_plumbed_and_makes_a_resolve_only_server(tmp_path, m
     monkeypatch.setenv("TESSERA_AGENT_DESTINATION", "dest")
     monkeypatch.setattr(mcp_server, "create_server", fake_create)
     monkeypatch.setattr(mcp_server, "_live_actions", lambda client: pytest.fail("no scope read"))
-    monkeypatch.setattr(mcp_server, "_has_provider_trust_scope", lambda client: False)
-    monkeypatch.setattr(mcp_server, "_has_model_spend_scope", lambda client: False)
     assert main(["--model-spend-resolve-tool"]) == 0
     assert built[-1].get("model_spend_resolve_tool") is True
     assert built[-1]["campaign_tools"] is False  # a resolve-only server exposes no campaign tools

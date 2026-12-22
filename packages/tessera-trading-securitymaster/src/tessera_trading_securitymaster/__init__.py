@@ -80,3 +80,22 @@ __all__ = [
 from .identity_feed import IdentityGuard, IdentityRefused, exclusions  # noqa: E402
 
 __all__ += ["IdentityGuard", "IdentityRefused", "exclusions"]
+
+# The graduation measurement (it reports; the label above stays experimental).
+from .calibration import (  # noqa: E402
+    CalibrationError,
+    CalibrationSample,
+    CalibrationThresholds,
+    calibration_report,
+    load_sample,
+    resolve_sample,
+)
+
+__all__ += [
+    "CalibrationError",
+    "CalibrationSample",
+    "CalibrationThresholds",
+    "calibration_report",
+    "load_sample",
+    "resolve_sample",
+]

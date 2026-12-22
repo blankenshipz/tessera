@@ -58,7 +58,8 @@ worker credential is being rejected), and 1 otherwise.
 - **Credential errors:** exit 3 produces long backoff and `credential_backoff`.
   Renew the same credential before expiry or enroll a fresh one and replace the
   0600 file ([expiry and renewal](installation.md#credential-expiry-interruption-and-recovery)).
-  Unattended renewal is not implemented.
+  The development worker has no unattended renewal; the timer in
+  [deploy/executor](../deploy/executor/README.md) renews a stable executor enrollment only.
 - **Choosing a subcommand:** `development-run` handles one grant and is not suited
   to a restarting service. `development-poll` loops over pending grants for one
   worker credential; it is provided by the grant poller, and the unit files need

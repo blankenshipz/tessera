@@ -62,6 +62,7 @@ from .campaign_models import (
     ApproveCampaign,
     CancelCampaign,
     SubmitCampaign,
+    candidate_path,
     normalize,
     parse_spec,
     parse_spec_json,
@@ -73,6 +74,7 @@ from .campaign_models import (
     topological_order,
 )
 from .campaign_pending_approval import pending_human_approval
+from .campaign_problems import Refusals, request_refusal
 from .campaign_read_scope import may_read, own_clause, reads_every_campaign
 from .campaign_receipt_read import load_verified_receipt
 from .campaign_remeasure import CampaignRemeasure
@@ -152,10 +154,8 @@ def _runner_hold_detail(
     )
 
 
-def _invalid(error: ValidationError) -> StoreError:
-    first = error.errors()[0] if error.errors() else {}
-    location = ".".join(str(part) for part in first.get("loc", ()))[:200]
-    return StoreError(f"Invalid campaign request: {location}: {str(first.get('msg', ''))[:200]}")
+def _invalid(error: ValidationError, body: Any = None) -> StoreError:
+    return request_refusal(error, body)
 
 
 def infra_retry_policy(spec: Any) -> list[dict[str, Any]]:
@@ -219,6 +219,22 @@ def _normal_upstream_outputs(normal: Any) -> Any:
         return [(path, outputs[path]) for path in paths]
 
     return find
+
+
+def _with_upstream(normal: Any, key: str) -> set[str]:
+    """``key`` and every stage it reads from, directly or through other stages."""
+    reads = {
+        stage.key: {item.stage for item in stage.inputs if item.kind == "stage"}
+        for stage in normal.stages
+    }
+    found: set[str] = set()
+    pending = [key]
+    while pending:
+        current = pending.pop()
+        if current not in found:
+            found.add(current)
+            pending.extend(reads.get(current, ()))
+    return found
 
 
 class LicenseRefused(Conflict):
@@ -567,43 +583,159 @@ class CampaignStore(
         project_id: str,
         spec: Any,
         campaign_id: str | None = None,
+        found: Refusals | None = None,
     ) -> None:
+        """Check a parsed spec against the control plane.
+
+        Raises the first refusal, or with a collecting ``found`` records every one there. The
+        order is the same either way. A check that needs a stage's inputs is not run for a
+        stage where one did not resolve (or that reads such a stage): it could only repeat it."""
+        found = Refusals(collect=False) if found is None else found
         # ADR 0192: a module pin must match the live registry (submit, approve, delegated
         # approve and standing start all pass here) and the as-of check must hold.
-        check_spec_module(spec)
+        found.run("module_pin_refused", "module_digest", check_spec_module, spec)
         required = pinned_required_checks(spec)
-        check_spec_availability(connection, spec, required)
+        found.run(
+            "availability_refused", "spec", check_spec_availability, connection, spec, required
+        )
         # ADR 0194: bound experiments must be locked and current (unless allowed).
-        check_spec_experiments(connection, spec)
+        found.run("experiment_refused", "experiments", check_spec_experiments, connection, spec)
         # Fail closed on every other required check (unknown or unverifiable refuses).
-        check_required_checks(connection, spec, required)
+        for check in required:
+            found.run(
+                "required_check_refused",
+                "module_id",
+                check_required_checks,
+                connection,
+                spec,
+                (check,),
+            )
         normal = normalize(spec)
         # ADR 0060: every approved candidate passes the checks the stage's own provider does,
         # here and again whenever the runner places the stage.
-        candidates = [item for stage in normal.stages for item in placement_candidates(stage)]
         providers: dict[tuple[str, str], Any] = {}
-        for stage in candidates:
+        for index, stage in enumerate(normal.stages):
+            for position, candidate in enumerate(placement_candidates(stage)):
+                self._check_candidate(
+                    connection,
+                    live,
+                    project_id,
+                    normal,
+                    candidate,
+                    candidate_path(index, position),
+                    providers,
+                    found,
+                )
+        if normal.worker_principal_id is not None:
+            found.run(
+                "worker_refused",
+                "worker_principal_id",
+                self._check_worker,
+                connection,
+                live,
+                project_id,
+                normal.worker_principal_id,
+            )
+        digest = provider_trust.current_policy(connection).digest
+        project = {"org_id": live["org_id"], "project_id": project_id}
+        admission = {"spec": normal, "scope": (live["org_id"], project_id)}
+        unresolved: set[str] = set()
+        for index, stage in enumerate(normal.stages):
+            at = f"stages[{index}]"
+            for position, source in enumerate(stage.inputs):
+                if not found.run(
+                    "input_refused",
+                    f"{at}.inputs[{position}]",
+                    self._check_input,
+                    connection,
+                    live,
+                    project,
+                    source,
+                ):
+                    unresolved.add(stage.key)
+            if unresolved and unresolved & _with_upstream(normal, stage.key):
+                continue
+            found.run(
+                "code_input_refused",
+                f"{at}.code_input",
+                self._check_code_input,
+                connection,
+                stage,
+            )
+            found.run(
+                "build_context_refused",
+                f"{at}.build",
+                self._check_build_context,
+                connection,
+                stage,
+            )
+            for position, candidate in enumerate(placement_candidates(stage)):
+                provider = providers.get((stage.key, candidate.provider))
+                if provider is None:
+                    continue  # refused above as unknown
+                found.run(
+                    "input_not_admitted",
+                    candidate_path(index, position),
+                    self.check_stage_inputs,
+                    connection,
+                    candidate,
+                    provider,
+                    digest,
+                    **admission,
+                )
+            for position, provider_id in enumerate(stage.retry.reroute_providers):
+                # Every provider an infrastructure retry may move to is checked as the stage's
+                # own is, at submit and approval (ADR 0058, ADR 0047).
+                found.run(
+                    "reroute_refused",
+                    f"{at}.retry.reroute_providers[{position}]",
+                    self.check_reroute,
+                    connection,
+                    project_id,
+                    stage,
+                    provider_id,
+                    digest,
+                    **admission,
+                )
+        found.run(
+            "holdout_refused",
+            "stages",
+            self._check_unclaimed,
+            connection,
+            project_id,
+            spec,
+            campaign_id,
+        )
+
+    def _check_candidate(
+        self,
+        connection: sqlite3.Connection,
+        live: dict[str, Any],
+        project_id: str,
+        normal: Any,
+        stage: Any,
+        at: str,
+        providers: dict[tuple[str, str], Any],
+        found: Refusals,
+    ) -> None:
+        """One placement candidate of a stage against its provider (not its inputs)."""
+
+        def registered() -> None:
             try:
-                provider = providers[stage.key, stage.provider] = stage_provider(stage.provider)
+                providers[stage.key, stage.provider] = stage_provider(stage.provider)
             except KeyError:
                 raise Conflict(
                     f"Stage {stage.key!r} names unknown compute provider {stage.provider!r}."
                 ) from None
+
+        def scratch() -> None:
             if stage.scratch_bytes is not None and not getattr(provider, "grants_scratch", False):
                 raise Conflict(
                     f"Stage {stage.key!r}: provider {stage.provider!r} does not grant a "
                     "scratch request (scratch_bytes applies to worker-grant CPU providers)."
                 )
-            provider.check_stage(connection, project_id, stage)
-            check_contract = getattr(provider, "check_adapted_input", None)
-            if check_contract is not None:
-                check_contract(
-                    connection,
-                    stage,
-                    self.adapter_entries(connection, live, project_id),
-                    _normal_upstream_outputs(normal),
-                )
-            self.check_grant_lifetime(provider, stage)
+
+        def narrowing() -> None:
             try:
                 provider_trust.check_narrowing(
                     stage.provider,
@@ -613,49 +745,59 @@ class CampaignStore(
                 )
             except ValueError as error:
                 raise Conflict(f"Stage {stage.key!r}: {error}") from None
-        if normal.worker_principal_id is not None:
-            self._check_worker(connection, live, project_id, normal.worker_principal_id)
-        digest = provider_trust.current_policy(connection).digest
-        project = {"org_id": live["org_id"], "project_id": project_id}
-        for stage in normal.stages:
-            for source in stage.inputs:
-                if source.kind == "artifact":
-                    resolve_artifact(connection, project, source)
-                if source.kind == "artifact_folder":
-                    resolve_artifact_folder(connection, project, source)
-                if source.kind != "snapshot":
-                    continue  # stage, public_artifact (ADR 0097): no snapshot admission
-                snapshot = SnapshotStore._snapshot(connection, live, source.snapshot_id)
-                if snapshot["project_id"] != project_id or snapshot["digest"] != source.digest:
-                    raise Conflict("Campaign input snapshot does not match its pinned digest.")
-                if (
-                    source.data_class == "public"
-                    and snapshot_data_class(connection, source.snapshot_id)["data_class"]
-                    != "public"
-                ):
-                    raise Conflict(
-                        "Campaign input snapshot is not recorded public (ADR 0039) "
-                        "and cannot be declared public."
-                    )
-            self._check_code_input(connection, stage)
-            self._check_build_context(connection, stage)
-            for candidate in placement_candidates(stage):
-                self.check_stage_inputs(
-                    connection,
-                    candidate,
-                    providers[stage.key, candidate.provider],
-                    digest,
-                    spec=normal,
-                    scope=(live["org_id"], project_id),
-                )
-            self._check_reroutes(
+
+        if not found.run("unknown_provider", f"{at}.provider", registered):
+            return
+        provider = providers[stage.key, stage.provider]
+        found.run("scratch_unsupported", f"{at.split('.')[0]}.scratch_bytes", scratch)
+        found.run("provider_refused_stage", at, provider.check_stage, connection, project_id, stage)
+        check_contract = getattr(provider, "check_adapted_input", None)
+        if check_contract is not None:
+            found.run(
+                "adapted_input_stale",
+                at,
+                check_contract,
                 connection,
-                project_id,
                 stage,
-                digest,
-                spec=normal,
-                scope=(live["org_id"], project_id),
+                self.adapter_entries(connection, live, project_id),
+                _normal_upstream_outputs(normal),
             )
+        found.run(
+            "grant_shorter_than_stage",
+            f"{at.split('.')[0]}.grant_ttl_seconds",
+            self.check_grant_lifetime,
+            provider,
+            stage,
+        )
+        found.run("send_classes_refused", f"{at.split('.')[0]}.send_classes", narrowing)
+
+    @staticmethod
+    def _check_input(
+        connection: sqlite3.Connection, live: dict[str, Any], project: dict[str, Any], source: Any
+    ) -> None:
+        """A pinned input names something of this project with the pinned digest and class."""
+        if source.kind == "artifact":
+            resolve_artifact(connection, project, source)
+        if source.kind == "artifact_folder":
+            resolve_artifact_folder(connection, project, source)
+        if source.kind != "snapshot":
+            return  # stage, public_artifact (ADR 0097): no snapshot admission
+        snapshot = SnapshotStore._snapshot(connection, live, source.snapshot_id)
+        if snapshot["project_id"] != project["project_id"] or snapshot["digest"] != source.digest:
+            raise Conflict("Campaign input snapshot does not match its pinned digest.")
+        if (
+            source.data_class == "public"
+            and snapshot_data_class(connection, source.snapshot_id)["data_class"] != "public"
+        ):
+            raise Conflict(
+                "Campaign input snapshot is not recorded public (ADR 0039) "
+                "and cannot be declared public."
+            )
+
+    @staticmethod
+    def _check_unclaimed(
+        connection: sqlite3.Connection, project_id: str, spec: Any, campaign_id: str | None
+    ) -> None:
         try:
             # ADR 0068: a sealed partition opens once per scope; a claimed one is refused here
             # as well as at the claim itself.
@@ -670,7 +812,7 @@ class CampaignStore(
                 # that run this check (validate, approved submissions, standing approvals; all
                 # intentional), the documented refusals are a 409 carrying the typed code.
                 # The plain-HTTP handler adds it for this marker only; ``sealed_partition``
-                # keeps its {detail} body.
+                # has no top-level code.
                 conflict.coded_refusal = True  # type: ignore[attr-defined]
             raise conflict from None
 
@@ -744,23 +886,6 @@ class CampaignStore(
                 f"{label} holds no file {stage.build['dockerfile']!r} to use as the Dockerfile."
             )
 
-    def _check_reroutes(
-        self,
-        connection: sqlite3.Connection,
-        project_id: str,
-        stage: Any,
-        digest: Any,
-        *,
-        spec: Any = None,
-        scope: tuple[str, str] | None = None,
-    ) -> None:
-        """Every provider an infrastructure retry may move to is checked as the stage's own
-        is, at submit and approval (ADR 0058, ADR 0047)."""
-        for provider_id in stage.retry.reroute_providers:
-            self.check_reroute(
-                connection, project_id, stage, provider_id, digest, spec=spec, scope=scope
-            )
-
     @staticmethod
     def check_reroute(
         connection: sqlite3.Connection,
@@ -823,13 +948,29 @@ class CampaignStore(
         ):
             return spec, set()
         value = spec.model_dump(mode="json")
-        resolved, used = resolve_image_refs(
-            connection, {"org_id": live["org_id"], "project_id": project_id}, value, predecessors
-        )
+        project = {"org_id": live["org_id"], "project_id": project_id}
+        try:
+            resolved, used = resolve_image_refs(connection, project, value, predecessors)
+        except StoreError:
+            # Refused: name every reference that is, one stage at a time.
+            found = Refusals()
+            for index, stage in enumerate(value["stages"]):
+                if stage.get("image_from"):
+                    found.run(
+                        "image_from_refused",
+                        f"stages[{index}].image_from",
+                        resolve_image_refs,
+                        connection,
+                        project,
+                        {"stages": [stage]},
+                        predecessors,
+                    )
+            found.raise_found()
+            raise
         try:
             return parse_spec(resolved), used
         except ValidationError as error:
-            raise _invalid(error) from None
+            raise _invalid(error, {"spec": resolved}) from None
 
     @staticmethod
     def _resolve_receipt_refs(
@@ -846,20 +987,39 @@ class CampaignStore(
             refuse_submitted_lineage(raw, allow_image_lineage=rerun)
         # ADR 0276: a preflight campaign's outputs are never another campaign's inputs (they
         # are short probe runs and can never be scored).
+        found = Refusals()
         for name, ident in sorted(predecessors.items()):
-            row = connection.execute(
-                "SELECT spec_json FROM campaigns WHERE id=? AND org_id=? AND project_id=?",
-                (ident, live["org_id"], project_id),
-            ).fetchone()
-            if row is not None and json.loads(row["spec_json"]).get("preflight_of") is not None:
-                raise Conflict(
-                    f"Predecessor {name!r} is a preflight campaign: its outputs cannot be used "
-                    "by another campaign."
-                )
+            found.run(
+                "preflight_output_input",
+                f"predecessors.{name}",
+                CampaignStore._check_predecessor,
+                connection,
+                live,
+                project_id,
+                name,
+                ident,
+            )
         value = spec.model_dump(mode="json")
-        resolved = resolve_receipt_refs(
-            connection, {"org_id": live["org_id"], "project_id": project_id}, value, predecessors
-        )
+        project = {"org_id": live["org_id"], "project_id": project_id}
+        try:
+            resolved = resolve_receipt_refs(connection, project, value, predecessors)
+        except StoreError:
+            # Refused: name every reference that is, one input at a time.
+            for index, stage in enumerate(value["stages"]):
+                for position, item in enumerate(stage.get("inputs", [])):
+                    if item.get("kind") == "receipt_output":
+                        found.run(
+                            "receipt_output_refused",
+                            f"stages[{index}].inputs[{position}]",
+                            resolve_receipt_refs,
+                            connection,
+                            project,
+                            {"stages": [{"key": stage["key"], "inputs": [item]}]},
+                            predecessors,
+                        )
+            found.raise_found()
+            raise
+        found.raise_found()
         # A predecessor must be named by some input or stage ``image_from``; one nothing
         # references is refused, whether or not another predecessor was used.
         referenced = set(used_predecessors) | {
@@ -868,14 +1028,92 @@ class CampaignStore(
             for item in stage.get("inputs", [])
             if item.get("kind") == "receipt_output" and item.get("predecessor") is not None
         }
-        if set(predecessors) - referenced:
-            raise Conflict("predecessors were given but no input references one.")
+        for name in sorted(set(predecessors) - referenced):
+            found.add(
+                "unused_predecessor",
+                f"predecessors.{name}",
+                Conflict("predecessors were given but no input references one."),
+            )
+        found.raise_found()
         if resolved == value:
             return spec
         try:
             return parse_spec(resolved)
         except ValidationError as error:
-            raise _invalid(error) from None
+            raise _invalid(error, {"spec": resolved}) from None
+
+    @staticmethod
+    def _check_predecessor(connection, live, project_id, name, ident) -> None:
+        row = connection.execute(
+            "SELECT spec_json FROM campaigns WHERE id=? AND org_id=? AND project_id=?",
+            (ident, live["org_id"], project_id),
+        ).fetchone()
+        if row is not None and json.loads(row["spec_json"]).get("preflight_of") is not None:
+            raise Conflict(
+                f"Predecessor {name!r} is a preflight campaign: its outputs cannot be used "
+                "by another campaign."
+            )
+
+    def _prepare_submission(self, connection, live, project_id, body, raw_spec, *, rerun=False):
+        """Everything submit decides about a request before it writes: who may submit, the exact
+        spec that would be stored and every check on it. ``validate_campaign_spec`` and
+        ``submit_campaign`` both call this and add no spec check of their own, so they cannot
+        differ. Returns ``(spec, its normal form)`` or raises a refusal carrying every problem.
+
+        A step that rewrites the spec (image and receipt references, the Salad adapter, the
+        heavy-stage candidate) refuses on its own: what follows reads its result. ``rerun`` is
+        a re-run's stored spec, which keeps its lineage records and is not defaulted again."""
+        self._project(connection, live, project_id)
+        self._require_action(connection, live, "campaign:submit")
+        if live["role"] not in {"human", "agent"}:
+            raise Forbidden("This credential cannot submit campaigns.")
+        # ADR 0076/0077: a Salad adapter request becomes the explicit candidate before the spec
+        # is digested; the identity for a spec without one.
+        # ADR 0215: a fresh Salad stage that leaves retry.infra_retries unset gets the Salad
+        # default written in before the digest; a re-run keeps its stored value.
+        submitted = body.spec if rerun else with_salad_infra_retry_default(body.spec)
+        # ADR 0123: image_from becomes the built image before expansion and the digest.
+        image_spec, used_predecessors = self._resolve_image_refs(
+            connection, live, project_id, submitted, body.predecessors
+        )
+        entries = self.adapter_entries(connection, live, project_id)
+        spec = expand_with_registered(image_spec, entries, tenant=(live["org_id"], project_id))
+        # ADR 0080: receipt_output references become pinned artifact inputs before the
+        # spec is digested, so approval binds the exact bytes and lineage.
+        spec = self._resolve_receipt_refs(
+            connection,
+            live,
+            project_id,
+            spec,
+            body.predecessors,
+            raw_spec,
+            used_predecessors,
+            rerun=rerun,
+        )
+        # ADR 0276: a preflight campaign's outputs never feed another campaign.
+        from .campaign_preflight import preflight_sources
+
+        found = Refusals()
+        preflights = set(preflight_sources(connection, live["org_id"], spec))
+        for index, stage in enumerate(spec.stages if preflights else ()):
+            for position, item in enumerate(stage.inputs):
+                if getattr(item, "campaign_id", None) in preflights:
+                    found.add(
+                        "preflight_output_input",
+                        f"stages[{index}].inputs[{position}]",
+                        Conflict(
+                            "An input pins an output of a preflight campaign: preflight outputs "
+                            "never feed another campaign."
+                        ),
+                    )
+        # ADR 0141: the operator's remote candidate for heavy stages, before the digest.
+        spec = heavy_remote.apply(self, connection, live, project_id, spec, entries)
+        normal = normalize(spec)
+        # About the credential, not the spec: refused at once.
+        smoke_credentials.check_submission(connection, live, normal)
+        self._check_references(connection, live, project_id, spec, found=found)
+        found.raise_found()
+        return spec, normal
 
     def submit_campaign(
         self,
@@ -891,67 +1129,32 @@ class CampaignStore(
     ) -> tuple[int, dict]:
         """``agent_run``: the submitting run's ``{run_id, root_run_id}`` when the agent loop
         commits the submit; recorded on the ``campaign.submitted`` event (``self_approval``)."""
+        command = self.submission_command(
+            project_id, payload, lineage=lineage, agent_run=agent_run, agent_recheck=agent_recheck
+        )
+        return self._mutate(
+            principal, key, "POST", f"/projects/{project_id}/campaigns", digest, command
+        )
+
+    def submission_command(
+        self, project_id, payload, *, lineage=None, agent_run=None, agent_recheck=None
+    ):
+        """The ``_mutate`` command that checks and stores one submission.
+
+        A wave runs several in one transaction (``campaign_wave.submit_wave``), so every
+        campaign passes exactly the checks of a single submit."""
         try:
             body = SubmitCampaign.model_validate(payload)
         except ValidationError as error:
-            raise _invalid(error) from None
+            raise _invalid(error, payload) from None
         raw_spec = payload.get("spec") if isinstance(payload, dict) else None
 
         def command(connection, live):
-            self._project(connection, live, project_id)
-            self._require_action(connection, live, "campaign:submit")
-            if live["role"] not in {"human", "agent"}:
-                raise Forbidden("This credential cannot submit campaigns.")
-            # ADR 0076/0077: a Salad adapter request becomes the explicit candidate before the spec
-            # is digested; the identity for a spec without one.
-            # ADR 0215: a fresh Salad stage that leaves retry.infra_retries unset gets the Salad
-            # default written in before the digest; a re-run keeps its stored value.
-            submitted = (
-                body.spec if lineage is not None else with_salad_infra_retry_default(body.spec)
+            spec, normal_spec = self._prepare_submission(
+                connection, live, project_id, body, raw_spec, rerun=lineage is not None
             )
-            # ADR 0123: image_from becomes the built image before expansion and the digest.
-            image_spec, used_predecessors = self._resolve_image_refs(
-                connection, live, project_id, submitted, body.predecessors
-            )
-            spec = expand_with_registered(
-                image_spec,
-                self.adapter_entries(connection, live, project_id),
-                tenant=(live["org_id"], project_id),
-            )
-            # ADR 0080: receipt_output references become pinned artifact inputs before the
-            # spec is digested, so approval binds the exact bytes and lineage.
-            spec = self._resolve_receipt_refs(
-                connection,
-                live,
-                project_id,
-                spec,
-                body.predecessors,
-                raw_spec,
-                used_predecessors,
-                rerun=lineage is not None,
-            )
-            # ADR 0276: a preflight campaign's outputs never feed another campaign.
-            from .campaign_preflight import preflight_sources
-
-            if preflight_sources(connection, live["org_id"], spec):
-                raise Conflict(
-                    "An input pins an output of a preflight campaign: preflight outputs never "
-                    "feed another campaign."
-                )
-            # ADR 0141: the operator's remote candidate for heavy stages, before the digest.
-            spec = heavy_remote.apply(
-                self,
-                connection,
-                live,
-                project_id,
-                spec,
-                self.adapter_entries(connection, live, project_id),
-            )
-            normal_spec = normalize(spec)
-            smoke_credentials.check_submission(connection, live, normal_spec)
             encoded_spec = json.dumps(spec.model_dump(mode="json"), sort_keys=True)
             spec_hash = spec_digest(spec)
-            self._check_references(connection, live, project_id, spec)
             if lineage is not None:
                 # The tree's budget is re-read here, under the write lock, so two re-runs planned
                 # against the same state cannot both fit (ADR 0074): the plan's check gives the
@@ -1042,9 +1245,7 @@ class CampaignStore(
                 **({} if lineage is None else {"rerun": lineage}),
             }
 
-        return self._mutate(
-            principal, key, "POST", f"/projects/{project_id}/campaigns", digest, command
-        )
+        return command
 
     def rerun_campaign(self, principal, campaign_id, key, digest, payload) -> tuple[int, dict]:
         """Submit a new campaign that re-runs a finished one's failed stages (or its identical
@@ -1766,6 +1967,7 @@ class CampaignStore(
             connection.close()
 
     def list_campaigns(self, principal, project_id, offset=0, limit=50) -> dict:
+        """The project's campaign summaries, newest first."""
         if not 0 <= offset <= 2**63 - 1 or not 1 <= limit <= 200:
             raise StoreError("Invalid page bounds.")
         connection = _connect(self.database_path)
@@ -1776,7 +1978,7 @@ class CampaignStore(
             clause, args = own_clause(actor, "c.id")
             rows = connection.execute(
                 f"""SELECT c.* FROM campaigns c WHERE c.project_id=? AND c.org_id=?{clause}
-                ORDER BY c.created_at, c.id LIMIT ? OFFSET ?""",
+                ORDER BY c.created_at DESC, c.id DESC LIMIT ? OFFSET ?""",
                 (project_id, actor["org_id"], *args, limit, offset),
             ).fetchall()
             return {"campaigns": [_read_summary(row) for row in rows]}

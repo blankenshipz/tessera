@@ -59,3 +59,17 @@ second event; the same key with another body is a 409.
 
 The record is a request record. It does not prove the operator's loop saw the marker, and it is not
 a model-call receipt. The route changes no loop state, campaign, job or gate, and adds no schema.
+
+## Amendment: a pause still engages while control is unreachable
+
+Adopted 2026-12-21 as the MCP hardening audit recommended: the tool can only pause, so an
+outage must not disarm the kill switch. A definite refusal is unchanged.
+
+The marker's directory is checked before anything is sent, so an unsafe directory leaves no recorded
+pause that never took effect. A definite refusal (any 4xx, for example a credential without
+`loop:pause`) still creates no marker. When control cannot be reached, or its answer is lost, a 5xx
+or unreadable, the tool creates the marker anyway and returns `recorded: null` with
+`record_error: "control_unavailable"`. The scope was then not confirmed and the platform may hold no
+record of the pause. This is accepted because the tool can only pause, the marker path is operator
+configuration, and lifting the pause remains the operator's act; an outage must not disarm the kill
+switch.

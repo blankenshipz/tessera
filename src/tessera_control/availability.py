@@ -510,7 +510,7 @@ def _tail_admits(
     sealed_start: str | None,
 ) -> bool:
     """Whether a test input available after its fold's test end is admitted under the plan's
-    test-input tail (docs/decisions/event-bounded-cuts-and-test-input-tail.md).
+    test-input tail (docs/decisions/0348-event-bounded-cuts-and-test-input-tail.md).
 
     False (today's refusal) when the lock declares no tail, the module's plan does not declare
     the same tail (a lock alone cannot grant one), or the input is not an event-bounded
@@ -938,7 +938,7 @@ def _check_plan_window(connection, spec: Any, as_of: str) -> tuple[str | None, s
 
 def _within_tail(connection, spec: Any, as_of: str, sealed: str) -> bool:
     """Whether ``as_of`` is within sealed start + the test-input tail the module's plan
-    declares (docs/decisions/event-bounded-cuts-and-test-input-tail.md); False with no
+    declares (docs/decisions/0348-event-bounded-cuts-and-test-input-tail.md); False with no
     declared tail or one above ``MAX_TAIL_DAYS``. Reads no split lock."""
     from datetime import timedelta
 

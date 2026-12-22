@@ -127,6 +127,20 @@ class DatasetOut(_Out):
     last_date: str | None
 
 
+class SymbolsCsvOut(_Out):
+    present: bool
+    status: Literal[
+        "ok",
+        "missing",
+        "digest_mismatch",
+        "outside_root",
+        "extra",
+        "invalid_entry",
+        "unreadable",
+        "special_file",
+    ]
+
+
 class ArchiveStatusOut(_Out):
     state: Literal["ok", "mismatch"]
     manifests: list[ManifestOut]
@@ -134,6 +148,7 @@ class ArchiveStatusOut(_Out):
     files: list[FileOut]
     files_truncated: bool
     coverage: dict[str, DatasetOut]
+    symbols_csv: SymbolsCsvOut
 
 
 def _gate() -> None:
@@ -203,8 +218,9 @@ def register_status_tools(server, client, actions: frozenset[str] | None = None)
         read), ``extra`` (on disk, in no manifest), ``invalid_name`` (name not echoed),
         ``invalid_entry`` (no bytes or sha256), ``unreadable`` or ``special_file``, with
         expected and actual SHA-256; ``coverage`` gives per dataset files, rows, symbols and
-        first/last date. Hashes and counts only; reads only the operator-configured archive;
-        changes nothing.
+        first/last date; ``symbols_csv`` says whether the vendor's lifecycle table is there
+        (``present`` false: a partial sample, even when ``state`` is ``ok``). Hashes and
+        counts only; reads only the operator-configured archive; changes nothing.
         """
         return await client.research_get(PREFIX + STATUS_PATH, None, {})
 

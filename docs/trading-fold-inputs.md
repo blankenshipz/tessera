@@ -2,7 +2,7 @@
 
 This guide explains how a trading fold gets honest test inputs when the data for its last test
 days is only known after the fold's test end. The contract is in
-[docs/decisions/event-bounded-cuts-and-test-input-tail.md](decisions/event-bounded-cuts-and-test-input-tail.md);
+[docs/decisions/0348-event-bounded-cuts-and-test-input-tail.md](decisions/0348-event-bounded-cuts-and-test-input-tail.md);
 core enforces it in `tessera_control.fold_input_tail` and `tessera_control.availability`, and the
 trading module validates its plan value in `tessera_trading.fold_tail`.
 

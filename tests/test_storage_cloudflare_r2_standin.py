@@ -35,6 +35,7 @@ def _client(standin, *, secret: str | None = None) -> R2Client:
         standin.bucket,
         timeout=10.0,
         endpoint_override=f"http://{standin.endpoint}",
+        sleep=lambda seconds: None,
     )
 
 
@@ -87,10 +88,10 @@ def test_plugin_write_once_and_conditional_replace_over_real_http(s3_standin):
     [
         (Fault("GET", status=403, code="AccessDenied"), "HTTP 403 (AccessDenied)"),
         (Fault("GET", status=404, code="NoSuchKey"), "object not found"),
-        (Fault("GET", status=500, code="InternalError"), "HTTP 500 (InternalError)"),
+        (Fault("GET", status=500, code="InternalError", times=3), "HTTP 500 (InternalError)"),
         (Fault("GET", corrupt_body=True), "sha256 mismatch"),
         (Fault("GET", strip_meta=True), "object has no recorded sha256"),
-        (Fault("GET", drop_connection=True), "transport error"),
+        (Fault("GET", drop_connection=True, times=3), "transport error"),
     ],
 )
 def test_plugin_digest_mismatch_and_faults_fail_closed_and_redacted(s3_standin, caplog, fault, why):
@@ -121,3 +122,29 @@ def test_a_wrong_secret_is_signature_does_not_match_over_real_http(s3_standin):
         _client(s3_standin, secret="not-the-right-secret").put("k", b"x")
     assert caught.value.why == "HTTP 403 (SignatureDoesNotMatch)"
     assert s3_standin.objects == {}
+
+
+@pytest.mark.parametrize("op", ["GET", "HEAD", "PUT"])
+def test_one_transient_failure_is_retried_and_a_refusal_is_not(s3_standin, op):
+    client = _client(s3_standin)
+    client.put("k", b"payload", create_only=True)
+    call = {
+        "GET": lambda: client.get("k"),
+        "HEAD": lambda: client.head("k"),
+        "PUT": lambda: client.put("k", b"payload"),
+    }[op]
+    s3_standin.requests.clear()
+    s3_standin.inject(Fault(op, status=503, times=1))
+    assert call() and [seen.method for seen in s3_standin.requests] == [op, op]
+    s3_standin.requests.clear()
+    s3_standin.inject(Fault(op, status=403, code="AccessDenied"))
+    with pytest.raises(R2StorageError) as refused:
+        call()
+    assert refused.value.retryable is False and len(s3_standin.requests) == 1
+
+
+def test_a_lost_write_once_reply_is_recognised_on_retry(s3_standin):
+    client = _client(s3_standin)
+    s3_standin.inject(Fault("PUT", lose_response=True))
+    assert client.put("k", b"payload", create_only=True)
+    assert client.get("k") == b"payload"

@@ -13,6 +13,13 @@ Agents read and propose; proposals go to an append-only ``proposals.jsonl`` in t
 connector's custody directory. Only the owner runs a build, approves a policy, resolves a
 review item or rejects a proposal. This module does not authenticate: the API layer does,
 with the platform's data scopes and owner rule.
+
+Sealed windows (ADR 0345): these reads open connector logs directly, so they enforce the date
+seal themselves, for every principal. When a locked plan seals any log in ``SEALED_SOURCES``,
+every read is built from facts dated before the first sealed day (``master.sealed_from``) and
+says so in ``clamped_by_sealed_window``, whatever it found; one dated on or after that day is
+refused with ``sealed_window_refused``, as is a report that spans whole vendor files. Builds
+and owner decisions still write the full record; the seal is on reads.
 """
 
 from __future__ import annotations
@@ -36,8 +43,12 @@ from tessera_control.connector_kit import (
     ingest,
     utc_now,
 )
+from tessera_control.sealed_windows import ReadCeiling, read_ceiling
+from tessera_control.store import Conflict
+from tessera_control.trading_plugins import locked_plan_extension
 
 from ._scope import (
+    CONNECTOR_IDS,
     DATA_CLASS,
     EDGAR_CONNECTOR_ID,
     LICENCE_LABEL,
@@ -68,6 +79,9 @@ from .vendor import VendorLifecycleConnector
 PROPOSALS = "proposals.jsonl"
 PROPOSAL_KINDS = ("build", "resolution", "policy")
 HISTORICALDATA_ARCHIVE_ID = "trading.historicaldata.archive"
+# A window on any of these seals the reads here: the master's own logs, and the vendor's bars,
+# whose first and last closes, spans and delisting dates the vendor lifecycles restate.
+SEALED_SOURCES = (*CONNECTOR_IDS, HISTORICALDATA_ARCHIVE_ID, "trading.historicaldata.http")
 RESOLUTION_KEYS = frozenset(
     {
         "reason",
@@ -177,7 +191,7 @@ class MasterConnector(_JsonPayloadConnector):
                 day_time(security["listing"]["start"]),
                 security["anchor"],
                 source_known_at=known,
-                attributes=(("confidence", "high"),),
+                attributes=(("confidence", security["vendor_confidence"]),),
             )
             if security["cik"]:
                 yield Observation(
@@ -233,12 +247,16 @@ class SecmasterService:
         clock: Callable[[], str] = utc_now,
         connector_factory: Callable[[str, Mapping[str, Any]], Connector] | None = None,
         plan_pin: Callable[[], Mapping[str, Any] | None] = lambda: None,
+        ceiling: Callable[[], ReadCeiling | None] = lambda: None,
     ):
         """``plan_pin`` returns the ``delisting_policy_ref`` of the Trading module's locked plan,
-        or ``None`` when no locked plan is configured (see ``locked_plan_pin``)."""
+        or ``None`` when no locked plan is configured (see ``locked_plan_pin``). ``ceiling``
+        returns the first sealed window over ``SEALED_SOURCES`` (see ``sealed_ceiling``); every
+        caller that has a control database must pass it."""
         require_trading_scope()
         self.storage = storage
         self._plan_pin = plan_pin
+        self._ceiling = ceiling
         self._settings = settings
         self.clock = clock
         self._factory = connector_factory or _default_factory
@@ -266,7 +284,45 @@ class SecmasterService:
             )
         }
         heads["proposals"] = digest(self._journal())
+        try:  # a lock that seals a source moves the cursor; without one nothing changes
+            sealed = self._sealed()
+        except SecmasterError as error:
+            heads["sealed_from"] = error.code
+        else:
+            if sealed is not None:
+                heads["sealed_from"] = sealed.start
         return "rev_" + digest(heads)[:32]
+
+    # -- the date seal (ADR 0345) ------------------------------------------------------------
+
+    def _sealed(self) -> ReadCeiling | None:
+        try:
+            return self._ceiling()
+        except Conflict as error:  # plan_seal_unreadable: refuse, never read as unsealed
+            code, _, detail = str(error).partition(": ")
+            raise SecmasterError(code, detail) from None
+
+    def _check_day(self, on: str) -> None:
+        sealed = self._sealed()
+        refused = None if sealed is None else sealed.refusal(on)
+        if refused is not None:
+            code, _, detail = refused.partition(": ")
+            raise SecmasterError(code, detail)
+
+    def _refuse_whole_file_report(self, what: str) -> None:
+        sealed = self._sealed()
+        if sealed is not None:
+            raise SecmasterError(
+                "sealed_window_refused",
+                f"{what} describes whole vendor files, and a locked plan seals their days "
+                f"{sealed.start} to {sealed.end}",
+            )
+
+    @staticmethod
+    def _clamp_note(master: SecurityMaster) -> dict[str, Any]:
+        if master.sealed_from is None:
+            return {}
+        return {"clamped_by_sealed_window": {"facts_dated_before": master.sealed_from}}
 
     # -- policies ----------------------------------------------------------------------------
 
@@ -375,7 +431,22 @@ class SecmasterService:
         as_of: str | None = None,
         policy: FinalReturnPolicy | None = None,
         identity_rule: IdentityRule | None = None,
-    ):
+    ) -> SecurityMaster:
+        """The master a read answers from: clamped to before the first sealed day, if any."""
+        sealed = self._sealed()
+        return self._master(
+            as_of, policy, identity_rule, sealed_from=None if sealed is None else sealed.start
+        )
+
+    def _master(
+        self,
+        as_of: str | None = None,
+        policy: FinalReturnPolicy | None = None,
+        identity_rule: IdentityRule | None = None,
+        *,
+        sealed_from: str | None = None,
+    ) -> SecurityMaster:
+        """Unclamped by default: only for a build or an owner decision, never for an answer."""
         return SecurityMaster.from_logs(
             vendor=self._maybe(VENDOR_CONNECTOR_ID),
             edgar=self._maybe(EDGAR_CONNECTOR_ID),
@@ -383,9 +454,11 @@ class SecmasterService:
             as_of=as_of,
             policy=policy or self.policy(None, as_of),
             identity_rule=identity_rule or resolve_identity_rule(None),
+            sealed_from=sealed_from,
         )
 
     def universe(self, on: str, as_of: str | None = None) -> dict[str, Any]:
+        self._check_day(on)
         master = self.master(as_of)
         members = master.universe(on)
         return {
@@ -403,16 +476,20 @@ class SecmasterService:
                 }
                 for s in members
             ],
+            **self._clamp_note(master),
         }
 
     def resolve(self, ticker: str, on: str, as_of: str | None = None) -> dict[str, Any]:
-        found = self.master(as_of).resolve(ticker, on)
+        self._check_day(on)
+        master = self.master(as_of)
+        found = master.resolve(ticker, on)
         return {
             "ticker": ticker.upper(),
             "on": on,
             "as_of": as_of,
             "matches": [s.summary() for s in found],
             "ambiguous": len(found) > 1,
+            **self._clamp_note(master),
         }
 
     def security(self, sid: str, as_of: str | None = None) -> dict[str, Any]:
@@ -425,6 +502,7 @@ class SecmasterService:
             "as_of": as_of,
             **security.summary(),
             "events": [e.to_json() for e in sorted(security.events, key=lambda e: (e.day, e.kind))],
+            **self._clamp_note(master),
         }
 
     def final_return(
@@ -493,6 +571,7 @@ class SecmasterService:
         guard = self._identity_guard(master)
         prices = HistoricalDataPrices(self._maybe(HISTORICALDATA_ARCHIVE_ID), guard=guard)
         result = final_return(master, sid, policy=policy, prices=prices, guard=guard)
+        result |= self._clamp_note(master)
         if result.get("status") == "assumed" and not accept_assumed:
             return result | {
                 "status": "needs_review",
@@ -504,9 +583,10 @@ class SecmasterService:
         return result
 
     def audit(self, as_of: str | None = None) -> dict[str, Any]:
-        report = self.master(as_of).audit()
+        master = self.master(as_of)
+        report = master.audit()
         report.pop("review_queue")
-        return report
+        return report | self._clamp_note(master)
 
     def vendor_defects(
         self, as_of: str | None = None, rule_ref: str | None = None
@@ -514,19 +594,37 @@ class SecmasterService:
         """The vendor defect report: every file the identity rule flagged, with reason codes,
         gap rows and the action taken (split / excluded / needs_review), under the rule's
         digest. ``rule_ref`` pins the rule (``{rule_id}-v{version}@{sha256}``); None uses the
-        built-in rule, whose ref the report states."""
+        built-in rule, whose ref the report states. Refused under a sealed window."""
+        self._refuse_whole_file_report("the defect report")
+        return self._defects(as_of, rule_ref)
+
+    def _defects(self, as_of: str | None, rule_ref: str | None) -> dict[str, Any]:
         try:
             rule = resolve_identity_rule(rule_ref)
         except IdentityRuleError as error:
             code, _, detail = str(error).partition(": ")
             raise SecmasterError(code, detail) from None
-        return self.master(as_of, identity_rule=rule).defect_report()
+        return self._master(as_of, identity_rule=rule).defect_report()
 
     def review_queue(self, as_of: str | None = None) -> dict[str, Any]:
-        queue = self.master(as_of).review_queue()
-        return {"as_of": as_of, "count": len(queue), "items": queue}
+        master = self.master(as_of)
+        queue = master.review_queue()
+        return {
+            "as_of": as_of,
+            "count": len(queue),
+            "items": queue,
+            **self._clamp_note(master),
+        }
+
+    def _last_ingest(self, cid: str, *, clamped: bool) -> dict[str, Any] | None:
+        found = next(iter(reversed(self.storage.custody(cid).ingests())), None)
+        if found is None or not clamped:
+            return found
+        # Payload references name the filings and files that were read; an error quotes them.
+        return {k: v for k, v in found.items() if k not in ("payloads", "error")}
 
     def status(self) -> dict[str, Any]:
+        sealed = self._sealed()
         logs = {}
         for cid in (
             VENDOR_CONNECTOR_ID,
@@ -542,7 +640,7 @@ class SecmasterService:
                     "rows": len(log),
                     "head": log.head_digest,
                     "knowable_through": log.knowable_through(),
-                    "last_ingest": next(iter(reversed(self.storage.custody(cid).ingests())), None),
+                    "last_ingest": self._last_ingest(cid, clamped=sealed is not None),
                 }
             )
         audit = self.audit()
@@ -565,6 +663,7 @@ class SecmasterService:
                 )
             },
             "pending_proposals": sum(1 for p in self.proposals() if p["status"] == "proposed"),
+            **{k: audit[k] for k in ("clamped_by_sealed_window",) if k in audit},
         }
 
     # -- proposals ---------------------------------------------------------------------------
@@ -747,7 +846,7 @@ class SecmasterService:
         return {"status": status, "reports": reports}
 
     def materialize(self) -> dict[str, Any]:
-        master = self.master(None)
+        master = self._master(None)
         heads = {
             cid: (log.head_digest if (log := self._maybe(cid)) else None)
             for cid in (VENDOR_CONNECTOR_ID, EDGAR_CONNECTOR_ID, REVIEW_CONNECTOR_ID)
@@ -809,7 +908,7 @@ class SecmasterService:
             body = self._pending(*proposal, kind="resolution")["body"]
         else:
             body = self._check_proposal("resolution", {"item_id": item_id, "values": values})
-        master = self.master(None)
+        master = self._master(None)
         target = None
         for security in master.securities.values():
             for event in security.events:
@@ -864,12 +963,11 @@ class SecmasterService:
         self, as_of: str | None = None, rule_ref: str | None = None, *, by: str
     ) -> dict[str, Any]:
         """Run the identity rule and store its defect report as the one the return path
-        checks. Owner path (CLI); the report holds no prices but stays on the instance."""
-        report = {
-            k: v
-            for k, v in self.vendor_defects(as_of, rule_ref).items()
-            if not k.startswith("experimental")
-        }
+        checks. Owner path (CLI); the report holds no prices but stays on the instance. Under a
+        sealed window it is stored the same (the return path needs it) but only its digests
+        and counts are returned."""
+        report = self._defects(as_of, rule_ref)
+        sealed = self._sealed()
         write_identity_report(self._identity_root(), report, by=by, at=self.clock())
         return {
             "report_digest": report["report_digest"],
@@ -878,7 +976,7 @@ class SecmasterService:
             "files_scanned": report["files_scanned"],
             "files_flagged": report["files_flagged"],
             "by_action": report["by_action"],
-            "report": report,
+            "report": report if sealed is None else None,
         }
 
     def identity_resolve(
@@ -917,7 +1015,9 @@ class SecmasterService:
         return entry
 
     def identity_exclusions(self) -> dict[str, Any]:
-        """What code outside the security master must drop or keep apart (identity_feed)."""
+        """What code outside the security master must drop or keep apart (identity_feed).
+        Refused under a sealed window: read it before locking the plan."""
+        self._refuse_whole_file_report("the identity exclusions list")
         root = self._identity_root()
         try:
             return identity_exclusions(read_identity_report(root), read_identity_resolutions(root))
@@ -981,40 +1081,27 @@ def _default_factory(connector_id: str, settings: Mapping[str, Any]) -> Connecto
     raise SecmasterError("connector_unknown", connector_id)
 
 
+def sealed_ceiling(database_path: Any) -> ReadCeiling | None:
+    """The first sealed window over ``SEALED_SOURCES`` on this instance (ADR 0345)."""
+    return read_ceiling(database_path, SEALED_SOURCES)
+
+
 def locked_plan_pin(database_path: Any) -> Mapping[str, Any] | None:
     """The ``delisting_policy_ref`` of the Trading module's locked plan, read the way core's
-    ``plan_scoring_terms`` reads the plan; ``None`` when the module's config binds no plan.
+    ``plan_scoring_terms`` reads the plan; ``None`` when the module's config binds no plan
+    (``data_only`` included).
 
     A config that names a plan which cannot be read (superseded, missing) refuses rather than
     falling back to caller-chosen terms.
     """
-    from tessera_control.research_experiments import check_experiment_binding
-    from tessera_control.research_module_state import get_state
-    from tessera_control.research_modules import module_namespace
-    from tessera_control.store import Conflict, _connect
-
-    path = Path(database_path)
-    if not path.exists():
-        return None
-    connection = _connect(path)
     try:
-        state = get_state(connection, TRADING_MODULE_ID) or {}
-        config = state.get("config") or {}
-        ref = config.get("experiment_ref") if isinstance(config, Mapping) else None
-        if not isinstance(ref, str) or "@" not in ref:
-            return None
-        experiment_id, plan_digest = ref.split("@", 1)
-        try:
-            version = check_experiment_binding(connection, experiment_id, plan_digest)
-            extensions = json.loads(version["content_json"]).get("extensions") or {}
-        except (Conflict, ValueError, TypeError) as error:
-            raise SecmasterError(
-                "plan_unreadable", f"the module's locked plan cannot be read: {error}"
-            ) from None
-    finally:
-        connection.close()
-    extension = extensions.get(module_namespace(TRADING_MODULE_ID))
-    pin = extension.get("delisting_policy_ref") if isinstance(extension, Mapping) else None
+        extension = locked_plan_extension(database_path, TRADING_MODULE_ID)
+    except Conflict as error:
+        code, _, detail = str(error).partition(": ")
+        raise SecmasterError(code, detail) from None
+    if extension is None:
+        return None
+    pin = extension.get("delisting_policy_ref")
     if not isinstance(pin, Mapping):
         raise SecmasterError("policy_unpinned", "the locked plan has no delisting_policy_ref")
     return dict(pin)

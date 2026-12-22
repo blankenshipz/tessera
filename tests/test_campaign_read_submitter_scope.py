@@ -120,7 +120,7 @@ def test_list_holds_only_own_rows_and_pages_do_not_leak(world):
     extra = env.submit(env.agent(ACTIONS, "alice"))
     base = f"/projects/{env.project['id']}/campaigns"
     own = [c["id"] for c in _get(client, base + "?limit=200", "alice").json()["campaigns"]]
-    assert own == [mine["id"], extra["id"]]
+    assert own == [extra["id"], mine["id"]]  # newest first
     paged = []
     for offset in range(0, 6):
         page = _get(client, f"{base}?offset={offset}&limit=1", "alice").json()["campaigns"]

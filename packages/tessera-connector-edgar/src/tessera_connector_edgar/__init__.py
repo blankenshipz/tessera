@@ -1,7 +1,9 @@
 """SEC EDGAR XBRL company-facts connector for the Tessera research connector kit (ADR 0199).
 
 Public US government data; no key. The SEC's fair-access rules are enforced here: a declared
-User-Agent with a contact email, and requests spaced at least 0.1 s apart (10 per second).
+User-Agent with a contact email, and requests spaced at least 0.1 s apart (10 per second)
+across every connector in this process that calls a ``sec.gov`` host. A transport error or HTTP
+408, 429 or 5xx is retried a few times with backoff; a 403 is not.
 Network access goes through an injectable ``httpx.Client`` so tests never touch the network.
 """
 
@@ -14,20 +16,24 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as dtime
 from typing import Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from tessera_control.connector_kit import (
+    VENDOR_RETRY,
     Connector,
     ConnectorError,
     ConnectorLimits,
     FetchContext,
     Observation,
     RawPayload,
+    limiter_for,
+    send_with_retry,
 )
-from tessera_control.dated_rows import format_utc, parse_utc
+from tessera_control.dated_rows import MAX_KEY_TEXT, format_utc, parse_utc
 
 __all__ = [
     "EdgarCompanyFactsConnector",
@@ -47,7 +53,7 @@ _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 # Real us-gaap concept names run to at least 167 characters.
 MAX_CONCEPT_CHARS = 220
-MAX_FIELD_CHARS = 256  # the dated-row limit on ``field``
+MAX_FIELD_CHARS = MAX_KEY_TEXT
 _TAXONOMY = re.compile(r"\A[A-Za-z0-9_.-]{1,128}\Z")
 _CONCEPT = re.compile(rf"\A[A-Za-z0-9_.-]{{1,{MAX_CONCEPT_CHARS}}}\Z")
 # The dated-row character rule: no control characters ("USD/shares" is a normal unit).
@@ -118,8 +124,9 @@ def filing_known_at(
       (implausible), falls back to the day-end rule.
 
     Either way the result is capped at the download time. Switching an existing log to
-    another policy does not restamp rows already written (an earlier ``known_at`` arrives
-    late and deduplicates as unchanged); use a fresh log for the acceptance policy."""
+    another policy does not restamp rows already written: a filing whose ``known_at`` becomes
+    earlier gets a second release at that time beside the first, and one whose ``known_at``
+    becomes later is unchanged. Use a fresh log for the acceptance policy."""
     if policy not in KNOWN_AT_POLICIES:
         raise ConnectorError(f"known_at_policy must be one of {', '.join(KNOWN_AT_POLICIES)}")
     if not _DATE.match(filed or ""):
@@ -195,7 +202,8 @@ class EdgarCompanyFactsConnector(Connector):
         self._client = client
         self._sleep = sleep
         self._monotonic = monotonic
-        self._last_request: float | None = None
+        self._limiter = limiter_for(sleep, monotonic)
+        self.vendor_responses = 0
 
     def public_config(self) -> Mapping[str, Any]:
         # The User-Agent carries a contact email: keep it out of public provenance.
@@ -216,10 +224,14 @@ class EdgarCompanyFactsConnector(Connector):
             for cik in ciks:
                 number = _cik(cik)
                 url = f"{self.base_url}/api/xbrl/companyfacts/CIK{number:010d}.json"
-                content = self._get(client, url)
+                response = self._request(client, url)
+                if response.status_code == 404:
+                    # The SEC has no company-facts file for a CIK that never filed XBRL.
+                    context.skip(url, "no_company_facts")
+                    continue
                 yield RawPayload(
                     reference=url,
-                    content=content,
+                    content=self._content(response, url),
                     retrieved_at=context.now(),
                     media_type="application/json",
                 )
@@ -228,20 +240,37 @@ class EdgarCompanyFactsConnector(Connector):
                 client.close()
 
     def _get(self, client: httpx.Client, url: str) -> bytes:
-        if self._last_request is not None:
-            wait = self.min_interval_seconds - (self._monotonic() - self._last_request)
-            if wait > 0:
-                self._sleep(wait)
-        self._last_request = self._monotonic()
-        headers = {
-            "User-Agent": self.user_agent,
-            "Accept": "application/json",
-            "Accept-Encoding": "gzip, deflate",
-        }
+        return self._content(self._request(client, url), url)
+
+    def _accept(self, url: str) -> str:
+        return "application/json"
+
+    def _request(self, client: httpx.Client, url: str) -> httpx.Response:
         try:
-            response = client.get(url, headers=headers, timeout=self.timeout_seconds)
+            return send_with_retry(
+                lambda: self._send(client, url),
+                host=_limit_host(url),
+                limiter=self._limiter,
+                min_interval_seconds=self.min_interval_seconds,
+                policy=VENDOR_RETRY,
+                on_response=self._count_response,
+                sleep=self._sleep,
+            )
         except httpx.HTTPError as failure:
             raise ConnectorError(f"EDGAR request failed: {type(failure).__name__}") from None
+
+    def _count_response(self) -> None:
+        self.vendor_responses += 1
+
+    def _send(self, client: httpx.Client, url: str) -> httpx.Response:
+        headers = {
+            "User-Agent": self.user_agent,
+            "Accept": self._accept(url),
+            "Accept-Encoding": "gzip, deflate",
+        }
+        return client.get(url, headers=headers, timeout=self.timeout_seconds)
+
+    def _content(self, response: httpx.Response, url: str) -> bytes:
         if response.status_code in (403, 429):
             raise ConnectorError(
                 f"EDGAR refused the request ({response.status_code}); check the User-Agent "
@@ -270,7 +299,10 @@ class EdgarCompanyFactsConnector(Connector):
             for concept, body in sorted(concepts.items()):
                 units = body.get("units") if isinstance(body, dict) else None
                 if not _CONCEPT.match(str(concept)) or not isinstance(units, dict):
-                    raise ConnectorError(f"unexpected concept {concept!r} in company facts")
+                    raise ConnectorError(
+                        f"unexpected concept {concept!r} in company facts "
+                        f"({len(concept)} characters, at most {MAX_CONCEPT_CHARS} allowed)"
+                    )
                 for unit, facts in sorted(units.items()):
                     if not _UNIT.match(str(unit)):
                         raise ConnectorError(f"unexpected unit {unit!r} for {concept}")
@@ -278,7 +310,7 @@ class EdgarCompanyFactsConnector(Connector):
                     if len(field) > MAX_FIELD_CHARS:
                         raise ConnectorError(
                             f"the field for {taxonomy}/{concept} is longer than "
-                            f"{MAX_FIELD_CHARS} characters with its unit"
+                            f"{MAX_FIELD_CHARS} characters with its unit ({len(field)})"
                         )
                     if not isinstance(facts, list):
                         raise ConnectorError(f"facts for {concept}/{unit} are not a list")
@@ -312,6 +344,12 @@ def _observation(entity: str, field: str, fact: Any, retrieved_at: str) -> Obser
         source_known_at=filing_known_at(str(fact.get("filed") or ""), retrieved_at),
         attributes=attributes,
     )
+
+
+def _limit_host(url: str) -> str:
+    """The SEC limits a caller across all its hosts, so data.sec.gov and www.sec.gov share."""
+    host = (urlsplit(url).hostname or "").lower()
+    return "sec.gov" if host == "sec.gov" or host.endswith(".sec.gov") else host
 
 
 def _cik(value: Any) -> int:

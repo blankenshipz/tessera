@@ -1,0 +1,40 @@
+# Example unit; every path is a generic placeholder (see README.md).
+# One bounded run of `tessera storage placement-run`: copies succeeded stage outputs to the
+# operator's private `artifact_large` bucket profile, reads each copy back hashed and leaves a
+# private receipt under <state>/storage-placement/receipts. Without that placement it does
+# nothing and exits 0. Licensed outputs stay local; nothing local is ever deleted.
+# DO NOT admit this on a live host before retention reads backup format 3: the first placed
+# reference makes every new backup format 3, and a retention release that cannot read it stops
+# counting those backups toward its restorable floor.
+# Contains no secret: the bucket credentials are owner-only files in the state directory,
+# named by reference in storage-backends.json. It runs as the control service's user on the
+# control host. Stop the timer and this service before offline maintenance.
+# Started by tessera-stage-output-placement.timer; no [Install] section, not in tessera.target.
+[Unit]
+Description=Tessera: place succeeded stage outputs on the private bucket profile (one run)
+After=network-online.target
+Wants=network-online.target
+# Admission: an operator creates this empty marker file to allow a start.
+ConditionPathExists=/etc/tessera/stage-output-placement.admitted
+
+[Service]
+Type=oneshot
+User=tessera-control
+Group=tessera-control
+UMask=0077
+ExecStart=/opt/tessera/.venv/bin/python -m tessera_control.cli storage placement-run --state-dir /var/lib/tessera-control --limit 50 --max-batches 20
+# No new batch starts after 30 minutes; this bounds the one in progress. A killed run resumes
+# from its saved cursor, and its receipt stays "running".
+TimeoutStartSec=1h
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/tessera-control

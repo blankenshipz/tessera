@@ -24,7 +24,13 @@ is default; changing the bind address alone is not secure remote deployment.
 Remote access needs verified TLS, trusted hosts/origin and supervised ingress.
 The [connection tunnel](connection-tunnel.md) is narrower than permanent ingress.
 
-Before upgrading, fence the old writer, verify a backup and preserve the old
+Use the checked commands for an upgrade: [`tessera deploy-check`](deploy-check.md) reports what
+is missing, [`tessera deploy-upgrade`](deploy-upgrade.md) does the backup, migration, restarts and
+smoke test (a dry run first), and [`tessera deploy-request`](deploy-request.md) does the same once
+nothing blocks it. `tessera deploy-rollback` puts back the snapshot taken before a migration. For
+v0.153.0, read the [upgrade notes](operations/upgrade-to-0.153.md).
+
+To upgrade by hand, fence the old writer, verify a backup and preserve the old
 artifact. Run `tessera migrate --state-dir STATE` explicitly with the intended
 artifact. Check its supported schema and the backup manifest, not a dated status
 page. Never downgrade against newer state or edit schema metadata. Verify a new

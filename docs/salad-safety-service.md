@@ -897,12 +897,21 @@ today's worst case: on the first latch `seen_running_at` is moved back by how mu
 interval since the last unseen poll exceeded 5 s (at most 30 s), so a run may lose up to that
 much of its upload grace. `unseen_run_gap_seconds` and every hold are unchanged.
 
+### Concurrent frame reads (ADR 0349)
+
+`frame_read_concurrency` (integer, 1 to 8, default 1, restart-only, refusal
+`invalid_frame_read_concurrency`) reads that many frames side by side in a pass, above four
+frames only. Decisions, writes and stops stay on the pass thread in frame order. At 16 frames the
+unseen gap is 300 s with 1, 236 s with 2, 204 s with 4 and 188 s with 8.
+
 ### Request limiter (ADR 0322)
 
 The guardian bounds its own Salad requests (`salad_limiter.py`, memory only). The setting
 `salad_requests_per_minute` (integer, 60 to 220, default 150, restart-only, refusal
 `invalid_salad_requests_per_minute`) is this guardian's share of the key; the executor's
-requests on the same key are outside it. Every request the transport reports is counted in a
+requests on the same key are outside it up to four frames. Above four, both count in one ledger
+beside the guardian's socket and P1 to P3 also need room under the shared 220; a stop never does
+([ADR 0349](decisions/0349-salad-width-beyond-four-routes.md)). Every request the transport reports is counted in a
 sliding 60 s window and a 10 s burst window (at most a quarter of the limit).
 
 - **Classes.** P0 (a stop and the reads of a stopping tick) is always sent, also with a full

@@ -61,6 +61,7 @@ from .campaign_infra_retry import SAFETY_STOP_CAUSES, closed_stop_cause
 from .campaign_salad_lease_cap import needed_seconds
 from .campaign_salad_lease_lapse import window_shortfall
 from .remote_execution_models import SALAD_PROVISIONING_ALLOWANCE_SECONDS
+from .route_width import UNSHARED_BUDGET_WIDTH_MAX, request_budget_report
 from .salad_campaign_profiles import (
     DATA_POLICIES,
     DATA_POLICY_PUBLIC,
@@ -1279,7 +1280,7 @@ class SaladCampaignExecutor:
         # runs now, by attempt. Every field of the executor is read and written by the pass's own
         # thread only; a route's thread runs ``route_runner`` alone and writes only its record.
         self._in_flight: dict[str, _RouteRun] = {}
-        self._watched: str | None = None  # the one in-flight attempt the stage watcher follows
+        self._watched: set[str] = set()  # the in-flight attempts the stage watcher follows
         # Concurrent routes that ended without a receipt and are not yet resolved: while any is
         # held, further concurrent starts wait (its provider frame may still bill). A hold lifts
         # per attempt once control stops listing it after its no-receipt report was delivered, or
@@ -2095,6 +2096,9 @@ class SaladCampaignExecutor:
             config["running_observe_interval_seconds"] = (
                 self.config.running_observe_interval_seconds
             )
+        if self.config.max_concurrent_paid_routes > UNSHARED_BUDGET_WIDTH_MAX:
+            # ADR 0349: the live check counts its provider requests with the guardian's.
+            config["shared_request_budget"] = True
         if watch_signals_file is not None:
             config["watch_signals_file"] = str(watch_signals_file)
         path = directory / "live-config.json"
@@ -2258,16 +2262,16 @@ class SaladCampaignExecutor:
 
         The checks, ``mark_executing``, the private directory and the live config are exactly
         the serial executor's (``_prepare_route``); only the wait for the child moves off the
-        pass. The stage watcher follows one in-flight route at a time (it is built for one)."""
+        pass. The stage watcher follows every in-flight route, each with its own watcher and
+        signal snapshot (ADR 0349)."""
         attempt = item["attempt_id"]
-        watch = self.stage_watch if self._watched is None else None
-        prepared = self._prepare_route(item, watch, self._admit)
+        prepared = self._prepare_route(item, self.stage_watch, self._admit)
         if prepared is None:
             return
         config_path, receipts, timeout, signals = prepared
         run = _RouteRun(item, config_path, signals)
         if signals is not None:
-            self._watched = attempt
+            self._watched.add(attempt)
             run.stack.enter_context(self.stage_watch.ticking())
         self._in_flight[attempt] = run
         run.thread = threading.Thread(
@@ -2391,7 +2395,7 @@ class SaladCampaignExecutor:
         finally:
             run.config_path.unlink(missing_ok=True)
             if run.signals is not None:
-                self._watched = None
+                self._watched.discard(attempt)
                 self.stage_watch.end(item["operation_id"])
         if receipt is None:
             self._note("no_receipt", attempt)
@@ -3989,6 +3993,13 @@ def trusted_observer(config: ExecutorConfig, worker, state_dir):
     The same composition as the live driver's ``observe``: a route effect is begun, the
     credentialed transport reads the exact group and the readback is recorded on the route by
     the claim-checked intake. No create, start, stop or delete is ever sent from here."""
+    gate = None
+    if config.max_concurrent_paid_routes > UNSHARED_BUDGET_WIDTH_MAX:
+        from .salad_request_ledger import ExecutorRequestGate, RequestLedger, ledger_path
+
+        # ADR 0349: counted with the guardian's and the live checks' requests. One ledger for
+        # the executor's life: it keeps its file open, so one per observe would leak it.
+        gate = ExecutorRequestGate(RequestLedger(ledger_path(config.guardian_socket)))
 
     def observe(route_id: str, profile: SaladCampaignProfile) -> None:
         from tessera_worker.remote_dispatch import RemoteDispatcher
@@ -4013,6 +4024,8 @@ def trusted_observer(config: ExecutorConfig, worker, state_dir):
                 resolver=resolver,
                 safety=SaladSafetyHTTPSClient(**config.custody.client_fields()),
             )
+            if gate is not None:
+                server.transport.attach(gate=gate)
             adapter = SaladTrustedAdapter(server, route_id)
             RemoteDispatcher(
                 server.store, worker, {policy.target.selection.target_digest: adapter}
@@ -4118,16 +4131,37 @@ def _print_closed(payload: dict[str, str]) -> None:
     print(json.dumps(payload))
 
 
+def require_wal_for_width(config: ExecutorConfig) -> None:
+    """Refuse a width above four unless the control database is in WAL mode (ADR 0349).
+
+    ``JournalModeUnreadable`` propagates: the callers treat it as a runtime failure (exit 1,
+    restarted), like every other busy database, and never go on."""
+    from .db_journal import JournalModeUnreadable, width_needs_wal_refusal
+
+    try:
+        refusal = width_needs_wal_refusal(
+            Path(config.state_dir), "max_concurrent_paid_routes", config.max_concurrent_paid_routes
+        )
+    except JournalModeUnreadable as error:
+        # The closed line on stdout names only the error's class.
+        print(f"salad executor not started: {error}", file=sys.stderr)
+        raise
+    if refusal is not None:
+        raise ExecutorConfigRefused(refusal)
+
+
 def _check_config(options) -> int:
     """``--check-config``: the configuration checks of a real start and nothing effectful.
 
-    No maintenance lock, no control database, no credential read, nothing started."""
+    No maintenance lock, no credential read, nothing started; the control database is opened
+    only above four routes, read-only, for its journal mode."""
     try:
         config = load_config(options.config, allow_stale_pin=True)
         notes = []
         if source_pin_is_stale(config):
             notes.append("source_revision is stale for this release; deploy-upgrade re-pins it")
         check_profiles(config)
+        require_wal_for_width(config)
     except ValueError as error:
         print(f"salad executor refused: {error}", file=sys.stderr)
         _print_closed({"status": "refused", "reason": "executor_config_refused"})
@@ -4148,6 +4182,7 @@ def _check_config(options) -> int:
                 "program": "salad-executor",
                 "status": "ok",
                 "widths": {"max_concurrent_paid_routes": config.max_concurrent_paid_routes},
+                **request_budget_report(config.guardian_socket, config.max_concurrent_paid_routes),
                 "notes": notes,
             }
         )
@@ -4183,6 +4218,8 @@ def main(argv=None) -> int:
         # Before anything opens the control database: `tessera db compact` refuses while this
         # shared lock is held, and a running compaction makes this start refuse (exit 1).
         maintenance_lock.hold_shared_for_process(config.state_dir)
+        # Under that lock, so the journal mode read here cannot be switched while this runs.
+        require_wal_for_width(config)
         executor = build_executor(config)
     except maintenance_lock.MaintenanceBusy as error:
         print(f"salad executor refused: {error}", file=sys.stderr)

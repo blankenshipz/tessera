@@ -1,7 +1,8 @@
 """Approval delegation routes (ADR 0122).
 
 Authorization lives in ``ApprovalDelegationCommands``: creating and revoking are human-only,
-reads need ``campaign:read`` for a scoped agent credential.
+reads need ``campaign:read`` for a scoped agent credential. The authority view and the delegated
+approver's work list (ADR 0353) are read-only and live in ``unattended_authority``.
 """
 
 from typing import Annotated, Any, Literal
@@ -17,6 +18,7 @@ from .approval_delegations import (
 )
 from .external_agent_api import Actor
 from .store import canonical_digest
+from .unattended_authority import pending_campaigns, unattended_authority
 
 router = APIRouter()
 
@@ -60,6 +62,26 @@ def list_approval_delegations(
 @router.get("/approval-delegations/{delegation_id}")
 def get_approval_delegation(delegation_id: str, actor: Actor, store: Delegations) -> dict[str, Any]:
     return store.get_approval_delegation(actor, delegation_id)
+
+
+@router.get("/projects/{project_id}/unattended-authority")
+def get_unattended_authority(
+    project_id: str, request: Request, actor: Actor, store: Delegations
+) -> dict[str, Any]:
+    """What the project's agents may do unattended, and what needs a person (ADR 0353)."""
+    return unattended_authority(store, request.app.state.agent_talk, actor, project_id)
+
+
+@router.get("/approval-delegations/{delegation_id}/pending-campaigns")
+def list_pending_campaigns(
+    delegation_id: str,
+    actor: Actor,
+    store: Delegations,
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    """Campaigns waiting for a first approval, for a ``campaign:decide_delegated`` credential."""
+    return pending_campaigns(store, actor, delegation_id, offset, limit)
 
 
 @router.post("/approval-delegations/{delegation_id}/revoke")

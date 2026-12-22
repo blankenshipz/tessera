@@ -19,6 +19,9 @@ built for the control API unless the ``trading`` module is enabled. Data class i
 ``status.py`` is a read-only archive check (manifest verification and coverage counts;
 hashes and counts only), exposed as a Trading plugin route, MCP tool and
 ``tessera trading historicaldata-status`` (``status_surfaces.py``).
+
+``returns.py`` (split-and-dividend total return) and ``integrity.py`` (the corporate-action
+audit and the label-freeze rule) are pure functions over stored values: no network, no log write.
 """
 
 from __future__ import annotations
@@ -33,10 +36,30 @@ from ._common import (
 )
 from .archive import ArchiveRequest, HistoricalDataArchiveConnector
 from .discovery import TRADING_CONNECTOR_GROUP, discover_trading_connectors
+from .hdnet import COVERAGE_START
+from .integrity import (
+    IntegrityReport,
+    LabelFreezeRefused,
+    PriceDay,
+    audit_corporate_actions,
+    label_status,
+    price_days,
+    require_label_freezable,
+    row_exclusion_declaration,
+)
 from .remote import HistoricalDataHttpConnector, SyncRequest, manifest_path
+from .returns import (
+    ReturnRefused,
+    audit_factor,
+    event_factor,
+    gross_return,
+    split_multiplier,
+    total_return,
+)
 from .status import ArchiveStatusError, archive_status
 
 __all__ = [
+    "COVERAGE_START",
     "DATA_CLASS",
     "DEFAULT_LICENCE_LABEL",
     "MODULE_SCOPE",
@@ -46,10 +69,24 @@ __all__ = [
     "ArchiveStatusError",
     "HistoricalDataArchiveConnector",
     "HistoricalDataHttpConnector",
+    "IntegrityReport",
+    "LabelFreezeRefused",
+    "PriceDay",
+    "ReturnRefused",
     "SyncRequest",
     "archive_status",
+    "audit_corporate_actions",
+    "audit_factor",
     "discover_trading_connectors",
+    "event_factor",
+    "gross_return",
+    "label_status",
     "manifest_path",
+    "price_days",
+    "require_label_freezable",
     "require_trading_scope",
+    "row_exclusion_declaration",
+    "split_multiplier",
+    "total_return",
     "trading_scope_problem",
 ]

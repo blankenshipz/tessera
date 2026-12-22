@@ -31,6 +31,16 @@ A plan may name its one scored stage with `scoring.gate_stage`; a gate score
 from any other stage's output is then refused (`score_stage_not_planned`).
 See `docs/trading-module-v1.md`, "Scored stage".
 
+A price-only delisting policy file comes in two formats. v1 has one `disappearance_return`. v2
+(`tessera-trading-price-only-delisting-v2`) has a harsh and an optimistic one. A plan that pins a
+v2 file sets `delisting_policy_ref.bounds: "dual"` and must then name the harsh returns as
+`scoring.gate_output`, declare a `delist_optimistic` diagnostic at the same `bps_per_turn` and
+series (a diagnostic without `series` is scored as `absolute`, whatever the gate's is), and list
+it in `scoring.prerequisites` with `detects_edge: true`; otherwise it is refused
+(`delisting_bounds_not_planned`). Stage code reads the file with
+`tessera_trading.delisting.load_pinned_delisting_policy(plan, content)`, which gives the same
+refusal when the file's version is not the one the plan declares. Core checks only the digest.
+
 A plan that sets `scoring.unscored: true` takes no score: its strict campaign has
 no gate stage, its run is counted on the ledger, and every later gate or
 diagnostic score against it is refused (`score_plan_unscored`). See

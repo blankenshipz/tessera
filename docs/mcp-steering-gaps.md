@@ -4,8 +4,8 @@ Goal: a client steers experiments through `tessera_mcp`, with no session calling
 by hand. This audit compares the tools at the time of ADR 0055 with the control API and the
 README, and records what was added, what stays human on purpose, and what is still open.
 Authority is unchanged throughout: a tool is registered only for a live enrolled scope, the control
-API re-checks that scope, and no tool approves a spec, raises a cap, releases or stages data,
-reconciles a grant or sends data to a destination.
+API re-checks that scope, and no agent tool approves a spec outside a person's signed delegation,
+raises a cap, releases or stages data, reconciles a grant or sends data to a destination.
 
 ## History since ADR 0055
 
@@ -72,23 +72,26 @@ What a client with every tool enrolled still cannot do:
   data and reading artifact bytes, are by design human steps. Everything else listed here is present.
 - Pause or limit one stage rather than the campaign (only single-stage cancel exists).
 - Research/review jobs (ADR 0084): a job has no cancel route although the state `cancelled`
-  exists; no spend, held or settled figure is recorded (`budget_cents` is the cap only) and
+  exists; the job records no spend, held or settled figure (`budget_cents` is the cap only; the
+  runner reserves and settles its calls in the model-spend ledger) and
   `tessera_project_spend` does not count jobs; `review.md` is not retrievable, only its digest;
   tool registration is all-or-nothing, so a read-only credential sees the submit tool (the
   control API then refuses it) although its doc says a tool registers only with its own scope.
-  Ingesting findings is deliberately not an MCP tool, and nothing in the tree runs a job: the
-  runner seams (`mark_running`, `mark_failed`) have no route and no code turns a model call's
-  output into findings, so the research steering test supplies both.
+  Ingesting findings is deliberately not an MCP tool, and the runner seams (`mark_running`,
+  `mark_failed`) have no route. Jobs run only where the operator has started the
+  [research review runner](../deploy/systemd/README.md#research-review-runner-manual-start);
+  without it they stay `queued`.
 - A review job's `receipt_digest` is a claim, not a check: control stores whatever 64-hex digest
   the reviewer identity posts and does not compare it to the model-call receipt (ADR 0083), which
   lives in the reasoning journal on the operator's host. Status: unverified, so treat a
   `completed` job as "findings posted", not as "a model run is proven", until the digest is
   compared with that receipt by a person or a later check. The research steering test pins that
   the digest it posts is the real receipt's, but cannot make control verify it.
-- The standing agent loop (ADR 0085) can be paused and read through `tessera_pause_agent_loop`
+- The standing agent loop (ADR 0085; not the [hosted agents](hosted-agents.md)) can be paused and read through `tessera_pause_agent_loop`
   and `tessera_agent_loop_status` (ADR 0089). A pause needs the `loop:pause` scope and is recorded
   on the platform as an `agent_loop.paused` event naming the principal (a request record, not
-  proof the loop saw it); resuming, resetting a halt and resolving an uncertain call are the
+  proof the loop saw it; while control is unreachable the local marker is still created and the
+  result says `record_error: "control_unavailable"`); resuming, resetting a halt and resolving an uncertain call are the
   operator's. No code connects the loop to the control API: its work
   source, its model call and its submitter are written by the host that runs it.
 - The model destination is Anthropic, called directly through the Messages API by an API-key
@@ -115,8 +118,7 @@ duplicated here; this table is rechecked when those land.
 | Steering action | Tool | State |
 | --- | --- | --- |
 | Submit a whole multi-stage campaign | `tessera_submit_campaign`, `tessera_validate_campaign_spec` | present (v1 and v2 specs; a person approves the digest). `tessera_render_campaign_spec` and `tessera_submit_rendered_campaign` build the spec from a template plus values first (ADR 0124) |
-| Inspect campaign, stage, attempt | `tessera_get_campaign`, `tessera_list_campaigns`, `tessera_campaign_logs`, `tessera_campaign_retries` | present |
-| Submit a whole multi-stage campaign | `tessera_submit_campaign`, `tessera_validate_campaign_spec` | present (v1 and v2 specs; a person approves the digest) |
+| Expand or submit a wave of campaigns | `tessera_expand_campaign_wave` (dry run), `tessera_submit_campaign_wave` | present; each campaign is approved by its own digest ([waves](campaigns.md#results-digest-and-waves)) |
 | Inspect campaign, stage, attempt | `tessera_get_campaign`, `tessera_list_campaigns`, `tessera_campaign_logs`, `tessera_campaign_stage_status`, `tessera_campaign_retries` | present |
 | Inspect placement | `tessera_get_campaign` (`placement`: candidates, steering, recorded placements, why a stage waits), `tessera_get_campaign_receipt` | present |
 | Discover snapshots and the files they hold | `tessera_list_snapshots`, `tessera_get_snapshot` ([ADR 0126](decisions/0126-mcp-snapshot-file-list.md)) | present (metadata and file names only; `snapshot:read`) |
@@ -131,7 +133,7 @@ duplicated here; this table is rechecked when those land.
 | Stop / cancel | `tessera_cancel_campaign`, `tessera_cancel_campaign_stage`, `tessera_revoke_campaign_release` | present |
 | Rerun failed stages | `tessera_prepare_stage_retry` (builds a new spec; submits nothing), `tessera_rerun_campaign` | present: a server-side re-run submits a new campaign for the failed stages ([ADR 0069](decisions/0069-rerun-a-finished-campaign.md)); its cap is bounded by what the whole re-run tree has committed and `tessera_get_campaign` shows `rerun_tree` ([ADR 0074](decisions/0074-rerun-spend-is-bounded-across-the-chain.md)) |
 | Claim sealed holdout scoring | `tessera_campaign_holdout`, `tessera_campaign_holdout_claims` | read-only views, see [ADR 0068](decisions/0068-sealed-holdout-evaluation-stages.md). No tool opens, reopens or releases a claim: the runner opens it, once per scope |
-| Retrieve outcomes | `tessera_get_campaign_receipt`, `tessera_campaign_outputs`, `tessera_campaign_gate_decisions`, `tessera_experiment_results`, `tessera_program_results` | present; `tessera_campaign_wave_receipts` reads up to 20 campaigns' receipts and gate decisions at once (ADR 0124); output bytes stay behind a human-released snapshot |
+| Retrieve outcomes | `tessera_get_campaign_receipt`, `tessera_campaign_outputs`, `tessera_campaign_gate_decisions`, `tessera_experiment_results`, `tessera_program_results`, `tessera_campaign_results`, `tessera_campaign_wave_results` | present; `tessera_campaign_wave_receipts` reads up to 20 campaigns' receipts and gate decisions at once (ADR 0124); output bytes stay behind a human-released snapshot |
 | Research/review jobs: submit, list, read, list and read findings | `tessera_submit_review_job`, `tessera_list_review_jobs`, `tessera_read_review_job`, `tessera_list_review_findings`, `tessera_read_review_finding` | present (ADR 0084; opt-in, scopes `review:submit`, `review:read`) |
 | Research/review jobs: accept or reject a finding, approve a tier | `tessera_resolve_review_finding`, `tessera_approve_review_job_tier` | present; a person's session credential on a `--review-decision-tool` server only, by design |
 | Pause and inspect the standing agent loop | `tessera_pause_agent_loop`, `tessera_agent_loop_status` | present, opt-in (`--agent-loop-marker`; [ADR 0089](decisions/0089-mcp-agent-loop-pause-and-status.md)); pause only, a person lifts it |

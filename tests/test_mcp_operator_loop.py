@@ -422,7 +422,7 @@ def test_real_app_refuses_an_agent_and_records_a_persons_gate_decision(tmp_path)
     sched = Sched(tmp_path)
     env: Env = sched.env
     campaign_id = finished_campaign(sched)
-    env.agent(sorted(CAMPAIGN_ACTIONS), "steerer")
+    agent = env.agent(sorted(CAMPAIGN_ACTIONS), "steerer")
     env.human("approver")
     app = create_app(env.state)
 
@@ -439,6 +439,13 @@ def test_real_app_refuses_an_agent_and_records_a_persons_gate_decision(tmp_path)
         return _call(server, "tessera_record_gate_decision", arguments)
 
     count = "SELECT count(*) AS n FROM campaign_gate_decisions"
+    # Audit O-05: an agent finds only a campaign it submitted; this one is the approver's.
+    with pytest.raises(ToolError, match="HTTP 404"):
+        call("steerer")
+    # On its own campaign it reaches the gate rule itself: only a person records a decision.
+    env.execute(
+        "UPDATE campaigns SET submitted_by_principal_id=? WHERE id=?", agent["id"], campaign_id
+    )
     with pytest.raises(ToolError, match="HTTP 403"):
         call("steerer")
     assert env.query(count)[0]["n"] == 0

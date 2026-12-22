@@ -16,6 +16,9 @@ from the same parsed values the services start with: control's ``salad_max_concu
 must not exceed the executors' ``max_concurrent_paid_routes``, which must not exceed the
 guardians' ``max_open_billable_frames``. With several Salad guardians the labels must be
 distinct and, when a program budget exists, their summed ``total_cap_cents`` must fit under it.
+
+Above four routes two more things must hold (ADR 0349): the control database is in write-ahead
+log mode, and every wide executor counts its Salad requests in the ledger of a wide guardian.
 """
 
 from __future__ import annotations
@@ -25,10 +28,12 @@ import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from . import exit_codes
 from .deploy_check import Finding
+from .route_width import ROLLBACK_JOURNAL_WIDTH_MAX, UNSHARED_BUDGET_WIDTH_MAX
 
 AREA = "startup"
 # Program name -> the module run with ``python -m`` and the arguments placed before the operator's.
@@ -266,6 +271,108 @@ def width_finding(reports: Sequence[tuple[str, dict[str, Any]]]) -> Finding | No
     )
 
 
+def _state_dir_of(checks: Sequence[StartupCheck]) -> Path | None:
+    """The control state directory named in ``serve``'s own arguments, if any."""
+    for check in checks:
+        if check.program != "serve":
+            continue
+        for index, item in enumerate(check.args):
+            if item == "--state-dir" and index + 1 < len(check.args):
+                return Path(check.args[index + 1])
+            if item.startswith("--state-dir="):
+                return Path(item.partition("=")[2])
+    return None
+
+
+def journal_finding(
+    reports: Sequence[tuple[str, dict[str, Any]]], state_dir: Path | None
+) -> Finding | None:
+    """Any width setting above four needs the control database in WAL mode (ADR 0349).
+
+    None when no reported width is above ROLLBACK_JOURNAL_WIDTH_MAX. A mode that cannot be read
+    (no state directory given, no database yet, a lock) warns: it was not checked, not found
+    good. The services themselves do not start then: their own ``--check-config`` fails."""
+    from .db_journal import FINDING_WIDTH_NEEDS_WAL, recorded_journal_mode
+
+    wide = {}
+    for program, report in reports:
+        width = _width(report, program)
+        if type(width) is int and width > ROLLBACK_JOURNAL_WIDTH_MAX:
+            key = WIDTH_KEYS[program]
+            wide[key] = max(width, wide.get(key, 0))
+    if not wide:
+        return None
+    check_id = "startup.width_journal_mode"
+    named = ", ".join(f"{key} ({value})" for key, value in wide.items())
+    mode = None if state_dir is None else recorded_journal_mode(state_dir)
+    detail: dict[str, Any] = {**wide, "journal_mode": mode}
+    if mode is None:
+        return Finding(
+            check_id,
+            AREA,
+            "warn",
+            f"A route width is above {ROLLBACK_JOURNAL_WIDTH_MAX}: {named}. The control "
+            "database's journal mode could not be read; it must be wal, and the services do not "
+            "start until it is. Give --state-dir.",
+            detail,
+        )
+    if mode != "wal":
+        return Finding(
+            check_id,
+            AREA,
+            "fail",
+            f"A route width is above {ROLLBACK_JOURNAL_WIDTH_MAX}: {named}, but the control "
+            f"database uses the {mode} journal. Stop every service and run `tessera db "
+            "journal-mode --to wal`, or lower the width.",
+            {**detail, "finding": FINDING_WIDTH_NEEDS_WAL},
+        )
+    return Finding(
+        check_id, AREA, "ok", f"The control database is in WAL mode for {named}.", detail
+    )
+
+
+def request_budget_finding(reports: Sequence[tuple[str, dict[str, Any]]]) -> Finding | None:
+    """Every executor set above four routes counts its Salad requests in the ledger of a wide
+    guardian (ADR 0349): both derive it from the guardian's unix socket, so the sockets must be
+    the same one. None unless an executor and a guardian are both that wide: a guardian of at
+    most four frames never runs more routes than the plain request share allows."""
+
+    def budgets(program: str) -> list[dict[str, Any]]:
+        found = []
+        for name, report in reports:
+            width = _width(report, name) if name == program else None
+            if type(width) is int and width > UNSHARED_BUDGET_WIDTH_MAX:
+                block = report.get("request_budget")
+                found.append(block if isinstance(block, dict) else {})
+        return found
+
+    executors, guardians = budgets("salad-executor"), budgets("salad-guardian")
+    if not executors or not guardians:
+        return None
+    check_id = "startup.request_budget"
+    ledgers = {g.get("socket") for g in guardians if g.get("shared") is True}
+    apart = sum(e.get("shared") is not True or e.get("socket") not in ledgers for e in executors)
+    detail = {"executors": len(executors), "guardians": len(guardians), "not_shared": apart}
+    if apart or len(ledgers) != len(guardians):
+        return Finding(
+            check_id,
+            AREA,
+            "fail",
+            "An executor and its guardian above "
+            f"{UNSHARED_BUDGET_WIDTH_MAX} routes do not count their Salad requests together: "
+            "the guardian needs a unix_socket, and the executor's guardian_socket must be the "
+            "same path.",
+            detail,
+        )
+    return Finding(
+        check_id,
+        AREA,
+        "ok",
+        "Every wide executor counts its Salad requests with its guardian.",
+        detail,
+    )
+
+
 def _int_or_none(value: object) -> int | None:
     return value if type(value) is int else None
 
@@ -416,8 +523,11 @@ def check_all(
     python: str | None = None,
     runner: Runner = subprocess.run,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    state_dir: Path | None = None,
 ) -> list[Finding]:
-    """Every startup check in order, then the width cross-check when two levels passed."""
+    """Every startup check in order, then the width cross-check when two levels passed and, for
+    a width above four, the journal mode of ``state_dir`` (else of serve's own ``--state-dir``)
+    and the shared request count."""
     findings: list[Finding] = []
     reports: list[tuple[str, dict[str, Any]]] = []
     counts: dict[str, int] = {}
@@ -432,5 +542,11 @@ def check_all(
     width = width_finding(reports)
     if width is not None:
         findings.append(width)
+    for extra in (
+        journal_finding(reports, state_dir or _state_dir_of(checks)),
+        request_budget_finding(reports),
+    ):
+        if extra is not None:
+            findings.append(extra)
     findings.extend(guardian_findings(reports))
     return findings

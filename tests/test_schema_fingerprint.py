@@ -56,13 +56,8 @@ FRESH_SCHEMA_FINGERPRINTS: dict[int, str] = {
 }
 
 
-def fresh_schema_fingerprint() -> str:
-    connection = sqlite3.connect(":memory:")
-    try:
-        _create_schema(connection)
-        tables, triggers, objects = _table_shapes(connection)
-    finally:
-        connection.close()
+def fingerprint(connection: sqlite3.Connection) -> str:
+    tables, triggers, objects = _table_shapes(connection)
     canonical = {
         "tables": {name: tables[name] for name in sorted(tables)},
         "triggers": triggers,
@@ -70,6 +65,15 @@ def fresh_schema_fingerprint() -> str:
     }
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=list)
     return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def fresh_schema_fingerprint() -> str:
+    connection = sqlite3.connect(":memory:")
+    try:
+        _create_schema(connection)
+        return fingerprint(connection)
+    finally:
+        connection.close()
 
 
 def test_fresh_schema_fingerprint_matches_latest_version():

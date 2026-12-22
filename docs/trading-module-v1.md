@@ -54,6 +54,14 @@ on one, and installs, migrates, starts and passes its tests without them.
    itself still validates without either, so stored plans parse; a plan without the waiver
    keeps its digest. Test: `tests/test_trading_lock_requires_seal.py`.
 
+   An instance with no locked plan yet can be enabled for data only, with
+   `{"config": {"mode": "data_only"}}` and no `experiment_ref`: connectors, ingests and
+   security-master builds and reads work, and everything that reads a plan stays refused
+   (campaign admission, gate scores, fold cuts, the holdout). Windows sealed by plans that are
+   already locked stay sealed. To run research, configure the module with the locked plan's
+   `experiment_ref`; the config digest changes, as it does for any new config. See
+   [data-only onboarding](trading-standalone-instance.md#onboard-data-before-any-plan-verified).
+
    Disable it the same way (`POST /modules/tessera.trading/disable`, then approve), or remove
    the distribution. Restart so the tool sets and routes follow.
 
@@ -93,8 +101,13 @@ Core mounts Trading plugins through four entry-point groups, read by
   are exposed;
 * `tessera.trading.cli`: `add_parser(subcommands)`, mounted as `tessera trading ...`.
 
-Plugins use only public interfaces: `ResearchDataStore.authorize(actor, level)` and
-`.data_config()`, and `ControlClient.research_get` / `.research_post`. A plugin that fails to
+Plugins use only public interfaces: `ResearchDataStore.authorize(actor, level)`,
+`.data_config()`, `.storage()` and `.database_path`;
+`trading_plugins.open_research_data(state_dir)` (that store, for a CLI) and
+`locked_plan_extension(database_path)`; `sealed_windows.read_ceiling(database_path,
+connector_ids)`, which every read that opens a connector log directly must obey; and
+`ControlClient.research_get` / `.research_post`. `tests/test_plugin_public_surface.py` pins
+this. A plugin that fails to
 load is skipped and reported by name and error class only. Each plugin refuses with
 `trading_module_disabled` until the module is enabled.
 
@@ -237,7 +250,8 @@ after the sealed window is refused. Admitting it is deferred, not designed.
 
 Refusal codes. At submit, approval and the other admission routes that run the same check
 (spec validation, approved-submission and standing-approval creation) they are a 409 whose
-plain-HTTP body is `{detail, code}`; a delegated approval reports them as its typed reason
+plain-HTTP body is `{detail, code}` (spec validation and submit also
+carry `problems` and `problem_count`; see campaigns.md); a delegated approval reports them as its typed reason
 `spec_references_invalid`. Before an input release the attempt fails with `sealed_partition`
 and the reason starts with the code. One exception: when the claim transaction finds the
 digest already claimed (in any scope) or the same partition and scope claimed in the project,
@@ -275,10 +289,13 @@ lists the windows; `installed: false` flags a connector id no available connecto
 window seals nothing until one does, so check it after locking). Unreadable windows refuse every cut and export of every connector
 (`plan_seal_unreadable`); a module without the hook declares none, but only after the byte
 seals read cleanly, so a module rolled back past `connectors` still refuses.
-**Stated limits:** the seal covers the data API's cuts and exports, not plugin reads that open
-a connector log directly: the security-master routes under `/trading/data/secmaster/*` still
-serve row-derived content (delistings, final returns) for a named `trading.secmaster.*`
-connector; admission does not check uploaded snapshots against the windows (a snapshot's
+The security-master routes and CLI obey the same windows for every principal, the owner
+included ([details](trading-security-master.md#sealed-windows)). The seal is per connector:
+name the bars' connector and `trading.secmaster.vendor` / `trading.secmaster.edgar` too, or the
+cuts of the ones left out stay exportable.
+
+**Stated limits:** a plugin that opens a connector log directly has to enforce the seal itself
+(the shipped ones do); admission does not check uploaded snapshots against the windows (a snapshot's
 `sources` is written by the uploader); ingests are not refused; files already on
 the operator's disk are out of reach; and, as for byte seals, the off switch or an uninstall
 drops the windows. Do not roll the module back past `connectors` once a plan using it is
@@ -353,6 +370,43 @@ result of a non-absolute score adds `series` and the book, reference and scale a
 What it does **not** prove: that the three numbers per period are what the plan says. They are
 computed privately from data the control plane never sees; the binding proves only that the
 stage's output holds them and that the subtraction is framework code.
+
+### One-way and round-trip costs
+
+`bps_per_turn` is charged on one unit of the turnover the stage reports, so the number to lock
+depends on two conventions. `tessera_trading.turnover` names them:
+
+| Turnover convention | Formula | Selling all of A to buy B |
+|---|---|---|
+| `half_sum` (one-way; the framework's convention) | `0.5 * sum\|w_t - w_(t-1)\|` | 1.0 |
+| `sum_abs` (traded notional, two-way) | `sum\|w_t - w_(t-1)\|` | 2.0 |
+
+A cost is quoted `per_side` (basis points of each buy and of each sell) or `round_trip` (a buy
+and its matching sell together, twice the per-side number). The `bps_per_turn` to lock is:
+
+| Quoted cost | `half_sum` | `sum_abs` |
+|---|---|---|
+| 10 bps `per_side` | **20** | 10 |
+| 20 bps `round_trip` | 20 | 10 |
+
+Worked example. A book moves from 100% A to 100% B at 10 bps per side. It sells 1.0 and buys 1.0
+of notional, so it pays 10 + 10 = 20 bps. Half-sum turnover is 1.0, and `1.0 * 20 / 10000` is
+0.0020, as it should be. Locking `bps_per_turn: 10` would charge 0.0010, half the cost, and
+nothing in the score would show it. Check the combination before proposing the plan:
+
+```python
+from tessera_trading.turnover import check_cost_declaration, turnover_between
+
+turnover_between({"A": 1.0}, {"B": 1.0}, "half_sum")  # 1.0
+check_cost_declaration(convention="half_sum", basis="per_side", quoted_bps=10, bps_per_turn=10)
+# TurnoverCostMismatch: turnover_cost_mismatch: 10 bps per_side with half_sum turnover requires
+# bps_per_turn 20, not 10; it would charge 0.5x the quoted cost
+```
+
+The module also has `convert_turnover`, `convert_cost`, `required_bps_per_turn` and
+`turnover_cost`. It is an authoring aid only: scoring, plan validation, the plan schema and plan
+digests do not use it. `portfolio.turnover_definition` stays free text and is not parsed, so the
+author states the convention in the call and should state the same one in the plan's text.
 
 ## Statistic criteria
 
@@ -543,7 +597,7 @@ In this table, "section 1" is the plan seal described under "Sealed holdout snap
 event-bounded dated-rows cut may be available after the fold's test end, by at most the declared
 days. [Trading fold inputs](trading-fold-inputs.md) explains the cut and the admission rule; the
 contract is in
-[the event-bounded cuts decision](decisions/event-bounded-cuts-and-test-input-tail.md). A plan
+[the event-bounded cuts decision](decisions/0348-event-bounded-cuts-and-test-input-tail.md). A plan
 without `test_input_tail` is admitted exactly as described above.
 
 A stronger arrangement costs nothing new: two stages on the same fold lock, a training stage with

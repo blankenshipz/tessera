@@ -202,7 +202,7 @@ def _same_bytes(fd: int, expected: bytes | bytearray) -> bool:
     return not os.pread(fd, 1, offset)
 
 
-def _read_open_file(fd: int, limit: int, relative_path: str) -> bytes:
+def _read_open_file(fd: int, limit: int, relative_path: str, limit_note: str = "") -> bytes:
     before = os.fstat(fd)
     if not stat.S_ISREG(before.st_mode):
         raise WorkspaceError(f"nonregular file: {relative_path}")
@@ -213,7 +213,7 @@ def _read_open_file(fd: int, limit: int, relative_path: str) -> bytes:
             break
         result.extend(chunk)
         if len(result) > limit:
-            raise WorkspaceError(f"file exceeds byte limit: {relative_path}")
+            raise WorkspaceError(f"file exceeds byte limit: {relative_path}{limit_note}")
     after = os.fstat(fd)
     # A same-size rewrite inside one clock tick leaves the timestamps equal, so confirm that the
     # bytes still read back identically (pread does not move the offset).
@@ -230,13 +230,15 @@ def _read_open_file(fd: int, limit: int, relative_path: str) -> bytes:
     return bytes(result)
 
 
-def _read_bytes_at(directory_fd: int, name: str, limit: int, relative_path: str) -> bytes:
+def _read_bytes_at(
+    directory_fd: int, name: str, limit: int, relative_path: str, limit_note: str = ""
+) -> bytes:
     try:
         fd = os.open(name, _safe_open_flags(nonblocking=True), dir_fd=directory_fd)
     except OSError as exc:
         raise WorkspaceError(f"cannot safely read {relative_path}: {exc.strerror}") from exc
     try:
-        return _read_open_file(fd, limit, relative_path)
+        return _read_open_file(fd, limit, relative_path, limit_note)
     finally:
         os.close(fd)
 
@@ -263,6 +265,7 @@ def _walk_workspace(
     max_nodes: int,
     max_exclusions: int,
     include_files: bool,
+    limit_note: str = "",
 ) -> CapturedWorkspace:
     if min(max_files, max_file_bytes, max_total_bytes, max_nodes, max_exclusions) < 0:
         raise WorkspaceError("bounds must be nonnegative")
@@ -322,9 +325,11 @@ def _walk_workspace(
                     else:
                         if len(entries) >= max_files:
                             raise WorkspaceError("workspace file count limit exceeded")
-                        payload = _read_bytes_at(directory_fd, name, max_file_bytes, relative_path)
+                        payload = _read_bytes_at(
+                            directory_fd, name, max_file_bytes, relative_path, limit_note
+                        )
                         if total + len(payload) > max_total_bytes:
-                            raise WorkspaceError("workspace total byte limit exceeded")
+                            raise WorkspaceError("workspace total byte limit exceeded" + limit_note)
                         total += len(payload)
                         entries.append(
                             InventoryEntry(
@@ -356,8 +361,11 @@ def inventory_workspace(
     max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
     max_nodes: int = DEFAULT_MAX_NODES,
     max_exclusions: int = DEFAULT_MAX_EXCLUSIONS,
+    limit_note: str = "",
 ) -> WorkspaceInventory:
-    """Inventory regular files under an explicit root, without following links."""
+    """Inventory regular files under an explicit root, without following links.
+
+    ``limit_note`` is appended to a byte-limit refusal, to name the setting that controls it."""
     return _walk_workspace(
         root,
         max_files=max_files,
@@ -366,6 +374,7 @@ def inventory_workspace(
         max_nodes=max_nodes,
         max_exclusions=max_exclusions,
         include_files=False,
+        limit_note=limit_note,
     ).inventory
 
 
@@ -377,6 +386,7 @@ def capture_workspace(
     max_total_bytes: int = CAPTURE_MAX_TOTAL_BYTES,
     max_nodes: int = DEFAULT_MAX_NODES,
     max_exclusions: int = DEFAULT_MAX_EXCLUSIONS,
+    limit_note: str = "",
 ) -> CapturedWorkspace:
     """Read and retain an immutable, descriptor-safe workspace input snapshot."""
     return _walk_workspace(
@@ -387,6 +397,7 @@ def capture_workspace(
         max_nodes=max_nodes,
         max_exclusions=max_exclusions,
         include_files=True,
+        limit_note=limit_note,
     )
 
 

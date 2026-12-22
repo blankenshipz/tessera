@@ -30,7 +30,9 @@ LoadCredential=model-credential:/etc/tessera/credentials/reasoning-model-credent
 LoadCredential=anthropic-api-key:/etc/tessera/credentials/reasoning-anthropic-api-key
 # /etc/tessera/agents holds <agent>.json (profile) and <agent>.policy.json (caps), root-owned and not
 # group/other-writable, plus platform-agent-manifest.json (`tessera mcp manifest --agent-view`).
-ExecStart=/opt/tessera/venv/bin/python -m tessera_agent.agent_supervisor serve --agents-dir /etc/tessera/agents --state-dir /var/lib/tessera-agents --manifest /etc/tessera/agents/platform-agent-manifest.json --control-url http://127.0.0.1:8000 --destination agents.local
+# --poll-seconds is explicit: one pass over every agent each 15 s. Do not lower it in a drop-in;
+# an agent waits for its campaign with wait_for_campaign, not with a faster poll.
+ExecStart=/opt/tessera/venv/bin/python -m tessera_agent.agent_supervisor serve --agents-dir /etc/tessera/agents --state-dir /var/lib/tessera-agents --manifest /etc/tessera/agents/platform-agent-manifest.json --control-url http://127.0.0.1:8000 --destination agents.local --poll-seconds 15
 # Always on: a crash restarts and resumes open runs from their logs (a closed run is never rerun).
 # 78 (configuration error or refused start) never restarts.
 Restart=on-failure

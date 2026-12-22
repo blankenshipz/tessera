@@ -19,7 +19,9 @@ RECEIPT_DIR = "storage-retention"  # private receipts, one JSON file per run
 MIN_KEEP = 1  # the newest verified backup is never selected, whatever the policy says
 # Names inside the backup root that belong to the platform, never to a person's bundle listing.
 QUARANTINE_DIR = ".quarantine"  # bundles moved aside instead of deleted
-STAGING_RE = re.compile(r"^\.backup-auto-\d{8}T\d{6}Z\.partial$")  # a scheduled backup in progress
+# A backup in progress: the scheduled pass's ``.backup-auto-<stamp>.partial``, or the deploy and
+# ``tessera backup`` writers' ``.backup-<kind>-<stamp>-<id>.partial`` (``backup_staging``).
+STAGING_RE = re.compile(r"^\.backup-[a-z]+-\d{8}T\d{6}Z(?:-[0-9a-f]{8})?\.partial$")
 AUTO_PREFIX = "backup-auto-"  # a finished scheduled backup: ``backup-auto-<stamp>``
 # Upper bound of a configurable backup size (recovery.MAX_CONFIGURABLE_BACKUP_BYTES, 64 GiB).
 MAX_SCHEDULED_BACKUP_BYTES = 64 << 30
@@ -168,8 +170,16 @@ def retention_rule_set(policy: RetentionPolicy) -> bool:
 class Candidate:
     """One thing the policy would delete (or must keep), with why."""
 
-    # unrestorable_backup: only listed under the explicit remove-unrestorable flag
-    kind: Literal["backup", "unrestorable_backup", "artifact", "large_artifact", "test_scratch"]
+    # unrestorable_backup, abandoned_incomplete: only listed under the explicit
+    # remove-unrestorable flag
+    kind: Literal[
+        "backup",
+        "unrestorable_backup",
+        "abandoned_incomplete",
+        "artifact",
+        "large_artifact",
+        "test_scratch",
+    ]
     ref: str  # backup id, or artifact id (an unrestorable backup: its directory name)
     path: str  # backup directory (relative to backup_root) or object key; no absolute paths
     size_bytes: int
@@ -192,7 +202,7 @@ class Plan:
     generated_at: str
     policy_digest: str
     candidates: list[Candidate]
-    skipped: list[dict[str, str]] = field(default_factory=list)  # unreadable/unverified items
+    skipped: list[dict[str, Any]] = field(default_factory=list)  # unreadable/unverified items
     backups_only: bool = False
     remove_unrestorable: bool = False
 

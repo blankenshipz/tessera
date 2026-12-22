@@ -19,8 +19,7 @@ from typing import Annotated, Any
 from pydantic import Field, StringConstraints, ValidationError
 
 from . import agent_campaign_ops as agent_ops
-from . import campaign_heavy_remote as heavy_remote
-from . import campaign_image_pull, smoke_credentials
+from . import campaign_image_pull
 from .campaign_models import (
     TERMINAL_CAMPAIGN,
     SubmitCampaign,
@@ -31,8 +30,7 @@ from .campaign_models import (
     stage_output_class,
     topological_order,
 )
-from .campaign_salad_adapter import expand_with_registered
-from .campaign_salad_retry_default import with_salad_infra_retry_default
+from .campaign_problems import request_refusal
 from .store import Conflict, Forbidden, NotFound, Store, StoreError, _connect, utc_now
 
 Reason = Annotated[str, StringConstraints(min_length=1, max_length=1000)]
@@ -96,10 +94,8 @@ class EndHungLiveCheck(_Strict):
     reason: Reason
 
 
-def _invalid(error: ValidationError) -> StoreError:
-    first = error.errors()[0] if error.errors() else {}
-    location = ".".join(str(part) for part in first.get("loc", ()))[:200]
-    return StoreError(f"Invalid campaign request: {location}: {str(first.get('msg', ''))[:200]}")
+def _invalid(error: ValidationError, body: Any = None) -> StoreError:
+    return request_refusal(error, body)
 
 
 LAUNCH_PLAN_LIMIT_REASON = "starting limit from the owner-signed launch plan"
@@ -171,56 +167,18 @@ class CampaignSteeringCommands:
     """Mixed into ``CampaignStore``; relies on its actor, scope, campaign and mutate helpers."""
 
     def validate_campaign_spec(self, principal, project_id, payload) -> dict[str, Any]:
-        """Dry-run of submit: the same parse and reference checks, and nothing is written."""
+        """Dry-run of submit: the same parse and the same ``_prepare_submission``, and nothing
+        is written. Only what is not about the spec differs: submit also needs an active (not
+        restored and held) control plane and an unused idempotency key."""
         try:
             body = SubmitCampaign.model_validate(payload)
         except ValidationError as error:
-            raise _invalid(error) from None
+            raise _invalid(error, payload) from None
         raw_spec = payload.get("spec") if isinstance(payload, dict) else None
         connection = _connect(self.database_path)
         try:
             live = self._actor(connection, principal)
-            self._project(connection, live, project_id)
-            self._require_action(connection, live, "campaign:submit")
-            if live["role"] not in {"human", "agent"}:
-                raise Forbidden("This credential cannot submit campaigns.")
-            # ADR 0076/0077: the same expansion submit performs; the identity without an adapter.
-            # ADR 0123: image_from becomes the built image before expansion and the digest.
-            # ADR 0215: the same Salad infra_retries default submit writes, so the digests agree.
-            image_spec, used_predecessors = self._resolve_image_refs(
-                connection,
-                live,
-                project_id,
-                with_salad_infra_retry_default(body.spec),
-                body.predecessors,
-            )
-            spec = expand_with_registered(
-                image_spec,
-                self.adapter_entries(connection, live, project_id),
-                tenant=(live["org_id"], project_id),
-            )
-            # ADR 0080: resolve receipt_output references read-only, exactly as submit does.
-            spec = self._resolve_receipt_refs(
-                connection,
-                live,
-                project_id,
-                spec,
-                body.predecessors,
-                raw_spec,
-                used_predecessors,
-            )
-            # ADR 0141: the same heavy-stage candidate submit adds, so the digests agree.
-            spec = heavy_remote.apply(
-                self,
-                connection,
-                live,
-                project_id,
-                spec,
-                self.adapter_entries(connection, live, project_id),
-            )
-            normal = normalize(spec)
-            smoke_credentials.check_submission(connection, live, normal)
-            self._check_references(connection, live, project_id, spec)
+            spec, normal = self._prepare_submission(connection, live, project_id, body, raw_spec)
             order = topological_order(spec)
             return {
                 "valid": True,

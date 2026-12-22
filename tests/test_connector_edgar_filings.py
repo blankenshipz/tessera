@@ -519,6 +519,32 @@ def test_a_ragged_acceptance_column_halts():
         list(connector.normalize(_page_payload(table)))
 
 
+LONGEST_DOCUMENT = "a" * 250 + ".html"  # 255 characters: one path segment
+
+
+@pytest.mark.parametrize(
+    ("document", "kept"),
+    [
+        (LONGEST_DOCUMENT, True),
+        ("a" + LONGEST_DOCUMENT, False),  # 256
+        ("../x.htm", False),
+        ("a/b.htm", False),
+        ("xslF345X05/primary_doc.xml", False),
+        (".hidden.htm", False),
+        ("x.htm\n", False),
+        ("x.pdf", False),
+    ],
+)
+def test_a_document_name_is_kept_whole_or_read_as_empty(document, kept):
+    table = _table([("0000000100-24-000001", "2024-05-02", "8-K", "2.02", document)])
+    (filing,) = iter_filings([table])
+    assert filing["document"] == (document if kept else "")
+    connector, _server = _connector({})
+    (row,) = [o for o in connector.normalize(_page_payload(table)) if o.field == "edgar.filing"]
+    # never truncated, and the filing's row is emitted either way
+    assert dict(row.attributes).get("primary_document") == (document if kept else None)
+
+
 def test_the_public_names_stay_backward_compatible():
     assert {"EdgarCompanyFactsConnector", "filing_known_at"} <= set(tessera_connector_edgar.__all__)
     assert issubclass(EdgarSubmissionsConnector, EdgarCompanyFactsConnector)

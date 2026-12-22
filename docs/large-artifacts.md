@@ -17,6 +17,9 @@ or buffers the whole artifact.
 | `max_output_bytes` | the per-artifact default | 16 MiB to 1 TiB | `development-poll` config / `--max-output-bytes`: a worker host with little disk can cap itself below the control limit |
 | `max_input_bytes` | the per-artifact default | | `DockerCpuAdapter`: the largest staged input a stage may mount |
 
+The limits on inline snapshots, cut exports and inputs per stage are separate settings: see
+[larger inputs](workspace-adoption.md#larger-inputs-cut-exports-inline-snapshots-inputs-per-stage).
+
 A malformed or out-of-range value stops the process at start with a clear error. The
 limits are ceilings on what an approved plan may ask for, not allocations. A plan whose
 `max_output_bytes` exceeds the control limit is refused at submission (422). The limit is

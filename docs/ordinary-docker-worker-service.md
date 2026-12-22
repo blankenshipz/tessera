@@ -2,7 +2,7 @@
 
 Intent revision 3; source-only continuation of the
 [bounded adapter](ordinary-docker-execution.md). This is an experiment worker,
-not a planner/critic runtime/profile, host command proxy or garage deployment.
+not a planner/critic runtime/profile, host command proxy or a deployment on a self-hosted control host.
 
 **Current binding:** [ordinary-docker-http-binding.md](ordinary-docker-http-binding.md)
 supersedes the historical missing-HTTP descriptions below. The ordinary CLI `run`
@@ -15,7 +15,7 @@ remain historical evidence, not current CLI behavior or live acceptance.
 | Check | User-facing journey | Owned components | Source proof | Remaining live boundary |
 | --- | --- | --- | --- | --- |
 | authority | Approved fixed worker/target claims an immutable experiment, renews within hard expiry, stops/reconciles the same container | `ordinary_docker_messages.py`, `ordinary_docker_service.py`, `ordinary_docker_worker.py` | Isolated strict-protocol + real private SQLite + synthetic Docker/authority tests | Actual native control HTTP binding and authenticated scope/epoch/lease predicates |
-| integrated-journey | Ordinary independent-host experiment worker runs without desktop/harness keeper, captures Docker outputs, restarts and confirms cancellation | Service seam + `Dockerfile.guard` experiment artifact source | Source lifecycle, custody/ack/recovery and image recipe tests | Backend native Docker registration/outbox, approved built image, installed supervised worker and real garage run; laptop-off separately |
+| integrated-journey | Ordinary independent-host experiment worker runs without desktop/harness keeper, captures Docker outputs, restarts and confirms cancellation | Service seam + `Dockerfile.guard` experiment artifact source | Source lifecycle, custody/ack/recovery and image recipe tests | Backend native Docker registration/outbox, approved built image, installed supervised worker and a real run on the self-hosted control host; laptop-off separately |
 
 ## Owned Python entry points and backend protocol
 
@@ -152,7 +152,7 @@ not redundantly rerun. Service tests use real private SQLite, the source adapter
 strict injected **synthetic** backend and synthetic Docker effects; CLI tests open
 no credential files. Dockerfile checks are static source checks, not build/runtime
 proof. No full suite, backend edit, planner/critic/profile edit, auth read, Docker,
-SSH, garage, install, image pull/build, inference, deployment or commit occurred.
+SSH, self-hosted control host, install, image pull/build, inference, deployment or commit occurred.
 
 The six owned additions are the three service/message/CLI modules,
 `tests/test_ordinary_docker_service.py`, `Dockerfile.guard`, and this document.

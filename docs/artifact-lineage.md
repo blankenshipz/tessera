@@ -61,6 +61,15 @@ Violations return `Conflict`. Further rules:
   (`artifact lineage records are append-only`). Mistakes are not edited; there is
   no retraction yet.
 - Event `human.artifact_lineage_edge_recorded`, human role required.
+- The campaign runner records `derived_from` from every stage output to every stage input. An
+  output with an input's bytes is that input's node, so it gets no edge to itself. If an edge
+  would close a cycle (an output passes one input through while another input was derived from
+  it), the runner leaves that edge out, the stage still succeeds, and one
+  `campaign.lineage_cycle_skipped` event records `code`, `stage_key`, `attempt`, `relation` and
+  the child and parent node ids and sha256. The campaign receipt lists each skipped edge on that
+  attempt's entry as `lineage_warnings` (`code`, `relation`, `child_node_id`, `parent_node_id`,
+  `child_sha256`, `parent_sha256`); the key is absent when no edge was skipped. The same edge
+  posted through the API is still a `Conflict`.
 
 ## HTTP API
 

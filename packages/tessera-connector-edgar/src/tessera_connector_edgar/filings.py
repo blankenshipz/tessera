@@ -37,6 +37,7 @@ from tessera_control.connector_kit import (
     Observation,
     RawPayload,
 )
+from tessera_control.dated_rows import MAX_ATTRIBUTE_TEXT
 
 from . import (
     DEFAULT_ACCEPTANCE_LAG_SECONDS,
@@ -70,7 +71,9 @@ MAX_OLDER_PAGES_LIMIT = 200  # the most a request may ask for
 MAX_FORMS = 100
 ACCESSION_PATTERN = re.compile(r"^[0-9]{10}-[0-9]{2}-[0-9]{6}$")
 PAGE_PATTERN = re.compile(r"^CIK[0-9]{10}-submissions-[0-9]{3}\.json$")
-DOCUMENT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(htm|html|txt)$")
+# One path segment of at most 255 characters: this name goes into an Archives URL. ``\Z``, not
+# ``$``, which would accept a trailing newline. A name that does not match is read as "".
+DOCUMENT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,249}\.(htm|html|txt)\Z")
 DATE_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _FORM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ./-]{0,31}$")  # no comma: the list separator
 
@@ -365,5 +368,7 @@ class EdgarSubmissionsConnector(EdgarCompanyFactsConnector):
                     policy=self.known_at_policy,
                     acceptance_lag_seconds=self.acceptance_lag_seconds,
                 ),
-                attributes=tuple(sorted((k, v[:256]) for k, v in attributes.items() if v)),
+                attributes=tuple(
+                    sorted((k, v[:MAX_ATTRIBUTE_TEXT]) for k, v in attributes.items() if v)
+                ),
             )

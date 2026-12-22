@@ -48,10 +48,9 @@ def test_the_tool_is_opt_in_and_read_only(tmp_path):
 
 
 def test_registration_follows_the_live_scope(tmp_path):
-    assert mcp_server._has_provider_trust_scope(_client(tmp_path, []))
-    assert not mcp_server._has_provider_trust_scope(
-        _client(tmp_path, [], actions=("campaign:read",))
-    )
+    assert mcp_server._live_actions(_client(tmp_path, [])) & mcp_server.PROVIDER_TRUST_ACTIONS
+    other = mcp_server._live_actions(_client(tmp_path, [], actions=("campaign:read",)))
+    assert not other & mcp_server.PROVIDER_TRUST_ACTIONS
 
     def broken(request):
         raise httpx.ConnectError("down")
@@ -59,4 +58,4 @@ def test_registration_follows_the_live_scope(tmp_path):
     client = _client(tmp_path, [])
     # Any failure of the status read leaves the tool unregistered (fail closed).
     failing = ControlClient(client.config, httpx.MockTransport(broken))
-    assert not mcp_server._has_provider_trust_scope(failing)
+    assert mcp_server._live_actions(failing) == frozenset()

@@ -768,7 +768,10 @@ def test_an_output_licensed_after_placement_is_flagged_not_verified_or_deleted(w
     _add_label(state, "camp-1", "a", "vendor-x")
     [status] = stage_output_status(state)["outputs"]
     assert status["status"] == "placed_licensed_violation" and status["ref_id"] == ref["ref_id"]
+    requests = len(standin.requests)
     again = _place(world)
+    assert len(standin.requests) == requests  # the listing only reads the database
+    assert "violations_truncated" not in again
     [violation] = [o for o in again["outcomes"] if o["outcome"] == "placed_licensed_violation"]
     assert violation["ref_id"] == ref["ref_id"]
     assert violation["code"] == "stage_output_licensed_local_only"
@@ -784,6 +787,68 @@ def test_an_output_licensed_after_placement_is_flagged_not_verified_or_deleted(w
             sink=io.BytesIO(),
             registry=registry,
         )
+
+
+def _violations(report: dict) -> list[dict]:
+    return [o for o in report["outcomes"] if o["outcome"] == "placed_licensed_violation"]
+
+
+def test_every_placed_stage_is_classified_beyond_the_violation_cap(world, monkeypatch, capsys):
+    state, standin, registry = world
+    monkeypatch.setattr(stage_output_storage, "MAX_VIOLATIONS", 2)
+    _seed(state, {f"old{i}": f"open {i}".encode() for i in range(3)}, campaign="camp-1")
+    # the later index timestamps put stage b's row after the three unlicensed ones
+    _seed(
+        state,
+        {**{f"pad{i}": f"pad {i}".encode() for i in range(3)}, "late": b"late"},
+        campaign="camp-2",
+        stage="b",
+        stored={f"pad{i}": b"corrupt" for i in range(3)},
+    )
+    _place(world)
+    assert len(_refs(state)) == 4
+    clean = _place(world)
+    assert _violations(clean) == [] and "violations_truncated" not in clean
+    _add_label(state, "camp-2", "b", "vendor-x")
+    before, requests = _refs(state), len(standin.requests)
+    report = _place(world)
+    [violation] = _violations(report)
+    assert (violation["stage_key"], violation["sha256"]) == ("b", _sha(b"late"))
+    assert report_failed(report) and "violations_truncated" not in report
+    assert _cli(state, "place-stage-outputs", registry=registry) == 1
+    assert json.loads(capsys.readouterr().out)["counts"]["placed_licensed_violation"] == 1
+    # read only: no request, no reference changed, and the copy is still refused
+    assert len(standin.requests) == requests and _refs(state) == before
+
+
+def test_nothing_licensed_reports_no_violation_and_exits_zero(world, monkeypatch, capsys):
+    state, _, registry = world
+    monkeypatch.setattr(stage_output_storage, "MAX_VIOLATIONS", 2)
+    _seed(state, {f"open{i}": f"open {i}".encode() for i in range(3)})
+    assert _cli(state, "place-stage-outputs", registry=registry) == 0
+    capsys.readouterr()
+    assert _cli(state, "place-stage-outputs", registry=registry) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert _violations(report) == [] and "violations_truncated" not in report
+
+
+@pytest.mark.parametrize("stages", [1, 2])
+def test_reported_violations_are_capped_and_marked_truncated(world, monkeypatch, stages):
+    """One licensed stage with three outputs, or two where the first alone fills the cap."""
+    state, _, _ = world
+    monkeypatch.setattr(stage_output_storage, "MAX_VIOLATIONS", 2)
+    outputs = {f"o{i}": f"later licensed {i}".encode() for i in range(3)}
+    if stages == 1:
+        _seed(state, outputs)
+    else:
+        _seed(state, {n: outputs[n] for n in ("o0", "o1")})
+        _seed(state, {"o2": outputs["o2"]}, campaign="camp-2")
+    _place(world)
+    for index in range(stages):
+        _add_label(state, f"camp-{index + 1}", "a", "vendor-x")
+    report = _place(world)
+    assert len(_violations(report)) == 2 and report["violations_truncated"] is True
+    assert report_failed(report)
 
 
 def test_status_on_a_fresh_state_dir_reports_nothing_and_creates_nothing(tmp_path, capsys):

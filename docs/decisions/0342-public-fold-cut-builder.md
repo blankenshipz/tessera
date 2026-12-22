@@ -4,7 +4,7 @@
 
 Accepted. No schema change (stays 100) and no migration. Narrows
 [ADR 0199](0199-research-connectors-and-dated-rows.md) (dated-rows cuts and the governed data
-API) and [event-bounded-cuts-and-test-input-tail.md](event-bounded-cuts-and-test-input-tail.md)
+API) and [0348-event-bounded-cuts-and-test-input-tail.md](0348-event-bounded-cuts-and-test-input-tail.md)
 (the unnumbered event-bounded cut and test-input tail ADR). Implemented in
 `tessera_control.fold_cut_builder` (pure derivation), `tessera_control.dated_rows`,
 `tessera_control.research_data_commands` and `tessera_control.research_data_api`.

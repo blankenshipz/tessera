@@ -96,6 +96,9 @@ MCP_TOOLS: dict[str, McpToolDecl] = {
     "tessera_campaign_budget": McpToolDecl(
         "campaign", "budget:read", "GET", "/campaigns/{campaign_id}/budget", "read"
     ),
+    "tessera_campaign_comparison": McpToolDecl(
+        "campaign", "campaign:read", "GET", "/campaigns/{campaign_id}/comparison", "read"
+    ),
     "tessera_campaign_concurrency_limits": McpToolDecl(
         "campaign",
         "campaign:read",
@@ -124,6 +127,9 @@ MCP_TOOLS: dict[str, McpToolDecl] = {
     "tessera_campaign_report": McpToolDecl(
         "campaign", "campaign:read", "GET", "/campaigns/{campaign_id}/report", "read"
     ),  # also has a project-window report variant
+    "tessera_campaign_results": McpToolDecl(
+        "campaign", "campaign:read", "GET", "/campaigns/{campaign_id}/results-digest", "read"
+    ),  # compact per-stage metrics, failure origin and cost
     "tessera_campaign_retries": McpToolDecl(
         "campaign", "campaign:read", "GET", "/campaigns/{campaign_id}/retries", "read"
     ),
@@ -142,6 +148,13 @@ MCP_TOOLS: dict[str, McpToolDecl] = {
     "tessera_campaign_wave_receipts": McpToolDecl(
         "campaign", "campaign:read", "GET", "/campaigns/{campaign_id}/receipt", "read"
     ),  # also reads campaign and gate decisions
+    "tessera_campaign_wave_results": McpToolDecl(
+        "campaign",
+        "campaign:read",
+        "GET",
+        "/projects/{project_id}/campaign-waves/{wave_label}/results-digest",
+        "read",
+    ),  # the same digest for every campaign sharing a wave label
     "tessera_cancel_campaign": McpToolDecl(
         "campaign", "campaign:cancel", "POST", "/campaigns/{campaign_id}/cancel", "propose"
     ),
@@ -227,6 +240,13 @@ MCP_TOOLS: dict[str, McpToolDecl] = {
     "tessera_get_campaign_receipt": McpToolDecl(
         "campaign", "campaign:read", "GET", "/campaigns/{campaign_id}/receipt", "read"
     ),
+    "tessera_expand_campaign_wave": McpToolDecl(
+        "campaign",
+        "campaign:submit",
+        "POST",
+        "/projects/{project_id}/campaign-waves/expand",
+        "read",
+    ),  # dry run, stores nothing
     "tessera_get_provider_trust": McpToolDecl(
         "provider_trust_tools", "provider_trust:read", "GET", "/admin/provider-trust", "read"
     ),
@@ -466,6 +486,9 @@ MCP_TOOLS: dict[str, McpToolDecl] = {
     "tessera_submit_campaign": McpToolDecl(
         "campaign", "campaign:submit", "POST", "/projects/{project_id}/campaigns", "propose"
     ),
+    "tessera_submit_campaign_wave": McpToolDecl(
+        "campaign", "campaign:submit", "POST", "/projects/{project_id}/campaign-waves", "propose"
+    ),  # ordinary submissions in one transaction; not loop-callable (see LOOP_CALLABLE_TOOLS)
     "tessera_submit_cleared_campaign": McpToolDecl(
         "campaign",
         "campaign:submit_cleared",

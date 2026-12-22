@@ -219,7 +219,7 @@ def add_failure_table_parser(actions: Any, common: Callable[..., None]) -> None:
     sub.add_argument(
         "--campaign-id", action="append", default=[], help="a campaign to read (repeatable)"
     )
-    sub.add_argument("--project-id", help="read this project's campaigns (oldest first)")
+    sub.add_argument("--project-id", help="read this project's campaigns (newest first)")
     sub.add_argument("--limit", type=int, default=50, help="most campaigns to read (default 50)")
     sub.add_argument("--since", help="with --project-id: keep campaigns created at or after this")
     sub.add_argument("--until", help="with --project-id: keep campaigns created before this")
@@ -260,7 +260,9 @@ def _list_campaign_ids(arguments, transport) -> list[str] | int:
                 continue
             if (since and created < since) or (until and created >= until):
                 continue
-            if isinstance(row.get("id"), str):
+            # The list is newest first: a campaign submitted between two pages shifts the rows, so
+            # one can appear again on the next page.
+            if isinstance(row.get("id"), str) and row["id"] not in found:
                 found.append(row["id"])
                 if len(found) >= arguments.limit:
                     return found

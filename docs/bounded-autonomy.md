@@ -6,6 +6,8 @@ called to generate plans. A scoped agent can submit them using the API; a human
 reviews them. Existing project context access remains the only inspection access.
 See [decision 0020](decisions/0020-bounded-computer-autonomy.md).
 
+These sessions are not [hosted agents](hosted-agents.md): no model runs here, and nothing wakes them.
+
 ## Workflow
 
 1. Read authorized project/task context. Create/revise the ordinary task plan and
@@ -78,51 +80,16 @@ acquisition remain unsupported. The next separately authorized live gate is exac
 target/image isolation and external watchdog conformance, including resolving the
 [local fixture network witness](local-networkless-docker-fixture.md) or supplying
 the complete [Kubernetes witness deployment](runtime-witnesses.md). A passing fake
-demo cannot activate either backend. Salad remains deferred.
+demo cannot activate either backend. Autonomy sessions cannot use Salad; Salad stages run
+only through [campaigns](campaigns.md#salad-gpu-stages).
 
 The [next sandbox gate](independent-sandbox-supervision.md) now has candidate
 research, a local external guardian, an opt-in one-case command and failure tests.
 Its one live attempt remained blocked at the runtime network witness, with exact
 cleanup confirmed. It did not activate this synthetic session path.
 
-## Recorded task verification (2026-09-23)
+## Evidence
 
-On the pre-existing dirty `main` tree, these isolated commands passed:
-
-```sh
-.venv/bin/pytest -q tests/test_autonomy.py
-# 39 passed, 2 dependency deprecation warnings, 25.97s
-
-.venv/bin/pytest -q tests/test_runtime_capability_broker.py \
-  tests/test_runtime_capability_journal.py tests/test_capabilities.py \
-  tests/test_capability_fencing.py tests/test_capability_contract.py \
-  tests/test_capability_activation.py tests/test_capability_watchdog.py \
-  tests/test_local_docker_fixture.py tests/test_local_docker_limits.py
-# 449 passed, 2 dependency deprecation warnings, 77.87s
-
-.venv/bin/pytest -q tests/test_capability_kubernetes_runner.py \
-  tests/test_capability_collector.py tests/test_capability_runtime_witnesses.py \
-  tests/test_program_interactions.py tests/test_dataset_ingestion.py \
-  tests/test_program_evaluations.py tests/test_recovery.py tests/test_recovery_safety.py
-# 692 passed, 2 dependency deprecation warnings, 244.11s
-
-npm test --prefix desktop
-# 143 passed, 0 failed; dependency-free Node tests, not a GUI launch
-
-.venv/bin/python scripts/check_autonomy_fake.py
-# disabled, effects=0, activation=blocked
-TMPDIR=/tmp/opencode .venv/bin/python scripts/check_autonomy_fake.py --run
-# one synthetic action, 23 retained fixture bytes, completed broker receipt,
-# session ready, external_effects=0, activation=blocked, billing=null
-```
-
-Scoped Ruff lint and format checks pass for `autonomy.py`, `autonomy_models.py`,
-`autonomy_api.py`, `capabilities.py`, `api.py`, `test_autonomy.py` and the demo.
-Tracked and new-file diff whitespace checks pass. Initial formatting/import lint,
-a desktop fixture missing authenticated connection state, and the demo's macOS
-symlinked temporary parent were repaired. No workspace guard was weakened.
-
-These are targeted acceptance results, not the full Python integration suite,
-repository-wide lint/format, visible Electron validation, live Docker/Kubernetes
-conformance or scientific evidence. No real downloads, installs, provider/model,
-GPU or Salad effects ran. No commits or pushes were made.
+The default tests (`tests/test_autonomy.py` and the capability broker tests) use temporary state and
+synthetic effects. They do not show live Docker or Kubernetes isolation, a visible desktop
+workflow or a scientific result.

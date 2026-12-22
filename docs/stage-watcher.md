@@ -325,7 +325,8 @@ non-secret and spend-neutral, never raise into the route, add no credential and 
 2. **Executor ticker.** The optional `stage_watcher` executor config block starts a ticker thread
    that drives `StageWatchRunner` while the route child process runs, with an in-process channel
    (`stage_watch_channel.py`, which accepts only the watch-reports route) and `SaladRouteWatch`
-   carrying the snapshot path and operation facts. Fields: enable flag, the absolute kill-switch marker path
+   carrying each route's snapshot path and operation facts (every in-flight route is watched,
+   ADR 0349). Fields: enable flag, the absolute kill-switch marker path
    (optional; defaults to `stage-watch.kill` in `state_dir`), and the optional bounds
    `silent_seconds`, `heartbeat_seconds` and `max_reports`. The block has no envelope fields.
 3. **What appears.** The snapshot file at `watch_signals_file`, and in the worker workspace

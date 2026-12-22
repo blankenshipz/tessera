@@ -20,6 +20,26 @@ securities when CIK, name or FIGI evidence changes across it, and is otherwise f
 ``identity_gap`` for review; EDGAR span conflicts, rows after the delisting date, price
 jumps across gaps and vendor-type conflicts are flagged. ``defect_report()`` lists every
 flagged file under the rule's digest.
+
+Vendor confidence: facts from a ``symbols.csv`` no manifest verified are ``medium`` (also when
+an older log says ``high``), and a *provisional* lifecycle (a library without ``symbols.csv``)
+is ``low`` throughout and flagged ``symbols_missing`` for review.
+
+``sealed_from`` (a day) clamps a master for the date seal (ADR 0345). The files are resolved
+twice. The full pass, over everything, only fixes the ids. The shown pass resolves the files
+again from facts dated before that day, and is what answers show: each file is cut to them first
+(``_before_seal``: one that had not ended reads as listed, one that starts later is absent, later
+gaps, symbols and rows are gone), then linked to EDGAR through what EDGAR's tickers said before
+that day, then split, flagged and chained against the other files so cut and the filings filed
+before that day (``_filers_before_seal``). So no answer says what happened inside or after the
+window. Attributes that carry no date of their own (name, type, exchange, FIGI, a vendor CIK)
+stay the vendor's last known ones, as they do in an event-bounded cut.
+
+A security that starts where one starts in the full record has that one's id. Any other start (a
+part of a file or chain that only later evidence joins) gets its own anchor's id, which the full
+record does not have. A piece only later evidence split off is absent, as its file is shown
+whole. The names of a vendor file that had not ended before that day (they can carry its delisting
+date) are never shown, not even on a piece of it that ended earlier.
 """
 
 from __future__ import annotations
@@ -42,6 +62,7 @@ from tessera_control.dated_rows import DatedRow, DatedRowLog
 
 from ._scope import digest, event_day, later, security_id
 from .identity import (
+    GAP_SCAN_WEEKDAYS,
     IDENTITY_RULE,
     FilerSpan,
     IdentityRule,
@@ -49,7 +70,9 @@ from .identity import (
     fund_like_name,
     log_return,
     shift,
+    spans_before,
     terminal_filing,
+    weekdays_between,
 )
 from .policy import DEFAULT_POLICY, FinalReturnPolicy
 
@@ -86,6 +109,12 @@ class Lifecycle:
     figi: str = ""
     history: list[tuple[str, str]] = field(default_factory=list)
     delisted_at: str | None = None
+    confidence: str = "high"  # of the vendor's descriptive facts (``_facts_confidence``)
+    provisional: str | None = None  # download time of the snapshot that had no symbols.csv
+    # Identity flags whose evidence is dated: code -> its earliest evidence day.
+    flag_days: dict[str, str] = field(default_factory=dict)
+    vendor_cik: bool = False  # the CIK is the vendor's own, not linked through EDGAR
+    masked_entity: str = ""  # shown instead of ``entity``, whose name can carry a sealed day
     first_trade: Cited | None = None  # value: close; cite: file#line; date in .day
     first_day: str | None = None
     last_trade: Cited | None = None
@@ -99,6 +128,7 @@ class Lifecycle:
     # A piece of a split vendor file: the vendor lifecycle and the days it covers.
     vendor_entity: str = ""
     segment: tuple[str, str] | None = None
+    file_end: str | None = None  # under a date seal: the ``end`` the full record has for the file
     flags: list[str] = field(default_factory=list)
     excluded: bool = False
     # The opaque bar entity (historicaldata.net:lc:...) of the vendor day file, from the
@@ -108,6 +138,11 @@ class Lifecycle:
     # when the library holds one: a minute file's first row can fall on another day, so its
     # opaque entity can differ from the day file's.
     minute_price_entity: str = ""
+
+    @property
+    def public_entity(self) -> str:
+        """The entity name answers may show."""
+        return self.masked_entity or self.entity
 
     @property
     def source_entity(self) -> str:
@@ -254,6 +289,10 @@ class Security:
     excluded: bool = False
 
     @property
+    def vendor_confidence(self) -> str:
+        return _weakest(lc.confidence for lc in self.lifecycles)
+
+    @property
     def first(self) -> Lifecycle:
         return self.lifecycles[0]
 
@@ -311,11 +350,12 @@ class Security:
             "figi": self.last.figi or None,
             "listing": {"start": self.start, "end": self.end},
             "tickers": [t.to_json() for t in self.tickers],
-            "lifecycles": [lc.entity for lc in self.lifecycles],
+            "lifecycles": [lc.public_entity for lc in self.lifecycles],
             "status": "listed" if self.end is None else "ended",
             "end_reason": None if terminal is None else terminal.details.get("reason"),
             "flags": list(self.flags),
             "excluded": self.excluded,
+            "vendor_confidence": self.vendor_confidence,
             "known_at": self.known_at,
         }
 
@@ -345,8 +385,39 @@ def _legacy_symbol(entity: str) -> str:
     return symbol if ":" not in symbol else ""
 
 
+_RANK = {"low": 0, "medium": 1, "high": 2}
+
+
+def _weakest(values: Iterable[str]) -> str:
+    return min(values, key=lambda value: _RANK.get(value, 0), default="high")
+
+
+def _vendor_confidence(attrs: Mapping[str, str]) -> str:
+    """A vendor row's confidence. A ``symbols.csv`` fact is at most ``medium`` unless its row
+    says a manifest verified the file: connector versions 1-2 wrote ``high`` without checking,
+    and a re-ingest of an equal value keeps the old row."""
+    stated = attrs.get("confidence", "low")
+    if ":symbols.csv#" in attrs.get("cite", "") and attrs.get("vendor_verified") != "manifest":
+        return _weakest((stated, "medium"))
+    return stated
+
+
+def _facts_confidence(lc: Lifecycle, listed: list[str], named: list[str]) -> str:
+    """A lifecycle's descriptive confidence from its ``symbols.csv`` rows (``listed``) and the
+    rows read from a price file's name (``named``, an earlier or current provisional build)."""
+    if lc.provisional is not None:
+        return "low"
+    if listed:
+        return _weakest(listed)
+    # symbols.csv has since confirmed the same values, which keeps the older rows; whether a
+    # manifest verified it is not on them.
+    return "medium" if named else "high"
+
+
 def read_lifecycles(rows: Iterable[DatedRow]) -> dict[str, Lifecycle]:
     found: dict[str, Lifecycle] = {}
+    listed: dict[str, list[str]] = defaultdict(list)
+    named: dict[str, list[str]] = defaultdict(list)
     for row in rows:
         if not row.field.startswith("vendor."):
             continue
@@ -356,12 +427,19 @@ def read_lifecycles(rows: Iterable[DatedRow]) -> dict[str, Lifecycle]:
         name = row.field.removeprefix("vendor.")
         if name == "seen":
             lc.seen = later(lc.seen, row.event_time)
+        elif name == "symbols_missing":
+            lc.provisional = later(lc.provisional, row.event_time)
         elif name in ("symbol", "status", "name", "type", "exchange", "figi"):
             setattr(lc, name, str(row.value))
-            if name == "symbol":
+            from_symbols = ":symbols.csv#" in attrs.get("cite", "")
+            (listed if from_symbols else named)[row.entity].append(_vendor_confidence(attrs))
+            if name == "symbol" and (from_symbols or not lc.cite):
                 lc.cite = attrs.get("cite", "")
         elif name == "cik":
-            lc.cik = Cited(str(row.value), row.known_at, attrs.get("cite", ""), "high")
+            lc.cik = Cited(
+                str(row.value), row.known_at, attrs.get("cite", ""), _vendor_confidence(attrs)
+            )
+            lc.vendor_cik = True
         elif name == "symbol_since":
             lc.history.append((str(row.value), event_day(row.event_time)))
         elif name == "delisted_at":
@@ -390,6 +468,10 @@ def read_lifecycles(rows: Iterable[DatedRow]) -> dict[str, Lifecycle]:
             lc.gaps.append(gap)
     for lc in found.values():
         lc.history.sort(key=lambda pair: pair[1])
+        # Only the latest snapshot decides: a later download with symbols.csv ends it.
+        if lc.provisional != lc.seen:
+            lc.provisional = None
+        lc.confidence = _facts_confidence(lc, listed[lc.entity], named[lc.entity])
         # Only gaps of the file the latest scan read (a re-delivered file replaces them).
         lc.gaps = sorted(
             (g for g in lc.gaps if lc.scan is not None and g["sha"] == lc.scan_sha),
@@ -595,8 +677,12 @@ class SecurityMaster:
         as_of: str | None,
         policy: FinalReturnPolicy = DEFAULT_POLICY,
         identity_rule: IdentityRule = IDENTITY_RULE,
+        sealed_from: str | None = None,
+        edgar_before_seal: tuple[Mapping[str, Filer], Mapping[str, Cited]] | None = None,
     ):
         self.as_of = as_of
+        self.sealed_from = sealed_from
+        self._ids: set[str] = set()  # every id assigned, clamped-away securities included
         self.policy = policy
         self.identity_rule = identity_rule
         # vendor lifecycle entity -> its identity check (only files with a finding).
@@ -607,6 +693,11 @@ class SecurityMaster:
         self.resolutions = dict(resolutions)
         self.securities: dict[str, Security] = {}
         self.unmatched: list[dict[str, Any]] = []
+        # The filers and tickers as EDGAR's files said them before ``sealed_from``.
+        self._edgar_before_seal = edgar_before_seal or (
+            {cik: f for cik, f in self.filers.items() if self._known_before_seal(f.known_at)},
+            {t: c for t, c in self.ticker_ciks.items() if self._known_before_seal(c.known_at)},
+        )
         self._build(dict(lifecycles))
 
     @classmethod
@@ -619,10 +710,17 @@ class SecurityMaster:
         as_of: str | None = None,
         policy: FinalReturnPolicy = DEFAULT_POLICY,
         identity_rule: IdentityRule = IDENTITY_RULE,
+        sealed_from: str | None = None,
     ) -> SecurityMaster:
         lifecycles = read_lifecycles(_rows(vendor, as_of))
         filers, tickers = read_filers(_rows(edgar, as_of))
         resolutions, _ = read_resolutions(_rows(review, as_of))
+        before = None
+        if sealed_from is not None:
+            # Read again, not filtered: a later download replaces a survivor's ticker row and
+            # leaves a dead name's, so the latest rows would tell them apart.
+            cut = f"{_shift(sealed_from, -1)}T23:59:59Z"
+            before = read_filers(_rows(edgar, min(as_of, cut) if as_of else cut))
         return cls(
             lifecycles,
             filers,
@@ -631,29 +729,180 @@ class SecurityMaster:
             as_of=as_of,
             policy=policy,
             identity_rule=identity_rule,
+            sealed_from=sealed_from,
+            edgar_before_seal=before,
         )
+
+    # -- the date seal (ADR 0345) ----------------------------------------------------------
+
+    def _unsealed(self, day_text: str) -> bool:
+        return self.sealed_from is None or day_text < self.sealed_from
+
+    def _known_before_seal(self, known_at: str) -> bool:
+        return self.sealed_from is not None and "" < known_at[:10] < self.sealed_from
+
+    def _filers_before_seal(self) -> dict[str, Filer]:
+        """The filers with only the filings and span facts dated before ``sealed_from``."""
+        sealed = self.sealed_from or FAR_FUTURE
+        known = self._edgar_before_seal[0]
+        out = {}
+        for cik, filer in self.filers.items():
+            # A span read before that day is a fact like any other; a later one is cut to it.
+            early = known[cik].spans if cik in known else {}
+            out[cik] = replace(
+                filer,
+                filings=[f for f in filer.filings if f.filed < sealed],
+                spans=early or spans_before(filer.spans, sealed),
+            )
+        return out
+
+    def _before_seal(self, lc: Lifecycle) -> Lifecycle | None:
+        """An unresolved vendor file cut to its facts dated before ``sealed_from``; None when it
+        starts later. It has no EDGAR link yet. ``_clamped`` masks what its names still tell."""
+        sealed = self.sealed_from or FAR_FUTURE
+        start = lc.first_day or lc.start
+        if start >= sealed:
+            return None
+        history = [(symbol, since) for symbol, since in lc.history if since < sealed]
+        if lc.history and not history:
+            history = [(lc.history[0][0], start)]
+        out = replace(
+            lc,
+            history=history,
+            symbol=history[-1][0] if history else lc.symbol,
+            cik=lc.cik if lc.vendor_cik else None,
+            gaps=[g for g in lc.gaps if g["after"]["date"] < sealed],
+            file_end=lc.end,
+            flags=[],
+            flag_days={},
+        )
+        if lc.status == "renamed":  # never identity-checked; ``_clamped`` reads its end
+            return out
+        ended = lc.end is not None and lc.end < sealed
+        if not ended:
+            out.status, out.delisted_at = "active", None
+        if lc.last_day is not None and (not ended or lc.last_day >= sealed):
+            out.last_trade = None
+            out.last_day = self._last_day_before_seal(lc, ended)
+        return out
+
+    def _last_day_before_seal(self, lc: Lifecycle, ended: bool) -> str:
+        """The day the identity check may take a file's rows to run to, when its last row is
+        dated on or after ``sealed_from`` or can tell that the file ended there."""
+        sealed = self.sealed_from or FAR_FUTURE
+        last = lc.last_day or ""
+        if ended:  # rows after its delisting: known only from the first of them
+            first_after = ((lc.scan or {}).get("after_delisting") or {}).get("first") or {}
+            if not first_after.get("date") or first_after["date"] >= sealed:
+                return lc.end or last
+        for gap in lc.gaps:
+            if gap["before"]["date"] < sealed <= gap["after"]["date"]:
+                last = gap["before"]["date"]
+        if last < sealed and weekdays_between(last, sealed) > GAP_SCAN_WEEKDAYS:
+            return last  # a long halt is recorded whether or not trading resumed later
+        # A short halt is recorded only if nothing followed it, so it is not told apart.
+        cap = _shift(sealed, -1)
+        return min(cap, lc.seen[:10]) if lc.seen else cap
+
+    def _clamped(self, lc: Lifecycle) -> Lifecycle | None:
+        """A resolved lifecycle of the shown pass (cut by ``_before_seal``) as answers may show
+        it. One that ended on or after ``sealed_from`` equals one that never ended."""
+        sealed = self.sealed_from
+        if sealed is None:
+            return lc
+        # Every fact is already dated before the seal; a flag's evidence can mature after it.
+        flags = [f for f in lc.flags if lc.flag_days.get(f, "") < sealed]
+        out = replace(
+            lc,
+            symbol=lc.history[-1][0] if lc.history else lc.symbol,
+            scan=None,
+            gaps=[],
+            flags=flags,
+            excluded=any(self.identity_rule.action(f) == "excluded" for f in flags),
+        )
+        ended = lc.end is not None and lc.end < sealed
+        if not ended:
+            out.status, out.delisted_at = "active", None
+        if not ended or lc.file_end is None or lc.file_end >= sealed:
+            # The file's name can carry its delisting date, also on a piece that ended before
+            # ``sealed_from``. A file still listed is masked too: a shown name would tell it.
+            out.masked_entity = f"{ENTITY}{out.symbol}"
+            if out.first_trade is not None:
+                out.first_trade = replace(out.first_trade, cite="")
+            if out.last_trade is not None:
+                out.last_trade = replace(out.last_trade, cite="")
+            if ":symbols.csv#" not in out.cite:
+                out.cite = ""
+        if not ended or out.last_trade is None or (lc.last_day or "") >= sealed:
+            out.last_trade, out.last_day = None, None
+        return out
 
     # -- identity --------------------------------------------------------------------------
 
-    def _link_cik(self, lc: Lifecycle) -> None:
+    @staticmethod
+    def _link_cik(
+        lc: Lifecycle, filers: Mapping[str, Filer], ticker_ciks: Mapping[str, Cited]
+    ) -> None:
         if lc.cik is not None:
             return
-        mapped = self.ticker_ciks.get(lc.symbol.upper())
+        mapped = ticker_ciks.get(lc.symbol.upper())
         if mapped is not None and lc.status == "active":
-            lc.cik = replace(mapped, confidence="high")
+            lc.cik = replace(mapped, confidence="low" if lc.provisional else "high")
             return
-        holders = [f for f in self.filers.values() if lc.symbol.upper() in f.tickers]
+        holders = [f for f in filers.values() if lc.symbol.upper() in f.tickers]
         if len(holders) == 1:
             lc.cik = Cited(
                 holders[0].cik,
                 holders[0].known_at,
                 f"sec:submissions/CIK{holders[0].cik}.json",
-                "medium",
+                "low" if lc.provisional else "medium",
             )
 
     def _build(self, lifecycles: dict[str, Lifecycle]) -> None:
+        shown = None  # the same files cut to before the date seal, not yet linked
+        if self.sealed_from is not None:
+            cut = {key: self._before_seal(lc) for key, lc in lifecycles.items()}
+            shown = {key: lc for key, lc in cut.items() if lc is not None}
         for lc in lifecycles.values():
-            self._link_cik(lc)
+            self._link_cik(lc, self.filers, self.ticker_ciks)
+        starts: dict[tuple[str, str], tuple[str, str]] = {}
+        for chain, flags in self._grouped(lifecycles, self.filers):
+            sid, anchor = starts[self._start_key(chain)] = self._assign_id(chain)
+            if shown is None:
+                self._security(sid, anchor, chain, flags)
+        if shown is not None:
+            # Every id is fixed above; what is shown rests on facts dated before the seal only.
+            recorded = self.identity, self.scanned
+            for lc in shown.values():
+                self._link_cik(lc, *self._edgar_before_seal)
+            for chain, flags in self._grouped(shown, self._filers_before_seal()):
+                sid, anchor = starts.get(self._start_key(chain)) or self._assign_id(chain)
+                self._security(sid, anchor, chain, flags)
+            self.identity, self.scanned = recorded
+            # The build order tells who had a link.
+            self.securities = dict(sorted(self.securities.items()))
+            self.unmatched.sort(key=lambda row: (row["end"], row["security_id"]))
+        self._acquirers()
+        self._apply_resolutions()
+
+    @staticmethod
+    def _start_key(chain: list[Lifecycle]) -> tuple[str, str]:
+        """Where a chain starts: its first vendor file, whole or split, and the day in it."""
+        first = chain[0]
+        return first.source_entity, first.first_day or first.start
+
+    def _assign_id(self, chain: list[Lifecycle]) -> tuple[str, str]:
+        anchor = chain[0].anchor
+        sid = security_id(anchor)
+        if sid in self._ids:  # two lifecycles with one anchor: never silently merged
+            sid = security_id(anchor + "|" + chain[0].entity)
+        self._ids.add(sid)
+        return sid, anchor
+
+    def _grouped(
+        self, lifecycles: dict[str, Lifecycle], filers: Mapping[str, Filer]
+    ) -> list[tuple[list[Lifecycle], list[str]]]:
+        """The lifecycles, split by the identity check, as the chains that are securities."""
         renamed = {k: lc for k, lc in lifecycles.items() if lc.status == "renamed"}
         primary = {k: lc for k, lc in lifecycles.items() if lc.status != "renamed"}
         orphan_renamed: list[Lifecycle] = []
@@ -669,14 +918,8 @@ class SecurityMaster:
                 orphan_renamed.append(lc)
         pieces: list[Lifecycle] = []
         for key in sorted(primary):
-            pieces += self._identity(primary[key], primary)
-        chains = self._chains(pieces)
-        for lc in orphan_renamed:
-            chains.append(([lc], ["renamed_unlinked"]))
-        for chain, flags in chains:
-            self._security(chain, flags)
-        self._acquirers()
-        self._apply_resolutions()
+            pieces += self._identity(primary[key], primary, filers)
+        return self._chains(pieces) + [([lc], ["renamed_unlinked"]) for lc in orphan_renamed]
 
     def _chains(self, lifecycles: list[Lifecycle]) -> list[tuple[list[Lifecycle], list[str]]]:
         """Chain lifecycles of one CIK that end and restart within LINK_GAP_DAYS."""
@@ -705,7 +948,29 @@ class SecurityMaster:
     def _finding(self, code: str, scope: Any, **detail: Any) -> dict[str, Any]:
         return {"code": code, "action": self.identity_rule.action(code), "_scope": scope, **detail}
 
-    def _identity(self, lc: Lifecycle, everyone: Mapping[str, Lifecycle]) -> list[Lifecycle]:
+    def _evidence_day(self, finding: Mapping[str, Any]) -> str:
+        """The day a finding's evidence is first visible; "" when it carries none."""
+        if finding.get("gap"):
+            return finding["gap"]["after"]["date"]
+        if finding["code"] == "rows_after_delisting":
+            return (finding.get("first_after") or {}).get("date") or finding["last_trade_date"]
+        if finding.get("terminal_filed"):
+            slack = self.identity_rule.edgar_terminal_slack_days
+            return shift(finding["terminal_filed"], slack)
+        return finding.get("first_filed") or ""
+
+    def _filer_facts(
+        self, lc: Lifecycle, filers: Mapping[str, Filer]
+    ) -> tuple[Filer | None, FilerSpan | None, Filing | None]:
+        """The filer of a lifecycle's CIK, its filing span and its terminal filing."""
+        filer = filers.get(lc.cik.value) if lc.cik else None
+        span = filer_span(filer.spans) if filer else None
+        terminal = terminal_filing(filer.filings, span, self.identity_rule) if filer else None
+        return filer, span, terminal
+
+    def _identity(
+        self, lc: Lifecycle, everyone: Mapping[str, Lifecycle], filers: Mapping[str, Filer]
+    ) -> list[Lifecycle]:
         """Split, flag or exclude one vendor lifecycle under the identity rule.
 
         Returns the lifecycle itself, or its pieces when a long gap carries identity
@@ -716,9 +981,7 @@ class SecurityMaster:
         rule = self.identity_rule
         if lc.scan is not None:
             self.scanned += 1
-        filer = self.filers.get(lc.cik.value) if lc.cik else None
-        span = filer_span(filer.spans) if filer else None
-        terminal = terminal_filing(filer.filings, span, rule) if filer else None
+        filer, span, terminal = self._filer_facts(lc, filers)
         findings: list[dict[str, Any]] = []
         if lc.first_trade is not None and lc.scan is None:
             findings.append(
@@ -799,6 +1062,8 @@ class SecurityMaster:
             for p in touched:
                 if found["code"] not in p.flags:
                     p.flags.append(found["code"])
+                seen_on = self._evidence_day(found)
+                p.flag_days[found["code"]] = min(p.flag_days.get(found["code"], seen_on), seen_on)
                 if found["action"] == "excluded":
                     p.excluded = True
         scan = lc.scan or {}
@@ -907,23 +1172,23 @@ class SecurityMaster:
         def point(raw: dict[str, Any], known_at: str) -> tuple[str, Cited]:
             return raw["date"], Cited(float(raw["close"]), known_at, f"{base}#L{raw['line']}")
 
-        assert lc.first_trade is not None and lc.last_trade is not None
+        # ``last_trade`` is None when a date seal hides it.
+        assert lc.first_trade is not None
         assert lc.first_day is not None and lc.last_day is not None
         ordered = sorted(splits, key=lambda item: item[0]["before"]["date"])
-        edges: list[tuple[tuple[str, Cited], tuple[str, Cited]]] = []
+        edges: list[tuple[tuple[str, Cited], tuple[str, Cited | None]]] = []
         start = (lc.first_day, lc.first_trade)
         for gap, _, _ in ordered:
             edges.append((start, point(gap["before"], gap["known_at"])))
             start = point(gap["after"], gap["known_at"])
         edges.append((start, (lc.last_day, lc.last_trade)))
 
-        def orphan(first: str, last: str) -> bool:
-            for gap, side, _ in ordered:
-                if side == "before" and last <= gap["before"]["date"]:
-                    return True
-                if side == "after" and first >= gap["after"]["date"]:
-                    return True
-            return False
+        def orphan(first: str, last: str) -> bool:  # evidence excludes this span
+            return any(
+                (side == "before" and last <= gap["before"]["date"])
+                or (side == "after" and first >= gap["after"]["date"])
+                for gap, side, _ in ordered
+            )
 
         if all(orphan(first[0], last[0]) for first, last in edges):
             return None
@@ -942,6 +1207,7 @@ class SecurityMaster:
                 vendor_entity=lc.entity,
                 segment=(first_day, last_day),
                 flags=[],
+                flag_days={},
                 excluded=False,
             )
             if not final:
@@ -1027,17 +1293,22 @@ class SecurityMaster:
                 )
         return out
 
-    def _security(self, chain: list[Lifecycle], flags: list[str]) -> None:
-        sid = security_id(chain[0].anchor)
-        if sid in self.securities:  # two lifecycles with one anchor: never silently merged
-            sid = security_id(chain[0].anchor + "|" + chain[0].entity)
+    def _security(self, sid: str, anchor: str, chain: list[Lifecycle], flags: list[str]) -> None:
+        if sid != security_id(anchor):
             flags = [*flags, "anchor_collision"]
+        # The id is fixed already, so a sealed window never moves one.
+        chain = [c for lc in chain if (c := self._clamped(lc)) is not None]
+        if not chain:
+            return
         for lc in chain:
             flags = [*flags, *(f for f in lc.flags if f not in flags)]
         if any(lc.price_unindexed for lc in chain) and "price_entity_unindexed" not in flags:
             # Not an identity finding: the stored identity report and its guard are unchanged.
             flags = [*flags, "price_entity_unindexed"]
-        security = Security(sid, chain[0].anchor, chain, flags=list(flags))
+        if any(lc.provisional for lc in chain):
+            # Like the flag above: a review item, not a finding of the identity rule.
+            flags = [*flags, "symbols_missing"]
+        security = Security(sid, anchor, chain, flags=list(flags))
         security.excluded = any(lc.excluded for lc in chain)
         ciks = [lc.cik for lc in chain if lc.cik is not None]
         security.cik = ciks[-1] if ciks else None
@@ -1062,8 +1333,8 @@ class SecurityMaster:
                         start,
                         end,
                         lc.known_at,
-                        lc.cite or lc.entity,
-                        "high" if lc.history else "medium",
+                        lc.cite or lc.public_entity,
+                        _weakest((lc.confidence, "high" if lc.history else "medium")),
                     )
                 )
 
@@ -1109,6 +1380,7 @@ class SecurityMaster:
             },
             first.known_at,
             [first.cite, first.first_trade.cite if first.first_trade else ""],
+            confidence=first.confidence,
         )
         for lc in security.lifecycles:
             for (old, _), (new, since) in zip(lc.history, lc.history[1:], strict=False):
@@ -1119,6 +1391,7 @@ class SecurityMaster:
                     {"from": old, "to": new},
                     lc.known_at,
                     [lc.cite],
+                    confidence=lc.confidence,
                     key=f"{old}>{new}",
                 )
         for prev, nxt in zip(security.lifecycles, security.lifecycles[1:], strict=False):
@@ -1140,7 +1413,7 @@ class SecurityMaster:
                 confidence="medium",
             )
         filer = self.filers.get(security.cik.value) if security.cik else None
-        filings = filer.filings if filer else []
+        filings = [f for f in filer.filings if self._unsealed(f.filed)] if filer else []
         start, end = security.start, security.end
         horizon = _shift(end, self.policy.match_days_after) if end else None
         for filing in filings:
@@ -1276,6 +1549,9 @@ class SecurityMaster:
             reason, confidence = "unknown", "low"
             needs_review = True
             notes.append("no_explaining_filing_in_window")
+        if last.provisional:  # the ending is read from a file name; an owner confirms it
+            confidence, needs_review = "low", True
+            notes.append("symbols_missing")
         details: dict[str, Any] = {
             "reason": reason,
             "last_trade_date": last.last_day,
@@ -1302,8 +1578,8 @@ class SecurityMaster:
                 dict(terms) | {"target": security.security_id},
                 later(known_at, terms_known) or known_at,
                 cites[2:] or cites,
-                confidence="high" if terms_ok else "low",
-                needs_review=not terms_ok,
+                confidence="high" if terms_ok and not last.provisional else "low",
+                needs_review=not terms_ok or last.provisional is not None,
                 notes=terms_notes,
             )
         if not security.cik:
@@ -1476,7 +1752,11 @@ class SecurityMaster:
         for filer in self.filers.values():
             if filer.cik in linked:
                 continue
-            endings = [f for f in filer.filings if f.form in ("25", "25-NSE") or f.has("2.01")]
+            endings = [
+                f
+                for f in filer.filings
+                if self._unsealed(f.filed) and (f.form in ("25", "25-NSE") or f.has("2.01"))
+            ]
             if endings:
                 out.append(
                     {"cik": filer.cik, "name": filer.name, "filings": [f.cite for f in endings]}

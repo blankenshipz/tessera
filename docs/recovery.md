@@ -165,7 +165,9 @@ In WAL mode every control connection checkpoints automatically and truncates the
 `sqlite_wal_large` is logged when it passes 1 GiB. `tessera serve` and the executor checkpoint
 as they stop. `deploy-upgrade`'s services-stopped backup refuses when a WAL still holds frames;
 run `tessera db checkpoint` and retry. Backups are always written in rollback-journal mode, so a
-restored database is in `delete` mode until it is switched again. Read-only tools leave empty
+restored database is in `delete` mode until it is switched again. With a Salad route width above
+four, `tessera serve` and the executor refuse to start (`salad_width_needs_wal`) on a new or
+restored database until it is switched to WAL (ADR 0349). Read-only tools leave empty
 `-wal`/`-shm` files next to a WAL database; they hold no data, and the checkpoint removes them.
 Rollback: stop services, `tessera db journal-mode --to delete`, start.
 
@@ -400,6 +402,14 @@ control database backups remain. A backup of another schema version is reported 
 mismatch and kept; one that cannot be read is kept. The keep-last count applies separately
 to `backup-extra<N>-<stamp>` backups of extra state directories.
 
+Since ADR 0352 `tessera backup` and a deploy's backup are written to a hidden
+`.backup-<kind>-<stamp>-<id>.partial` directory and renamed once complete, so a failed one leaves
+nothing under its final name. `--remove-unrestorable` also lists, first, directories that never
+became a backup: a `backup-<stamp>` directory with no manifest that holds only a snapshot or
+objects and is unmodified for 24 hours (older releases left these when a deploy backup stopped),
+and staging directories quiet for as long. A plan that deletes only those needs no other backup
+to remain. A directory with any other file in it is kept.
+
 ### Scheduled backups, retention and disk guard
 
 The online backup never opens the live database outside SQLite (ADR 0314): closing any other
@@ -561,7 +571,17 @@ How a pass behaves:
   removes nothing). After that,
   rolling back to the state before the migration is only possible from those older full
   backups (restore needs the older release for them), no longer from the snapshot; copy the
-  snapshot off the disk first if you want to keep it. On the garage-shaped disk (two older
+  snapshot off the disk first if you want to keep it. The disk-pressure pass may release the
+  same snapshot, and no other pinned backup, under the same conditions (a verified full backup
+  of this release's schema and a second verified full backup remain, nothing else is left to
+  delete, nothing is live), even when that does not bring free space back to
+  `disk_free_min_bytes`; its receipt then has the same `pin_released`, `kept_full` and
+  `released_snapshot`. While work is live it is `refused` with
+  `snapshot_release_deferred_live`. So after a migrating deploy on a full disk, expect the
+  snapshot to go once the first new backup verifies: rollback to the state before the
+  migration is then only to the kept full backups. A leftover snapshot directory that holds
+  only a manifest is reported as skipped and never removed; delete it and its `-configs`
+  directory by hand. On a typical single-host disk (two older
   full backups, the snapshot, room for one bundle) the passes then run: the first removes the
   snapshot and writes current backup A; the second removes the oldest older full backup and
   writes B; once A and B verify the strict floor applies and the room prune may remove the
@@ -578,18 +598,19 @@ How a pass behaves:
   The two newest verified current backups are re-hashed right before and never removed; if
   any current backup on disk fails verification, or removing them would still not make room,
   nothing is removed and the pass is refused `disk_insufficient`. So the scheduled pass keeps
-  writing backups after the three recovery backups, on the default policy as on the garage
-  policy (`backup_keep_last` 2, `backup_keep_daily` 7). To keep taking backups the disk needs
-  room for roughly 2 x the database size plus one backup's room (about 22-23 GB on the
-  garage).
+  writing backups after the three recovery backups, on the default policy as on one
+  with `backup_keep_last` 2 and `backup_keep_daily` 7. To keep taking backups the disk needs
+  room for roughly 2 x the database size plus one backup's room.
 
 Quarantine: a main-series backup with a manifest whose content is wrong and that has been quiet
 for 24 hours, and an abandoned staging directory of the same age, is moved to
 `<backup_root>/.quarantine/<name>.<run id>` with a small `.json` note beside it. To recover one
 that you believe is good, stop the service and move the directory back to `backup_root` under
 its original name (drop the `.<run id>` suffix), then run `tessera retention verify`.
-Quarantined items are not counted as restorable and are purged only when
-`backup_quarantine_delete_after_days` is set.
+Quarantined items are not counted as restorable. They are purged when
+`backup_quarantine_delete_after_days` is set, and under disk pressure even when it is not
+(ADR 0352, below): copy one you want to keep off the disk. One whose note is missing is as old as
+its newest change.
 
 ```sh
 uv run --locked tessera retention scheduled --state-dir .tessera           # dry run: what a pass would do
@@ -657,6 +678,14 @@ and disk pressure adds the oldest remaining backups until the threshold is met.
   and each ordinary timer tick finish leftover `*.deleting` bundles. Deferrals while live
   are bounded by `pressure_defer_max_minutes` and `scheduled_backup_defer_live_hours`, so a disk
   under pressure is still pruned.
+- Since ADR 0352 a tick under pressure first removes what never was a backup (abandoned and stale
+  staging directories, quarantined staging) and then, if space is still short and
+  `backup_min_restorable` current backups re-verify, other quarantined content. If that is all it
+  removed, its receipt says `complete` / `incomplete_directories_removed`. Once the current-schema
+  floor holds, it may also remove older-schema full backups beyond the newest three rollback points
+  of each schema (`older_full_beyond_rollback_points`); each schema's newest full backup stays. A
+  `refused` receipt lists the directories no rule tracks and their bytes (`skipped`,
+  `untracked_bytes`), and receipts show `quarantine_bytes`.
 - A tick with enough free space only reads free space and writes nothing.
 - Under pressure the step takes the maintenance lock shared and the retention pass lock (both
   without waiting; a busy lock records `skipped` with `maintenance_busy` or `pass_busy` and the
@@ -675,7 +704,8 @@ and disk pressure adds the oldest remaining backups until the threshold is met.
   waiting out `timer_interval_seconds`.
 - It never deletes below `backup_min_restorable` (at least 2) restorable current-schema
   backups, never a backup newer than the newest surviving verified one, never one that does not
-  verify (it is skipped), never a rollback point, and never one a running `tessera restore` is
+  verify (it is skipped), never a rollback point (except the deploy's pre-migration snapshot, as
+  a last resort in a migration transition, see above), and never one a running `tessera restore` is
   reading (a restore holds the bundle's manifest; the deletion of that bundle fails and is
   receipted).
 - Fail closed: free space that cannot be read, a plan that cannot be built or a floor that

@@ -3,7 +3,8 @@
 A composed snapshot places each source under its own ``<name>/`` prefix. A source is a
 retained project snapshot, or a manifest that is custody-released and
 ``retain_quarantined`` (the dataset-staging rule). The result is an ordinary immutable
-``source_snapshots`` row, legacy (<= 16 MiB / 1000 files) or chunked above that, so the
+``source_snapshots`` row, inline up to the inline snapshot limit (16 MiB by default) and
+1000 files or chunked above that, so the
 existing bounds apply. Composition is human-only and delegable; it adds no table and no
 worker transfer or classification authority.
 """
@@ -25,6 +26,7 @@ from pydantic import (
     Field,
     StringConstraints,
     ValidationError,
+    field_validator,
     model_validator,
 )
 
@@ -32,6 +34,13 @@ from .approval_trust import CAMPAIGN_DELEGATION_KEY, require_decision_actor
 from .artifact_custody import ArtifactCustodyStore
 from .campaign_delegation import admit, assert_compose_sources_owned
 from .data_class import record_snapshot_data_class
+from .input_limits import (
+    ABSOLUTE_MAX_STAGE_DATA_INPUTS,
+    DEFAULT_MAX_STAGE_DATA_INPUTS,
+    ENV_MAX_STAGE_DATA_INPUTS,
+    check_input_count,
+    operator_input_limits,
+)
 from .license_labels import inherit_snapshot_labels
 from .snapshot_chunks import (
     UPLOAD_TTL,
@@ -68,6 +77,7 @@ from .workspace import (
 COMPOSED_EVENT = "snapshot.composed"
 COMPOSED_ROOT = "composed-snapshot"
 MAX_EVENT_FILES = 1000
+MAX_COMPOSE_SOURCES = operator_input_limits().max_stage_data_inputs + 1
 
 SourceName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,31}$")]
 Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
@@ -109,9 +119,26 @@ class ComposeSource(BaseModel):
 
 class ComposeSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    # A campaign stage composes every input: up to 8 data inputs plus its code input (ADR 0121).
-    sources: list[ComposeSource] = Field(min_length=1, max_length=9)
+    # A campaign stage composes every input, so the limit follows the stage's: its data inputs
+    # (8, or TESSERA_MAX_STAGE_DATA_INPUTS) plus its code input (ADR 0121). ``max_length`` is the
+    # absolute ceiling and ``_source_count`` applies the limit in force.
+    sources: list[ComposeSource] = Field(
+        min_length=1,
+        max_length=ABSOLUTE_MAX_STAGE_DATA_INPUTS + 1,
+        json_schema_extra={"maxItems": MAX_COMPOSE_SOURCES},
+    )
     expected_snapshot_digest: Digest
+
+    @field_validator("sources")
+    @classmethod
+    def _source_count(cls, value):
+        check_input_count(
+            len(value),
+            MAX_COMPOSE_SOURCES,
+            DEFAULT_MAX_STAGE_DATA_INPUTS + 1,
+            "composition sources",
+        )
+        return value
 
     @model_validator(mode="after")
     def _unique_names(self) -> ComposeSnapshot:
@@ -459,8 +486,12 @@ class SnapshotCompositionStore(SnapshotStore):
     def compose(self, actor, project_id, key, digest, payload) -> tuple[int, dict]:
         try:
             body = ComposeSnapshot.model_validate(payload)
-        except ValidationError:
-            raise StoreError("Invalid snapshot composition request.") from None
+        except ValidationError as error:
+            named = [e["msg"] for e in error.errors() if ENV_MAX_STAGE_DATA_INPUTS in e["msg"]]
+            raise StoreError(
+                "Invalid snapshot composition request."
+                + (f" {named[0].removeprefix('Value error, ')}" if named else "")
+            ) from None
         path = f"/projects/{project_id}/composed-snapshots"
         staged = None
         if not self._recorded(actor, key, path):

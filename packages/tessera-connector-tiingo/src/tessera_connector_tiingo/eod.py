@@ -33,6 +33,7 @@ from tessera_control.connector_kit import (
     Observation,
     RawPayload,
 )
+from tessera_control.dated_rows import MAX_VALUE_TEXT
 
 from ._http import (
     DEFAULT_LICENCE_LABEL,
@@ -47,7 +48,6 @@ from .news import Ticker
 
 __all__ = ["EodPolicy", "TiingoEodConnector", "TiingoEodRequest"]
 
-MAX_TEXT = 4096
 GROUPS = ("raw", "actions", "adjusted")
 GROUP_FIELDS: dict[str, tuple[tuple[str, str], ...]] = {
     "raw": (
@@ -141,6 +141,10 @@ class TiingoEodConnector(Connector):
 
     def __repr__(self) -> str:  # never show the token
         return f"TiingoEodConnector(base_url={self._http.config.base_url!r})"
+
+    @property
+    def vendor_responses(self) -> int:
+        return self._http.responses
 
     def public_config(self) -> Mapping[str, Any]:
         return {
@@ -331,7 +335,7 @@ def _meta(symbol: str, document: Any, retrieved_at: str) -> Iterable[Observation
             entity=f"tiingo:{symbol}",
             field=field,
             event_time=event_time,
-            value=value[:MAX_TEXT],
+            value=value[:MAX_VALUE_TEXT],
             dimension="meta",
             source_known_at=retrieved_at,
         )

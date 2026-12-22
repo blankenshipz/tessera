@@ -143,7 +143,8 @@ Routes, under `/projects/{project_id}/campaign-stuck`:
 | `POST {finding_id}/acknowledge` | a human, or an agent with `campaign:cancel` | mark seen, with a short note |
 | `PUT settings` | a human | set the two thresholds |
 
-`tessera_mcp` tools: `tessera_list_stuck_campaigns` (read-only) and `tessera_acknowledge_stuck`,
+`tessera_mcp` tools: `tessera_list_stuck_campaigns` (lists; not marked read-only, because
+`scan=true` records a detection) and `tessera_acknowledge_stuck`,
 registered only when the credential's live scopes allow them.
 
 ## The agent loop

@@ -673,7 +673,13 @@ def test_downloaded_file_that_does_not_match_the_manifest_is_refused(tmp_path):
     connector, _ = _http(Delivery(files))
     report, log, custody = _run(connector, {"window": WINDOW}, tmp_path, redact=(LINK,))
     assert report.status == "halted" and "SHA-256 does not match" in report.error
-    assert list(log.rows()) == [] and custody.index() == []
+    assert list(log.rows()) == []
+    # Payloads are kept one by one (ADR 0199): the manifest stays, the refused file never lands.
+    [kept] = custody.index()
+    assert kept["reference"].startswith(
+        "historicaldata.net:day_by_date/last-21-days_manifest.json?"
+    )
+    assert custody.read(kept["sha256"]) == DAILY_MANIFEST
 
 
 def test_retries_with_backoff_then_gives_up_without_rows(tmp_path):

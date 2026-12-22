@@ -651,8 +651,10 @@ class A2AStore:
                     "FROM peer_provenance_outbox o "
                     "LEFT JOIN peer_provenance_delivery d ON d.id=o.id "
                     "WHERE o.task_id=? AND (?=0 OR o.delivery_state='pending') "
-                    "ORDER BY o.rowid LIMIT ?",
-                    (task_id, int(pending_only), limit),
+                    # Least-attempted first, so records the collector keeps rejecting cannot
+                    # use up every bounded pass; a first pass still runs in causal order.
+                    "ORDER BY CASE WHEN ? THEN COALESCE(d.attempts,0) ELSE 0 END,o.rowid LIMIT ?",
+                    (task_id, int(pending_only), int(pending_only), limit),
                 )
             ]
 

@@ -150,8 +150,8 @@ fails loudly if the campaign is not terminal within `--wait-seconds`. Its own te
 
 `scripts/mcp_steering_running_check.py` is the companion check where the campaign actually runs:
 it submits a two-stage $0 `local-docker` campaign, has the person-side credential approve the digest,
-waits until stage one is live, reads the plain-words report (`tessera_campaign_report`), PAUSES while
-the stage runs, proves the running stage finishes but no new stage starts while paused, resumes,
+waits until the worker reports stage one running, reads the plain-words report
+(`tessera_campaign_report`), PAUSES while the stage runs, proves the running stage finishes but no new stage starts while paused, resumes,
 lets the campaign succeed, reads any gate decision (`tessera_campaign_gate_decisions`: with no gate
 configured it records that there is none) and checks the terminal receipt records the pause and the
 approval and that nothing was settled. Every agent act is an MCP tool call; a gate's go is a human

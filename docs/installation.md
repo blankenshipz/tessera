@@ -175,8 +175,10 @@ The private JSON file must contain the actual reviewed timestamp, not a
 placeholder. For remote control, use the explicitly trusted HTTPS endpoint and
 CA instead. Reuse the same key and body after a lost response. Renewal is
 owner-only and never revives expired/revoked credentials or a revoked/expired
-parent. **Unattended renewal is not implemented**; never embed an owner token in
-the worker. After expiry/revocation, stop new admissions, reconcile original
+parent. **The development worker does not renew its own credential**; never embed an
+owner token in the worker. Two other credentials have timer examples run by the operator: a stable
+executor enrollment ([executor renewal](../deploy/executor/README.md)) and the credential of the
+agent host (`tessera-renew-agents.timer`, [systemd units](../deploy/systemd/README.md)). After expiry/revocation, stop new admissions, reconcile original
 dispatches/jobs, and owner-enroll a fresh identity. Preserve old journals/receipts;
 never reuse uncertain intent as a new submission or register a replacement to
 evade outstanding operations. Fresh worker enrollment is not automatic transfer
@@ -188,8 +190,10 @@ lost owner credential there is no supported account-recovery bypass: fence the
 old writer/workers, retain state/backup custody, and perform an operator-led
 rebuild with fresh authority. Never edit stored credential hashes.
 
-Before upgrades retain a private backup and matching old binary. Run
-`tessera migrate` explicitly; startup never silently migrates. Take and verify a
+Before upgrades retain a private backup and matching old binary. Start with
+[`tessera deploy-check`](deploy-check.md), which reports what the new release still needs, and
+prefer [`tessera deploy-upgrade`](deploy-upgrade.md), which does the backup, migration and restarts
+in order. By hand, run `tessera migrate` explicitly; startup never silently migrates. Take and verify a
 new post-migration backup. Restores are permanently held read-only history, not
 failover or resumed execution. See [recovery](recovery.md). Non-loopback serving
 requires a verified TLS gateway, trusted hosts/origin, protected storage and an

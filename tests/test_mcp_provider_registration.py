@@ -161,7 +161,6 @@ def test_the_command_line_flag_plumbs_provider_registration_tools(tmp_path, monk
         return Stub()
 
     monkeypatch.setattr(module, "create_server", fake_create)
-    monkeypatch.setattr(module, "_has_provider_trust_scope", lambda client: False)
     monkeypatch.setattr(module, "_live_actions", lambda client: frozenset())
     assert module.main(["--provider-registration-tools"]) == 0
     assert built == [{"campaign_tools": False, "provider_registration_tools": True}]

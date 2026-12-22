@@ -117,9 +117,32 @@ cannot feed ticker-level backtests before its download date. A `sources`-only or
 request keeps each article's own `known_at` for its text. `trust_vendor` opts in to the
 vendor's tags as original.
 
+Every row also carries `custody`, which restates that decision and never changes a `known_at`:
+
+| `custody` | Rows |
+|---|---|
+| `pit_clean` | every row of a fresh article, and the text rows of a stale article from an unfiltered request |
+| `tag_backfill` | the ticker, tag and mention rows of a stale article |
+| `filter_backfill` | every row of a stale article from a ticker- or tag-filtered request |
+| `vendor_asserted` | every row under `tagging_basis=trust_vendor` |
+
+A row stored before this attribute existed has none; re-ingesting the same value does not add it.
+For gate evidence use a text-only corpus: `firehose: true`, no ticker or tag filter, and none of
+the three tag fields.
+
 Known limit: Tiingo appears to filter the window on `publishedDate`, so an article backfilled
 later (old `publishedDate`, new `crawlDate`) is only found when its old window is requested
 again. It can never leak: its `known_at` is at least its `crawlDate`.
+
+### Linking articles to securities
+
+`link(articles, aliases, decision_time)` is a pure function with no network and no model. It
+matches whole words of dated aliases in `news.title` and `news.description` and returns
+`{article_entity, security_entity, known_at, score, linker_version}` rows. An article or alias
+known after `decision_time` is ignored, and a link is known at the later of the two. It never
+reads Tiingo's tags. `linker_version` holds the code version and the lexicon's digest. The aliases
+must themselves be point-in-time (lifecycle file names, or EDGAR filer names by filing date): a
+vendor symbol history is known only at download. Run it inside the fold stage.
 
 ## `tiingo.eod`: `GET /tiingo/daily/<ticker>/prices`
 

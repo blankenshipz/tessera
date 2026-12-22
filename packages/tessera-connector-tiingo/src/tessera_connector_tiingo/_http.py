@@ -23,7 +23,7 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
-from tessera_control.connector_kit import ConnectorError
+from tessera_control.connector_kit import MAX_REFERENCE_TEXT, ConnectorError
 from tessera_control.licensed_labels import is_licensed_label
 
 DEFAULT_BASE_URL = "https://api.tiingo.com"
@@ -42,7 +42,6 @@ _LABEL = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _RETRY_AFTER = re.compile(r"^[0-9]{1,6}(\.[0-9]{1,3})?$")
 _HOST = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
 _CONTROL_OR_SPACE = re.compile(r"[\x00-\x20\x7f]")
-MAX_REFERENCE = 2048  # the kit's payload reference limit
 
 
 def _origin(base_url: Any) -> str:
@@ -189,6 +188,7 @@ class TiingoHttp:
         self._monotonic = monotonic
         self._last_request: float | None = None
         self._requests = 0
+        self.responses = 0  # every answer of any status, over this object's life
 
     def __repr__(self) -> str:  # never show the token
         return f"TiingoHttp(base_url={self.config.base_url!r})"
@@ -206,9 +206,9 @@ class TiingoHttp:
                 f"{minimum_requests} requests, max_requests_per_run is "
                 f"{self.config.max_requests_per_run}; narrow the request"
             )
-        if any(len(reference) > MAX_REFERENCE for reference in references):
+        if any(len(reference) > MAX_REFERENCE_TEXT for reference in references):
             raise ConnectorError(
-                f"a Tiingo payload reference would exceed {MAX_REFERENCE} characters; "
+                f"a Tiingo payload reference would exceed {MAX_REFERENCE_TEXT} characters; "
                 "narrow the request"
             )
 
@@ -264,6 +264,7 @@ class TiingoHttp:
                     timeout=self.config.timeout_seconds,
                     follow_redirects=False,
                 )
+                self.responses += 1
                 status = response.status_code
                 content = response.content if status == 200 else b""
             except httpx.InvalidURL:

@@ -553,8 +553,15 @@ class S3CompatibleClient:
             return None
         if response.status_code != 200:
             self._fail("complete_multipart", key, response)
-        root = self._xml("complete_multipart", key, response)
-        return self._text(root, "ETag")
+        try:
+            root = self._xml("complete_multipart", key, response)
+        except S3BackendError as error:
+            # A 200 whose body cannot be read does not say whether the object was assembled.
+            # Never a definite client failure: the caller must look before treating it as absent.
+            unread = error.why
+        else:
+            return self._text(root, "ETag")
+        raise S3BackendError(self.profile_id, "complete_multipart", key, unread, kind="server")
 
     def abort_multipart(self, key: str, upload_id: str) -> None:
         response = self._send("abort_multipart", "DELETE", key, query={"uploadId": upload_id})

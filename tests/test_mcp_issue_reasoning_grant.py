@@ -9,6 +9,7 @@ missing one fails this module at import instead of skipping it. Synthetic creden
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
 from datetime import UTC, datetime, timedelta
 
@@ -133,8 +134,6 @@ def test_the_flag_is_plumbed_and_makes_a_decision_only_server(tmp_path, monkeypa
     monkeypatch.setenv("TESSERA_AGENT_DESTINATION", "dest")
     monkeypatch.setattr(mcp_server, "create_server", fake_create)
     monkeypatch.setattr(mcp_server, "_live_actions", lambda client: pytest.fail("no scope read"))
-    monkeypatch.setattr(mcp_server, "_has_provider_trust_scope", lambda client: False)
-    monkeypatch.setattr(mcp_server, "_has_model_spend_scope", lambda client: False)
     assert main(["--reasoning-grant-tool"]) == 0
     assert built[-1].get("reasoning_grant_tool") is True
     assert built[-1]["campaign_tools"] is False  # no submit, cancel or other agent tools
@@ -175,6 +174,48 @@ def test_a_lost_answer_replays_with_the_same_key_and_expiry(world):
     again = _call(world.person(), TOOL, retry)
     assert again["grant_id"] == first["grant_id"]
     assert len(world.rows("SELECT * FROM agent_authority_grants")) == 1
+
+
+class _LosesFirstAnswer(httpx.AsyncBaseTransport):
+    """Lets control commit, then drops the first answer to a write."""
+
+    def __init__(self, inner):
+        self.inner, self.posts = inner, []
+
+    async def handle_async_request(self, request):
+        response = await self.inner.handle_async_request(request)
+        if request.method == "POST":
+            self.posts.append((request.headers["idempotency-key"], request.content))
+            if len(self.posts) == 1:
+                assert response.status_code == 201
+                raise httpx.ReadTimeout("lost", request=request)
+        return response
+
+
+def test_a_timed_out_grant_names_its_key_and_expiry_and_replays_once(world):
+    """No key was given, so the error is the only place the caller can learn it."""
+    world.labelled_limits()
+    reference = world.tmp / "lossy.token"
+    reference.write_text(world.person_token)
+    reference.chmod(0o600)
+    transport = _LosesFirstAnswer(httpx.ASGITransport(app=world.client.app))
+    config = Config(
+        "http://127.0.0.1:8765", reference, world.project, world.agent["X-Agent-Destination"]
+    )
+    server = create_server(ControlClient(config, transport), reasoning_grant_tool=True)
+    with pytest.raises(ToolError, match="Outcome unknown") as caught:
+        _call(server, TOOL, world.arguments())
+    text = str(caught.value)
+    ((key, body),) = transport.posts
+    expires_at = json.loads(body)["bounds"]["expires_at"]
+    assert key in text and expires_at in text and world.person_token not in text
+
+    replay = world.arguments(idempotency_key=key, expires_at=expires_at)
+    del replay["expires_in_seconds"]
+    result = _call(server, TOOL, replay)
+    assert transport.posts[1] == (key, body)  # byte-identical
+    (grant,) = world.rows("SELECT * FROM agent_authority_grants")
+    assert result["grant_id"] == grant["id"]
 
 
 def test_refused_with_the_stable_code_until_spend_limits_exist(world):

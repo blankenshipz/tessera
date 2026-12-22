@@ -20,6 +20,8 @@ import uuid
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
+from .input_limits import operator_input_limits
+
 _READS = {
     ("modules", "list"),
     ("modules", "show"),
@@ -216,6 +218,39 @@ def _add_data_commands(subcommands: argparse._SubParsersAction) -> None:
         decide.add_argument("request_id")
         decide.add_argument("--expected-request-digest", required=True)
         _common(decide, decision=True)
+    validate = verbs.add_parser(
+        "validate", help="fetch and check an ingest; writes no row and spends no daily run"
+    )
+    validate.add_argument("connector_id")
+    validate.add_argument("--request-json", required=True, help="the connector's public request")
+    validate.add_argument("--start", required=True, help="window start, YYYY-MM-DD")
+    validate.add_argument("--end", required=True, help="window end, YYYY-MM-DD")
+    validate.add_argument("--full-file", action="store_true", help="the request covers every row")
+    _common(validate, decision=True)
+    replay = verbs.add_parser(
+        "replay", help="write an earlier download's rows from custody, with no vendor request"
+    )
+    replay.add_argument("connector_id")
+    replay.add_argument("--ingest-id", help="from the journal (default: the newest download)")
+    _common(replay, decision=True)
+    stale = verbs.add_parser("clear-stale", help="close requests a dead process left running")
+    stale.add_argument("--request-id", help="one request, whatever its age")
+    stale.add_argument("--connector-id", help="only this connector's requests")
+    stale.add_argument(
+        "--max-age-seconds", type=int, help="at least this long running (default 3600)"
+    )
+    _common(stale, decision=True)
+    resync = verbs.add_parser(
+        "resync", help="copy a connector's local log and custody, or one cut, to the storage again"
+    )
+    resync.add_argument("connector_id")
+    resync.add_argument("--cut", metavar="CUT_ID", help="publish this executed cut's files instead")
+    resync.add_argument(
+        "--automation-label",
+        help="X-Tessera-Automation label; must start with tessera-cli: (default: "
+        "$TESSERA_AUTOMATION_LABEL or tessera-cli:data-resync)",
+    )
+    _common(resync)
     # Licence policies for licensed-data placement: read them, and revoke an approved one
     # (owner only) when a licence ends; licensed placements under the label stop at once.
     policies = verbs.add_parser("licence-policies", help="licence policies, every version")
@@ -268,6 +303,32 @@ def _data_call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bo
             body["rationale"] = arguments.rationale
         path = f"/data/licence-policies/{quote(arguments.policy_id, safe='')}/revoke"
         return "POST", path, body, True
+    if action == "resync":
+        path = f"/data/connectors/{quote(arguments.connector_id, safe='')}/resync"
+        return "POST", path, {"cut_id": arguments.cut} if arguments.cut else None, True
+    if action == "validate":
+        request = json.loads(arguments.request_json)
+        if not isinstance(request, dict):
+            raise ValueError("request must be a JSON object")
+        body = {
+            "request": request,
+            "window": {"start": arguments.start, "end": arguments.end},
+            "full_file": arguments.full_file,
+        }
+        path = f"/data/connectors/{quote(arguments.connector_id, safe='')}/validate"
+        return "POST", path, body, True
+    if action == "replay":
+        body = {"ingest_id": arguments.ingest_id, "rationale": arguments.rationale}
+        path = f"/data/connectors/{quote(arguments.connector_id, safe='')}/replay"
+        return "POST", path, {k: v for k, v in body.items() if v}, True
+    if action == "clear-stale":
+        body = {
+            "request_id": arguments.request_id,
+            "connector_id": arguments.connector_id,
+            "max_age_seconds": arguments.max_age_seconds,
+        }
+        body = {k: v for k, v in body.items() if v is not None}
+        return "POST", "/data/requests/clear-stale", body, True
     if action in reads:
         template, target = reads[action]
         return "GET", template.format(quote(getattr(arguments, target), safe="")), None, False
@@ -443,6 +504,14 @@ def _call(arguments: argparse.Namespace) -> tuple[str, str, dict | None, bool]:
     return "POST", path, body, True
 
 
+def _response_bounds(method: str, path: str) -> tuple[int, int]:
+    """(timeout in seconds, most bytes read) of one reply. A cut export carries the cut's files
+    as JSON strings, at most twice their size, after control has re-checked every row."""
+    if method == "GET" and path.startswith("/data/cuts/") and path.endswith("/export"):
+        return 300, 2 * operator_input_limits().max_cut_export_bytes + 1024 * 1024
+    return 30, 8 * 1024 * 1024
+
+
 def run_research_owner(arguments: argparse.Namespace, transport_factory=None) -> int:
     from .agent_research_review import (
         LocalTransport,
@@ -479,8 +548,9 @@ def run_research_owner(arguments: argparse.Namespace, transport_factory=None) ->
                 self.origin + path, data=data, headers=self.request_headers(key), method=method
             )
             try:
-                with self.opener.open(request, timeout=30) as response:
-                    return response.status, json.loads(response.read(8 * 1024 * 1024))
+                timeout, limit = _response_bounds(method, path)
+                with self.opener.open(request, timeout=timeout) as response:
+                    return response.status, json.loads(response.read(limit))
             except urllib.error.HTTPError as error:
                 try:
                     return error.code, json.loads(error.read(65536))

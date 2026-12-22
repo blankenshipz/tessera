@@ -249,7 +249,7 @@ def gather(transport: Callable[..., tuple[int, Any]], project_id: str) -> dict[s
 def _read_all_campaigns(
     read: Callable[[str, str], Any], project: str
 ) -> tuple[list[Any] | None, dict[str, Any]]:
-    """Page through the whole campaigns list (``offset``/``limit``, oldest first).
+    """Page through the whole campaigns list (``offset``/``limit``, newest first).
 
     A short page ends the list. A failed or malformed page, or reaching ``LIST_MAX_PAGES``,
     leaves the list incomplete: the campaigns read so far are kept and ``reason`` says why
@@ -554,6 +554,7 @@ def _slots_entry(
     entry = providers[0]
     limits = entry.get("limits") or {}
     width = limits.get("control_width")
+    widths = _width_entry(limits)
     held = entry.get("held") or []
     elsewhere = entry.get("held_elsewhere") or {}
     total = len(held) + sum(v for v in elsewhere.values() if isinstance(v, int))
@@ -580,7 +581,35 @@ def _slots_entry(
         "holders": holders,
         "elsewhere": other,
         "line": line,
+        "widths": widths,
     }
+
+
+def _width_entry(limits: dict[str, Any]) -> dict[str, Any] | None:
+    """The three width caps and the routes that can really run at once (ADR 0349), from the
+    slot read above; None when none of them is known."""
+    from .route_width import effective_width
+
+    def cap(name: str, key: str) -> Any:
+        block = limits.get(name)
+        return block.get(key) if isinstance(block, dict) else None
+
+    report = effective_width(
+        limits.get("control_width"), cap("executor", "max"), cap("guardian", "max_open_frames")
+    )
+    if report["effective"] is None:
+        return None
+    unknown = {"control": "no limit set", "executor": "not reported", "guardian": "not reported"}
+    words = {"control": "platform", "executor": "cloud executor", "guardian": "safety service"}
+    parts = [
+        f"{words[name]} {unknown[name] if report[name] is None else report[name]}" for name in words
+    ]
+    # A cap nobody reported may be lower: the minimum of the others is then only an upper bound.
+    amount = f"{report['effective']}" if report["complete"] else f"at most {report['effective']}"
+    line = f"Cloud width: {amount} at once ({', '.join(parts)})"
+    if len(report["bound_by"]) < 3:
+        line += "; set by the " + " and the ".join(words[name] for name in report["bound_by"])
+    return {**report, "line": line}
 
 
 def _stuck_entries(stuck: Any, names: dict[str, str], now: datetime) -> list[dict[str, Any]]:
@@ -816,6 +845,8 @@ def render_text(view: dict[str, Any]) -> str:
     slots = view.get("slots")
     if slots:
         lines.append(slots["line"])
+        if slots.get("widths"):
+            lines.append(slots["widths"]["line"])
         lines.extend("- " + h["line"] for h in slots.get("holders") or [])
         lines.extend("- " + other for other in slots.get("elsewhere") or [])
     stuck = view.get("stuck") or []

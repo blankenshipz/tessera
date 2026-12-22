@@ -199,3 +199,60 @@ def test_a_pause_the_platform_refuses_creates_no_marker(tmp_path, box):
     with pytest.raises(Exception, match="403"):  # noqa: B017 - the SDK wraps tool errors
         _call(server, "tessera_pause_agent_loop", {"reason": "no scope"})
     assert not marker.exists()
+
+
+def _timeout(request):
+    raise httpx.ReadTimeout("slow secret-detail", request=request)
+
+
+def _refused(request):
+    raise httpx.ConnectError("down secret-detail", request=request)
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [
+        _timeout,
+        _refused,
+        lambda request: httpx.Response(503, json={"detail": "secret-detail"}),
+        lambda request: httpx.Response(200, content=b"secret-detail"),
+    ],
+)
+def test_a_pause_engages_and_says_so_when_control_is_unavailable(tmp_path, box, handler):
+    marker = box / "kill"
+    server = _server(tmp_path, handler, agent_loop_marker=marker)
+    unrecorded = {"engaged": True, "recorded": None, "record_error": "control_unavailable"}
+    out = _call(server, "tessera_pause_agent_loop", {"reason": "outage"})
+    assert out == {**unrecorded, "already": False}
+    assert json.loads(marker.read_text()) == {"paused_by": "mcp", "reason": "outage"}
+    before = marker.read_bytes()
+    out = _call(server, "tessera_pause_agent_loop", {"reason": "again"})
+    assert out == {**unrecorded, "already": True}
+    assert marker.read_bytes() == before
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 422])
+def test_every_definite_refusal_creates_no_marker(tmp_path, box, status):
+    marker = box / "kill"
+    server = _server(
+        tmp_path, lambda request: httpx.Response(status, json={}), agent_loop_marker=marker
+    )
+    with pytest.raises(ToolError, match=f"HTTP {status}"):
+        _call(server, "tessera_pause_agent_loop", {"reason": "x"})
+    assert not marker.exists()
+
+
+def test_an_unsafe_directory_sends_no_pause_request(tmp_path):
+    seen: list = []
+    unsafe = tmp_path / "open"
+    unsafe.mkdir()
+    unsafe.chmod(0o777)
+    for parent in (unsafe, tmp_path / "gone"):
+        server = _server(
+            tmp_path,
+            lambda request: seen.append(request) or httpx.Response(201, json={}),
+            agent_loop_marker=parent / "kill",
+        )
+        with pytest.raises(ToolError, match="Refusing to pause"):
+            _call(server, "tessera_pause_agent_loop", {"reason": "x"})
+    assert seen == [] and not (unsafe / "kill").exists()

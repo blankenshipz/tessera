@@ -272,8 +272,6 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
             schema_version INTEGER NOT NULL
         );
-        INSERT INTO schema_meta (singleton, schema_version) VALUES (1, 102);
-
         CREATE TABLE organizations (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -372,6 +370,11 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             PRIMARY KEY (principal_id, org_id, idempotency_key, method, path)
         );
         """
+    )
+    # executescript, not execute: the callers open their own transaction after this function.
+    connection.executescript(
+        "INSERT INTO schema_meta (singleton, schema_version) "
+        f"VALUES (1, {LATEST_SCHEMA_VERSION:d});"
     )
     # Imported only after Store itself is initialized to avoid schema helpers'
     # operation-layer imports forming a module cycle during startup.

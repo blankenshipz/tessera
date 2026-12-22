@@ -39,6 +39,17 @@ def add_parser(subcommands) -> argparse.ArgumentParser:
     actions = command.add_subparsers(dest="secmaster_action", required=True)
     build = actions.add_parser("build", help="owner: ingest sources and rebuild the master")
     build.add_argument("--vendor", action="store_true", help="index the vendor library")
+    build.add_argument(
+        "--symbols-optional",
+        action="store_true",
+        help="with --vendor: build provisional, low-confidence lifecycles from the price files "
+        "when the library has no symbols.csv",
+    )
+    build.add_argument(
+        "--no-manifest",
+        action="store_true",
+        help="with --vendor: accept a price collection without a manifest.json",
+    )
     build.add_argument("--edgar-cik", type=int, action="append", default=[])
     build.add_argument("--documents", action="store_true", help="also read filing documents")
     build.add_argument("--max-documents", type=int, default=50)
@@ -114,35 +125,46 @@ def add_parser(subcommands) -> argparse.ArgumentParser:
 
 
 def _service(state_dir: Path):
-    from tessera_control.dated_data_store import LocalDatedDataStorage
-    from tessera_control.research_data_config import load_data_config
-    from tessera_control.trading_plugins import configure_for_state
+    from tessera_control.store import Conflict
+    from tessera_control.trading_plugins import configure_for_state, open_research_data
 
     configure_for_state(state_dir)
     problem = trading_scope_problem()
     if problem is not None:
         raise SystemExit(f"trading_module_disabled: {problem}")
-    config = load_data_config(state_dir)
-    if config is None:
-        raise SystemExit("data_not_configured: research-data.json is missing")
+    store = open_research_data(state_dir)
+    try:
+        config = store.data_config()
+        storage = store.storage()  # the operator's provider, as the API uses; fails closed
+    except Conflict as error:
+        raise SystemExit(str(error)) from None
 
     def settings(connector_id: str):
         entry = config.connectors.get(connector_id)
         return None if entry is None else dict(entry.settings)
 
-    from tessera_control.store import _database_path
+    from .service import SecmasterService, locked_plan_pin, sealed_ceiling
 
-    from .service import SecmasterService, locked_plan_pin
-
-    database_path = _database_path(state_dir)
     return SecmasterService(
-        LocalDatedDataStorage(config.data_root),
+        storage,
         settings=settings,
-        plan_pin=lambda: locked_plan_pin(database_path),
+        plan_pin=lambda: locked_plan_pin(store.database_path),
+        ceiling=lambda: sealed_ceiling(store.database_path),
     )
 
 
 def run(arguments: argparse.Namespace) -> int:
+    """Exit 2 with the coded refusal on stderr, mounted under ``tessera trading`` or not."""
+    from .service import SecmasterError
+
+    try:
+        return _run(arguments)
+    except SecmasterError as error:
+        print(str(error), file=sys.stderr)
+        return 2
+
+
+def _run(arguments: argparse.Namespace) -> int:
     state_dir = arguments.state_dir or Path(os.environ.get("TESSERA_STATE_DIR", "."))
     service = _service(Path(state_dir))
     who = f"local-owner:{os.environ.get('USER', 'owner')}"
@@ -156,6 +178,12 @@ def run(arguments: argparse.Namespace) -> int:
             body: dict[str, Any] = {}
             if arguments.vendor:
                 body["vendor"] = {"collection": "day_by_symbol"}
+                if arguments.symbols_optional:
+                    body["vendor"]["symbols"] = "optional"
+                if arguments.no_manifest:
+                    body["vendor"]["require_manifest"] = False
+            elif arguments.symbols_optional or arguments.no_manifest:
+                raise SystemExit("--symbols-optional and --no-manifest need --vendor")
             if arguments.edgar_cik:
                 body["edgar"] = {
                     "ciks": arguments.edgar_cik,
@@ -188,6 +216,11 @@ def run(arguments: argparse.Namespace) -> int:
         result = service.vendor_defects(arguments.as_of, arguments.rule_ref)
     elif action == "identity-check":
         result = service.identity_check(arguments.as_of, arguments.rule_ref, by=who)
+        if arguments.out and result["report"] is None:
+            raise SystemExit(
+                "sealed_window_refused: the report is stored, but not written to --out: it "
+                "describes whole vendor files and a locked plan seals some of their days"
+            )
         if arguments.out:
             arguments.out.write_text(json.dumps(result["report"], indent=2) + "\n", "utf-8")
         result = {k: v for k, v in result.items() if k != "report"}
@@ -246,13 +279,7 @@ def main(argv: list[str] | None = None) -> int:
     subcommands = parser.add_subparsers(dest="trading_command", required=True)
     add_parser(subcommands)
     arguments = parser.parse_args(argv)
-    from .service import SecmasterError
-
-    try:
-        return arguments.handler(arguments)
-    except SecmasterError as error:
-        print(str(error), file=sys.stderr)
-        return 2
+    return arguments.handler(arguments)
 
 
 if __name__ == "__main__":  # pragma: no cover

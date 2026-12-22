@@ -21,6 +21,7 @@ from .approval_trust import (
     DELEGATION_KEY,
     valid_automation_label,
 )
+from .campaign_problems import body_fields, is_campaign_path, request_error_body
 from .campaign_providers import providers_configured
 from .concurrency_ceiling import operator_concurrency_ceiling
 from .deployment import DeploymentConfig, RequestGate, readiness_status
@@ -387,10 +388,10 @@ def create_app(
 
     app.state.attempt_ledger = AttemptLedgerStore(state_dir)
     app.include_router(attempt_ledger_router)
+    from .cut_export_limit import ConfiguredResearchDataStore
     from .research_data_api import router as research_data_router
-    from .research_data_commands import ResearchDataStore
 
-    app.state.research_data = ResearchDataStore(state_dir)
+    app.state.research_data = ConfiguredResearchDataStore(state_dir)
     app.include_router(research_data_router)
     from .trading_plugins import mount_trading_routers
 
@@ -584,6 +585,8 @@ def create_app(
             "GET /approval-delegations/{delegation_id}": "read",
             "POST /approval-delegations/{delegation_id}/revoke": "owner",
             "GET /approval-delegations/{delegation_id}/decisions": "read",
+            "GET /approval-delegations/{delegation_id}/pending-campaigns": "read",
+            "GET /projects/{project_id}/unattended-authority": "read",
         },
     )
     app.include_router(delegated_decisions_router)
@@ -685,8 +688,12 @@ def create_app(
     app.add_middleware(RejectBrowserOriginsMiddleware)
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error(_: Request, __: RequestValidationError) -> JSONResponse:
-        return JSONResponse(status_code=422, content={"detail": "Invalid request."})
+    async def validation_error(request: Request, error: RequestValidationError) -> JSONResponse:
+        content: dict[str, Any] = {"detail": "Invalid request."}
+        if is_campaign_path(request.url.path):
+            # Campaign routes also say which fields and why, never the submitted values.
+            content = request_error_body(error.errors(), error.body)
+        return JSONResponse(status_code=422, content=content)
 
     @app.exception_handler(StoreError)
     async def store_error(_: Request, error: StoreError) -> JSONResponse:
@@ -716,6 +723,10 @@ def create_app(
             # the other admission routes running the same sealed-input check (ADR 0068,
             # docs/trading-module-v1.md) carry their typed code; they are never escalations.
             content["code"] = code
+        problems = getattr(error, "problems", None)
+        if problems:
+            # Campaign validate and submit: every problem, with its code and field path.
+            content.update(body_fields(problems))
         return JSONResponse(status_code=status, content=content)
 
     @app.get("/me")

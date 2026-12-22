@@ -35,6 +35,11 @@ its action; `--campaign-tools` / `--no-campaign-tools` force the whole family on
 | `tessera_render_campaign_spec` | `POST /projects/{p}/campaign-specs/validate` (after offline rendering) | `campaign:submit` |
 | `tessera_submit_rendered_campaign` | the submit route (after offline rendering) | `campaign:submit` |
 | `tessera_campaign_wave_receipts` | `GET /campaigns/{id}`, `/receipt` and `/gate-decisions` per id (max 20) | `campaign:read` |
+| `tessera_campaign_results` | `GET /campaigns/{id}/results-digest` | `campaign:read` |
+| `tessera_campaign_wave_results` | `GET /projects/{p}/campaign-waves/{label}/results-digest` | `campaign:read` |
+| `tessera_campaign_comparison` | `GET /campaigns/{id}/comparison` | `campaign:read` |
+| `tessera_expand_campaign_wave` | `POST /projects/{p}/campaign-waves/expand` (dry run) | `campaign:submit` |
+| `tessera_submit_campaign_wave` | `POST /projects/{p}/campaign-waves` | `campaign:submit` |
 | `tessera_campaign_grants` | `GET /campaigns/{id}/grants` | `campaign:logs` |
 | `tessera_reduce_campaign_budget` | `POST /campaigns/{id}/budget-reduction` | `campaign:cancel` |
 | `tessera_revoke_campaign_release` | `POST /campaigns/{id}/releases/{release}/revoke` | `campaign:cancel` |

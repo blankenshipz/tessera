@@ -15,18 +15,24 @@ after the window with no clearing floor, and every ``log_export``. The rule read
 dates, not knowledge time. When the windows cannot be read every cut and export of every
 connector is refused with ``plan_seal_unreadable``. Nothing here writes; the detail of a
 refusal names the connector and the window days only, never a plan, project or experiment.
+
+Plugin reads that open a connector log directly use the public ``read_ceiling``: the first day
+any locked plan seals for the logs they read. Such a read serves nothing dated on or after that
+day, for any principal, which is what a cut with an ``event_bound`` before the window may hold.
 """
 
 from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from .fold_input_tail import last_instant
 from .plan_seals import PLAN_SEAL_UNREADABLE, SealedWindow, plan_sealed_windows
-from .store import Conflict
+from .store import Conflict, _connect
 
 SEALED_WINDOW_REFUSED = "sealed_window_refused"
 UNREADABLE_DETAIL = "the plan seals could not be read"
@@ -123,3 +129,48 @@ def revision_bytes(connection: sqlite3.Connection) -> bytes:
         return b"sealed-windows:unreadable"
     rows = sorted({(w.module_id, w.experiment_id, w.connector_id, w.start, w.end) for w in windows})
     return ("sealed-windows:" + repr(rows)).encode()
+
+
+# -- plugin reads that open a connector log directly ---------------------------------------
+
+
+@dataclass(frozen=True)
+class ReadCeiling:
+    """The earliest sealed window over the connectors a plugin read draws on. The read may
+    serve only facts dated before ``start``."""
+
+    connector_id: str
+    start: str
+    end: str
+
+    def refusal(self, day: str) -> str | None:
+        """The ``sealed_window_refused`` detail for a read dated ``day`` (``YYYY-MM-DD``), or
+        None when the day is before the window. A day after the window is refused too: what
+        such a read shows (who is still listed, say) depends on what happened inside it."""
+        if day < self.start:
+            return None
+        return (
+            f"{SEALED_WINDOW_REFUSED}: connector {self.connector_id} rows dated {self.start} "
+            f"to {self.end} are sealed by a locked plan, and a read dated {day} depends on "
+            f"them (only a read dated before {self.start} is served)"
+        )
+
+
+def read_ceiling(database_path: Path | str, connector_ids: Iterable[str]) -> ReadCeiling | None:
+    """Public for plugins: the earliest window any locked plan seals for ``connector_ids``, or
+    None when none does. It takes no principal: the seal binds every one, the owner included.
+    Raises ``Conflict(plan_seal_unreadable)`` when the windows, or the control database that
+    records them, cannot be read (fail closed)."""
+    wanted = frozenset(connector_ids)
+    path = Path(database_path)
+    if not path.is_file():  # never create one here, and never read "no database" as unsealed
+        raise Conflict(f"{PLAN_SEAL_UNREADABLE}: {UNREADABLE_DETAIL}")
+    connection = _connect(path)
+    try:
+        found = [w for w in read_windows(connection) if w.connector_id in wanted]
+    finally:
+        connection.close()
+    if not found:
+        return None
+    first = min(found, key=lambda w: (w.start, w.end, w.connector_id))
+    return ReadCeiling(first.connector_id, first.start, first.end)

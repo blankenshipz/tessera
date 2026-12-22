@@ -191,6 +191,132 @@ def test_runs_are_rate_limited_per_connector_and_day(tmp_path):
     )
 
 
+class CountingConnector(KeyedConnector):
+    """Counts vendor responses, like the HTTP adapters: ``down`` never gets one."""
+
+    connector_id = "test.counting"
+    limits = ConnectorLimits(max_runs_per_day=1, max_window_days=31, cost_cents_per_run=0)
+
+    def __init__(self, key: str):
+        super().__init__(key)
+        self.vendor_responses = 0
+
+    @classmethod
+    def from_operator(cls, settings: Mapping[str, Any], secrets: Mapping[str, str]):
+        if settings.get("broken"):
+            raise ConnectorError("bad operator settings")
+        return super().from_operator(settings, secrets)
+
+    def fetch(self, request, context: FetchContext) -> Iterable[RawPayload]:
+        if request["series"] == "down":
+            raise ConnectorError("vendor unreachable")
+        self.vendor_responses += 1
+        if request["series"] == "refused":
+            raise ConnectorError("vendor said no")
+        yield from super().fetch(request, context)
+
+
+@pytest.mark.parametrize("last", ["a", "refused"])
+def test_a_run_that_never_reached_the_vendor_spends_no_daily_run(tmp_path, monkeypatch, last):
+    monkeypatch.setitem(
+        research_data_commands.BUILTIN_CONNECTORS, "test.counting", CountingConnector
+    )
+    env, client, owner = _world(tmp_path)
+    path = env.state / "research-data.json"
+    config = json.loads(path.read_text())
+
+    def configure(**settings):
+        entry = {"secrets": {"api_key": "credential-ref:keyed-key"}, "settings": settings}
+        config["connectors"]["test.counting"] = entry
+        path.unlink()
+        write_private(path, json.dumps(config))
+
+    def run(series, key):
+        body = {"connector_id": "test.counting", "request": {"series": series}}
+        row = _ingest(client, owner, f"p{key}", **body).json()
+        return _decide(client, f"/data/ingests/{row['id']}/run", row, owner, f"r{key}")
+
+    configure(broken=True)
+    broken = run("a", 0).json()
+    assert broken["status"] == "failed" and "bad operator settings" in broken["result"]["error"]
+    assert broken["result"]["vendor_response_received"] is False
+    configure()
+    for key in (1, 2):
+        down = run("down", key).json()
+        assert down["status"] == "failed"
+        assert down["result"]["vendor_response_received"] is False
+    spent = run(last, 3)
+    assert spent.status_code == 200
+    assert spent.json()["result"]["vendor_response_received"] is True
+    limited = run("a", 4)
+    assert limited.status_code == 409 and limited.json()["detail"].startswith("ingest_rate_limited")
+
+
+def test_failed_runs_without_evidence_still_count(tmp_path):
+    # A connector that does not count responses, and results stored before the report did.
+    env, client, owner = _world(tmp_path)
+    keyed = {"connector_id": "test.keyed", "request": {"series": "boom"}}
+    for key in range(3):
+        row = _ingest(client, owner, f"p{key}", **keyed).json()
+        ran = _decide(client, f"/data/ingests/{row['id']}/run", row, owner, f"r{key}").json()
+        assert ran["result"]["vendor_response_received"] is None
+    row = _ingest(client, owner, "p9", **keyed).json()
+    limited = _decide(client, f"/data/ingests/{row['id']}/run", row, owner, "r9")
+    assert limited.json()["detail"].startswith("ingest_rate_limited")
+
+
+def test_a_cut_never_carries_part_of_a_killed_batch(tmp_path):
+    env, client, owner = _world(tmp_path)
+    rows = "".join(f"s{i},close,2026-01-02T21:00:00Z,{i}\n" for i in range(3))
+    (tmp_path / "files" / "day.csv").write_text("entity,field,event_time,value\n" + rows)
+    row = _ingest(client, owner).json()
+    _decide(client, f"/data/ingests/{row['id']}/run", row, owner, "r1")
+    # As if the process had been killed after the first of the three lines and a bit.
+    log = tmp_path / "data" / "logs" / "local.files" / "rows.jsonl"
+    first = log.read_bytes().index(b"\n") + 1
+    log.write_bytes(log.read_bytes()[: first + 25])
+    journal = tmp_path / "data" / "custody" / "local.files" / "ingests.jsonl"
+    journal.write_bytes(journal.read_bytes().splitlines(keepends=True)[0])
+    verified = client.get("/data/logs/local.files/verify", headers=owner).json()
+    assert (verified["ok"], verified["entries"], verified["torn_tail_bytes"]) == (True, 1, 25)
+    export = {"connector_id": "local.files", "kind": "log_export"}
+    cut = _post(client, "/data/cuts", export, owner, "c1").json()
+    done = _decide(client, f"/data/cuts/{cut['id']}/execute", cut, owner, "c2").json()
+    assert done["status"] == "succeeded", done
+    assert done["result"]["manifest"]["row_count"] == 0 and log.read_bytes() == b""
+    repairs = client.get("/data/journal/local.files", headers=owner).json()["repairs"]
+    assert [r["event"] for r in repairs] == ["torn_tail_repaired", "partial_batch_rolled_back"]
+
+
+def test_a_legacy_journal_with_a_garbage_line_stops_neither_ingests_nor_cuts(tmp_path):
+    env, client, owner = _world(tmp_path)
+    row = _ingest(client, owner).json()
+    _decide(client, f"/data/ingests/{row['id']}/run", row, owner, "r1")
+    # v0.152.1 appended the next entry to whatever a full disk had left of the last one.
+    journal = tmp_path / "data" / "custody" / "local.files" / "ingests.jsonl"
+    last = journal.read_bytes().splitlines(keepends=True)[-1]
+    with journal.open("ab") as handle:
+        handle.write(last[:40] + last)
+    (tmp_path / "files" / "day.csv").write_text(
+        "entity,field,event_time,value\nnew,close,2026-01-02T21:00:00Z,7\n"
+    )
+    export = {"connector_id": "local.files", "kind": "log_export"}
+
+    def cut(n):
+        made = _post(client, "/data/cuts", export, owner, f"c{n}").json()
+        done = _decide(client, f"/data/cuts/{made['id']}/execute", made, owner, f"x{n}").json()
+        assert done["status"] == "succeeded", done
+        return done["result"]["manifest"]["row_count"]
+
+    before = cut(1)
+    row = _ingest(client, owner, "p2").json()
+    ran = _decide(client, f"/data/ingests/{row['id']}/run", row, owner, "r2").json()
+    assert ran["status"] == "succeeded", ran
+    assert ran["result"]["appended"] == 1
+    assert ran["result"]["incidents"] == ["journal_unreadable_lines"]
+    assert cut(2) == before + 1
+
+
 def test_a_vendor_key_never_reaches_a_response_the_journal_or_the_database(tmp_path):
     env, client, owner = _world(tmp_path)
     good = _ingest(client, owner, "p1", connector_id="test.keyed", request={"series": "a"}).json()

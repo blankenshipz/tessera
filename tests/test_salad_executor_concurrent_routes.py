@@ -10,14 +10,20 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 from test_campaign_salad_executor import (
+    CONTRACT,
+    DATA,
+    IMAGE,
     OUTPUT,
+    PLAN,
     PROFILE,
     RECEIPT,
     WORKER,
     FakeControl,
     config_for,
     custody,
+    derive_selection,
     item,
+    route_state,
 )
 
 from tessera_control.campaign_salad_executor import (
@@ -351,7 +357,7 @@ def test_a_lease_refused_while_another_route_runs_fences_only_that_attempt(tmp_p
     assert ("outcome_recorded", "manifest") in actions(log, "att_1")
 
 
-# -- the stage watcher follows one in-flight route ---------------------------------------------
+# -- the stage watcher follows every in-flight route (ADR 0349) --------------------------------
 
 
 class FakeWatch:
@@ -375,22 +381,49 @@ class FakeWatch:
         self.events.append(("end", operation_id))
 
 
-def test_the_stage_watcher_follows_one_route_at_a_time(tmp_path):
+def operation_state(operation):
+    """The route state of one operation: its own proposal, derived for that operation."""
+    derived = derive_selection(
+        PROFILE,
+        CONTRACT,
+        operation_id=operation,
+        epoch=3,
+        snapshot_digest=DATA,
+        image=IMAGE,
+        max_cost_cents=50,
+        plan_max_seconds=PLAN["max_duration_seconds"],
+    )
+    proposal = dict(operation_id=operation, epoch=3, selection=derived.model_dump(mode="json"))
+    return route_state(proposal=proposal)
+
+
+def test_the_stage_watcher_follows_every_route(tmp_path):
     control = ConcurrentControl(limit=2)
-    control.items = [dict(entry, stage_key="stage_1") for entry in started((1, 2))]
+    # As in production, each route has its own operation: the watcher is keyed by it.
+    first, second = "a" * 32, "b" * 32
+    control.items = [
+        dict(entry, stage_key="stage_1", operation_id=operation)
+        for entry, operation in zip(started((1, 2)), (first, second), strict=True)
+    ]
+    states = {f"route_{i}": operation_state(o) for i, o in ((1, first), (2, second))}
+    control.route = states.__getitem__
     watch = FakeWatch(tmp_path)
     runner = GatedRunner()
     executor = executor_for(tmp_path / "x", control, runner, routes=2, stage_watch=watch)
     executor.run_once()
-    assert [e[0] for e in watch.events] == ["begin", "tick_start"]
-    assert executor._watched == "att_1"
+    assert [e[0] for e in watch.events] == ["begin", "tick_start"] * 2
+    assert [e[1] for e in watch.events if e[0] == "begin"] == [first, second]
+    assert executor._watched == {"att_1", "att_2"}
     runner.finish(executor, "route_2")
     executor.run_once()
-    assert [e[0] for e in watch.events] == ["begin", "tick_start"]  # route 2 ran unwatched
+    assert [e[0] for e in watch.events[4:]] == ["tick_stop", "end"]  # route 1 stays watched
+    assert watch.events[-1] == ("end", second)
+    assert executor._watched == {"att_1"}
     runner.finish(executor, "route_1")
     executor.run_once()
-    assert [e[0] for e in watch.events] == ["begin", "tick_start", "tick_stop", "end"]
-    assert executor._watched is None
+    assert [e[0] for e in watch.events[6:]] == ["tick_stop", "end"]
+    assert watch.events[-1] == ("end", first)
+    assert executor._watched == set()
 
 
 # -- the config value --------------------------------------------------------------------------

@@ -51,7 +51,8 @@ bundle whose files are there is noted (``TRANSITION_UNCHECKED``), the bundle is 
 counted.
 
 The scheduled backup pass's room prune alone (``release_room_pin``; never the disk-pressure
-pass or a manual apply) may release the pins of older full bundles strictly older than the
+pass, which may release only the snapshot, see below, nor a manual apply) may release the
+pins of older full bundles strictly older than the
 floor (``PIN_RELEASED``: the newest full bundle of another, older schema) when the floor holds a
 verified current-schema bundle: the floor's two full bundles, current plus one older (or a
 second current), remain and apply re-hashes them. Never a floor bundle, so never below two
@@ -84,6 +85,15 @@ only as much as the new backup needs: older-schema full bundles kept as rollback
 every floor bundle (``CURRENT_RELEASED``), only while every current-schema bundle on disk
 verifies. Apply re-hashes the floor (never from the cache) and refuses if any of the newest
 ``min_current_main`` kept current-schema bundles fails. Neither release waits for live work.
+
+The disk-pressure pass (``pressure_snapshot_release``; a flag of its own, never together with
+``release_room_pin``) may also release that newest pre-migration snapshot, and nothing else a
+room prune may release, under the same conditions: the transition floor holds at least two
+distinct verified full bundles, one of them of this release's schema, every current-schema
+bundle on disk verifies, the plan deletes nothing else, nothing is live, and apply re-hashes
+all of it. The one difference: like any disk-pressure deletion it may give partial relief
+(``room_partial``), so it goes whenever real free space is below ``disk_free_min_bytes``, even
+if freeing it does not reach that threshold.
 """
 
 from __future__ import annotations
@@ -173,6 +183,9 @@ PIN_RELEASED_STRICT_REASON = (  # after the transition: the strict floor holds
     "current-schema backup; the strict floor holds: at least two verified current-schema "
     "backups remain"
 )
+# The disk-pressure prune's deletion, once the strict floor holds, of an older-schema full bundle
+# beyond the rollback points kept per schema (the extra reason on each such deletion; ADR 0352).
+OLDER_BEYOND_PINS = "older_full_beyond_rollback_points"
 # The scheduled room prune's release, in the transition before any current-schema backup, of an
 # older full bundle whose schema is older than every floor bundle's (receipt value, and the
 # extra reason on the deletion that used it).
@@ -190,11 +203,17 @@ CURRENT_RELEASED_REASON = (
     "a new backup: the floor's verified current-schema backups (at least two, re-checked right "
     "before deletion) and the newest backup remain"
 )
-# The scheduled room prune's release of the newest pre-migration snapshot (receipt value, and
-# the extra reason on the deletion that used it), and its plain reasons.
+# The scheduled room prune's, or the disk-pressure pass's, release of the newest pre-migration
+# snapshot (receipt value, and the extra reason on the deletion that used it), and its plain
+# reasons.
 SNAPSHOT_RELEASED = "snapshot_for_room"
 SNAPSHOT_RELEASED_REASON = (
     "the deploy's pre-migration snapshot was removed to make room for a current-schema backup: "
+    "at least two verified full backups remain and no campaign work was live; rollback to the "
+    "state before the migration is now only to those full backups"
+)
+SNAPSHOT_RELEASED_PRESSURE_REASON = (  # the disk-pressure pass's release of the same snapshot
+    "the deploy's pre-migration snapshot was removed under disk pressure: "
     "at least two verified full backups remain and no campaign work was live; rollback to the "
     "state before the migration is now only to those full backups"
 )
@@ -614,17 +633,25 @@ def _tree_bytes(directory: Path) -> int:
     return total
 
 
+def _size_note(directory: Path) -> dict[str, int]:
+    """``size_bytes`` of a directory no rule tracks, or nothing when it cannot be read."""
+    try:
+        return {"size_bytes": _tree_bytes(directory)}
+    except OSError:
+        return {}
+
+
 def list_backups(
     root: Path, *, verify: bool = True, cache: VerifyCache | None = None
-) -> tuple[list[Candidate], list[dict[str, str]]]:
+) -> tuple[list[Candidate], list[dict[str, Any]]]:
     """Return bundles (decision "keep") and skipped children with a reason.
 
     With ``verify`` (the default) every bundle is checked with restore's own validation,
     reading all its bytes unless ``cache`` remembers it unchanged; without it only the manifest
     is read (cheap, for ``plan_backups``, which verifies just the bundles whose verdict
-    matters)."""
+    matters). A child with no manifest also carries its ``size_bytes``."""
     candidates: list[Candidate] = []
-    skipped: list[dict[str, str]] = []
+    skipped: list[dict[str, Any]] = []
     try:
         names = sorted(os.listdir(root))
     except OSError as error:
@@ -655,7 +682,7 @@ def list_backups(
         try:
             manifest = _manifest(child)
         except FileNotFoundError:
-            skipped.append({"path": name, "reason": "no manifest"})
+            skipped.append({"path": name, "reason": "no manifest", **_size_note(child)})
             continue
         except (OSError, ValueError, BackupRetentionError) as error:
             skipped.append({"path": name, "reason": f"manifest unreadable: {_why(error)}"})
@@ -705,13 +732,17 @@ def select_backups(
     transition: frozenset[str] = frozenset(),
     room_releasable: dict[str, str] | None = None,
     room_free: Callable[[], int] | int | None = None,
+    room_partial: bool = False,
 ) -> list[Candidate]:
     """Return the entries, newest first, with decision and reasons set.
 
-    ``room_releasable`` (the scheduled room prune only: name -> the release token) names kept
+    ``room_releasable`` (the scheduled room prune, and for the snapshot alone the disk-pressure
+    pass: name -> the release token) names kept
     bundles that are taken, oldest first, when everything else disk pressure took (reading
     ``free_bytes``) still leaves ``room_free`` below ``disk_free_min_bytes``, and only when
-    taking them reaches it (otherwise none is taken). Such a deletion carries the reasons
+    taking them reaches it (otherwise none is taken). With ``room_partial`` (the disk-pressure
+    pass) they are taken even when they do not reach it, as ordinary disk pressure does. Such
+    a deletion carries the reasons
     ``disk_pressure`` and its token. They come after disk pressure only: in a strict plan
     ``free_bytes`` reads real free space, usually above the threshold, so disk pressure takes
     nothing and these releases (older full bundles, then current-schema backups older than the
@@ -805,7 +836,8 @@ def select_backups(
             if ordered[index].path in room_releasable and decisions[index][0] == "keep":
                 picks.append(index)
                 extra += ordered[index].size_bytes
-        if picks and room + freed + extra >= threshold:  # never released when it cannot help
+        # A room prune never releases what cannot make the backup fit; pressure takes any relief.
+        if picks and (room_partial or room + freed + extra >= threshold):
             tokens = [room_releasable[ordered[i].path] for i in picks]
             planned = any(d == "delete" for d, _ in decisions)  # by count, not bytes
             taken = _snapshot_alone(tokens, planned)
@@ -952,8 +984,10 @@ def plan_backups(
     verify_all_bundles: bool = False,
     min_restorable_main: int = 0,
     min_current_main: int = 0,
+    disk_pressure: bool = False,
     transition_free_bytes: Callable[[], int] | None = None,
     release_room_pin: bool = False,
+    pressure_snapshot_release: bool = False,
 ) -> tuple[list[Candidate], list[dict[str, str]]]:
     """Plan with bounded hashing: only bundles whose verdict matters are read in full.
 
@@ -965,6 +999,12 @@ def plan_backups(
     ``verify_all_bundles`` verifies every bundle (needed to find every unrestorable one), and
     ``min_restorable_main`` keeps verifying kept control database bundles, newest first, until
     that many kept ones are known to restore (or none is left to check).
+
+    ``disk_pressure`` (the disk-pressure prunes only) also lets a strict plan whose floor holds
+    see older-schema full bundles, checked with the rollback integrity check: the newest stay
+    rollback points (``_pressure_pins``) and the rest are ordinary candidates, each deletion
+    carrying the extra reason ``OLDER_BEYOND_PINS``. Without it they fail restore's check and
+    are only reported (ADR 0352).
 
     ``min_current_main`` (the platform's own floor) walks the control database series newest
     first, verifying, and protects the newest that many current-schema ``tessera backup``
@@ -989,6 +1029,11 @@ def plan_backups(
     floor (``CURRENT_RELEASED``, only while every current-schema bundle on disk verifies). Read
     against ``transition_free_bytes`` when given; ordinary disk pressure still reads
     ``free_bytes`` (real free space).
+
+    ``pressure_snapshot_release`` (the disk-pressure pass only) offers only the newest
+    pre-migration snapshot of a transition plan (``SNAPSHOT_RELEASED``), under those same
+    conditions, against ``free_bytes`` and with partial relief allowed (``room_partial``). It
+    changes nothing outside the transition.
     """
     cheap, skipped = list_backups(root, verify=verify_all_bundles, cache=cache)
     ordered = sorted(cheap, key=lambda c: (_parse_time(c.created_at), c.ref), reverse=True)
@@ -1017,8 +1062,10 @@ def plan_backups(
         ok.add(entry.path)
         return True
 
+    older_ok: set[str] = set()  # older full bundles a strict disk-pressure plan may consider
+
     def check(entry: Candidate) -> bool:
-        return probe(entry, rollback_ok, verified, failed, skipped)
+        return probe(entry, rollback_ok or entry.path in older_ok, verified, failed, skipped)
 
     protected: set[str] = set()
     rollback: set[str] = set()
@@ -1037,6 +1084,7 @@ def plan_backups(
         skipped,
         categories,
         release=release_room_pin,
+        snapshot_release=pressure_snapshot_release,
     )
     if found is not None and transition_free_bytes is not None:
         free_bytes = transition_free_bytes
@@ -1052,7 +1100,7 @@ def plan_backups(
             if series_of(entry.path) != MAIN_SERIES:
                 continue
             current = is_current_bundle(root, entry)
-            if not current and release_room_pin and _older_full(root, entry):
+            if not current and (release_room_pin or disk_pressure) and _older_full(root, entry):
                 older_full.append(entry)
                 continue
             if not current:
@@ -1071,6 +1119,10 @@ def plan_backups(
             protected.add(entry.path)
             counted.add(entry.ref)
         floor_met = len(counted) >= min_current_main
+        if floor_met and disk_pressure and not release_room_pin:
+            older_ok.update(e.path for e in older_full)
+            rollback |= _pressure_pins(root, older_full, rollback_count, check)
+            older_full = []  # the pins are kept; the rest are ordinary candidates below
         for entry in older_full:
             if floor_met:
                 # The strict floor holds: the pins end for room. An older full bundle is kept as
@@ -1122,6 +1174,7 @@ def plan_backups(
                 p: t for p, t in room.items() if p in frozen_rollback or t == CURRENT_RELEASED
             },
             room_free=room_free,
+            room_partial=pressure_snapshot_release,
         )
         unverified = [c for c in result if c.decision == "delete" and c.path not in verified]
         if not unverified and min_restorable_main:
@@ -1137,12 +1190,37 @@ def plan_backups(
                 if c.decision == "keep" and not c.reasons and c.path not in verified
                 else replace(c, reasons=[*c.reasons, PIN_RELEASED])
                 if c.decision == "delete" and c.path in released
+                else replace(c, reasons=[*c.reasons, OLDER_BEYOND_PINS])
+                if c.decision == "delete" and c.path in older_ok
                 else c
                 for c in result
             ], skipped
         for entry in unverified:
             if not check(entry):
                 pool = [c for c in pool if c.path != entry.path]
+
+
+def _pressure_pins(
+    root: Path,
+    older_full: list[Candidate],
+    counts: dict[str, int],
+    check: Callable[[Candidate], bool],
+) -> set[str]:
+    """The older full bundles (newest first) a strict disk-pressure plan keeps as rollback
+    points: each schema's newest that verify, until the schema has ``ROLLBACK_KEEP_PER_SCHEMA``
+    points (``counts`` holds the snapshots already kept), and always its newest full bundle, for
+    which a database-only snapshot never stands in."""
+    pins: set[str] = set()
+    full: set[str] = set()  # schemas whose newest full bundle is kept
+    for entry in older_full:
+        key = _rollback_schema_key(root, entry)
+        if key in full and counts.get(key, 0) >= ROLLBACK_KEEP_PER_SCHEMA:
+            continue
+        if check(entry):
+            pins.add(entry.path)
+            full.add(key)
+            counts[key] = counts.get(key, 0) + 1
+    return pins
 
 
 def _current_beyond_floor(
@@ -1263,6 +1341,7 @@ def _plan_transition(
     categories: dict[str, str],
     *,
     release: bool = False,
+    snapshot_release: bool = False,
 ) -> tuple[set[str], set[str], list[dict[str, str]], set[str], dict[str, str]] | None:
     """The migration transition's (floor, rollback points, skip notes, released pins, last-resort
     room releases), or
@@ -1286,7 +1365,8 @@ def _plan_transition(
     distinct verified full bundles and every current-schema bundle on disk verified; with
     fewer verified full bundles ``SNAPSHOT_KEPT`` is noted instead. The snapshot is offered only
     while the floor holds a verified current-schema full bundle; without one
-    ``SNAPSHOT_KEPT_NO_CURRENT_REASON`` is noted and it is never released.
+    ``SNAPSHOT_KEPT_NO_CURRENT_REASON`` is noted and it is never released. ``snapshot_release``
+    (the disk-pressure pass) offers that snapshot under the same conditions and nothing else.
 
     A current-schema bundle whose files are incomplete or whose database file is missing or
     unreadable counts as corrupt here (it blocks), like a ``content`` failure.
@@ -1341,7 +1421,7 @@ def _plan_transition(
             # bundle's is superseded: two verified full bundles of a newer schema remain. It
             # stays pinned (kept as a rollback point) unless the room needs it.
             room.update(_superseded(older, floor, info, pins))
-        if release and not unchecked:
+        if (release or snapshot_release) and not unchecked:
             # The newest verified snapshot (the deploy's rollback point) may go for room as a
             # last resort: the floor's verified full bundles stay (ADR 0311 amendment). Only
             # once the floor holds a verified full bundle of this release's schema (the gate
@@ -1362,7 +1442,7 @@ def _plan_transition(
     skipped += [n for n in notes if n["path"] not in rollback_only]
     if rotten and len(refs) < need:
         skipped.append({"path": rotten[0], "reason": TRANSITION_BLOCKED})
-    elif release and len(refs) < need:
+    elif (release or snapshot_release) and len(refs) < need:
         snapshot = next((e for e in older if info[e.path][1]), None)
         if snapshot is not None:
             skipped.append({"path": snapshot.path, "reason": SNAPSHOT_KEPT_REASON})
@@ -1439,6 +1519,7 @@ def nothing_removable(
     now: datetime,
     free_bytes: Callable[[], int] | int,
     min_current_main: int = 0,
+    pressure_snapshot_release: bool = False,
 ) -> bool:
     """True when no plan could delete a backup, decided from manifests alone (nothing hashed).
 
@@ -1449,7 +1530,10 @@ def nothing_removable(
     as much. So when this selects nothing, ``plan_backups`` would select nothing either.
 
     In the migration transition the same floor and rollback points as ``plan_backups`` are
-    protected, as if every bundle in them verified."""
+    protected, as if every bundle in them verified. With ``pressure_snapshot_release`` (as given
+    to ``plan_backups``) and a current-schema bundle in that floor, every pre-migration snapshot
+    is offered for release: which one verifies is not known here, so this errs toward building
+    the verified plan."""
     entries, _ = list_backups(root, verify=False)
     protected: set[str] = set()
     ordered_all = sorted(entries, key=lambda c: (_parse_time(c.created_at), c.ref), reverse=True)
@@ -1467,8 +1551,18 @@ def nothing_removable(
             protected = {e.path for e in floor} | _transition_pins(
                 older, floor, info, lambda _e: True
             )
+            offered: dict[str, str] = {}
+            if pressure_snapshot_release and any(e in current for e in floor):
+                offered = {e.path: SNAPSHOT_RELEASED for e in older if info[e.path][1]}
             result = select_backups(
-                entries, policy, now=now, free_bytes=free_bytes, protected=frozenset(protected)
+                entries,
+                policy,
+                now=now,
+                free_bytes=free_bytes,
+                protected=frozenset(protected),
+                room_releasable=offered,
+                room_free=free_bytes,
+                room_partial=True,
             )
             return not any(c.decision == "delete" for c in result)
         protected = set()
@@ -1489,6 +1583,17 @@ def nothing_removable(
         entries, policy, now=now, free_bytes=free_bytes, protected=frozenset(protected)
     )
     return not any(c.decision == "delete" for c in result)
+
+
+def snapshot_waits_for_current(root: Path) -> str | None:
+    """``SNAPSHOT_KEPT_NO_CURRENT_REASON`` when a pre-migration snapshot is listed and no
+    current-schema bundle is, from manifests alone (nothing hashed), else ``None``: the note
+    for a disk-pressure pass that ``nothing_removable`` ended before a plan was built."""
+    entries, _ = list_backups(root, verify=False)
+    current, older, info = _transition_view(root, entries)
+    if current or not any(info[e.path][1] for e in older):
+        return None
+    return SNAPSHOT_KEPT_NO_CURRENT_REASON
 
 
 def _rollback_schema_key(root: Path, candidate: Candidate) -> str:
@@ -1686,14 +1791,14 @@ def _unrestorable_verdict(root: Path, name: str, now: datetime) -> str | None:
 
 
 def plan_unrestorable(
-    root: Path, skipped: list[dict[str, str]], *, now: datetime
-) -> tuple[list[Candidate], list[dict[str, str]]]:
+    root: Path, skipped: list[dict[str, Any]], *, now: datetime
+) -> tuple[list[Candidate], list[dict[str, Any]]]:
     """Turn the skipped control database backups restore definitely rejects into deletions.
 
     The identity fingerprint stands in for the digest, so apply refuses if the directory
     changed after it was listed. Everything else stays in ``skipped`` as before."""
     candidates: list[Candidate] = []
-    remaining: list[dict[str, str]] = []
+    remaining: list[dict[str, Any]] = []
     for item in skipped:
         name = item.get("path", "")
         verdict = None if name == ROOT_UNREADABLE_PATH else _unrestorable_verdict(root, name, now)
@@ -1801,13 +1906,17 @@ def verify_all(root: Path, cache: VerifyCache | None = None) -> dict[str, Any]:
     return result
 
 
-def reverify_kept(root: Path, plan: list[Candidate], *, transition: bool = False) -> None:
+def reverify_kept(
+    root: Path, plan: list[Candidate], *, transition: bool = False, older_ok: bool = False
+) -> None:
     """Before any deletion: re-hash the bundles the plan relies on to survive (the keep floor).
 
     Closes the gap between planning and deleting; raises if ANY of them no longer verifies
     (stricter than "none still restores", and safe: nothing is deleted). Never reads the
     verification cache. With ``transition`` (a migration transition plan) the transition floor
-    is part of the keep floor and an older-schema bundle gets the rollback integrity check."""
+    is part of the keep floor and an older-schema bundle gets the rollback integrity check.
+    ``older_ok`` (a disk-pressure plan) allows that check for the ordinary keep floor too: a
+    high keep-last may hold older full bundles beyond the current-schema ones."""
     reasons = [["keep_last"], ["min_keep"]] + ([[TRANSITION]] if transition else [])
     floor = [
         c for c in plan if c.kind == "backup" and c.decision == "keep" and c.reasons in reasons
@@ -1815,7 +1924,7 @@ def reverify_kept(root: Path, plan: list[Candidate], *, transition: bool = False
     if not floor:
         raise BackupRetentionError("no restorable backup is being kept")
     for entry in floor:
-        verify_candidate(root, entry, rollback=transition)
+        verify_candidate(root, entry, rollback=transition or older_ok)
 
 
 def is_transition_plan(candidates: list[Candidate]) -> bool:
@@ -1879,7 +1988,8 @@ def floor_full(root: Path, floor: list[Candidate]) -> list[dict[str, Any]]:
 
 
 def snapshot_released(candidates: list[Candidate]) -> Candidate | None:
-    """The pre-migration snapshot a scheduled room prune plan releases for room, else ``None``."""
+    """The pre-migration snapshot a scheduled room prune or disk-pressure plan releases, else
+    ``None``."""
     for entry in candidates:
         if (
             entry.kind == "backup"
@@ -1891,8 +2001,8 @@ def snapshot_released(candidates: list[Candidate]) -> Candidate | None:
 
 
 def snapshot_kept(skipped: list[dict[str, Any]]) -> str | None:
-    """The plain reason a room prune kept the snapshot: fewer than two verified full backups, or
-    no verified full backup of this release's schema yet."""
+    """The plain reason a room prune or disk-pressure pass kept the snapshot: fewer than
+    two verified full backups, or no verified full backup of this release's schema yet."""
     for note in skipped:
         if note.get("reason") in {SNAPSHOT_KEPT_REASON, SNAPSHOT_KEPT_NO_CURRENT_REASON}:
             return str(note["reason"])

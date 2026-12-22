@@ -1,13 +1,13 @@
 # Bounded ordinary Docker execution seam
 
 Source implementation for intent revision 3. This is **not** the local-networkless
-conformance fixture, a host shell proxy, a deployed garage service, or proof that
+conformance fixture, a host shell proxy, a deployed service on a self-hosted control host, or proof that
 the off-host journey works. Kubernetes paths remain untouched.
 
 | Check | Journey | Owner/components | Required evidence | Prerequisites |
 | --- | --- | --- | --- | --- |
 | authority | Human-approved immutable package -> fixed worker endpoint -> bounded container -> renew/stop/recover | This worker: `ordinary_docker_contract`, `ordinary_docker_execution`, `ordinary_docker_guard`, `ordinary_docker_transport` | Isolated transport/clock/SQLite negative tests; live proof remains parent-owned | Authenticated control package + current-authority callback, installed pinned guard image, fixed Engine reference |
-| integrated-journey | Same approved operation executes on garage, captures real Docker outputs, survives active-run worker restart, running container cancellation | Parent integration/deployment + control package/route registration | Real admitted garage Docker run with actual container ID, outputs, restart and confirmed stop; laptop-off separate | New supported control Docker profile/target and installed supervised worker; no OAuth copying or host shell delegation |
+| integrated-journey | Same approved operation executes on the self-hosted control host, captures real Docker outputs, survives active-run worker restart, running container cancellation | Parent integration/deployment + control package/route registration | Real admitted Docker run on that host with actual container ID, outputs, restart and confirmed stop; laptop-off separate | New supported control Docker profile/target and installed supervised worker; no OAuth copying or host shell delegation |
 
 ## Python APIs and immutable contract
 
@@ -122,7 +122,7 @@ capture; running-work cancellation uses exact-ID SIGKILL. A response alone is no
    references behind ordinary supervised service configuration. Do not expose the
    daemon socket to planner/critic/experiment containers. No global cleanup.
 5. An admitted deployment/integration owner—not this source worker—runs bounded live
-   garage success, active restart, duplicate/ambiguous-start, revocation, hard expiry,
+   success on the self-hosted control host, active restart, duplicate/ambiguous-start, revocation, hard expiry,
    running cancellation and exact output/control-notebook tests. Report source tests,
    live off-host execution and laptop-off evidence separately.
 
@@ -133,7 +133,7 @@ tests/test_ordinary_docker_transport.py tests/test_ordinary_docker_guard.py`:
 **89 passed in 4.93s**, no warnings. Scoped Ruff lint and format checks passed for
 the four new worker modules and three new test files. Tests use synthetic Engine,
 socket/HTTP, subprocess/signal and clock effects with real temporary SQLite/output
-custody. No actual Docker daemon, workload, SSH, garage, service, credentials or
+custody. No actual Docker daemon, workload, SSH, self-hosted control host, service, credentials or
 inference were used. Kubernetes and desktop gates were not repeated.
 
 Coverage includes closed package/security/resource/output limits, target mismatch,

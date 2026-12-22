@@ -15,8 +15,9 @@ The investigation—not a chat session—is the unit you should be able to retur
 starting point is a local control service and desktop client, with bounded CPU
 execution through the maintained local Docker path (`docker-local-cpu-v1`, plus
 campaigns). The Kubernetes lab profile is optional and frozen
-([ADR 0033](docs/decisions/0033-freeze-over-built-planes.md)). General remote
-execution, integrated agent reasoning and scientific acceptance are not demonstrated.
+([ADR 0033](docs/decisions/0033-freeze-over-built-planes.md)). Components for hosted agents
+and model reasoning exist and are opt-in ([hosted agents](docs/hosted-agents.md)), but an integrated
+agent-run investigation, general remote execution and scientific acceptance are not demonstrated.
 
 ## From a research question to a defensible next step
 
@@ -96,6 +97,17 @@ require scoped read authority; reading never promotes a proposal or permits exec
 
 The test draft survives reload and reconnect without replay. Drafting and human
 approval remain distinct from execution admission, dispatch and scientific review.
+
+## Platform map
+
+- [Architecture overview](docs/architecture.md): the services, their state and who may decide what.
+- Agents: [hosted agents](docs/hosted-agents.md) that Tessera runs, the
+  [MCP client contract](docs/mcp-client-contract.md) for your own agent client, the
+  [delegated approver](docs/delegated-approver.md) and the [A2A peer](docs/a2a-peer.md).
+- Data: [research data connectors and dated rows](docs/research-data.md), and the optional
+  [Trading module](docs/trading-module-v1.md) (research and backtest only).
+- Operations: [upgrading to v0.153.0](docs/operations/upgrade-to-0.153.md) and the full
+  [documentation index](docs/README.md).
 
 ## What you can evaluate today
 
@@ -313,7 +325,10 @@ delegation, and asks the owner for anything outside it
 ([ADR 0122](docs/decisions/0122-owner-signed-approval-delegations.md)). A delegated approval never
 comes from the agent that proposed the campaign: the submitting principal and every run of the
 submitting agent-run tree are refused `self_approval`, and an approver the platform cannot tell apart
-is refused `self_approval_undeterminable`; both are escalations that leave the decision with the owner. A delegation that also
+is refused `self_approval_undeterminable`; both are escalations that leave the decision with the owner.
+An optional separate service, `tessera-approver.service`, asks for delegated approvals under its own
+credential, and `GET /projects/{id}/unattended-authority` shows what may run unattended and what needs a
+person ([ADR 0353](docs/decisions/0353-delegated-approver-service.md)). A delegation that also
 carries a review rule lets the runner clear a Salad stage's review stops at start (a deferred
 campaign included) inside that rule, citing the delegation, and leaves anything outside it with a
 person ([ADR 0150](docs/decisions/0150-deferred-launch-delegated-preclear.md)).
@@ -358,8 +373,10 @@ pinned by digest, single-use preview/commit for the reference mutating tools and
 per-organization `as_of_cursor` for campaign status and result reads; `tessera mcp manifest --out FILE` writes the manifest.
 An agent loop runtime ([ADR 0203](docs/decisions/0203-agent-loop-runtime.md)) calls those tools
 in an open loop with step, cost, time and stuck guards, a per-run stop and a global kill, and an
-append-only, hash-chained run log it can resume and replay from; only a scripted fake provider
-runs it (`tessera agent-run start --fake-script FILE`), and no live model is admitted for it.
+append-only, hash-chained run log it can resume and replay from. `tessera agent-run start
+--fake-script FILE` runs it locally with a scripted fake provider only. The opt-in
+`tessera-agents.service` hosts named agents on the same runtime, with a live model only when the
+operator admitted one ([hosted agents](docs/hosted-agents.md)).
 
 Clients can also request a research or review job (`tessera_submit_review_job`) and read its findings
 (`tessera_list_review_jobs`, `tessera_read_review_job`, `tessera_list_review_findings`,
@@ -574,6 +591,13 @@ Console scripts installed by the package, one line each:
 - `tessera`: `init`, `serve`, `migrate`, `backup`, `restore`, `retention`, `campaign`, `workspace`,
   `admin` (including `provider-trust`), `agent-proposal`, `agent-sandbox`,
   `connection-tunnel`, plus lab setup commands (`minikube-provision`, `astra-*`).
+  Also: `status` (campaigns, cloud slots, spend and stuck items in plain words), `agent`
+  ([hosted agents](docs/hosted-agents.md)), `agent-run` (local loop runs, fake provider only),
+  `data` ([research data](docs/research-data.md)), `modules`, `experiments` and `ledger` (the owner's
+  research decisions and reads), `authority`, `providers`, `credentials`, `reasoning`,
+  `salad-trueup`, `storage`, `db`, `deploy-check`, `deploy-upgrade`, `deploy-request`,
+  `deploy-rollback`, `mcp manifest` and `dev`. Installing a Trading plugin package
+  (historical data or security master) adds `trading`.
   `tessera retention plan|apply|verify` prunes old backups and unreferenced artifacts by an
   operator policy: a dry run first, never the last restorable backup or anything a live
   campaign, lineage or hold references, every deletion on a receipt ([ADR 0094](docs/decisions/0094-storage-retention-policy.md), [recovery](docs/recovery.md)).
@@ -581,6 +605,8 @@ Console scripts installed by the package, one line each:
   `tessera storage place-stage-outputs` copies succeeded stage outputs to the operator's
   `artifact_large` bucket profile (for example a private Cloudflare R2 bucket) and reads each copy
   back hashed; licensed outputs stay local, and without that placement nothing leaves the machine.
+  `tessera storage placement-run` is the same as one bounded, locked run with a receipt, for a timer
+  ([platform storage](docs/platform-storage.md#scheduled-stage-output-placement)).
   `tessera storage stage-outputs` shows each output's status and `tessera storage preflight` is an
   opt-in probe of one bucket profile ([ADR 0245](docs/decisions/0245-platform-storage.md)).
   `tessera db table-sizes` reports each table's rows and bytes from the stopped database, read-only
@@ -597,14 +623,15 @@ Console scripts installed by the package, one line each:
 - `tessera-mcp`: MCP server for agent clients.
 - `tessera-salad-operator` / `tessera-salad-cleanup`: human-only Salad setup and cleanup.
 - `tessera-salad-executor` / `tessera-salad-guardian`: supervised Salad campaign executor and spend guardian (units in `deploy/systemd/`, launchd templates in `deploy/launchd/`).
-- `tessera-garage-operator`: fixed-target stdio operator for a self-hosted control host
-  (host and user come from `TESSERA_GARAGE_HOST` / `TESSERA_GARAGE_USER`).
+- `tessera-garage-operator`: fixed-target stdio operator for one self-hosted control host
+  (`TESSERA_GARAGE_HOST` and `TESSERA_GARAGE_USER` name the host and user; "garage" is only the
+  fixed name of this profile, described in `deploy/garage-control/`).
 - `tessera-k8s-operator`: fixed-target operator for a local Docker Desktop control namespace (admission, backup, activation; some tools write).
 - `tessera-reasoning`: manually started, admission-gated reasoning runtime (default: the Anthropic
   Messages API called directly with an API key held only as a systemd credential reference;
   optional: OpenAI included ChatGPT OAuth through the OpenCode V2 harness,
   [ADR 0082](docs/decisions/0082-agent-loop-anthropic-destination.md)).
-- `tessera-a2a-peer`: A2A peer (frozen).
+- `tessera-a2a-peer`: [A2A peer](docs/a2a-peer.md) (frozen; needs the `a2a` extra).
 - `tessera-reasoning-readiness`: read-only check that everything a first receipted reasoning call
   needs is in place except the key value ([first-call readiness](docs/first-call-readiness.md),
   [ADR 0109](docs/decisions/0109-reasoning-first-call-readiness.md)).
@@ -614,6 +641,8 @@ Console scripts installed by the package, one line each:
 - `tessera-submit-runner`: optional scheduled runner that turns approved, pending submission records
   into campaigns; it never approves or widens anything
   ([ADR 0143](docs/decisions/0143-agent-loop-submits-owner-approved-campaigns.md)).
+- `tessera-stuck-loop`: optional runner that offers stuck-campaign findings to a standing loop; a
+  person still acts ([stuck campaigns](docs/campaign-stuck.md)).
 - `tessera-service-credential`: installs a service credential (such as a model API key) from standard
   input as root-owned systemd credential files with a receipt that holds only a reference and a
   fingerprint ([service credentials](docs/service-credentials.md),

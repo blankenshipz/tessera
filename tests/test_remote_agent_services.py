@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -89,6 +90,7 @@ def test_a2a_fixed_loopback_module_and_state(manager, tmp_path):
     assert command[1:3] == ["-m", "tessera_control.a2a_peer"]
     assert command[-4:] == ["--host", "127.0.0.1", "--port", "8771"]
     assert child["TESSERA_A2A_CONTROL_TOKEN"] == "synthetic-agent"
+    assert child["CREDENTIALS_DIRECTORY"] == str(root)
     assert "TESSERA_REASONING_HARNESS_TOKEN" not in child
 
 
@@ -238,7 +240,14 @@ def test_units_are_hardened_installed_profiles(unit):
     ):
         assert directive in text
     assert "ExecStart=/opt/tessera/venv/bin/" in text
-    assert "Environment=" not in text
+    if unit == "tessera-control":
+        # Only the non-secret state directory may be set inline, at most once.
+        environment = [line for line in text.splitlines() if "Environment=" in line]
+        assert len(environment) <= 1
+        for line in environment:
+            assert re.fullmatch(r"Environment=TESSERA_CONTROL_STATE_DIR=/[^\s\"']*", line)
+    else:
+        assert "Environment=" not in text
     assert "/bin/sh" not in text and "/bin/bash" not in text
     assert "0.0.0.0" not in text
     if unit != "tessera-control":

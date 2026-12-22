@@ -33,6 +33,33 @@ use the matching older release to restore, then explicitly migrate the permanent
 held copy. See [recovery](recovery.md) for schema allowlisting, credential revocation
 and the manual fenced-rebuild boundary.
 
+A schema version without a registered migration stops the control package at import
+(`validate_migration_chain`). The guardian and custody databases carry their own version in
+`PRAGMA user_version` (both 1). A database written before the stamp reads 0 and is
+upgraded in place with its rows kept; a higher value is refused unchanged with
+`guardian_schema_from_newer_release` or `custody_schema_from_newer_release`.
+
+### Rollback floor
+
+Some features are one-way doors: a release from before them loses the record or cannot read a
+locked plan. `tessera deploy-rollback` refuses, before changing anything, a snapshot whose
+schema is below the highest floor in use:
+
+| In use | Schema floor |
+|---|---|
+| A holdout claim with a typed statistic, or a locked plan with `sealed_holdout.statistic` | 101 |
+| A recorded gate compute (`research_attempt_score_computes`) | 102 |
+| A locked plan with `sealed_holdout.connectors` or `scoring.prerequisites` | 102 |
+
+The refusal is `rollback_below_plan_feature_floor` (exit 2). The floor is the higher of what the
+live database holds and what `plan-feature-floor.json` in the state directory records. That
+file is private, only rises, and is written by `tessera migrate` when a feature above is in
+use; `tessera deploy-upgrade` does not write it. If either source exists but cannot be read, the
+refusal is `plan_feature_floor_unreadable`. A transaction a killed writer left unfinished (a
+`tessera.sqlite3-journal` file) is first rolled back to the last committed state, as the rollback
+itself would do; keep that file beside the database. The check covers `deploy-rollback` only: it does not
+stop an operator from putting an old database or an old package in place by hand.
+
 ## Live activation
 
 Real OpenCode/provider/remote profiles need exact build/configuration and schema

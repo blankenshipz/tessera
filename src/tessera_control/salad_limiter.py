@@ -15,6 +15,10 @@ timeouts and connection failures. Four priority classes:
 ``admit`` has no side effect; ``note_send`` counts a request just before (or, when the
 transport reports it, as) it is sent; ``note_result`` feeds the penalty and the breaker.
 The limiter never sleeps: a caller that may wait does so itself, outside a pass.
+
+With a shared ledger (``salad_request_ledger``, ADR 0349: a guardian of more than four frames)
+the executor's live checks are counted too: P1, P2 and P3 also need room under the shared limit
+with the same reserves. P0 never asks. Without a usable ledger only the own limit applies.
 """
 
 from __future__ import annotations
@@ -23,6 +27,8 @@ import random
 import threading
 import time
 from collections import deque
+
+from .salad_request_ledger import GUARDIAN, RequestLedger
 
 DEFAULT_REQUESTS_PER_MINUTE = 150
 # Never below the largest class reserve (P3's 50) plus room: at 60 the polls (P2) keep 30 and
@@ -68,8 +74,16 @@ def validate_requests_per_minute(value):
 class SaladLimiter:
     """Thread-safe (daemon threads send too); every time comes from the injected clock."""
 
-    def __init__(self, limit=DEFAULT_REQUESTS_PER_MINUTE, *, clock=time.monotonic, rng=None):
+    def __init__(
+        self,
+        limit=DEFAULT_REQUESTS_PER_MINUTE,
+        *,
+        clock=time.monotonic,
+        rng=None,
+        shared: RequestLedger | None = None,
+    ):
         self.limit = validate_requests_per_minute(limit)
+        self.shared = shared
         self._clock = clock
         self._rng = rng if rng is not None else random.random
         self._lock = threading.Lock()
@@ -145,7 +159,14 @@ class SaladLimiter:
         with self._lock:
             now = self._clock()
             self._prune(now)
-            return self._admit(cls, n, now)
+            if not self._admit(cls, n, now):
+                return False
+            own = len(self._sends)
+        if self.shared is None or cls == "P0":
+            return True
+        others = self.shared.others(GUARDIAN)
+        room = self.shared.limit - RESERVED.get(cls, RESERVED["P3"])
+        return others is None or own + others + max(1, int(n)) <= room
 
     def note_send(self, cls):
         """Count one request (every class, P0 included)."""
@@ -159,6 +180,8 @@ class SaladLimiter:
                 # The breaker's probe: the next one waits longer (doubling to the cap).
                 self._probe_interval = min(BREAKER_PROBE_MAX_SECONDS, self._probe_interval * 2)
                 self._next_probe_at = now + self._probe_interval
+        if self.shared is not None:
+            self.shared.record(GUARDIAN)
 
     def note_result(self, outcome, retry_after=None):
         """A request's closed outcome token (and Retry-After seconds when the answer had one)."""
@@ -227,6 +250,11 @@ class SaladLimiter:
 
     def stats(self):
         """The ``limiter`` block (integers, closed tokens and monotonic seconds only)."""
+        shared = {}
+        if self.shared is not None:
+            # None: the shared ledger could not be read just now (the own limit still applies).
+            shared["shared_limit"] = self.shared.limit
+            shared["others_in_window_60s"] = self.shared.others(GUARDIAN)
         with self._lock:
             now = self._clock()
             self._prune(now)
@@ -243,4 +271,5 @@ class SaladLimiter:
                 # call counter's wall-clock ``last_429_at`` in the same health block.
                 "penalty_until_monotonic": self._penalty_until,
                 "last_429_monotonic": self._last_429_at,
+                **shared,
             }

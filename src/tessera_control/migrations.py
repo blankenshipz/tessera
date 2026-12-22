@@ -10,7 +10,9 @@ from typing import Any
 
 CAMPAIGN_SUBMISSIONS_SCHEMA_VERSION = 76
 # Literal: must equal the highest registered constant (GATE_COMPUTE_RECORD_SCHEMA_VERSION,
-# below).
+# below); ``validate_migration_chain`` checks it when this module is imported. A fresh database
+# is stamped from this constant (store.py), so older notes below that name "the fresh-database
+# INSERT in store.py" need no edit there any more.
 LATEST_SCHEMA_VERSION = 102
 LOCAL_ORG_ID = "org_local"
 
@@ -60,6 +62,18 @@ def _schema_version(connection: sqlite3.Connection) -> int:
     if row is None or not isinstance(row[0], int):
         raise ValueError("Control-plane database has no supported schema.")
     return row[0]
+
+
+def _mark_last_backup_stale(connection: sqlite3.Connection) -> None:
+    """Drop the last backup's freshness claim: a backup taken before a migration does not cover
+    the new schema and this release cannot restore it. Recorded failures stay visible, and a
+    held (restored, not active) state keeps its audit history."""
+    connection.execute(
+        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
+        WHERE singleton=1 AND EXISTS (
+            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
+        )"""
+    )
 
 
 def _creator_for_task(connection: sqlite3.Connection, task_id: str) -> str | None:
@@ -835,12 +849,7 @@ def migrate_v47_to_v48(connection: sqlite3.Connection) -> None:
     # by this release. Do not carry its freshness claim into active v48 state.
     # Keep failures visible and leave held audit history alone. This runs only
     # on the version transition, not on an idempotent current-schema migration.
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version = 48 WHERE singleton = 1")
 
 
@@ -849,12 +858,7 @@ def migrate_v48_to_v49(connection: sqlite3.Connection) -> None:
     from .capabilities import create_capability_schema
 
     create_capability_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version = 49 WHERE singleton = 1")
 
 
@@ -863,12 +867,7 @@ def migrate_v49_to_v50(connection: sqlite3.Connection) -> None:
     from .external_agents import create_external_agent_schema
 
     create_external_agent_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version = 50 WHERE singleton = 1")
 
 
@@ -881,12 +880,7 @@ def migrate_v50_to_v51(connection: sqlite3.Connection) -> None:
     create_agent_authority_schema(connection)
     create_agent_provenance_schema(connection)
     create_agent_research_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=51 WHERE singleton=1")
 
 
@@ -895,12 +889,7 @@ def migrate_v51_to_v52(connection: sqlite3.Connection) -> None:
     from .agent_provenance_outputs import create_output_provenance_schema
 
     create_output_provenance_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=52 WHERE singleton=1")
 
 
@@ -909,12 +898,7 @@ def migrate_v52_to_v53(connection: sqlite3.Connection) -> None:
     from .generated_outputs import create_generated_output_schema
 
     create_generated_output_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=53 WHERE singleton=1")
 
 
@@ -923,12 +907,7 @@ def migrate_v53_to_v54(connection: sqlite3.Connection) -> None:
     from .ordinary_docker import create_ordinary_docker_schema
 
     create_ordinary_docker_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=54 WHERE singleton=1")
 
 
@@ -937,12 +916,7 @@ def migrate_v54_to_v55(connection: sqlite3.Connection) -> None:
     from .runtime_bindings import create_runtime_binding_schema
 
     create_runtime_binding_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=55 WHERE singleton=1")
 
 
@@ -951,12 +925,7 @@ def migrate_v55_to_v56(connection: sqlite3.Connection) -> None:
     from .agent_sandbox import create_agent_sandbox_schema
 
     create_agent_sandbox_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=56 WHERE singleton=1")
 
 
@@ -965,12 +934,7 @@ def migrate_v56_to_v57(connection: sqlite3.Connection) -> None:
     from .experiment_budgets import create_experiment_budget_schema
 
     create_experiment_budget_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=57 WHERE singleton=1")
 
 
@@ -987,12 +951,7 @@ def migrate_v57_to_v58(connection: sqlite3.Connection) -> None:
     create_execution_run_receipt_schema(connection)
     create_observed_result_acceptance_schema(connection)
     create_artifact_lineage_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=58 WHERE singleton=1")
 
 
@@ -1009,12 +968,7 @@ def migrate_v58_to_v59(connection: sqlite3.Connection) -> None:
     # Databases that reached v57 before one-shot bound resolution existed lack this
     # table; backup validates the exact table set, so install it here (idempotent).
     create_bound_resolution_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=59 WHERE singleton=1")
 
 
@@ -1036,12 +990,7 @@ def migrate_v60_to_v61(connection: sqlite3.Connection) -> None:
     from .gate_evidence import create_gate_evidence_schema
 
     create_gate_evidence_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=61 WHERE singleton=1")
 
 
@@ -1063,12 +1012,7 @@ def migrate_v61_to_v62(connection: sqlite3.Connection) -> None:
     connection.execute(
         "UPDATE provider_input_tickets SET revoked_at=? WHERE revoked_at IS NULL", (now,)
     )
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=62 WHERE singleton=1")
 
 
@@ -1082,12 +1026,7 @@ def migrate_v62_to_v63(connection: sqlite3.Connection) -> None:
     from .code_approval import create_code_approval_schema
 
     create_code_approval_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=63 WHERE singleton=1")
 
 
@@ -1135,12 +1074,7 @@ def migrate_v63_to_v64(connection: sqlite3.Connection) -> None:
     # it must only never add any (the release rebuild keeps every referenced id).
     if len(connection.execute("PRAGMA foreign_key_check").fetchall()) > preexisting:
         raise ValueError("Migration v64 introduced foreign key violations.")
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=64 WHERE singleton=1")
 
 
@@ -1180,12 +1114,7 @@ def migrate_v64_to_v65(connection: sqlite3.Connection) -> None:
                 "WHERE campaign_id=? AND stage_key=? AND provider_id IS NULL",
                 (provider, campaign_id, stage.get("key")),
             )
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=65 WHERE singleton=1")
 
 
@@ -1200,12 +1129,7 @@ def migrate_v65_to_v66(connection: sqlite3.Connection) -> None:
 
     create_execution_frame_schema(connection)
     create_budget_release_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=66 WHERE singleton=1")
 
 
@@ -1219,12 +1143,7 @@ def migrate_v66_to_v67(connection: sqlite3.Connection) -> None:
     from .campaign_standing_schema import create_standing_schema
 
     create_standing_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=67 WHERE singleton=1")
 
 
@@ -1233,12 +1152,7 @@ def migrate_v67_to_v68(connection: sqlite3.Connection) -> None:
     from .campaign_preapproval import create_preapproval_schema
 
     create_preapproval_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=68 WHERE singleton=1")
 
 
@@ -1314,7 +1228,10 @@ MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
 
 
 def migrate_database(database_path: Path, connect: Callable[[Path], sqlite3.Connection]) -> int:
-    """Migrate a database only when explicitly requested, returning its version."""
+    """Migrate a database only when explicitly requested, returning its version.
+
+    The registry has a step for every version below the latest: ``validate_migration_chain``
+    refuses to import this module otherwise. A stored version outside it is unsupported."""
     connection = connect(database_path)
     try:
         connection.execute("BEGIN IMMEDIATE")
@@ -1347,12 +1264,7 @@ def migrate_v68_to_v69(connection: sqlite3.Connection) -> None:
     from .campaign_gate_schema import create_campaign_gate_schema
 
     create_campaign_gate_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute("UPDATE schema_meta SET schema_version=69 WHERE singleton=1")
 
 
@@ -1371,12 +1283,7 @@ def migrate_evidence_rows_schema(connection: sqlite3.Connection) -> None:
     from .gate_evidence_ingest import create_evidence_ingest_schema
 
     create_evidence_ingest_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (EVIDENCE_ROWS_SCHEMA_VERSION,),
@@ -1396,12 +1303,7 @@ def migrate_steering_schema(connection: sqlite3.Connection) -> None:
     from .campaign_steering_schema import create_campaign_steering_schema
 
     create_campaign_steering_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1", (STEERING_SCHEMA_VERSION,)
     )
@@ -1420,12 +1322,7 @@ def migrate_holdout_schema(connection: sqlite3.Connection) -> None:
     from .campaign_holdout import create_holdout_schema
 
     create_holdout_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1", (HOLDOUT_SCHEMA_VERSION,)
     )
@@ -1446,12 +1343,7 @@ def migrate_review_schema(connection: sqlite3.Connection) -> None:
     from .people import create_people_schema
 
     create_people_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1", (REVIEW_SCHEMA_VERSION,)
     )
@@ -1470,12 +1362,7 @@ def migrate_stuck_schema(connection: sqlite3.Connection) -> None:
     from .campaign_stuck import create_stuck_schema
 
     create_stuck_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1", (STUCK_SCHEMA_VERSION,)
     )
@@ -1518,12 +1405,7 @@ def migrate_code_review_schema(connection: sqlite3.Connection) -> None:
     create_review_jobs_schema(connection)
     if len(connection.execute("PRAGMA foreign_key_check").fetchall()) > preexisting:
         raise ValueError("Migration v75 introduced foreign key violations.")
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1", (CODE_REVIEW_SCHEMA_VERSION,)
     )
@@ -1543,12 +1425,7 @@ def migrate_submission_schema(connection: sqlite3.Connection) -> None:
     from .campaign_submissions import create_submission_schema
 
     create_submission_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (CAMPAIGN_SUBMISSIONS_SCHEMA_VERSION,),
@@ -1569,12 +1446,7 @@ def migrate_model_spend_schema(connection: sqlite3.Connection) -> None:
     from .model_spend import create_model_spend_schema
 
     create_model_spend_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1", (MODEL_SPEND_SCHEMA_VERSION,)
     )
@@ -1606,12 +1478,7 @@ def migrate_conclusion_decision_schema(connection: sqlite3.Connection) -> None:
         columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
         if column not in columns:
             connection.execute(f"ALTER TABLE {table} ADD COLUMN {definition}")
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (CONCLUSION_DECISION_SCHEMA_VERSION,),
@@ -1644,12 +1511,7 @@ def migrate_stuck_heavy_stage_schema(connection: sqlite3.Connection) -> None:
         "INSERT INTO campaign_stuck_findings SELECT * FROM campaign_stuck_findings_old"
     )
     connection.execute("DROP TABLE campaign_stuck_findings_old")
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (STUCK_HEAVY_STAGE_SCHEMA_VERSION,),
@@ -1729,12 +1591,7 @@ def migrate_review_parity_schema(connection: sqlite3.Connection) -> None:
         columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
         if column not in columns:
             connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (REVIEW_PARITY_SCHEMA_VERSION,),
@@ -1759,12 +1616,7 @@ def migrate_code_review_submit_schema(connection: sqlite3.Connection) -> None:
     create_code_review_sources_schema(connection)
     if len(connection.execute("PRAGMA foreign_key_check").fetchall()) > preexisting:
         raise ValueError("Migration v81 introduced foreign key violations.")
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (CODE_REVIEW_SUBMIT_SCHEMA_VERSION,),
@@ -1790,12 +1642,7 @@ def migrate_attempt_assessment_schema(connection: sqlite3.Connection) -> None:
     from .experiments import create_attempt_result_assessment_schema
 
     create_attempt_result_assessment_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (ATTEMPT_ASSESSMENT_SCHEMA_VERSION,),
@@ -1829,12 +1676,7 @@ def migrate_design_environment_schema(connection: sqlite3.Connection) -> None:
         columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
         if column not in columns:
             connection.execute(f"ALTER TABLE {table} ADD COLUMN {definition}")
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (DESIGN_ENVIRONMENT_SCHEMA_VERSION,),
@@ -1858,12 +1700,7 @@ def migrate_smoke_credentials_schema(connection: sqlite3.Connection) -> None:
     create_smoke_credential_schema(connection)
     if len(connection.execute("PRAGMA foreign_key_check").fetchall()) > preexisting:
         raise ValueError("Migration v84 introduced foreign key violations.")
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (SMOKE_CREDENTIALS_SCHEMA_VERSION,),
@@ -1884,12 +1721,7 @@ def migrate_license_schema(connection: sqlite3.Connection) -> None:
     from .license_labels import create_license_schema
 
     create_license_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1", (LICENSE_SCHEMA_VERSION,)
     )
@@ -1914,12 +1746,7 @@ def migrate_approval_delegation_schema(connection: sqlite3.Connection) -> None:
         columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
         if "delegation_id" not in columns:
             connection.execute(f"ALTER TABLE {table} ADD COLUMN delegation_id TEXT")
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (APPROVAL_DELEGATION_SCHEMA_VERSION,),
@@ -1941,12 +1768,7 @@ def migrate_guardian_record_schema(connection: sqlite3.Connection) -> None:
     from .execution_frames import create_execution_frame_schema
 
     create_execution_frame_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (GUARDIAN_RECORD_SCHEMA_VERSION,),
@@ -2026,12 +1848,7 @@ def migrate_project_concurrency_schema(connection: sqlite3.Connection) -> None:
                 "changed. File-copy the whole state directory (the database and its -wal/-shm "
                 "files) first, then report this error with that copy."
             )
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (PROJECT_CONCURRENCY_SCHEMA_VERSION,),
@@ -2098,12 +1915,7 @@ def migrate_review_tiers_schema(connection: sqlite3.Connection) -> None:
     create_review_jobs_schema(connection)
     if len(connection.execute("PRAGMA foreign_key_check").fetchall()) > preexisting:
         raise ValueError("Migration v91 introduced foreign key violations.")
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (REVIEW_TIERS_SCHEMA_VERSION,),
@@ -2127,12 +1939,7 @@ def migrate_output_lookup_indexes(connection: sqlite3.Connection) -> None:
     from .output_lookup_indexes import create_output_lookup_indexes
 
     create_output_lookup_indexes(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (OUTPUT_LOOKUP_INDEXES_SCHEMA_VERSION,),
@@ -2194,12 +2001,7 @@ def migrate_stuck_slot_mismatch_schema(connection: sqlite3.Connection) -> None:
             raise ValueError(
                 "Stuck findings rebuild did not preserve every row; migration aborted."
             )
-        connection.execute(
-            """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-            WHERE singleton=1 AND EXISTS (
-                SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-            )"""
-        )
+        _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (STUCK_SLOT_MISMATCH_SCHEMA_VERSION,),
@@ -2224,12 +2026,7 @@ def migrate_route_latest_state_index(connection: sqlite3.Connection) -> None:
     from .route_state_lookup import create_route_latest_state_indexes
 
     create_route_latest_state_indexes(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (ROUTE_LATEST_STATE_INDEX_SCHEMA_VERSION,),
@@ -2253,12 +2050,7 @@ def migrate_receipt_revisions(connection: sqlite3.Connection) -> None:
     from .campaign_receipt_revisions import create_receipt_revisions_schema
 
     create_receipt_revisions_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (RECEIPT_REVISIONS_SCHEMA_VERSION,),
@@ -2284,6 +2076,7 @@ def migrate_agent_tool_schema(connection: sqlite3.Connection) -> None:
     from .agent_tool_cursor import create_agent_tool_schema
 
     create_agent_tool_schema(connection)
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (AGENT_TOOL_SCHEMA_VERSION,),
@@ -2312,12 +2105,7 @@ def migrate_salad_trueup_schema(connection: sqlite3.Connection) -> None:
     # (ADR 0201) did not watch at schema 96. Re-running the idempotent clock schema adds the
     # three missing triggers; a database without them serves no cursor at all (fail closed).
     create_agent_tool_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (SALAD_TRUEUP_SCHEMA_VERSION,),
@@ -2341,12 +2129,7 @@ def migrate_salad_claim_nonce_index(connection: sqlite3.Connection) -> None:
     from .salad_claim_lookup import create_salad_claim_nonce_indexes
 
     create_salad_claim_nonce_indexes(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (SALAD_CLAIM_NONCE_INDEX_SCHEMA_VERSION,),
@@ -2369,12 +2152,7 @@ def migrate_research_modules_schema(connection: sqlite3.Connection) -> None:
     from .research_module_state import create_research_module_state_schema
 
     create_research_module_state_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (RESEARCH_MODULES_SCHEMA_VERSION,),
@@ -2411,12 +2189,7 @@ def migrate_platform_storage_schema(connection: sqlite3.Connection) -> None:
     from .storage_refs import create_platform_storage_schema
 
     create_platform_storage_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (PLATFORM_STORAGE_SCHEMA_VERSION,),
@@ -2439,12 +2212,7 @@ def migrate_holdout_statistic_schema(connection: sqlite3.Connection) -> None:
     from .campaign_holdout import add_statistic_column
 
     add_statistic_column(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (HOLDOUT_STATISTIC_SCHEMA_VERSION,),
@@ -2462,7 +2230,6 @@ claim_schema_version(HOLDOUT_STATISTIC_SCHEMA_VERSION - 1, migrate_holdout_stati
 # backfill: computes made before this version were never recorded. Renumber if another change
 # owns 102; every place that names the number:
 # - GATE_COMPUTE_RECORD_SCHEMA_VERSION here and LATEST_SCHEMA_VERSION at the top of this file;
-# - the fresh-database INSERT into schema_meta in store.py;
 # - the fingerprint in tests/test_schema_fingerprint.py (append a new entry, never edit one);
 # - the schema-version literals in tests/test_gate_compute_record.py;
 # - the table comment in attempt_ledger.py (RESEARCH_ATTEMPT_SCORE_COMPUTES_TABLE_SQL);
@@ -2475,12 +2242,7 @@ def migrate_gate_compute_record_schema(connection: sqlite3.Connection) -> None:
     from .attempt_ledger import create_attempt_ledger_schema
 
     create_attempt_ledger_schema(connection)
-    connection.execute(
-        """UPDATE operator_backup_health SET last_success_at=NULL,last_backup_id=NULL
-        WHERE singleton=1 AND EXISTS (
-            SELECT 1 FROM control_recovery WHERE singleton=1 AND state='active'
-        )"""
-    )
+    _mark_last_backup_stale(connection)
     connection.execute(
         "UPDATE schema_meta SET schema_version=? WHERE singleton=1",
         (GATE_COMPUTE_RECORD_SCHEMA_VERSION,),
@@ -2488,3 +2250,26 @@ def migrate_gate_compute_record_schema(connection: sqlite3.Connection) -> None:
 
 
 claim_schema_version(GATE_COMPUTE_RECORD_SCHEMA_VERSION - 1, migrate_gate_compute_record_schema)
+
+
+def validate_migration_chain() -> None:
+    """Raise ``RuntimeError`` unless every version below ``LATEST_SCHEMA_VERSION`` has a step.
+
+    Runs at import, after every migration is registered, so a version raised without its
+    migration (or a migration registered past the latest version) stops the product and the
+    test suite at once, not the first database that needs the missing step."""
+    missing = [v for v in range(1, LATEST_SCHEMA_VERSION) if v not in MIGRATIONS]
+    if missing:
+        raise RuntimeError(
+            f"schema migration chain has a gap: LATEST_SCHEMA_VERSION is {LATEST_SCHEMA_VERSION} "
+            f"but no migration is registered from schema version(s) {missing}"
+        )
+    beyond = sorted(v for v in MIGRATIONS if not 1 <= v < LATEST_SCHEMA_VERSION)
+    if beyond:
+        raise RuntimeError(
+            f"migrations are registered from schema version(s) {beyond}, outside the chain to "
+            f"LATEST_SCHEMA_VERSION {LATEST_SCHEMA_VERSION}"
+        )
+
+
+validate_migration_chain()

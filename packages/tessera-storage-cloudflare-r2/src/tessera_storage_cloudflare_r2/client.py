@@ -6,16 +6,23 @@ Requests go to ``https://<account_id>[.<jurisdiction>].r2.cloudflarestorage.com/
 (R2 checks it) and in object metadata ``x-amz-meta-tessera-sha256`` (we check it on every read).
 Errors name the operation, the opaque key and the HTTP status with the allowlisted S3 error
 code (``tessera_control.s3_errors``) only: never the account id, endpoint, key id, secret or
-provider message. ``endpoint_override`` (``http://127.0.0.1:<port>``/``http://localhost:<port>``
-only) points the client at a local stand-in for tests; it is not an operator setting.
+provider message. A transport error or a transient status (``RETRY_STATUSES``) is retried with
+jittered backoff, at most ``attempts`` times (default 3), honouring ``Retry-After`` up to
+``MAX_RETRY_DELAY``; an error that outlasts them is ``retryable``. ``endpoint_override``
+(``http://127.0.0.1:<port>``/``http://localhost:<port>`` only) points the client at a local
+stand-in for tests; it is not an operator setting.
 """
 
 from __future__ import annotations
 
 import hashlib
+import random
 import re
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import httpx
@@ -36,15 +43,29 @@ JURISDICTION_HOSTS = {
     "fedramp": "fedramp.r2.cloudflarestorage.com",
     "us": "us.r2.cloudflarestorage.com",
 }
+DEFAULT_ATTEMPTS = 3
+RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+RETRY_BASE_DELAY = 0.5  # seconds; doubles per retry, then half of it is jitter
+MAX_RETRY_DELAY = 20.0  # seconds; also caps a Retry-After
 # Matched with ``fullmatch`` (``$`` would accept a trailing newline); port bounded 1..65535.
 _OVERRIDE = re.compile(r"http://(127\.0\.0\.1|localhost):([0-9]{1,5})")
 
 
 class R2StorageError(StorageUnavailable):
-    """An R2 operation failed. Fixed text: provider, operation, opaque key, status."""
+    """An R2 operation failed. Fixed text: provider, operation, opaque key, status.
+    ``retryable`` is True only for a transport error or a ``RETRY_STATUSES`` reply."""
 
-    def __init__(self, op: str, key: str, why: str, *, s3_code: str | None = None):
+    def __init__(
+        self,
+        op: str,
+        key: str,
+        why: str,
+        *,
+        s3_code: str | None = None,
+        retryable: bool = False,
+    ):
         super().__init__(f"cloudflare.r2 {op} {key!r}: {why}")
+        self.retryable = retryable
         self.op, self.key, self.why, self.s3_code = op, key, why, s3_code
 
 
@@ -76,6 +97,20 @@ class ObjectInfo:
     etag: str | None
 
 
+def _retry_after(response: httpx.Response) -> float:
+    """Seconds asked for by ``Retry-After`` (delta-seconds or an HTTP date), else 0."""
+    value = response.headers.get("retry-after", "").strip()
+    if value.isascii() and value.isdigit():
+        return min(float(value), MAX_RETRY_DELAY)
+    try:
+        when = parsedate_to_datetime(value)
+    except ValueError:
+        return 0.0
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
+
+
 class R2Client:
     def __init__(
         self,
@@ -87,7 +122,14 @@ class R2Client:
         transport: httpx.BaseTransport | None = None,
         clock: Callable[[], str] = amz_date,
         endpoint_override: str | None = None,
+        attempts: int = DEFAULT_ATTEMPTS,
+        sleep: Callable[[float], None] = time.sleep,
     ):
+        if attempts < 1:
+            raise ValueError("attempts must be at least 1")
+        self._attempts = attempts
+        self._sleep = sleep
+        self._timeout = timeout
         self._credentials = credentials
         self.bucket = bucket
         if jurisdiction not in JURISDICTION_HOSTS:
@@ -116,6 +158,11 @@ class R2Client:
     def __repr__(self) -> str:
         return "R2Client([bucket and endpoint redacted])"
 
+    def identity(self) -> str:
+        """An opaque digest of the endpoint, bucket and credentials, for in-memory cache keys."""
+        parts = (self.scheme, self.host, self.bucket, *self._credentials.values())
+        return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
     def close(self) -> None:
         self._http.close()
 
@@ -126,9 +173,17 @@ class R2Client:
             text = text.replace(value, "[redacted]")
         return text
 
-    def _error(self, op: str, key: str, why: str, *, s3_code: str | None = None) -> R2StorageError:
+    def _error(
+        self,
+        op: str,
+        key: str,
+        why: str,
+        *,
+        s3_code: str | None = None,
+        retryable: bool = False,
+    ) -> R2StorageError:
         """Every client error goes through ``_redact`` (credentials, endpoints, bucket)."""
-        return R2StorageError(op, key, self._redact(why), s3_code=s3_code)
+        return R2StorageError(op, key, self._redact(why), s3_code=s3_code, retryable=retryable)
 
     def _send(
         self,
@@ -138,6 +193,42 @@ class R2Client:
         *,
         content: bytes = b"",
         headers: Mapping[str, str] | None = None,
+        attempts: int | None = None,
+        timeout: float | None = None,
+    ) -> tuple[httpx.Response, bool]:
+        """The reply, and whether an earlier attempt of this request failed (so a write may
+        already have landed). Retrying is safe: every write is conditional or replaces the
+        object with the same bytes. Each attempt is signed afresh. ``attempts`` and
+        ``timeout`` narrow the client's own for this request."""
+        attempts = self._attempts if attempts is None else min(attempts, self._attempts)
+        timeout = self._timeout if timeout is None else min(timeout, self._timeout)
+        for attempt in range(1, attempts + 1):
+            last = attempt == attempts
+            wanted = 0.0
+            try:
+                response = self._send_once(
+                    op, method, key, content=content, headers=headers, timeout=timeout
+                )
+            except R2StorageError as error:
+                if last or not error.retryable:
+                    raise
+            else:
+                if last or response.status_code not in RETRY_STATUSES:
+                    return response, attempt > 1
+                wanted = _retry_after(response)
+            backoff = RETRY_BASE_DELAY * 2 ** (attempt - 1) * random.uniform(0.5, 1.0)
+            self._sleep(min(max(backoff, wanted), MAX_RETRY_DELAY))
+        raise AssertionError("unreachable")
+
+    def _send_once(
+        self,
+        op: str,
+        method: str,
+        key: str,
+        *,
+        content: bytes,
+        headers: Mapping[str, str] | None,
+        timeout: float,
     ) -> httpx.Response:
         path = f"/{self.bucket}/{key}"
         payload_sha = hashlib.sha256(content).hexdigest() if content else EMPTY_SHA256
@@ -155,16 +246,24 @@ class R2Client:
         )
         url = f"{self.scheme}://{self.host}{quote(path, safe='/-_.~')}"
         try:
-            return self._http.request(method, url, content=content or None, headers=signed)
+            return self._http.request(
+                method, url, content=content or None, headers=signed, timeout=timeout
+            )
         except httpx.HTTPError as error:
             # Raised after the handler, so the httpx request (URL, Authorization) is not
             # chained as __context__.
-            failure = self._error(op, key, f"transport error ({type(error).__name__})")
+            failure = self._error(
+                op,
+                key,
+                f"transport error ({type(error).__name__})",
+                retryable=isinstance(error, httpx.TransportError),
+            )
         raise failure
 
     def _fail(self, op: str, key: str, response: httpx.Response):
         why, code = status_why(response.status_code, response.content)
-        raise self._error(op, key, why, s3_code=code)
+        retryable = response.status_code in RETRY_STATUSES
+        raise self._error(op, key, why, s3_code=code, retryable=retryable)
 
     @staticmethod
     def _info(response: httpx.Response) -> ObjectInfo:
@@ -178,8 +277,10 @@ class R2Client:
 
     # -- operations --------------------------------------------------------------------------
 
-    def head(self, key: str) -> ObjectInfo | None:
-        response = self._send("head", "HEAD", key)
+    def head(
+        self, key: str, *, attempts: int | None = None, timeout: float | None = None
+    ) -> ObjectInfo | None:
+        response, _ = self._send("head", "HEAD", key, attempts=attempts, timeout=timeout)
         if response.status_code == 404:
             return None
         if response.status_code != 200:
@@ -189,7 +290,7 @@ class R2Client:
     def get(self, key: str, *, expected_sha256: str | None = None) -> bytes:
         """The object's bytes, only if they hash to its recorded sha256 (and to
         ``expected_sha256`` when given). Fails closed on a missing or wrong digest."""
-        response = self._send("get", "GET", key)
+        response, _ = self._send("get", "GET", key)
         if response.status_code == 404:
             raise self._error("get", key, "object not found")
         if response.status_code != 200:
@@ -214,14 +315,20 @@ class R2Client:
     ) -> str | None:
         """Write ``content`` with its sha256 recorded. ``create_only`` sends
         ``If-None-Match: *`` and returns None when the object already exists (412);
-        ``if_match`` replaces only that ETag (a race fails closed)."""
+        ``if_match`` replaces only that ETag (a race fails closed). A 412 after a retry may
+        be our own first attempt, whose reply was lost: a HEAD showing this content's sha256
+        and size makes it a success."""
         digest = hashlib.sha256(content).hexdigest()
         headers = {"content-type": content_type, SHA_META: digest}
         if create_only:
             headers["if-none-match"] = "*"
         if if_match is not None:
             headers["if-match"] = if_match
-        response = self._send("put", "PUT", key, content=content, headers=headers)
+        response, retried = self._send("put", "PUT", key, content=content, headers=headers)
+        if response.status_code == 412 and retried:
+            info = self.head(key)
+            if info is not None and info.sha256 == digest and info.size == len(content):
+                return info.etag
         if response.status_code == 412 and create_only:
             return None
         if response.status_code == 412:

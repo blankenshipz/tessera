@@ -33,7 +33,7 @@
     },
     "DelistingPolicyRef": {
       "additionalProperties": false,
-      "description": "The delisting-return policy every gate stage must receive and apply, pinned by the\nsha256 of its canonical file. Core refuses a gate score unless every gate stage received\nthat file; the policy may be price-only and need not involve the security master. Its\nvalues are policy data on the instance, never in this plan.",
+      "description": "The delisting-return policy every gate stage must receive and apply, pinned by the\nsha256 of its canonical file. Core refuses a gate score unless every gate stage received\nthat file; the policy may be price-only and need not involve the security master. Its\nvalues are policy data on the instance, never in this plan.\n\n``bounds: \"dual\"`` (optional) says the file is the dual-bound (v2) format. The plan must\nthen gate the harsh returns and require the optimistic ones as a planned diagnostic\n(``delisting_bounds_not_planned`` otherwise). It is left out of the dump when unset.",
       "properties": {
         "policy_digest": {
           "pattern": "^[0-9a-f]{64}$",
@@ -44,6 +44,19 @@
           "default": false,
           "title": "Accept Assumed",
           "type": "boolean"
+        },
+        "bounds": {
+          "anyOf": [
+            {
+              "const": "dual",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bounds"
         }
       },
       "required": [

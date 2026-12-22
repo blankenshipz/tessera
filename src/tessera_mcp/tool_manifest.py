@@ -120,6 +120,10 @@ OPERATIONS: dict[tuple[str, str], Permission] = {
     ("POST", "/operator/attempt-ledger-refusals/{campaign_id}/repair"): OWN,
     ("POST", "/operator/attempt-ledger-refusals/{campaign_id}/acknowledge"): OWN,
     ("GET", "/data/connectors"): R,
+    ("POST", "/data/connectors/{connector_id}/resync"): OWN,
+    ("POST", "/data/connectors/{connector_id}/validate"): OWN,
+    ("POST", "/data/connectors/{connector_id}/replay"): OWN,
+    ("POST", "/data/requests/clear-stale"): OWN,
     ("GET", "/data/storage"): R,
     ("GET", "/data/requests"): R,
     ("GET", "/data/requests/{request_id}"): R,
@@ -262,14 +266,18 @@ SIDE_EFFECTS: dict[tuple[str, str], str] = {
         "a gate compute appends one compute record; a retry is a second look"
     ),
     ("POST", "/data/ingests/{request_id}/run"): "fetches from the connector's network source",
+    ("POST", "/data/connectors/{connector_id}/validate"): (
+        "fetches from the connector's network source and keeps the raw download; no row is written"
+    ),
 }
 # The commit side of a preview/commit pair: it requires the preview's digest.
 PREVIEW_COMMIT: frozenset[tuple[str, str]] = frozenset(
     {("POST", "/experiments/versions/{version_id}/lock-commit")}
 )
-# Default ``free``; an ingest run pays the connector's declared cost per run.
+# Default ``free``; an ingest run or validation pays the connector's declared cost per run.
 COST_CLASS: dict[tuple[str, str], str] = {
     ("POST", "/data/ingests/{request_id}/run"): "metered_provider",
+    ("POST", "/data/connectors/{connector_id}/validate"): "metered_provider",
 }
 # Default ``private_derived`` (fail-closed); a cut export returns the dated rows themselves.
 DATA_CLASS_OUT: dict[tuple[str, str], str] = {

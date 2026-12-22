@@ -104,6 +104,28 @@ combine them with a `holdout` claim when a score must also be one-time.
 tessera campaign submit --owner-header FILE --project-id P --spec spec.json --idempotency-key K
 ```
 
+**Validation problems.** `POST /projects/{id}/campaign-specs/validate` and submit run one shared
+check, so a spec that validates is refused by submit only for something that changed in between or
+that is not about the spec (a control plane held after a restore, a reused idempotency key). A
+re-run is the one other difference: it keeps its stored lineage records and gets no submit-time
+defaults. Every problem is reported, in a fixed order, as `problems: [{code, path, message}]` with
+`problem_count`. `code` is stable; `path` is relative to the spec (`stages[2].inputs[0].stage`; a
+field outside it keeps its name, `predecessors.data`) and points into the spec after submit's own
+rewrites. There are three phases, and one runs only when those before it are clean:
+
+1. field shape (422; `code` is the pydantic error type). Rules inside one stage's own model stop at
+   that stage's first;
+2. structure (422): keys, references between stages, metrics, holds, seals, provider config;
+3. references (404, 409): snapshots, artifacts, trust, workers, provider and holdout checks. Each
+   check reports its own first problem; checks that read a stage's inputs wait until those resolve.
+   A refusal while resolving `image_from`, `receipt_output` or a Salad adapter ends the phase.
+
+Status and exception follow the first problem. A 404 or 409 `detail` is that problem's text, then the
+others in brief. A 422 from any campaign, standing-approval or submission-approval route keeps
+`detail: "Invalid request."`, adds `code: "invalid_request"` and lists the first 20 problems
+(`problems_truncated` when there are more). It never carries submitted values: only field names and
+the names a spec gives its own parts appear. Other routes keep the bare `detail`.
+
 Submit and approval re-validate the spec: duplicate keys, unresolved or cyclic
 references, undeclared output paths, a hold above the cap, `env` on the local backend,
 egress with a private-derived input, and unknown metric or stop-rule names are refused.
@@ -147,6 +169,8 @@ revoking a delegation is a person's act; the MCP tools only read delegations and
 `tessera_delegated_approve_campaign`, `tessera_delegated_gate_decision`). Enroll an agent for it with
 `--allow-delegated-decisions`. Contract and limits:
 An agent reading delegations or their decisions through these tools never sees who signed or revoked a delegation (`created_by_principal_id`, `created_credential_id`, `revoked_by_principal_id`) or which person acted (`actor_principal_id`, shown only when it is the reading agent itself); a person reading them gets the full rows. [ADR 0122](decisions/0122-owner-signed-approval-delegations.md).
+
+**The delegated approver (ADR 0353).** `tessera-approver.service` is an optional separate process that asks for delegated approvals, so in-delegation campaigns do not wait for a person; the platform still decides each one as above. It finds its work at `GET /approval-delegations/{id}/pending-campaigns`: a credential with `campaign:decide_delegated` can list the project's campaigns waiting for a first approval, including other principals' (id, revision, spec digest, cap, submit time, re-run flag and route; no name, spec or submitter). `GET /projects/{id}/unattended-authority` (`campaign:read`) shows what may run unattended now and what needs a person. Setup: [the remote agent platform](../deploy/remote-agent-platform/README.md). Contract: [ADR 0353](decisions/0353-delegated-approver-service.md).
 
 **Launch plans (ADR 0272).** A delegation may carry an optional `launch_plan`: `items` of `{spec_digest, max_launches, starting_max_concurrent_stages?}` and a plan-wide `starting_max_concurrent_stages` (default 1). With one, a delegated approval covers only a listed digest (`launch_plan_digest_not_listed`) whose count of campaigns approved under the delegation, cancelled ones included, is below `max_launches` (`launch_plan_count_reached`); every other term still applies. The approval's own transaction sets the campaign's concurrency limit to the plan's value (never above the binding layer), recorded as the owner's limit, so the runner never reserves a stage before it. The owner's delegation read shows `usage.launch_plan` (`launched`, `max_launches` per digest). `tessera campaign launch --submit-header A --approve-header B --delegation-id D --project-id P --spec FILE` submits with one agent credential and asks for the delegated approval with a different one; it exits 78 if either is the root owner credential or a person's, or if both are the same.
 
@@ -293,7 +317,9 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
 - `max_exposure_cents` x (`retry.max_attempts` + `retry.infra_retries`) may not exceed 5000
   (the experiment budget ceiling) for any stage.
 - v1: at most 32 stages, 256 input edges and 8 inputs per stage. v2: 64 stages, 512 edges,
-  8 data inputs per stage plus the stage's `code_input` when it names one (ADR 0121; the code
+  8 data inputs per stage (an operator can raise it to 64 with
+  [`TESSERA_MAX_STAGE_DATA_INPUTS`](workspace-adoption.md#larger-inputs-cut-exports-inline-snapshots-inputs-per-stage))
+  plus the stage's `code_input` when it names one (ADR 0121; the code
   input is not counted as a data input or an edge), 1 MiB of canonical JSON, 1..128 typed outputs per stage, and at most
   16 MiB per declared output.
 - If an experiment budget's exposure is unknown a new reservation waits (`campaign.reservation_waiting`,
@@ -633,6 +659,10 @@ resolves the attempt, derives measurements, reconciles the grant, and records li
   `{"stage_key", "attempt", "reason"}` and an `Idempotency-Key`); it is refused while the runner
   is still replaying. The reduce-only alternative is the stage cancel, which unwinds the grant
   and keeps the retained artifacts in custody (not as stage outputs).
+  A lineage edge that would close a cycle is not refused or held: the runner leaves it out,
+  records `campaign.lineage_cycle_skipped` once and the stage succeeds; the attempt's receipt
+  entry lists it under `lineage_warnings` (see
+  [artifact lineage](artifact-lineage.md#edges-artifact_lineage_edges)).
 - **Owner-requested unclaimed recovery (ADR 0205 amendment).** An attempt that is `unknown`
   past that limit, or one left `unknown` by an earlier build, keeps its campaign `blocked`.
   The owner recovers it with
@@ -824,6 +854,163 @@ when unnamed and refused (`validation_equals_test`) if named as validation data.
 `selection_direction_missing`, `validation_equals_test` and `selection_tie` (two interventions tie
 for the best value). Selection is read-only and records nothing; it is not a decision or a gate.
 See [ADR 0133](decisions/0133-campaign-comparison-selection-split-guard.md).
+
+## Receipt contract and reader
+
+Read a receipt with `tessera_control.campaign_receipt_reader`, not by indexing its JSON. The module
+uses the Python standard library only and imports nothing from Tessera. Importing it through the
+`tessera_control` package still loads that package, so a repository without Tessera installed
+copies the one file instead.
+
+```python
+from tessera_control.campaign_receipt_reader import load_receipt, load_receipt_chain
+
+receipt = load_receipt("receipt.json")  # a path, a JSON string or a mapping
+receipt.status, receipt.stop_reason, receipt.budget.settled_cents
+stage = receipt.stage("train")          # an unknown key raises and lists the stages
+stage.final_attempt.exit_code
+stage.metrics["score"]
+stage.outputs["result"].sha256
+for failure in receipt.failures:
+    print(failure.stage_key, failure.failure_class, failure.reason)
+```
+
+**Versions.** `RECEIPT_CONTRACT_VERSION` (`1.0`) is the version of this contract. The receipt's own
+`version` is the schema version of the JSON; `SUPPORTED_RECEIPT_VERSIONS` lists the ones the reader
+accepts (1 and 2; the platform writes 2). Any other version, a missing required field or a wrong
+type raises `ReceiptContractError` with the field's path. Fields the contract does not model are
+ignored and stay readable in `raw` on the receipt, stage and attempt, so new optional blocks do not
+break a reader. A version 1 receipt has no `io` list; asking it for inputs or outputs raises.
+
+**Accepted documents.** The bare receipt, the `GET /campaigns/{id}/receipt` response
+(`{campaign_id, receipt, receipt_digest, created_at}`) and one entry of
+`tessera_campaign_wave_receipts`. When the response carries a digest the reader recomputes it and
+refuses a mismatch (`digest_verified` is then true). The redacted agent view cannot be verified:
+`is_redacted` is true and `digest_verified` false.
+
+**Nesting (version 2).** A stage is identified by `stage_key`, not `key` (`key` is the spec's name
+for it). Outputs and metrics are recorded per attempt, never on the stage or the receipt.
+
+```text
+version, campaign_id, project_id, spec_digest, status, stop_reason, evidence_class
+approval | null
+budget                      {cap, held, settled, currency}; amounts in cents
+verdict                     {operational, scientific_verdict}
+lineage                     {node_ids, edge_ids}
+stages[]                    in topological order
+  stage_key, status, provider_id, runtime, task_id, experiment_id, output_data_class
+  input                     {snapshot_id, digest, data_class, late_bound_inputs?, ...}
+  stop_results[]            {metric, op, value, observed, result}; result: true, false or
+                            "not_recorded"
+  attempts[]                empty for a stage that never started
+    attempt                 number, from 1
+    status, failure_class, exit_code, provider_id, hold_cents, settled_cents
+    evidence_kind, evidence_digest, run_receipt_digest, manifest_id, manifest_digest
+    measurements[]          {name, value, ...}; value is null when not recorded
+    io[]                    {direction: "input" | "output", name, sha256, size_bytes, path,
+                            kind, media_type, data_class, snapshot_id, manifest_id,
+                            lineage_node_id}
+chained_inputs[]?           only when an input came from an earlier receipt
+rerun?                      only on a re-run
+```
+
+`?` marks a block that is absent, not null, when it does not apply. Other optional blocks are
+described where their feature is.
+
+**Which attempt counts.** `stage.final_attempt` is the last succeeded attempt, or the
+highest-numbered one when none succeeded, or `None` when the stage never had an attempt.
+`stage.metrics` and `stage.outputs` come from it only if it succeeded and are empty otherwise,
+because a failed attempt is never a result; what a failed attempt recorded is on
+`stage.attempts[i]`. `metrics` holds only finite numbers; a declared metric that was not recorded is
+in the attempt's `measurements` with a null value.
+
+**The three shapes.**
+
+1. *Single campaign.* No `chained_inputs` and no `rerun`.
+2. *Chained segment.* A campaign with an input resolved from an earlier campaign's receipt (ADR 0080).
+   Each `chained_inputs[]` entry has `stage_key` and `input` (the consumer, in this receipt) and
+   `campaign_id`, `stage`, `output`, `sha256`, `source_receipt_sha256` and `predecessor` (the
+   producer). An `artifact` input pinned by hand is not listed there.
+3. *Re-run.* A new campaign linked to the one it re-runs (ADR 0069) by `rerun`: `rerun_of`, `mode`
+   (`failed_stages` or `identical`), `source_spec_digest`, `retried_stages`, `reused_outputs[]`
+   (`stage`, `output`, `sha256`, and `input` and `path` for a folder pin) and `budget_cap_cents`. In
+   `failed_stages` mode its `stages[]` holds only the stages that ran again; the others are on the
+   earlier receipt. A re-run is not a retry: a retry is another entry in the same stage's
+   `attempts[]`, and either shape can have several.
+
+`load_receipt_chain([...])` reads linked receipts together, oldest first:
+
+```python
+chain = load_receipt_chain(["segment-1.json", "segment-2.json"])
+chain.stage("train")               # from the newest receipt that has it, succeeded or not
+chain.stage_history("train")       # from every receipt that has it
+chain.settled_cents                # total over the campaigns given
+for item in chain.receipts[-1].chained_inputs:
+    chain.source_output(item).size_bytes  # the producer's own output entry
+```
+
+It refuses receipts out of order and a link whose digest the producer's receipt does not record. A
+linked campaign whose receipt was not given is listed in `missing_campaign_ids`. A receipt records
+no wave label (the label is spec metadata; see
+[Results digest and waves](#results-digest-and-waves)): the order of a wave is the order in which
+the caller names its campaigns.
+
+## Results digest and waves
+
+**Results digest.** `GET /campaigns/{id}/results-digest` (`tessera_campaign_results`) returns, for
+each stage, `status`, `final_metrics` (only from a succeeded attempt), `failure_class`,
+`failure_origin`, `cost_cents`, `attempt_count`, `output_count` and `output_names`, with the
+campaign's status, stop reason and total cost. `source` is `receipt` once a verified receipt exists,
+else `recorded_state`, which may still change. Costs always come from the live ledger.
+`failure_origin` is `infrastructure`, `workload`, `spec`, `platform_bookkeeping` or `unknown`, and
+null when nothing failed. A recorded origin is used when there is one; otherwise it is a best-effort
+reading of the failure class, and a class that does not say where the fault was is `unknown`.
+
+`GET /projects/{id}/campaign-waves/{wave_label}/results-digest` (`tessera_campaign_wave_results`)
+returns the same digest for every campaign sharing a label, with `status_counts`, `finished` and
+total cost. Both reads need `campaign:read`; an agent sees and counts only its own campaigns.
+`GET /projects/{id}/campaigns` lists the newest campaign first.
+
+**Wave label.** A version 2 spec may carry `metadata` with `wave_label`, `arm`, `seed` and
+`wave_budget_ceiling` (cents). They are labels: no approval, budget or placement rule reads them.
+They are part of the spec digest; a spec without `metadata` keeps its digest.
+
+**Wave expansion.** `POST /projects/{id}/campaign-waves/expand` (`tessera_expand_campaign_wave`, a
+dry run) and `POST /projects/{id}/campaign-waves` (`tessera_submit_campaign_wave`) take one version 2
+`template`, a `wave_label`, `arms` and `seeds`:
+
+```json
+{
+  "wave_label": "rate-sweep-1",
+  "mode": "campaigns",
+  "arms": [{"name": "base", "params": {"rate": 0.1}}, {"name": "high", "params": {"rate": 0.5}}],
+  "seeds": [0, 1, 2],
+  "wave_budget_ceiling": 600,
+  "template": {"version": 2, "name": "sweep {arm} s{seed}", "stages": ["..."]}
+}
+```
+
+- `mode: campaigns` gives one campaign per arm and seed. `mode: stages` gives one campaign whose
+  templated stages repeat per arm and seed; a stage with no placeholder appears once.
+- `{arm}`, `{seed}`, `{wave_label}` and arm parameters are replaced as text inside string values,
+  never in object keys. `{{name}}` is a literal `{name}`, and `${NAME}` is left alone. An unfilled
+  placeholder, an unused parameter, a repeated stage key, or an arm or seed that would not change any
+  stage's work is refused.
+- A text parameter holds at most 4096 characters and an integer must fit in 64 bits (422). A wave
+  whose expansion would exceed 16 Mi characters over all arms and seeds is refused with
+  `wave_too_large` before anything is rendered.
+- Every expanded spec passes the checks of a single submit before anything is stored, and all
+  campaigns are stored in one transaction. A refused wave answers 422 with every problem in
+  `errors` and stores nothing. One idempotency key covers the wave.
+- Submitting grants nothing. Each campaign is approved by its own spec digest, as always;
+  `wave_budget_ceiling` only refuses a wave whose caps add up to more. One approval for a whole wave
+  is not implemented.
+- The runner holds one release per input snapshot and worker, so campaigns of a wave that pin the
+  same snapshot can fail with `step_refused` when they run at the same time (see
+  [Input releases of idle campaigns](#input-releases-of-idle-campaigns)). The answer then carries the
+  warning `shared_input_release`; use `mode: stages` or approve the campaigns one after another.
+- A hosted agent run may call the dry run but not the wave submit: its host charges compute caps on
+  `tessera_submit_campaign` only.
 
 ## Fetching released outputs (ADR 0301)
 
@@ -1125,9 +1312,10 @@ must not be read as one. The preflight checks the replica quota only; allocation
 and not the stage's own `profile`, in the order the execution plane may move to them, only before
 any possible start ([ADR 0169](decisions/0169-salad-profile-fallback-policy.md): an attempt proven
 never started that settled at zero, at most `retry.max_class_fallbacks` times, which must be at
-least 1 when alternates are listed; never after a run that may have started or been billed). Absent
-(the default) leaves the spec, and its digest, exactly as before. Submit and approval check every
-listed profile exactly as the stage's own: registered and of this organization and project, the
+least 1 when alternates are listed; submit and validate write 1 into the spec, before the digest,
+when it is unset, and an explicit 0 is refused; never after a run that may have started or been
+billed). Without `alternate_profiles` (the default) the spec, and its digest, are exactly as before.
+Submit and approval check every listed profile exactly as the stage's own: registered and of this organization and project, the
 stage's worker, the same GPU or CPU kind as `salad.gpu`, the image digest in its allowlist, the
 stage's unchanged `max_exposure_cents` within its `max_run_cents` (and the CPU worst case within
 it), and the worst-case hold within its `max_task_cents`; a refusal (409) names the alternate.

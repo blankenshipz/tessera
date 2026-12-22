@@ -59,8 +59,10 @@ def test_capture_freezes_single_read_bytes_and_canonical_inventory_digest(
     (tmp_path / ".env.local").write_text("secret")
     original_read = workspace._read_bytes_at
 
-    def read_then_mutate(directory_fd: int, name: str, limit: int, relative_path: str) -> bytes:
-        payload = original_read(directory_fd, name, limit, relative_path)
+    def read_then_mutate(
+        directory_fd: int, name: str, limit: int, relative_path: str, limit_note: str = ""
+    ) -> bytes:
+        payload = original_read(directory_fd, name, limit, relative_path, limit_note)
         if relative_path == "input.txt":
             source.write_bytes(b"after")
         return payload

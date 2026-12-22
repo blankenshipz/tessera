@@ -20,7 +20,10 @@ remote provider is an optional package. An unknown, broken or misconfigured prov
 closed (``storage_unavailable``); it never silently falls back to local files.
 
 A provider may also implement ``StorageReplication``: after an ingest the data API calls
-``sync_connector`` and after a cut ``publish_cut``; a failure there fails the request.
+``sync_connector`` and after a cut ``publish_cut``. The rows and cut files are already durable
+locally by then, so a failure there is recorded beside the result (``storage_sync``) and the
+request still succeeds; the owner's ``resync`` runs ``sync_connector`` again, or
+``publish_cut`` for one cut.
 Settings are non-secret; secrets come only from ``credential-ref:`` files and are never
 returned, logged or put into an error.
 """
@@ -60,10 +63,12 @@ CAPABILITIES = frozenset(
 
 class StorageUnavailable(Conflict):
     """The configured storage cannot be opened or a storage operation failed (fixed text,
-    never a secret, endpoint or credential)."""
+    never a secret, endpoint or credential). ``retryable``: a transient transport or server
+    failure, so the same operation may succeed later."""
 
-    def __init__(self, text: str):
+    def __init__(self, text: str, *, retryable: bool = False):
         super().__init__(f"storage_unavailable: {text}")
+        self.retryable = retryable
 
 
 @dataclass(frozen=True)

@@ -267,10 +267,10 @@ class DatasetStagingStore(SnapshotStore):
         listed: dict[str, Any],
         wanted: list[str],
     ) -> tuple[int, dict[str, Any]]:
-        """ADR 0037: staged totals above the legacy bounds become a chunked snapshot.
+        """ADR 0037: staged totals above the inline bounds become a chunked snapshot.
 
         Same transaction as the small path: snapshot + chunk rows, both events, replay record.
-        Bytes are streamed one artifact at a time; the legacy 16 MiB path is unchanged.
+        Bytes are streamed one artifact at a time; the inline path is unchanged.
         """
         entries = [
             {

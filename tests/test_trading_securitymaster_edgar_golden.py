@@ -126,6 +126,35 @@ def test_older_page_payloads_and_observations_are_unchanged():
     assert _digest(result) == GOLDEN_OLDER_PAGE_DIGEST
 
 
+def test_a_document_url_is_one_path_segment_and_an_unusable_name_builds_none():
+    longest = "a" * 250 + ".html"  # 255 characters
+    unusable = ["../x.htm", "x.htm\n", "xslF345X05/primary_doc.xml"]
+    documents = [longest, *unusable]
+    size = len(documents)
+    rows = {
+        "accessionNumber": [f"0001000001-10-{i:06d}" for i in range(size)],
+        "filingDate": ["2010-06-01"] * size,
+        "form": ["8-K"] * size,
+        "items": ["1.01"] * size,
+        "primaryDocument": documents,
+    }
+    archives: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/submissions/CIK0001000001.json":
+            document = submissions(1000001)
+            document["filings"] = {"recent": rows, "files": []}
+            return httpx.Response(200, json=document)
+        archives.append(request.url.raw_path.decode())
+        return httpx.Response(200, text="<p>A synthetic agreement with no terms.</p>")
+
+    request = {"ciks": [1000001], "documents": True, "include_company_tickers": False}
+    result = _run(httpx.MockTransport(handler), request)
+    assert archives == [f"/Archives/edgar/data/1000001/000100000110000000/{longest}"]
+    kept = {o["dimension"] for o in result["observations"] if o["field"] == "edgar.filing"}
+    assert kept == set(rows["accessionNumber"])  # every filing's row is still emitted
+
+
 def test_old_import_paths_are_the_same_objects():
     import tessera_connector_edgar
     import tessera_trading_securitymaster

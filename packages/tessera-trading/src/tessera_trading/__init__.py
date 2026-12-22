@@ -9,8 +9,10 @@ The package ships the plan experiment *format* (a JSON Schema) and a clearly
 labelled EXAMPLE experiment with illustrative values. An instance's real experiment is private
 to that instance and governed: the instance config names a locked plan experiment
 (``experiment_ref``, ADR 0194) whose ``trading`` extension is the experiment. The module
-cannot be enabled, configured or activated without one, and it never falls back to the EXAMPLE
-(maintainer, decision D-4, 2026-11-25).
+cannot run, score or gate anything without one, and it never falls back to the EXAMPLE
+(maintainer, decision D-4, 2026-11-25). The one other instance config is
+``{"mode": "data_only"}``: the owner enables the module's data plane (vendor ingest, the
+security master) before any plan is locked, and every hook that reads a plan keeps refusing.
 """
 
 from __future__ import annotations
@@ -44,8 +46,10 @@ from tessera_control.research_modules import (
     ResearchModuleManifest,
 )
 from tessera_trading.delisting import (
+    DELISTING_BOUNDS_NOT_PLANNED,
     DELISTING_PIN_NAME,
     PLACEHOLDER_DIGEST,
+    delisting_bounds_problem,
     delisting_pin_problem,
     pinned_inputs,
 )
@@ -99,6 +103,8 @@ ConnectorId = Annotated[
     ),
 ]
 EXPERIMENT_EXTENSION_NAMESPACE = "trading"
+# Refusal code of every plan read while the module is enabled ``data_only``.
+PLAN_NOT_CONFIGURED_DATA_ONLY = "plan_not_configured_data_only"
 
 
 class _Card(BaseModel):
@@ -427,14 +433,19 @@ class Scoring(_OmitNone):
         return self
 
 
-class DelistingPolicyRef(_Card):
+class DelistingPolicyRef(_OmitNone):
     """The delisting-return policy every gate stage must receive and apply, pinned by the
     sha256 of its canonical file. Core refuses a gate score unless every gate stage received
     that file; the policy may be price-only and need not involve the security master. Its
-    values are policy data on the instance, never in this plan."""
+    values are policy data on the instance, never in this plan.
+
+    ``bounds: "dual"`` (optional) says the file is the dual-bound (v2) format. The plan must
+    then gate the harsh returns and require the optimistic ones as a planned diagnostic
+    (``delisting_bounds_not_planned`` otherwise). It is left out of the dump when unset."""
 
     policy_digest: Sha256
     accept_assumed: StrictBool = False
+    bounds: Literal["dual"] | None = None
 
 
 class TestInputTailDeclaration(_Card):
@@ -520,6 +531,14 @@ class TradingExperiment(_Card):
             check_tail_matches_plan(tail, label_horizon_sessions=self.label_horizon_sessions)
         if self.scoring.unscored and self.sealed_holdout.claim_scope is not None:
             raise ValueError("an unscored plan authorises no sealed-holdout claim")
+        problem = delisting_bounds_problem(
+            {
+                "delisting_policy_ref": self.delisting_policy_ref.model_dump(),
+                "scoring": self.scoring.model_dump(),
+            }
+        )
+        if problem is not None:
+            raise ValueError(f"{DELISTING_BOUNDS_NOT_PLANNED}: {problem}")
         return self
 
     @model_serializer(mode="wrap")
@@ -541,14 +560,33 @@ def experiment_json_schema() -> dict[str, Any]:
 
 
 class TradingModuleConfig(StrictResearchRequest):
-    """Instance settings: the locked plan experiment the module reads (ADR 0194).
+    """Instance settings: the locked plan experiment the module reads (ADR 0194), or
+    ``mode: data_only`` for an instance that has no locked plan yet.
 
     ``experiment_ref`` is ``rexp_<id>@<content digest>``. It must name the experiment's
     current locked version, whose ``trading`` extension is the experiment. The value is a
     reference; the experiment itself stays on the instance and is owner-only to read.
+
+    ``mode`` has one value, ``data_only``, and excludes ``experiment_ref``: connectors and
+    data reads work, while campaign admission, gate scoring and the holdout stay refused
+    because no plan can be read. Exactly one of the two is set, and the unset one is left out
+    of the dump, so a config naming a plan keeps its digest.
     """
 
-    experiment_ref: ExperimentRef
+    experiment_ref: ExperimentRef | None = None
+    mode: Literal["data_only"] | None = None
+
+    @model_validator(mode="after")
+    def _one_of(self) -> TradingModuleConfig:
+        if self.mode is not None and self.experiment_ref is not None:
+            raise ValueError("mode data_only excludes experiment_ref: it reads no plan")
+        if self.mode is None and self.experiment_ref is None:
+            raise ValueError("experiment_ref is required unless mode is data_only")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_unset(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return {key: value for key, value in handler(self).items() if value is not None}
 
 
 def config_model() -> type[TradingModuleConfig]:
@@ -619,11 +657,19 @@ def load_experiment(
     experiment's current locked version
     (``tessera_control.research_experiments.experiment_resolver``) and refuses a missing,
     unlocked or superseded experiment. There is no default: no config, or no resolver, refuses.
+    A ``data_only`` config names no plan and is refused with ``plan_not_configured_data_only``,
+    so everything that reads the plan through here (split policy, pinned inputs) refuses too.
     """
     if config is None:
         raise ValueError("Trading needs a locked plan experiment (experiment_ref); none is set")
     if not isinstance(config, TradingModuleConfig):
         config = TradingModuleConfig.model_validate(config)
+    if config.experiment_ref is None:
+        raise InstanceConfigRefused(
+            PLAN_NOT_CONFIGURED_DATA_ONLY,
+            "the module is enabled data_only and reads no plan; configure it with a locked"
+            " plan's experiment_ref first",
+        )
     if resolve is None:
         raise ValueError("experiment_ref needs an experiment resolver")
     experiment_id, digest = config.experiment_ref.split("@", 1)
@@ -652,7 +698,13 @@ def validate_instance_config(config: dict[str, Any], *, resolve: ExperimentResol
     Refuses unless ``experiment_ref`` names the current locked version of a plan experiment
     with a valid, non-EXAMPLE ``trading`` extension whose sealed holdout is pinned by a
     snapshot, or explicitly waived by ``sealed_holdout.seal_waiver``.
+
+    ``{"mode": "data_only"}`` passes with no plan. It opens the data plane only: the hooks
+    that read a plan refuse under it, and windows sealed by already LOCKED plans stay sealed
+    (``plan_sealed_windows`` reads the locked versions, never this config).
     """
+    if TradingModuleConfig.model_validate(config).mode == "data_only":
+        return
     experiment = load_experiment(config, resolve=resolve)
     holdout = experiment["sealed_holdout"]
     if holdout.get("snapshot") is None and holdout.get("seal_waiver") is None:

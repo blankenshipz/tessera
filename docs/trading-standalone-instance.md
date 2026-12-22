@@ -99,6 +99,36 @@ the test):
 
 There is no read command for the licensed-data guards because there is no switch to read.
 
+## Onboard data before any plan (verified)
+
+Optional, between steps 3 and 4: load and inspect vendor data before there is a plan to lock.
+Enable the module for data only and approve it as the owner:
+
+```
+POST /modules/tessera.trading/enable      {"config": {"mode": "data_only"}}
+tessera modules approve <proposal_id> --expected-proposal-digest <digest> ...
+```
+
+1. Put the vendor folder on the control host and name it as `local_root` for
+   `trading.historicaldata.archive` and `trading.secmaster.vendor` in `research-data.json`.
+2. Check it: `tessera trading historicaldata-status <folder> --state-dir <state>`.
+   `symbols_csv.present: false` means a partial sample, even when `state` is `ok`.
+3. Ingest the bars (`POST /data/ingests`, then run it as the owner).
+4. Build the security master: `tessera trading secmaster --state-dir <state> build --vendor`,
+   with `--symbols-optional` when there is no `symbols.csv` (and `--no-manifest` when the price
+   folder has no manifest). Read `secmaster status` and `secmaster review list`; see
+   [partial vendor samples](trading-security-master.md#partial-vendor-samples-and-confidence).
+
+In this mode everything that reads a plan is refused: campaigns pinned to the module
+(`required_check_failed`), gate scores (`scoring_terms_missing`), pinned gate inputs and fold
+cuts. Windows sealed by plans that are already locked stay sealed.
+
+Then lock a plan (step 4) and switch: `POST /modules/tessera.trading/configure` with
+`{"config": {"experiment_ref": "rexp_<id>@<digest>"}}`, approved the same way. The checks are
+those of step 5, and the config digest changes. Read what you need from the vendor's defect
+report first: once a plan seals these connectors' days, reads are clamped to before the window.
+Tests: `tests/test_trading_data_only.py`.
+
 ## 4. Lock a plan (verified)
 
 Lock a plan as the owner: `POST /experiments` with a `trading` extension (status `LOCKED`, a

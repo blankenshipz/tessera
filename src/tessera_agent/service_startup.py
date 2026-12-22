@@ -263,6 +263,8 @@ def launch_spec(mode: str, state_dir: Path, environment: dict[str, str]):
         if type(port) is not int or not 1024 <= port <= 65535:
             raise StartupBlocked("invalid_unprivileged_loopback_peer_port")
         child["TESSERA_A2A_CONTROL_TOKEN"] = token_reference(root, "agent-token")
+        # The child re-reads its root-owned profile, accepted only inside this directory.
+        child["CREDENTIALS_DIRECTORY"] = str(root)
         # Listener policy is fixed here, never inherited from caller/config.
         command = [
             sys.executable,

@@ -15,6 +15,8 @@ Inputs (each stored through the connector kit, with raw custody and dated rows):
 
 * `trading.secmaster.vendor`: a vendor `symbols.csv` and the first/last row of each
   `day_by_symbol` file (HistoricalData.net layout), checked against the manifest.
+  `symbols.csv` is `high` confidence only when the root manifest vouches for it; with
+  `symbols: optional` a library without one builds provisional, `low` confidence lifecycles.
 * `trading.secmaster.edgar`: SEC `company_tickers.json`, `submissions/CIK*.json` (and older
   pages), and primary documents for Forms 25, 25-NSE, 15, 8-K items 1.01/1.03/2.01/3.01/5.01,
   DEFM14A, S-4, 10-12B/G, with best-effort term parsing. Polite: a declared User-Agent and
@@ -31,6 +33,12 @@ Defaults are textbook (Shumway 1997; Shumway and Warther 1999; Beaver, McNichols
 2007): -30% for performance-related, voluntary and unknown delistings; deal value for known
 merger terms. They are configuration, not data. No vendor files, real data or strategy
 ship in this package.
+
+**Calibration.** `calibration.py` measures the resolver against a frozen, hand-labelled sample
+(`load_sample`, `resolve_sample`, `calibration_report`) and reports pass, fail or not evaluated
+for sample size, stratification, terminal-reason accuracy, cash-merger return, unknown share and
+ticker reuse, with a digest of the sample and of the report. It only measures: the label stays
+`secmaster-experimental` until the owner signs off a reviewed change.
 
 Surfaces: control API routes under `/trading/data/secmaster`, MCP read/propose tools
 `tessera_trading_secmaster_*`, the CLI `tessera trading secmaster build|status|universe|

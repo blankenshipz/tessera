@@ -35,14 +35,58 @@ class OutsideDelegation(ControlError):
         self.reasons = reasons
 
 
+class ControlNotSent(ControlError):
+    """A keyed write whose connection was never established: control received nothing."""
+
+    def __init__(self, key: str):
+        super().__init__(
+            "Control API unavailable: the connection failed, so the request was not sent "
+            f"(idempotency key {key}); no automatic retry"
+        )
+        self.key = key
+
+
+class ControlOutcomeUnknown(ControlError):
+    """A keyed write that may have been applied: its answer was lost, a 5xx or unreadable.
+
+    The message carries what an exact replay needs and never a token or a response body.
+    ``replay`` names arguments the replay must also repeat (the tool computed them itself)."""
+
+    def __init__(self, key: str, status: int | None = None, replay: dict | None = None):
+        cause = "no usable answer" if status is None else f"HTTP {status}"
+        extra = "".join(f" and {name} {value}" for name, value in (replay or {}).items())
+        super().__init__(
+            f"Outcome unknown ({cause}): the control API may have applied this write. To retry "
+            f"safely, repeat the identical request with idempotency key {key}{extra}; a new key "
+            "could apply it twice. No automatic retry"
+        )
+        self.key = key
+        self.status = status
+
+    def with_replay(self, **replay) -> "ControlOutcomeUnknown":
+        return ControlOutcomeUnknown(self.key, self.status, replay)
+
+
 MAX_ARTIFACT_BYTES = 65536
 MAX_CONTEXT_JSON_BYTES = 128 * 1024
 
 
-def segment(value: str) -> str:
+def query_value(value: str) -> str:
+    """One encoded query-string value (a slash stays data there)."""
     if not value or len(value) > 256 or value in {".", ".."}:
         raise ControlError("Invalid record identifier")
     return quote(value, safe="")
+
+
+def segment(value: str) -> str:
+    """One encoded path segment.
+
+    The server unquotes the path before it routes, so an encoded slash would become a separator
+    again and name another route: separators and control characters are refused, not encoded."""
+    encoded = query_value(value)
+    if any(c in "/\\" or ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ControlError("Invalid record identifier")
+    return encoded
 
 
 def _as_of(as_of_cursor) -> str:
@@ -91,12 +135,100 @@ SCORE_REFUSALS = frozenset(
         "score_stage_partial",
         "score_plan_unscored",
         "score_source_is_holdout",
+        "score_prerequisite_missing",
+        "score_prerequisite_failed",
         "honesty_battery_failed",
     }
 )
 
 # A pinned read whose state moved (``as_of_cursor``).
 CURSOR_REFUSALS = frozenset({"cursor_moved", "cursor_unstable"})
+
+# Per-route allowlists of the documented 409 codes; tests/test_mcp_refusal_codes.py checks them
+# against the research tool manifest, so a newly documented code cannot stay hidden.
+MODULE_CONFIG_REFUSALS = frozenset(
+    {
+        "module_already_enabled",
+        "module_config_refused",
+        "module_no_state",
+        "module_not_enabled",
+        "module_nothing_to_change",
+        "module_reenable_keeps_config",
+        "module_revision_stale",
+    }
+)
+MODULE_DISABLE_REFUSALS = frozenset({"module_not_enabled", "module_revision_stale"})
+MODULE_PROPOSAL_REFUSALS = frozenset({"proposal_digest_stale", "proposal_not_pending"})
+EXPERIMENT_PENDING_REFUSALS = frozenset(
+    {"experiment_digest_stale", "experiment_version_not_pending"}
+)
+EXPERIMENT_VERSION_REFUSALS = frozenset(
+    {"experiment_content_unchanged", "experiment_current_changed", "experiment_version_pending"}
+)
+EXPERIMENT_JUDGE_REFUSALS = frozenset({"experiment_not_locked"})
+ENROLLMENT_REFUSALS = frozenset({"already_enrolled", "enrollment_already_pending"})
+CONNECTOR_READ_REFUSALS = frozenset(
+    {"connector_unknown", "data_config_invalid", "data_not_configured"}
+)
+CUT_READ_REFUSALS = frozenset(
+    {
+        "cut_not_ready",
+        "cut_too_large",
+        "dated_rows_invalid",
+        "plan_seal_unreadable",
+        "sealed_window_refused",
+    }
+)
+INGEST_REFUSALS = frozenset(
+    {
+        "connector_broken",
+        "connector_not_runnable",
+        "connector_unknown",
+        "ingest_request_invalid",
+        "ingest_window_too_long",
+    }
+)
+CUT_REFUSALS = frozenset(
+    {"connector_broken", "connector_unknown", "plan_seal_unreadable", "sealed_window_refused"}
+)
+FOLD_CUT_REFUSALS = CUT_REFUSALS | {
+    "fold_cut_lock_not_policy_fold",
+    "fold_cut_pre_test_reaches_test",
+    "fold_cut_reaches_sealed_window",
+    "fold_cut_sealed_incomplete",
+    "fold_cut_sessions_mismatch",
+    "fold_cut_sessions_unpinned",
+    "plan_unresolvable",
+}
+DATA_REQUEST_REFUSALS = frozenset({"data_request_digest_stale", "data_request_not_pending"})
+LICENCE_PROPOSE_REFUSALS = frozenset({"licence_policy_label_reserved"})
+LICENCE_WITHDRAW_REFUSALS = frozenset({"licence_policy_digest_stale", "licence_policy_not_pending"})
+LICENCE_REVOKE_REFUSALS = frozenset({"licence_policy_digest_stale", "licence_policy_not_active"})
+# Ending a hung live check: the hang gate's terms and the agent steering guard (ADR 0281).
+HANG_REFUSALS = frozenset(
+    {
+        "hang_not_running",
+        "hang_not_fenced",
+        "hang_fence_unknown",
+        "hang_timestamp_unknown",
+        "hang_too_early",
+        "hang_action_in_flight",
+        "agent_ops_reason",
+        "agent_ops_rate",
+        "agent_ops_too_soon",
+    }
+)
+# Refusals control words as "<code>: <prose>" with no ``code`` field; only the code is relayed.
+APPROVE_REFUSAL_PREFIXES = frozenset({"review_delegation_not_named"})
+
+
+async def _refusal_body(response) -> dict:
+    """The bounded JSON object of a refusal, or {} (an unreadable refusal is still a refusal)."""
+    try:
+        parsed = json.loads((await response.aread())[:8192])
+    except (httpx.HTTPError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 class ControlClient:
@@ -116,6 +248,7 @@ class ControlClient:
         raise_refusal=False,
         relay_outside_delegation=False,
         refusal_codes=frozenset(),
+        refusal_prefixes=frozenset(),
     ):
         headers = {
             "Authorization": "Bearer " + self.config.token(),
@@ -125,6 +258,7 @@ class ControlClient:
             if not 1 <= len(key) <= 128 or any(ord(c) < 33 or ord(c) > 126 for c in key):
                 raise ControlError("Idempotency key must be 1–128 printable non-space characters")
             headers["Idempotency-Key"] = key
+        status = None  # the answer's status once headers arrive
         try:
             async with httpx.AsyncClient(
                 base_url=self.config.endpoint,
@@ -137,61 +271,58 @@ class ControlClient:
                 else True,
             ) as client:
                 async with client.stream(method, path, json=body, headers=headers) as response:
-                    if response.status_code == 409 and raise_refusal:
-                        raw = await response.aread()
-                        try:
-                            reason = json.loads(raw[:8192]).get("reason")
-                        except (ValueError, AttributeError):
-                            reason = None
+                    status = response.status_code
+                    if status == 409 and raise_refusal:
+                        reason = (await _refusal_body(response)).get("reason")
                         if isinstance(reason, str) and reason:
                             raise ControlRefusal(reason[:100])
-                    if response.status_code == 409 and relay_outside_delegation:
-                        raw = await response.aread()
-                        try:
-                            body_409 = json.loads(raw[:8192])
-                            reasons = body_409.get("reasons")
-                            flagged = body_409.get("outside_delegation") is True
-                        except (ValueError, AttributeError):
-                            reasons, flagged = None, False
-                        if flagged and isinstance(reasons, list):
+                    if status == 409 and relay_outside_delegation:
+                        refused = await _refusal_body(response)
+                        reasons = refused.get("reasons")
+                        if refused.get("outside_delegation") is True and isinstance(reasons, list):
                             raise OutsideDelegation(
                                 [str(r)[:100] for r in reasons[:20] if isinstance(r, str)]
                             )
-                    if response.status_code == 409 and refusal_codes:
+                    if status == 409 and (refusal_codes or refusal_prefixes):
                         # Only a stable code from the caller's allowlist is relayed, never text.
-                        raw = await response.aread()
-                        try:
-                            parsed = json.loads(raw[:8192])
-                            candidates = (parsed.get("code"), parsed.get("detail"))
-                        except (ValueError, AttributeError):
-                            candidates = ()
-                        for candidate in candidates:
+                        refused = await _refusal_body(response)
+                        for candidate in (refused.get("code"), refused.get("detail")):
                             if isinstance(candidate, str) and candidate in refusal_codes:
                                 raise ControlRefusal(candidate)
-                    if response.status_code == 409 and relay_refusal:
+                        detail = refused.get("detail")
+                        for code in refusal_prefixes:
+                            if isinstance(detail, str) and detail.startswith(code + ": "):
+                                raise ControlRefusal(code)
+                    if status == 409 and relay_refusal:
                         # Only for routes whose refusal body is {status, reason} operator text
                         # (provider registration): the model needs the reason to fix its request.
-                        raw = await response.aread()
-                        try:
-                            reason = json.loads(raw[:8192]).get("reason")
-                        except (ValueError, AttributeError):
-                            reason = None
+                        reason = (await _refusal_body(response)).get("reason")
                         if isinstance(reason, str):
                             raise ControlError(f"Refused (HTTP 409): {reason[:500]}")
-                    if response.status_code not in {200, 201}:
+                    if status not in {200, 201}:
+                        if key is not None and (status >= 500 or 200 <= status < 300):
+                            raise ControlOutcomeUnknown(key, status)
                         # Never load/relay denial bodies, which could contain protected content.
                         raise ControlError(
-                            f"Control API denied or rejected request (HTTP {response.status_code})"
+                            f"Control API denied or rejected request (HTTP {status})"
                         )
                     content = bytearray()
                     async for chunk in response.aiter_bytes():
                         if len(content) + len(chunk) > max_bytes:
+                            if key is not None:
+                                raise ControlOutcomeUnknown(key)
                             raise ControlError(
                                 "Control response exceeds adapter serialization bound"
                             )
                         content.extend(chunk)
             return json.loads(content)
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, ValueError) as error:
+            if key is not None:
+                if isinstance(error, httpx.ConnectError | httpx.ConnectTimeout):
+                    raise ControlNotSent(key) from None
+                # A ValueError before any answer is a body that could not be encoded: not sent.
+                if status is not None or isinstance(error, httpx.HTTPError):
+                    raise ControlOutcomeUnknown(key) from None
             raise ControlError(
                 "Control API unavailable or invalid response; no automatic retry"
             ) from None
@@ -309,7 +440,7 @@ class ControlClient:
         """Model-spend totals for a project (read only; limits are set by a person)."""
         if type(days) is not int or not 1 <= days <= 90:
             raise ControlError("days must be an integer from 1 to 90")
-        project = segment(project_id or self.config.project_id)
+        project = query_value(project_id or self.config.project_id)
         return await self._request("GET", f"/model-spend?project_id={project}&days={days}")
 
     async def issue_reasoning_grant(self, bounds, idempotency_key):
@@ -420,6 +551,35 @@ class ControlClient:
             key=idempotency_key,
         )
 
+    async def campaign_results(self, campaign_id):
+        return await self._request("GET", f"/campaigns/{segment(campaign_id)}/results-digest")
+
+    async def campaign_wave_results(self, wave_label, offset=0, limit=64):
+        if not 0 <= offset or not 1 <= limit <= 64:
+            raise ControlError("Pagination requires offset >= 0 and limit 1–64")
+        project = segment(self.config.project_id)
+        return await self._request(
+            "GET",
+            f"/projects/{project}/campaign-waves/{segment(wave_label)}/results-digest"
+            f"?offset={offset}&limit={limit}",
+        )
+
+    async def campaign_comparison(self, campaign_id, **query):
+        """Recorded-number deltas between stages; unset and empty arguments are left out."""
+        given = urlencode({k: v for k, v in query.items() if v not in (None, [])}, doseq=True)
+        return await self._request("GET", f"/campaigns/{segment(campaign_id)}/comparison?{given}")
+
+    async def expand_campaign_wave(self, body):
+        """Dry-run of a wave on the control plane: every expanded spec checked, nothing stored."""
+        project = segment(self.config.project_id)
+        return await self._request("POST", f"/projects/{project}/campaign-waves/expand", body=body)
+
+    async def submit_campaign_wave(self, body, idempotency_key):
+        project = segment(self.config.project_id)
+        return await self._request(
+            "POST", f"/projects/{project}/campaign-waves", body=body, key=idempotency_key
+        )
+
     async def campaign_receipt(self, campaign_id):
         return await self._request("GET", f"/campaigns/{segment(campaign_id)}/receipt")
 
@@ -467,7 +627,9 @@ class ControlClient:
 
     async def holdout_claims(self, partition_digest=None):
         project = segment(self.config.project_id)
-        query = "" if partition_digest is None else f"?partition_digest={segment(partition_digest)}"
+        query = (
+            "" if partition_digest is None else f"?partition_digest={query_value(partition_digest)}"
+        )
         return await self._request("GET", f"/projects/{project}/holdout-claims{query}")
 
     async def standing_status(self):
@@ -559,8 +721,12 @@ class ControlClient:
 
     async def end_hung_live_check(self, campaign_id, stage_key, attempt, reason, idempotency_key):
         body = {"attempt": attempt, "reason": reason}
-        return await self._steer(
-            campaign_id, f"stages/{segment(stage_key)}/end-hung-live-check", body, idempotency_key
+        return await self._request(
+            "POST",
+            f"/campaigns/{segment(campaign_id)}/stages/{segment(stage_key)}/end-hung-live-check",
+            body=body,
+            key=idempotency_key,
+            refusal_codes=HANG_REFUSALS,
         )
 
     async def steer_campaign_placement(
@@ -623,7 +789,7 @@ class ControlClient:
             raise ControlError("Pagination requires offset >= 0 and limit 1–100")
         query = f"?offset={offset}&limit={limit}"
         if status is not None:
-            query += "&status=" + segment(status)
+            query += "&status=" + query_value(status)
         return await self._request(
             "GET", f"/projects/{segment(self.config.project_id)}/approval-delegations{query}"
         )
@@ -699,6 +865,7 @@ class ControlClient:
             f"/campaigns/{segment(campaign_id)}/approve",
             body=body,
             key=idempotency_key,
+            refusal_prefixes=APPROVE_REFUSAL_PREFIXES,
         )
 
     async def revoke_campaign_release(
@@ -723,7 +890,7 @@ class ControlClient:
         return await self._request("GET", "/modules/" + segment(module_id))
 
     async def list_module_proposals(self, status=None):
-        query = f"?status={segment(status)}" if status else ""
+        query = f"?status={query_value(status)}" if status else ""
         return await self._request("GET", "/modules/proposals" + query)
 
     async def propose_module_enable(self, module_id, config, expected_revision, idempotency_key):
@@ -733,6 +900,7 @@ class ControlClient:
             f"/modules/{segment(module_id)}/enable",
             body=body,
             key=idempotency_key,
+            refusal_codes=MODULE_CONFIG_REFUSALS,
         )
 
     async def propose_module_configure(self, module_id, config, expected_revision, idempotency_key):
@@ -742,6 +910,7 @@ class ControlClient:
             f"/modules/{segment(module_id)}/configure",
             body=body,
             key=idempotency_key,
+            refusal_codes=MODULE_CONFIG_REFUSALS,
         )
 
     async def propose_module_disable(self, module_id, expected_revision, idempotency_key):
@@ -751,6 +920,7 @@ class ControlClient:
             f"/modules/{segment(module_id)}/disable",
             body=body,
             key=idempotency_key,
+            refusal_codes=MODULE_DISABLE_REFUSALS,
         )
 
     async def get_module_proposal(self, proposal_id):
@@ -767,6 +937,7 @@ class ControlClient:
             f"/modules/proposals/{segment(proposal_id)}/withdraw",
             body=body,
             key=idempotency_key,
+            refusal_codes=MODULE_PROPOSAL_REFUSALS,
         )
 
     async def module_delegated_decision(
@@ -790,12 +961,12 @@ class ControlClient:
             f"/modules/proposals/{segment(proposal_id)}/delegated-decision",
             body=body,
             key=idempotency_key,
+            relay_outside_delegation=True,
+            refusal_codes=MODULE_PROPOSAL_REFUSALS,
         )
 
     async def experiment_version(self, version_id, as_of_cursor=None):
-        return await self._request(
-            "GET", "/experiments/versions/" + segment(version_id) + _as_of(as_of_cursor)
-        )
+        return await self._pinned_get("/experiments/versions/" + segment(version_id), as_of_cursor)
 
     async def experiment_delegated_decision(
         self,
@@ -818,6 +989,8 @@ class ControlClient:
             f"/experiment-definitions/versions/{segment(version_id)}/delegated-decision",
             body=body,
             key=idempotency_key,
+            relay_outside_delegation=True,
+            refusal_codes=EXPERIMENT_PENDING_REFUSALS,
         )
 
     async def experiment_lock_preview(self, version_id):
@@ -861,7 +1034,10 @@ class ControlClient:
         if version is not None:
             body["version"] = version
         return await self._request(
-            "POST", f"/experiment-definitions/{segment(experiment_id)}/judge", body=body
+            "POST",
+            f"/experiment-definitions/{segment(experiment_id)}/judge",
+            body=body,
+            refusal_codes=EXPERIMENT_JUDGE_REFUSALS,
         )
 
     async def withdraw_experiment_version(
@@ -875,6 +1051,7 @@ class ControlClient:
             f"/experiments/versions/{segment(version_id)}/withdraw",
             body=body,
             key=idempotency_key,
+            refusal_codes=EXPERIMENT_PENDING_REFUSALS,
         )
 
     async def list_experiments(self, type=None, kind=None, project_id=None, as_of_cursor=None):
@@ -888,12 +1065,12 @@ class ControlClient:
             query["project_id"] = pid
         if as_of_cursor is not None:
             query["as_of_cursor"] = as_of_cursor
-        return await self._request("GET", "/experiments?" + urlencode(query))
+        return await self._request(
+            "GET", "/experiments?" + urlencode(query), refusal_codes=CURSOR_REFUSALS
+        )
 
     async def experiment_status(self, experiment_id, as_of_cursor=None):
-        return await self._request(
-            "GET", "/experiments/" + segment(experiment_id) + _as_of(as_of_cursor)
-        )
+        return await self._pinned_get("/experiments/" + segment(experiment_id), as_of_cursor)
 
     async def propose_experiment(self, content, idempotency_key):
         return await self._request(
@@ -913,6 +1090,7 @@ class ControlClient:
             f"/experiments/{segment(experiment_id)}/versions",
             body=body,
             key=idempotency_key,
+            refusal_codes=EXPERIMENT_VERSION_REFUSALS,
         )
 
     async def plan_seals(self, project_id=None):
@@ -1052,6 +1230,7 @@ class ControlClient:
             f"/attempt-programs/{segment(program_id)}/enrollment-proposals",
             body=body,
             key=idempotency_key,
+            refusal_codes=ENROLLMENT_REFUSALS,
         )
 
     async def propose_attempt_score(
@@ -1098,12 +1277,14 @@ class ControlClient:
 
     # -- research data (ADR 0199): reads and proposals only ------------------------
 
-    async def _data_get(self, path, as_of_cursor, query=None):
+    async def _data_get(self, path, as_of_cursor, query=None, refusal_codes=frozenset()):
         params = {name: value for name, value in (query or {}).items() if value is not None}
         if as_of_cursor is not None:
             params["as_of_cursor"] = as_of_cursor
         suffix = "?" + urlencode(params) if params else ""
-        return await self._request("GET", path + suffix, refusal_codes=CURSOR_REFUSALS)
+        return await self._request(
+            "GET", path + suffix, refusal_codes=CURSOR_REFUSALS | refusal_codes
+        )
 
     async def research_get(self, path, as_of_cursor=None, query=None):
         """Public read of a research route (plugin tool sets use this, not ``_data_get``)."""
@@ -1131,16 +1312,32 @@ class ControlClient:
         return await self._data_get("/data/requests/" + segment(request_id), as_of_cursor)
 
     async def data_journal(self, connector_id, as_of_cursor=None):
-        return await self._data_get("/data/journal/" + segment(connector_id), as_of_cursor)
+        return await self._data_get(
+            "/data/journal/" + segment(connector_id),
+            as_of_cursor,
+            refusal_codes=CONNECTOR_READ_REFUSALS,
+        )
 
     async def data_verify_log(self, connector_id, as_of_cursor=None):
-        return await self._data_get(f"/data/logs/{segment(connector_id)}/verify", as_of_cursor)
+        return await self._data_get(
+            f"/data/logs/{segment(connector_id)}/verify",
+            as_of_cursor,
+            refusal_codes=CONNECTOR_READ_REFUSALS,
+        )
 
     async def data_cut_export(self, request_id, as_of_cursor=None):
-        return await self._data_get(f"/data/cuts/{segment(request_id)}/export", as_of_cursor)
+        return await self._data_get(
+            f"/data/cuts/{segment(request_id)}/export",
+            as_of_cursor,
+            refusal_codes=CUT_READ_REFUSALS,
+        )
 
     async def data_cut_availability(self, request_id, as_of_cursor=None):
-        return await self._data_get(f"/data/cuts/{segment(request_id)}/availability", as_of_cursor)
+        return await self._data_get(
+            f"/data/cuts/{segment(request_id)}/availability",
+            as_of_cursor,
+            refusal_codes=CUT_READ_REFUSALS,
+        )
 
     async def data_snapshot_availability(self, snapshot_id, as_of_cursor=None):
         return await self._data_get(
@@ -1158,16 +1355,28 @@ class ControlClient:
             "request": request,
             "window": {"start": window_start, "end": window_end},
         }
-        return await self._request("POST", "/data/ingests", body=body, key=idempotency_key)
+        return await self._request(
+            "POST", "/data/ingests", body=body, key=idempotency_key, refusal_codes=INGEST_REFUSALS
+        )
 
     async def data_propose_cut(self, body, idempotency_key):
-        return await self._request("POST", "/data/cuts", body=body, key=idempotency_key)
+        return await self._request(
+            "POST", "/data/cuts", body=body, key=idempotency_key, refusal_codes=CUT_REFUSALS
+        )
 
     async def data_propose_fold_cuts(self, body, idempotency_key):
-        return await self._request("POST", "/data/fold-cuts", body=body, key=idempotency_key)
+        return await self._request(
+            "POST",
+            "/data/fold-cuts",
+            body=body,
+            key=idempotency_key,
+            refusal_codes=FOLD_CUT_REFUSALS,
+        )
 
     async def data_plan_fold_cuts(self, body):
-        return await self._request("POST", "/data/fold-cuts/plan", body=body)
+        return await self._request(
+            "POST", "/data/fold-cuts/plan", body=body, refusal_codes=FOLD_CUT_REFUSALS
+        )
 
     async def data_fold_cuts(self, plan_digest, as_of_cursor=None):
         return await self._data_get("/data/fold-cuts/" + segment(plan_digest), as_of_cursor)
@@ -1181,6 +1390,7 @@ class ControlClient:
             f"/data/requests/{segment(request_id)}/withdraw",
             body=body,
             key=idempotency_key,
+            refusal_codes=DATA_REQUEST_REFUSALS,
         )
 
     # Licence policies (read and propose; approval is the owner's)
@@ -1194,7 +1404,11 @@ class ControlClient:
 
     async def data_propose_licence_policy(self, policy, idempotency_key):
         return await self._request(
-            "POST", "/data/licence-policies", body=policy, key=idempotency_key
+            "POST",
+            "/data/licence-policies",
+            body=policy,
+            key=idempotency_key,
+            refusal_codes=LICENCE_PROPOSE_REFUSALS,
         )
 
     async def data_withdraw_licence_policy(
@@ -1208,6 +1422,7 @@ class ControlClient:
             f"/data/licence-policies/{segment(policy_id)}/withdraw",
             body=body,
             key=idempotency_key,
+            refusal_codes=LICENCE_WITHDRAW_REFUSALS,
         )
 
     async def data_revoke_licence_policy(
@@ -1222,6 +1437,7 @@ class ControlClient:
             f"/data/licence-policies/{segment(policy_id)}/revoke",
             body=body,
             key=idempotency_key,
+            refusal_codes=LICENCE_REVOKE_REFUSALS,
         )
 
 

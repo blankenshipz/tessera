@@ -217,7 +217,8 @@ class BoundedHTTPSConnection(http.client.HTTPSConnection):
                     error.deadline_passed = True
                 except AttributeError:
                     pass
-            raise salad_presend.mark(error, "tls")
+            salad_presend.mark(error, "tls")
+            raise
 
     def close(self):
         if self._watchdog is not None:
@@ -584,8 +585,10 @@ class SaladHTTPTransport:
     def attach(self, *, observer=None, session=None, gate=None, request_seconds=None):
         """Optional per-transport hooks (v0.150.0). ``observer(kind, outcome, seconds, flags)``
         is told about every request this transport attempts, with closed tokens only; it can
-        never change a result. ``session``, ``gate`` and ``request_seconds`` are stored for
-        the kept-open connection and the limiter; ``None`` (the default) is today's behaviour."""
+        never change a result. ``gate(kind)`` is called just before each request is connected or
+        sent, so another process's limiter can count it (ADR 0349); it cannot refuse one.
+        ``session`` and ``request_seconds`` are stored for the kept-open connection and the
+        limiter; ``None`` (the default) is today's behaviour."""
         self._observer, self._session = observer, session
         self._gate, self._request_seconds = gate, request_seconds
 
@@ -731,6 +734,14 @@ class SaladHTTPTransport:
                 headers["Content-Type"] = "application/json"
                 if secret.contains_in(payload):
                     raise _Failure("credential_unavailable")
+            gate = getattr(self, "_gate", None)
+            if gate is not None:
+                try:
+                    gate(self._request_kind)
+                except TimeoutError:
+                    raise  # the caller's own wall bound, never the gate's answer
+                except Exception:
+                    pass
             # Connect first: a DNS or connect failure means no request bytes were sent.
             # A reused kept connection makes no connect, so its phase goes straight to "sent".
             connect = getattr(connection, "connect", None)

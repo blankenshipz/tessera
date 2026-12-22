@@ -167,14 +167,15 @@ contain the plan's content digest.
 
 ### 8. Limits and non-goals
 
-- **Only the data API's cuts and exports are sealed.** The seal is enforced on the routes in
-  section 3, not on plugin reads that open a connector log directly. The security-master
-  plugin, for example, reads `storage.log(connector_id)` for its `trading.secmaster.*`
-  connectors and serves row-derived content under `/trading/data/secmaster/*` (`/universe`,
-  `/resolve`, `/securities/{id}` with its dated events, `/final-return`) to any `data:read`
-  caller. Naming such a connector in `connectors` refuses its cuts and exports, but those
-  plugin reads still show delistings and final returns dated inside the window. Having plugin
-  row reads consult `sealed_windows.read_windows` is follow-up work.
+- **Plugin reads enforce the seal themselves.** Core enforces it on the routes in section 3. A
+  plugin that opens a connector log directly must ask the public `sealed_windows.read_ceiling`
+  and serve only facts dated before the earliest window over the logs it draws on. The
+  security-master routes (`/trading/data/secmaster/*`) and its CLI do so for every principal
+  when a window names `trading.secmaster.*` or a HistoricalData connector: `/universe` and
+  `/resolve` dated on or after the first sealed day are refused with `sealed_window_refused`,
+  and every other read is clamped and says so (`clamped_by_sealed_window`). Core cannot enforce
+  this for a plugin that does not ask. Attributes with no date of their own (a name, a type, a
+  FIGI, a vendor CIK) are still the last known ones, as in an event-bounded cut.
 - **An unknown connector id seals nothing.** A window on an id no available connector has is
   accepted and listed with `installed: false` (section 5); it takes effect only once such a
   connector exists.

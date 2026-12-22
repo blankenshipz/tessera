@@ -80,14 +80,16 @@ def _spec(name, *stages, cap=10):
 
 
 class Steer:
-    """One enrolled agent: every call is an MCP tool call over the in-process control app."""
+    """One enrolled agent (or, with ``person``, a person's credential): every call is an MCP tool
+    call over the in-process control app."""
 
-    def __init__(self, sched: Sched, tmp_path) -> None:
+    def __init__(self, sched: Sched, tmp_path, *, person: bool = False) -> None:
         self.sched = sched
         env = sched.env
-        env.agent(AGENT_ACTIONS, "steerer")
-        reference = tmp_path / "agent.token"
-        reference.write_text("synthetic-steerer-token-" + "x" * 30)
+        name = "human" if person else "steerer"
+        env.human() if person else env.agent(AGENT_ACTIONS, name)
+        reference = tmp_path / f"{name}.token"
+        reference.write_text(f"synthetic-{name}-token-" + "x" * 30)
         reference.chmod(0o600)
         self.app = create_app(env.state)
         self.client = ControlClient(
@@ -224,17 +226,24 @@ def test_an_agent_steers_a_three_stage_campaign_with_a_gate_over_mcp_only(tmp_pa
     sched.tick()
     (start,) = sched.starts(standing["id"])
     b = start["campaign_id"]
-    assert steer("tessera_get_campaign", campaign_id=b)["status"] in {"running", "approved"}
+    # B was submitted by the person who signed the standing approval, so the agent cannot read it
+    # (audit O-05); HUMAN: that person reads it with their own credential.
+    with pytest.raises(ToolError, match="HTTP 404"):
+        steer("tessera_get_campaign", campaign_id=b)
+    person = Steer(sched, tmp_path, person=True)
+    assert person("tessera_get_campaign", campaign_id=b)["status"] in {"running", "approved"}
     evaluations = env.query("SELECT * FROM campaign_unlock_evaluations WHERE campaign_id=?", b)
     assert evaluations  # the unlock evaluation is recorded evidence
 
-    # -- 6. an injected failure in stage 3; the agent prepares a retry --------------------------
+    # -- 6. an injected failure in stage 3; the person hands the agent a retry plan -------------
     world.scenarios.append((137, {"data.json": json.dumps({"score": 0})}))
     world.tick_all(b)
     assert world.stages(b)["s3"] == "failed", dump(world, b)
-    logs = steer("tessera_campaign_logs", campaign_id=b)
+    logs = person("tessera_campaign_logs", campaign_id=b)
     assert any(att.get("failure_class") for att in logs["attempts"])
-    plan = steer("tessera_prepare_stage_retry", campaign_id=b)
+    with pytest.raises(ToolError, match="HTTP 404"):
+        steer("tessera_prepare_stage_retry", campaign_id=b)
+    plan = person("tessera_prepare_stage_retry", campaign_id=b)
     assert plan["retried_stages"] == ["s3"] and "nothing was submitted" in plan["note"]
     assert len(env.query("SELECT 1 FROM campaigns")) == 2  # A and B; the plan stored nothing
     retry_spec = plan["spec"]
@@ -309,7 +318,6 @@ def test_an_agent_steers_a_three_stage_campaign_with_a_gate_over_mcp_only(tmp_pa
     assert {
         "tessera_validate_campaign_spec",
         "tessera_campaign_grants",
-        "tessera_prepare_stage_retry",
         "tessera_reduce_campaign_budget",
         "tessera_cancel_campaign",
     } <= set(steer.calls)

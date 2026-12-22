@@ -19,7 +19,7 @@ import json
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 PLACEHOLDER_DIGEST = "0" * 64
 RESOLVER_DEFAULT_DIGEST = "1d304c7d3cdd612f4849d7f4d780fc161ab2937d71aeb4ec04bcf874f8e0a36b"
@@ -119,6 +119,74 @@ class PriceOnlyDelistingPolicy(BaseModel):
         return self.disappearance_return if sessions_missing >= self.missing_sessions else None
 
 
+# --- The dual-bound file: one digest, two assumed returns --------------------------------
+#
+# One assumed return hides how much a result depends on it. A v2 file states a harsh and an
+# optimistic one; a plan that pins it must gate the harsh series and require the optimistic
+# one as a stored diagnostic (``delisting_bounds_problem``).
+
+DUAL_BOUND_POLICY_VERSION = "tessera-trading-price-only-delisting-v2"
+BOUND_NAMES = ("harsh", "optimistic")
+OPTIMISTIC_LABEL = "delist_optimistic"
+# Refusal code: the plan and the policy file disagree about dual bounds, or a dual-bound plan
+# does not plan the optimistic score.
+DELISTING_BOUNDS_NOT_PLANNED = "delisting_bounds_not_planned"
+
+
+class DelistingBound(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    disappearance_return: Annotated[float, Field(ge=-1.0, le=0.0, allow_inf_nan=False)]
+
+
+class DelistingBounds(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    harsh: DelistingBound
+    optimistic: DelistingBound
+
+    @model_validator(mode="after")
+    def _ordered(self) -> DelistingBounds:
+        if not self.harsh.disappearance_return < self.optimistic.disappearance_return:
+            raise ValueError("bounds.harsh must be strictly below bounds.optimistic")
+        return self
+
+
+class DualBoundDelistingPolicy(BaseModel):
+    """The v1 rule (every disappearance, from prices alone) under two assumed returns, with
+    ``-1 <= harsh < optimistic <= 0``. The stage writes one returns output per bound."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: Literal["tessera-trading-price-only-delisting-v2"] = DUAL_BOUND_POLICY_VERSION
+    policy_id: Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,63}$")]
+    description: Annotated[str, StringConstraints(max_length=1000)] = ""
+    inputs: Literal["price_data_only"] = "price_data_only"
+    rule: Literal["every_disappearance"] = "every_disappearance"
+    missing_sessions: Annotated[int, Field(ge=1, le=260)]
+    bounds: DelistingBounds
+
+    def canonical_bytes(self) -> bytes:
+        return canonical_policy_bytes(self.model_dump(mode="json"))
+
+    @property
+    def digest(self) -> str:
+        return policy_file_digest(self.canonical_bytes())
+
+    def final_return(
+        self, sessions_missing: int, *, bound: Literal["harsh", "optimistic"]
+    ) -> float | None:
+        """As ``PriceOnlyDelistingPolicy.final_return``, for the named bound (no default)."""
+        if bound not in BOUND_NAMES:
+            raise ValueError("bound must be harsh or optimistic")
+        if sessions_missing < self.missing_sessions:
+            return None
+        return getattr(self.bounds, bound).disappearance_return
+
+
+DelistingPolicy = PriceOnlyDelistingPolicy | DualBoundDelistingPolicy
+
+
 def canonical_policy_bytes(content: Mapping[str, Any]) -> bytes:
     return json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
         "utf-8"
@@ -126,13 +194,28 @@ def canonical_policy_bytes(content: Mapping[str, Any]) -> bytes:
 
 
 def load_price_only_policy(content: bytes) -> PriceOnlyDelistingPolicy:
-    """Parse a policy file, refusing bytes that are not its canonical form.
+    """Parse a v1 policy file, refusing bytes that are not its canonical form.
 
     The gate stage receives the file's bytes and core compares their sha256 with the plan's
     pin, so a reformatted file would silently pin a different digest.
     """
+    return _load(content, PriceOnlyDelistingPolicy)
+
+
+def load_delisting_policy(content: bytes) -> DelistingPolicy:
+    """Parse a v1 or v2 policy file by its ``version``, with the same canonical-form check.
+    It reads no plan; stage code uses ``load_pinned_delisting_policy``."""
     try:
-        policy = PriceOnlyDelistingPolicy.model_validate(json.loads(content.decode("utf-8")))
+        document = json.loads(content.decode("utf-8"))
+    except ValueError as error:
+        raise ValueError(f"delisting_policy_invalid: {error}") from None
+    dual = isinstance(document, dict) and document.get("version") == DUAL_BOUND_POLICY_VERSION
+    return _load(content, DualBoundDelistingPolicy if dual else PriceOnlyDelistingPolicy)
+
+
+def _load(content: bytes, model: type[Any]) -> Any:
+    try:
+        policy = model.model_validate(json.loads(content.decode("utf-8")))
     except ValueError as error:
         raise ValueError(f"delisting_policy_invalid: {error}") from None
     if policy.canonical_bytes() != content:
@@ -141,6 +224,62 @@ def load_price_only_policy(content: bytes) -> PriceOnlyDelistingPolicy:
             "compact separators, no trailing newline) so its digest is stable"
         )
     return policy
+
+
+def load_pinned_delisting_policy(experiment: Mapping[str, Any], content: bytes) -> DelistingPolicy:
+    """The policy a stage applies: the bytes the plan pins, in the format the plan declares.
+
+    Refuses ``delisting_bounds_not_planned`` for a v2 file under a plan without
+    ``delisting_policy_ref.bounds: "dual"``, and for a v1 file under a plan with it. Core checks
+    only the digest, so this is where the file's version meets the plan."""
+    require_pinned_policy(experiment, content)
+    policy = load_delisting_policy(content)
+    planned = (experiment.get("delisting_policy_ref") or {}).get("bounds") == "dual"
+    if isinstance(policy, DualBoundDelistingPolicy) != planned:
+        found = "a single-return (v1)" if planned else "a dual-bound (v2)"
+        wanted = 'declares bounds: "dual"' if planned else 'does not declare bounds: "dual"'
+        raise ValueError(
+            f"{DELISTING_BOUNDS_NOT_PLANNED}: {found} policy file under a plan that {wanted}"
+        )
+    return policy
+
+
+def _series_kind(series: Any) -> str:
+    """The series a plan names: the gate's is ``{"kind": ...}``, a diagnostic's a bare string.
+    Core scores either as ``absolute`` when it is unset (``score_terms``)."""
+    if isinstance(series, Mapping):
+        series = series.get("kind")
+    return series or "absolute"
+
+
+def delisting_bounds_problem(experiment: Mapping[str, Any]) -> str | None:
+    """What a plan with ``delisting_policy_ref.bounds: "dual"`` fails to plan, or ``None``.
+
+    It must name ``scoring.gate_output`` (the harsh returns), declare a ``delist_optimistic``
+    diagnostic at the gate's ``bps_per_turn`` and series (unset means ``absolute``, as in core,
+    never the gate's), and require that diagnostic, from a different output, with
+    ``detects_edge: true``."""
+    if (experiment.get("delisting_policy_ref") or {}).get("bounds") != "dual":
+        return None
+    scoring = experiment.get("scoring") or {}
+    gate_output = scoring.get("gate_output")
+    if gate_output is None:
+        return "scoring.gate_output must name the harsh returns output"
+    diagnostics = {d["label"]: d for d in scoring.get("diagnostics") or ()}
+    optimistic = diagnostics.get(OPTIMISTIC_LABEL)
+    if optimistic is None:
+        return f"scoring.diagnostics must declare {OPTIMISTIC_LABEL}"
+    if optimistic["bps_per_turn"] != scoring["bps_per_turn"]:
+        return f"{OPTIMISTIC_LABEL} must use the gate's bps_per_turn"
+    gate_series = _series_kind(scoring.get("series"))
+    if _series_kind(optimistic.get("series")) != gate_series:
+        return f"{OPTIMISTIC_LABEL} must score the gate's series ({gate_series})"
+    required = {p["label"]: p for p in scoring.get("prerequisites") or ()}.get(OPTIMISTIC_LABEL)
+    if required is None or required.get("detects_edge") is not True:
+        return f"scoring.prerequisites must require {OPTIMISTIC_LABEL} with detects_edge: true"
+    if (required["stage"], required["output"]) == (scoring.get("gate_stage"), gate_output):
+        return f"{OPTIMISTIC_LABEL} must come from its own output, not the harsh gate output"
+    return None
 
 
 # The EXAMPLE policy the digest helper prints. Its values are placeholders, so a LOCKED plan

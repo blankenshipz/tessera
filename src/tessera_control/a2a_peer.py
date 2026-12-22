@@ -13,11 +13,15 @@ be read: before the peer store is opened, provenance is drained or the listener 
 
 import argparse
 import asyncio
+import contextlib
+import functools
 import hashlib
 import json
 import logging
 import os
 import re
+import sys
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -30,11 +34,14 @@ from a2a.server.routes.common import ServerCallContextBuilder
 from a2a.server.routes.jsonrpc_routes import create_jsonrpc_routes
 from a2a.types import a2a_pb2 as pb
 from a2a.utils.errors import (
+    A2AError,
+    InternalError,
     InvalidParamsError,
     TaskNotCancelableError,
     TaskNotFoundError,
     UnsupportedOperationError,
 )
+from google.protobuf.json_format import Error as JsonFormatError
 from google.protobuf.json_format import MessageToDict, ParseDict
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
@@ -49,10 +56,17 @@ from .a2a_store import (
 from .agent_credential_guard import (
     AGENT_TOKEN_MISSING,
     AGENT_TOKEN_UNVERIFIED,
+    EXIT_CREDENTIAL_REFUSED,
     AgentCredentialRefused,
     WhoamiEndpoint,
     refuse_owner_credential,
 )
+
+logger = logging.getLogger(__name__)
+
+# How long an accepted request waits for its provenance pass. Well under the enrolled clients'
+# five-second timeout: delivery continues in the background and its records stay durable.
+DELIVERY_WAIT_SECONDS = 2.0
 
 REFERENCE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._/-]{0,199}$")
 IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,200}$")
@@ -70,18 +84,44 @@ BINDING_KEYS = {
 }
 
 
+class AuthorityUnavailable(InternalError):
+    """The control plane gave no usable answer: authority is unknown, not denied."""
+
+    authority_unavailable = True
+
+
+def content_free_errors(method):
+    """Never let the SDK put a raw exception string (paths, names, URLs) in a reply."""
+
+    @functools.wraps(method)
+    async def wrapper(self, params, context):
+        try:
+            return await method(self, params, context)
+        except A2AError:
+            raise
+        except Exception as exc:
+            logger.error("peer request failed (%s)", type(exc).__name__)
+            raise InternalError("peer request failed; outcome unknown") from None
+
+    return wrapper
+
+
 def envelope_from(message):
-    value = MessageToDict(message)
+    try:
+        value = MessageToDict(message)
+    except JsonFormatError as exc:  # Infinity/NaN have no JSON form
+        raise InvalidParamsError("closed reference envelope required") from exc
     if len(value.get("parts", [])) != 1 or set(value["parts"][0]) != {"data"}:
         raise InvalidParamsError("one structured reference part required")
     body = value["parts"][0]["data"]
-    if set(body) not in (
+    if not isinstance(body, dict) or set(body) not in (
         {"operation", "reference", "authority"},
         {"operation", "reference", "authority", "generated"},
     ):
         raise InvalidParamsError("closed reference envelope required")
     if (
-        body["operation"] not in {"submit", "result", "consume"}
+        not isinstance(body["operation"], str)
+        or body["operation"] not in {"submit", "result", "consume"}
         or not isinstance(body["reference"], str)
         or not REFERENCE.fullmatch(body["reference"])
     ):
@@ -136,6 +176,14 @@ class ControlAuthorityVerifier:
         self.config = config
 
     async def __call__(self, identity, fence):
+        try:
+            await self._verify(identity, fence)
+        except A2AError:
+            raise
+        except Exception as exc:  # transport, missing credential or malformed grant reply
+            raise AuthorityUnavailable("delegated authority verification unavailable") from exc
+
+    async def _verify(self, identity, fence):
         config = self.config
         token = os.environ[config["control_token_env"]]
         async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False) as client:
@@ -146,6 +194,8 @@ class ControlAuthorityVerifier:
                     "X-Agent-Destination": config["destination"],
                 },
             )
+        if response.status_code == 429 or response.status_code >= 500:
+            raise AuthorityUnavailable("delegated authority verification unavailable")
         if response.status_code != 200:
             raise InvalidParamsError("delegated authority unavailable")
         grant = response.json()
@@ -201,6 +251,8 @@ class RegisteredGeneratedOutputVerifier:
             async with client.stream(
                 "GET", config["control_url"].rstrip("/") + path, headers=headers, params=params
             ) as response:
+                if response.status_code == 429 or response.status_code >= 500:
+                    raise AuthorityUnavailable("registered public output verification unavailable")
                 if response.status_code != 200:
                     raise InvalidParamsError("registered public output unavailable")
                 data = bytearray()
@@ -389,8 +441,10 @@ class RegisteredGeneratedOutputVerifier:
                 # Never persist or send returned content_base64/body. The central
                 # context route already validates current custody, placement/hash.
                 return dict(pins)
-        except InvalidParamsError:
+        except A2AError:
             raise
+        except httpx.TransportError as exc:
+            raise AuthorityUnavailable("registered public output verification unavailable") from exc
         except Exception as exc:
             raise InvalidParamsError("registered public output verification unavailable") from exc
 
@@ -458,6 +512,13 @@ class PeerHandler(RequestHandler):
         self.generated_verifier = generated_verifier or RegisteredGeneratedOutputVerifier(
             self.config
         )
+        # One worker: slow collectors never occupy the threads that serve ledger calls.
+        self._delivery = ThreadPoolExecutor(max_workers=1, thread_name_prefix="a2a-provenance")
+        self._passes: dict[str, Future] = {}
+
+    def close(self):
+        """Drop queued passes; their records are durable and stay pending."""
+        self._delivery.shutdown(wait=False, cancel_futures=True)
 
     def origin(self, identity):
         if not all(key in self.config for key in ("agent_id", "credential_id", "destination")):
@@ -470,19 +531,41 @@ class PeerHandler(RequestHandler):
         }
 
     async def deliver(self, identity, task):
-        if self.config.get("deliver_provenance"):
+        if not self.config.get("deliver_provenance"):
+            return
+        task_id = task["id"]
+        current = self._passes.get(task_id)
+        # A pass that has not started yet will read the records just committed.
+        if current is None or current.running() or current.done():
             try:
-                await asyncio.to_thread(
-                    drain_peer_outbox,
-                    self.config,
-                    identity,
-                    task["id"],
-                    self.config.get("provenance_drain_limit", 10),
-                )
-            except Exception:
-                # Protocol acceptance stands; local pending completeness remains
-                # truthful even if no secure collector credential is available.
-                pass
+                current = self._delivery.submit(self._delivery_pass, identity, task_id)
+            except RuntimeError:  # shutting down: the records are durable and stay pending
+                return
+            self._passes[task_id] = current
+            current.add_done_callback(functools.partial(self._pass_finished, task_id))
+        # The task is already accepted: a slow collector must not time the sender out.
+        await asyncio.wait({asyncio.wrap_future(current)}, timeout=DELIVERY_WAIT_SECONDS)
+
+    def _pass_finished(self, task_id, future):
+        if self._passes.get(task_id) is future:
+            del self._passes[task_id]
+
+    def _delivery_pass(self, identity, task_id):
+        try:
+            summary = drain_peer_outbox(
+                self.config, identity, task_id, self.config.get("provenance_drain_limit", 10)
+            )
+        except Exception as exc:
+            # Protocol acceptance stands; local pending completeness remains
+            # truthful even if no secure collector credential is available.
+            logger.warning(
+                "provenance delivery failed (%s); records stay pending", type(exc).__name__
+            )
+            return
+        if summary["pending"]:
+            logger.warning(
+                "%d provenance records stay pending for task %s", summary["pending"], task_id
+            )
 
     @staticmethod
     def identity(params, context):
@@ -491,6 +574,7 @@ class PeerHandler(RequestHandler):
             raise TaskNotFoundError("task not found")
         return identity
 
+    @content_free_errors
     async def on_message_send(self, params, context):
         identity = self.identity(params, context)
         if not params.message.message_id or params.message.role != pb.ROLE_USER:
@@ -500,8 +584,11 @@ class PeerHandler(RequestHandler):
             authority_identity = identity
             consumption = envelope["operation"] == "consume"
             if consumption:
-                original = self.store.consumption_task(
-                    identity["tenant"], identity["agent_id"], params.message.task_id
+                original = await asyncio.to_thread(
+                    self.store.consumption_task,
+                    identity["tenant"],
+                    identity["agent_id"],
+                    params.message.task_id,
                 )
                 origin = original["metadata"]["peer_provenance_origin"]
                 if (
@@ -520,7 +607,8 @@ class PeerHandler(RequestHandler):
                     authority_identity, envelope["authority"], envelope["generated"]
                 )
             if consumption:
-                task = self.store.consume(
+                task = await asyncio.to_thread(
+                    self.store.consume,
                     identity["tenant"],
                     identity["agent_id"],
                     params.message.message_id,
@@ -529,7 +617,8 @@ class PeerHandler(RequestHandler):
                     generated_receipt=receipt,
                 )
             else:
-                task = self.store.send(
+                task = await asyncio.to_thread(
+                    self.store.send,
                     identity["tenant"],
                     identity["agent_id"],
                     params.message.message_id,
@@ -551,14 +640,23 @@ class PeerHandler(RequestHandler):
         await self.deliver(delivery_identity, task)
         return ParseDict(task, pb.Task())
 
+    @content_free_errors
     async def on_get_task(self, params, context):
         identity = self.identity(params, context)
         try:
             try:
-                task = self.store.get(identity["tenant"], identity["agent_id"], params.id)
+                task = await asyncio.to_thread(
+                    self.store.get, identity["tenant"], identity["agent_id"], params.id
+                )
+                origin = task["metadata"].get("peer_provenance_origin")
+                if origin and origin["project_id"] != identity["project_id"]:
+                    raise TaskNotFoundError("task not found")
             except PeerNotFound:
-                task = self.store.consumption_task(
-                    identity["tenant"], identity["agent_id"], params.id
+                task = await asyncio.to_thread(
+                    self.store.consumption_task,
+                    identity["tenant"],
+                    identity["agent_id"],
+                    params.id,
                 )
                 if self.origin(identity) != task["metadata"]["peer_provenance_origin"]:
                     raise PeerNotFound("task not found") from None
@@ -570,10 +668,12 @@ class PeerHandler(RequestHandler):
             )
         return ParseDict(task, pb.Task())
 
+    @content_free_errors
     async def on_cancel_task(self, params, context):
         identity = self.identity(params, context)
         try:
-            task = self.store.cancel(
+            task = await asyncio.to_thread(
+                self.store.cancel,
                 identity["tenant"],
                 identity["agent_id"],
                 params.id,
@@ -643,10 +743,15 @@ def peer_control_whoami(config):
         return AgentCredentialRefused(AGENT_TOKEN_UNVERIFIED)
 
 
+def _drop_record(record):
+    return False
+
+
 def create_peer(config, verifier=None, generated_verifier=None):
     # SDK debug/validation logs can contain raw request bodies. This service's
     # durable ledger deliberately records only validated reference envelopes.
-    logging.getLogger("a2a.server.routes.jsonrpc_dispatcher").disabled = True
+    # A filter, not ``disabled``: uvicorn's logging setup runs later and re-enables loggers.
+    logging.getLogger("a2a.server.routes.jsonrpc_dispatcher").addFilter(_drop_record)
     for key in ("public_url", "control_url"):
         require_service_url(config[key])
     card = pb.AgentCard(
@@ -693,9 +798,18 @@ def create_peer(config, verifier=None, generated_verifier=None):
         config,
         generated_verifier,
     )
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            handler.close()
+
     app = Starlette(
         routes=create_agent_card_routes(card)
-        + create_jsonrpc_routes(handler, "/", IdentityContext())
+        + create_jsonrpc_routes(handler, "/", IdentityContext()),
+        lifespan=lifespan,
     )
     return PeerAuthentication(app, config["identities"])
 
@@ -742,9 +856,14 @@ def main(argv=None):
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--deliver-provenance", action="store_true")
     args = parser.parse_args(argv)
-    from tessera_agent.remote_reasoning_store import private_file
+    from tessera_agent.remote_reasoning_store import manager_credentials_dir, private_file
 
-    config = json.loads(private_file(args.config))
+    try:
+        # Under systemd LoadCredential= the profile is a root-owned manager credential.
+        config = json.loads(private_file(args.config, credentials_dir=manager_credentials_dir()))
+    except (OSError, ValueError):
+        print("tessera-a2a-peer: configuration error (config_unreadable)", file=sys.stderr)
+        return EXIT_CREDENTIAL_REFUSED
     if args.command == "drain-outbox":
         if not all((args.task_id, args.sender_id, args.tenant, args.project_id)):
             parser.error("drain-outbox requires --task-id --sender-id --tenant --project-id")

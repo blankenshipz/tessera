@@ -18,8 +18,12 @@ restart; each route and command refuses at use with ``trading_module_disabled`` 
 module is enabled, and a tool set registers nothing while it is not (the plugins do this
 themselves, and the tests here pin it). A plugin that fails to load is
 skipped and listed in :func:`trading_plugin_report`, never fatal. Plugins use only public
-interfaces: ``ResearchDataStore.authorize`` and ``ResearchDataStore.data_config`` on the
-control side, ``ControlClient.research_get`` and ``research_post`` on the MCP side.
+interfaces: on the control side ``ResearchDataStore`` (``authorize``, ``data_config``,
+``storage``, ``database_path``), :func:`configure_for_state`, :func:`open_research_data` and
+:func:`locked_plan_extension` here, and ``sealed_windows.read_ceiling`` (required of any plugin
+read that opens a connector log directly, ADR 0345); on the MCP side
+``ControlClient.research_get`` and ``research_post``. ``tests/test_plugin_public_surface.py``
+pins the modules a Trading package may import and refuses any underscore name.
 
 Trading is optional at three levels. (1) Not installed: no entry point exists, so nothing is
 mounted, listed or added, and core never imports a Trading package. (2) Installed but not
@@ -32,10 +36,13 @@ loaded at all, even when installed and enabled; restart the process to change it
 from __future__ import annotations
 
 import importlib.metadata
+import json
 import logging
 import os
 import weakref
+from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 TRADING_MODULE_ID = "tessera.trading"
@@ -235,3 +242,47 @@ def configure_for_state(state_dir: Any, *, audit_skips: bool = True) -> None:
     from .store import _database_path
 
     configure_modules(database_path=_database_path(state_dir), audit_skips=audit_skips)
+
+
+def open_research_data(state_dir: Any) -> Any:
+    """The instance's ``ResearchDataStore`` for a plugin CLI on the control host: the same
+    ``data_config()``, ``storage()`` (the operator's configured provider, never a silent local
+    fallback) and ``database_path`` the plugin's routes use."""
+    from .research_data_commands import ResearchDataStore
+
+    return ResearchDataStore(Path(state_dir))
+
+
+def locked_plan_extension(
+    database_path: Any, module_id: str = TRADING_MODULE_ID
+) -> Mapping[str, Any] | None:
+    """The module's own extension of the locked plan its instance config names
+    (``experiment_ref``), or None when there is no database or the config names no plan (a
+    ``data_only`` config, say). A readable plan without the module's extension answers ``{}``.
+    Raises ``Conflict(plan_unreadable)`` for a plan that cannot be read (superseded, missing)."""
+    from .research_experiments import check_experiment_binding
+    from .research_module_state import get_state
+    from .research_modules import module_namespace
+    from .store import Conflict, _connect
+
+    path = Path(database_path)
+    if not path.exists():
+        return None
+    connection = _connect(path)
+    try:
+        config = (get_state(connection, module_id) or {}).get("config") or {}
+        ref = config.get("experiment_ref") if isinstance(config, Mapping) else None
+        if not isinstance(ref, str) or "@" not in ref:
+            return None
+        experiment_id, plan_digest = ref.split("@", 1)
+        try:
+            version = check_experiment_binding(connection, experiment_id, plan_digest)
+            extensions = json.loads(version["content_json"]).get("extensions") or {}
+            extension = extensions.get(module_namespace(module_id))
+        except (Conflict, ValueError, TypeError, AttributeError) as error:
+            raise Conflict(
+                f"plan_unreadable: the module's locked plan cannot be read: {error}"
+            ) from None
+    finally:
+        connection.close()
+    return extension if isinstance(extension, Mapping) else {}

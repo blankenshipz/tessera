@@ -9,9 +9,16 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .artifact_limits import LEGACY_INLINE_BYTES
 from .code_approval import refuse_local_transfer
 from .execution import ExecutionStore
-from .snapshot_chunks import chunk_index, is_chunked, read_chunk
+from .snapshot_chunks import (
+    chunk_index,
+    inline_chunk_index,
+    is_chunked,
+    read_chunk,
+    read_inline_chunk,
+)
 from .snapshots import SnapshotStore
 from .store import Conflict, Forbidden, NotFound, StoreError, _connect, _parse_utc, utc_now
 
@@ -19,6 +26,12 @@ from .store import Conflict, Forbidden, NotFound, StoreError, _connect, _parse_u
 class DeliverInputs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     expected_epoch: int = Field(ge=1, le=2**63 - 1)
+
+
+# An inline snapshot up to this size is delivered whole in one response, as always. A larger one
+# (only with TESSERA_MAX_INLINE_SNAPSHOT_BYTES raised) would not fit the worker's response bound
+# once base64 encoded, so it is delivered in the chunked form every current worker accepts.
+WHOLE_DELIVERY_BYTES = LEGACY_INLINE_BYTES
 
 
 class InputDeliveryStore(ExecutionStore):
@@ -62,7 +75,14 @@ class InputDeliveryStore(ExecutionStore):
         snapshot = SnapshotStore._snapshot(connection, worker, grant["snapshot_id"])
         refuse_local_transfer(connection, grant["snapshot_id"])
         verified = SnapshotStore._verify_retained(connection, worker, grant["snapshot_id"])
-        if verified.get("chunked"):
+        chunked = bool(verified.get("chunked"))
+        if chunked or verified["total_bytes"] > WHOLE_DELIVERY_BYTES:
+            manifest = SnapshotStore._response(snapshot)["manifest"]
+            chunks = (
+                chunk_index(connection, snapshot["id"])
+                if chunked
+                else inline_chunk_index(connection, snapshot["id"], manifest["entries"])
+            )
             # ADR 0037: chunked delivery carries an index; bytes come one chunk at a time.
             if expiry <= self._now():
                 raise Conflict("Execution lease expired while preparing input delivery.")
@@ -72,9 +92,9 @@ class InputDeliveryStore(ExecutionStore):
                 "snapshot": {
                     "id": snapshot["id"],
                     "digest": verified["digest"],
-                    "manifest": SnapshotStore._response(snapshot)["manifest"],
+                    "manifest": manifest,
                     "delivery": "chunked",
-                    "chunks": chunk_index(connection, snapshot["id"]),
+                    "chunks": chunks,
                 },
             }
         files = [
@@ -124,12 +144,22 @@ class InputDeliveryStore(ExecutionStore):
             ).fetchone()
             if recovery is None or recovery["state"] != "active":
                 raise Forbidden("Control state is held after restore; input delivery is disabled.")
-            lease, grant, expiry = self._lease_fences(connection, live, lease_id, expected_epoch)
-            refuse_local_transfer(connection, grant["snapshot_id"])
-            if not is_chunked(connection, grant["snapshot_id"]):
-                raise NotFound("Snapshot is not delivered in chunks.")
-            SnapshotStore._verify_retained(connection, live, grant["snapshot_id"])
-            meta, content = read_chunk(connection, grant["snapshot_id"], seq)
+            # The retained bytes are checked below, per storage form: re-hashing a whole inline
+            # snapshot for every chunk would cost its size squared.
+            _lease, grant, expiry = self._lease_fences(
+                connection, live, lease_id, expected_epoch, verify_retained=False
+            )
+            snapshot_id = grant["snapshot_id"]
+            refuse_local_transfer(connection, snapshot_id)
+            if is_chunked(connection, snapshot_id):
+                SnapshotStore._verify_retained(connection, live, snapshot_id)
+                meta, content = read_chunk(connection, snapshot_id, seq)
+            else:
+                row = SnapshotStore._snapshot(connection, live, snapshot_id)
+                manifest = SnapshotStore._response(row)["manifest"]
+                if manifest["total_bytes"] <= WHOLE_DELIVERY_BYTES:
+                    raise NotFound("Snapshot is not delivered in chunks.")
+                meta, content = read_inline_chunk(connection, snapshot_id, manifest["entries"], seq)
             if expiry <= self._now():
                 raise Conflict("Execution lease expired while preparing input delivery.")
             return {

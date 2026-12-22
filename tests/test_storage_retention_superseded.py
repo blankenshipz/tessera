@@ -268,11 +268,22 @@ def test_the_live_shape_converges_on_the_timer_and_then_holds_still(tmp_path, mo
     assert usage(root)[2] == FREE + LIVE[SUPERSEDED][2] + LIVE[FLOOR_B][2] - ESTIMATE
     assert pressed["status"] == "skipped", pressed  # the tick already pruned
 
-    # The following hours: nothing is due (the new backup is recent), the pressure pass has
-    # nothing it may take, and the disk does not change.
+    # Hour 1: nothing is due (the new backup is recent). Real free space is below the threshold
+    # and A verifies beside the newer schema-97 bundle, so the pressure pass releases the
+    # snapshot, alone (ADR 0311 amendment); that brings free space above the threshold.
+    assert usage(root)[2] < THRESHOLD
+    scheduled, pressed = tick(state, root, FIRST_TICK + HOUR, mark + 2, usage)
+    assert scheduled["status"] == "skipped", scheduled
+    assert pressed["status"] == "complete", pressed
+    assert [d["path"] for d in pressed["deleted"]] == [SNAPSHOT]
+    assert {k["name"] for k in pressed["kept_full"]} == {a, FLOOR_A}
+    assert main_series(root) == {a, FLOOR_A} and len(verified_full(root)) == 2
+    assert usage(root)[2] >= THRESHOLD
+
+    # The following hours: the disk does not change.
     settled = set(names(root))
     at = FIRST_TICK
-    for hour in range(1, 24):
+    for hour in range(2, 24):
         at = FIRST_TICK + hour * HOUR
         scheduled, pressed = tick(state, root, at, mark + 1 + hour, usage)
         assert scheduled["status"] == "skipped", (hour, scheduled)
@@ -286,7 +297,7 @@ def test_the_live_shape_converges_on_the_timer_and_then_holds_still(tmp_path, mo
     assert second["status"] == "complete", second
     assert second["room_prune"] is None and second["backup"]["verified"] is True
     b = second["backup"]["name"]
-    assert main_series(root) == {SNAPSHOT, a, b, FLOOR_A}
+    assert main_series(root) == {a, b, FLOOR_A}
     assert pressed.get("deleted", []) == []
 
     # Day 3: the last schema-97 full bundle goes for room (the existing strict release); the
@@ -303,15 +314,15 @@ def test_the_live_shape_converges_on_the_timer_and_then_holds_still(tmp_path, mo
         assert FLOOR_A not in names(root)
         current = set(autos(root))
         assert result["backup"]["name"] in current and max(before) in current
-        assert len(verified_full(root)) >= 2 and SNAPSHOT in names(root)
+        assert len(verified_full(root)) >= 2
         steady.add(len(current))
         for hour in range(1, 4):  # no thrash between the daily backups
             quiet = set(names(root))
             scheduled, pressed = tick(state, root, at + hour * HOUR, mark + 100 * day + hour, usage)
             assert scheduled["status"] == "skipped", (day, hour, scheduled)
             assert pressed.get("deleted", []) == [] and set(names(root)) == quiet
-    assert steady == {2}  # the two newest current-schema backups, plus the rollback point
-    assert main_series(root) == {SNAPSHOT, *autos(root)}
+    assert steady == {2}  # the two newest current-schema backups
+    assert main_series(root) == set(autos(root))
     assert {EXTRA_NEW, EXTRA_OLD} <= set(names(root))
     # every deletion was made under a listed plan: each apply receipt's digest is its plan's
     for path in sorted((state / RECEIPT_DIR).glob("*.json")):

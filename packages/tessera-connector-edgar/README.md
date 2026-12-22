@@ -23,7 +23,9 @@ write_cut(
 
 **SEC fair access.** The SEC requires a User-Agent that names you and gives a contact email,
 and at most 10 requests per second. The connector refuses a User-Agent without an email and
-spaces requests at least 0.1 s apart (0.12 s by default). See
+spaces requests at least 0.1 s apart (0.12 s by default), shared by every connector in the
+process that calls a `sec.gov` host. Transport errors and HTTP 408, 429 and 5xx (500, 502, 503,
+504) are retried a few times with backoff; a 403 is not. See
 <https://www.sec.gov/os/accessing-edgar-data>.
 
 **Point in time.** Each fact becomes one dated row keyed by
@@ -34,6 +36,12 @@ filing that restates a value appends a new release; the earlier one is closed, n
 The `accn`, `form`, `fy` and `fp` of the filing are kept as row attributes. The company-facts
 `frame` tag is **not** kept (connector version 2): SEC assigns a frame to the one fact per
 period that was filed last, so on an early row it would carry knowledge from a later filing.
+
+**Failures.** A request is tried three times on a transport error or HTTP 429, 500, 502, 503 or
+504, with backoff and a numeric `Retry-After` up to 60 s. HTTP 404 for one CIK means the SEC has
+no company-facts file for it: the CIK is listed in the report's `skipped` and the run goes on.
+When two filings of one day give a fact different values, the higher accession number (compared
+as text) is the value and the report says `source_values_conflict_at_one_time`.
 
 **Filing lists.** `EdgarSubmissionsConnector` (`edgar.submissions`, version 2) writes one
 `edgar.filing` row per filing and keeps `acceptanceDateTime` and `reportDate` as the row
@@ -46,7 +54,8 @@ attributes `acceptance_datetime` and `report_date`. Operator settings choose the
 
 Both are capped at the download time and recorded in `public_config`. A policy applies to
 rows as they are first written: switching an existing log to another policy does not restamp
-its rows (the earlier `known_at` deduplicates as unchanged), so start a fresh log for it. Older submission pages
+its rows (a filing whose `known_at` becomes earlier gets a second release at that time beside
+the first; one whose `known_at` becomes later is unchanged), so start a fresh log for it. Older submission pages
 are never dropped silently: a CIK listing more older pages than the request's
 `max_older_pages` (default 20, at most 200) halts the run before any older page is read, and
 each main file yields an `edgar.filing_pages` row `{"expected": N, "read": M}` known at

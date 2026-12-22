@@ -9,6 +9,7 @@ import re
 from dataclasses import asdict
 from pathlib import Path
 
+from .input_limits import inline_limit_note
 from .snapshots import MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_FILES, SnapshotStore
 from .store import StoreError
 from .workspace import (
@@ -56,6 +57,7 @@ def run_workspace(arguments: argparse.Namespace) -> int:
             max_files=MAX_SNAPSHOT_FILES,
             max_file_bytes=MAX_SNAPSHOT_BYTES,
             max_total_bytes=MAX_SNAPSHOT_BYTES,
+            limit_note=inline_limit_note(MAX_SNAPSHOT_BYTES),
         )
         result = {
             "inventory": asdict(inventory),
@@ -75,7 +77,13 @@ def run_workspace(arguments: argparse.Namespace) -> int:
                 raise StoreError("The selected source root must not contain control-plane state.")
             # Validate project scope before reading any selected source file.
             store.get_project(actor, arguments.project_id)
-            capture = capture_workspace(str(arguments.root))
+            capture = capture_workspace(
+                str(arguments.root),
+                max_files=MAX_SNAPSHOT_FILES,
+                max_file_bytes=MAX_SNAPSHOT_BYTES,
+                max_total_bytes=MAX_SNAPSHOT_BYTES,
+                limit_note=inline_limit_note(MAX_SNAPSHOT_BYTES),
+            )
             _, result = store.adopt_snapshot(
                 actor,
                 arguments.project_id,

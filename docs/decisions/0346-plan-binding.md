@@ -1,8 +1,8 @@
-# NNNN — Plan binding: pinned inputs, named output, score ordinal, seal before lock
+# 0346 — Plan binding: pinned inputs, named output, score ordinal, seal before lock
 
 ## Status
 
-Draft. The number is a placeholder and is assigned when the change lands. It builds on the
+Accepted; implemented. It builds on the
 experiments and attempt ledger ADRs (0194, 0341) and the Trading module
 (`docs/trading-module-v1.md`). It adds no schema migration.
 
@@ -29,8 +29,8 @@ at scoring.
    scores under the same plan digest) and `plan_not_first`. It is derived from the append-only
    score rows in the insert's transaction, so no migration is needed, and it is kept outside
    `result_digest`, so unchanged inputs keep the same result digest. Diagnostics do not count.
-   A separate record of gate computes that were attempted but not stored would need a
-   migration; it is deferred.
+   Gate computes that were attempted but not stored are recorded separately, in the
+   append-only table of [ADR 0344](0344-gate-compute-record-and-score-prerequisites.md).
 4. **Seal before lock.** Enabling the module refuses a LOCKED plan whose
    `sealed_holdout.snapshot` is null (`plan_holdout_not_sealed`) unless the plan states
    `sealed_holdout.seal_waiver`, a reason that excludes a snapshot and seals nothing. The check

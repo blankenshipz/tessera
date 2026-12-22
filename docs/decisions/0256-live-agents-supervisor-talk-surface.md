@@ -6,6 +6,8 @@ Accepted. Builds on [ADR 0201](0201-agent-tool-registry.md) (the agent tool regi
 permission tiers), [ADR 0203](0203-agent-loop-runtime.md) (the agent loop, its append-only run
 log, owner questions and kill switches) and [ADR 0254](0254-configurable-route-limits.md)
 (layered concurrency limits). The one-shot `tessera-reasoning.service` path is unchanged.
+Amended by [ADR 0353](0353-delegated-approver-service.md): a separate service, not this
+supervisor, asks for delegated approvals.
 
 ## Context
 
@@ -26,14 +28,32 @@ alive without ever rerunning a run that has ended.
    owner-only policy (`<agent>.policy.json`). Each run is an ordinary ADR 0203 loop run.
    - **A wake starts a new run identity** (`<agent>.<UTC stamp>.w<n>`), minted once in the
      host's book and checked unused before it starts. Wakes are: an owner message; an owner
-     answer whose run has already closed; a campaign of the agent's proposal log reaching
-     `finished` or `failed`; a schedule tick (default every 6 hours since the last wake).
+     answer whose run has already closed; a campaign of the agent's proposal log being approved,
+     blocked, or ending (finished, failed, stopped or cancelled), once per transition, with its
+     status, stop reason and stage counts; a schedule tick (default every 6 hours since the last
+     wake; a profile sets `schedule_hours` or `schedule_minutes`, not both).
+   - **A run may wait for its own campaign.** `wait_for_campaign` parks the run
+     `waiting_campaign`; the same run resumes when the campaign reaches a watched status or the
+     wait's deadline passes. The deadline is at most an hour and is cut to the run time left,
+     and the wait counts as run time. A pending wake only about campaigns that parked runs
+     await is held; it is dropped once a resumed run's model has seen the campaign's status,
+     and otherwise starts a run. The tool is the hosted loop's own: it is offered without a
+     profile entry to a root run whose allowlist holds `tessera_get_campaign`, reads through
+     that tool under the agent's policy, refuses another principal's campaign
+     (`not_own_campaign`), and is pinned in the run spec, not in the tool catalog.
    - **A `waiting_owner` run resumes.** An answer to an open run's question is observed by that
      run, as are its stop, kill or expiry. A run that crashed resumes from its log.
    - **A closed run is never rerun.** The supervisor only drives a run that is not terminal; a
      terminal run is never started or driven again.
    - **Wakes merge.** A wake that arrives while a run is running, or while the agent is paused
      or killed, joins one pending wake, which starts when the agent may run again.
+   - **A quiet host.** A report is sent when the status, the log or a proposal changed, and
+     otherwise once a minute; its idempotency key carries an increasing sequence. After repeated
+     failures to read the inbox, or to report, that agent's retries back off from the poll
+     interval to at most 60 s until one succeeds.
+   - **Harness trips are not science.** The status (`last_run_outcome`), the log and the host's
+     output add a `harness_code` to a run the harness ended: `harness_stuck`, `harness_budget`
+     (steps, money or time) or `control_unreachable`. The run's own state and code are unchanged.
    - **Controls.** The global kill (the local marker file or the project kill flag), the
      ordinary per-run stop and the per-agent pause flag are honoured: while killed or paused
      nothing starts and nothing resumes. Open runs are driven once so each logs how it ended,
@@ -145,7 +165,7 @@ alive without ever rerunning a run that has ended.
   `auto_approve.max_campaign_cents`. The agent itself never approves: its own campaign is
   refused `self_approval`, and the approve tool cannot be in its profile. Without a delegation
   every campaign waits for the owner. This supervisor does not run a separate delegated
-  approver.
+  approver; `tessera-approver.service` is one (ADR 0353).
 - **No control-plane schema migration.** The talk surface is events in the existing `events`
   table; the schema version is unchanged. The proposal log, the agent's model spend and the
   supervisor's wakes, cursors and report marks are tables in the agent host's private

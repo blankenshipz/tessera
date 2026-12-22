@@ -57,8 +57,16 @@ release numbering, verified on open, so an edited, dropped or reordered line is 
 - an observation equal to what was visible at its `known_at` is unchanged and not written;
 - the same `known_at` with a different value is a *revision in place*: re-stamped to the
   ingest time and reported;
-- a `known_at` earlier than a recorded release of the key is a *late arrival*: re-stamped by
-  default (`keep_source` keeps it and still reports it);
+- a `known_at` earlier than a recorded release of the key is a *late arrival*. `ingest` keeps
+  its source time for a `source`-basis connector (`keep_source`), so it fills in history and
+  never replaces a newer release, and re-stamps it for a `retrieved` one (`restamp`, also the
+  default of `DatedRowLog.plan`). A caller's explicit `late_arrival` wins;
+- with `keep_source`, several values one batch gives a key at one `known_at` are a conflict in
+  the source, not a revision over time: all are kept at that time, ordered by attributes (for
+  EDGAR the accession number, compared as text) and then payload sha256, and the last is the
+  value. A row re-stamped as a revision in place records the source's own time in the
+  attribute `source_known_at`; if it would hide a release with a later source time, that
+  release is appended again at the same moment;
 - `recorded_at` may not go backwards.
 
 **Reads.** `as_of(T)` returns, per key, the latest release with `known_at <= T`, and computes
@@ -120,7 +128,14 @@ by `as_of`, which was not knowable before `as_of`.
 `ingest` stamps every payload from the kit clock, keeps the raw bytes in `RawCustody` (content
 addressed, with an append-only index) before parsing, stamps `known_at`, and appends the batch
 atomically. Any fetch, normalize or validation failure halts with no rows written and an
-`ingests.jsonl` journal entry. `full_file=True` diffs against what the log shows for that
+`ingests.jsonl` journal entry. Payloads go to custody one by one as they arrive, so those
+downloaded before a failure are kept. The EDGAR and FRED adapters make three attempts
+(`VENDOR_RETRY`) on transport errors and HTTP 408, 429, 500, 502, 503 and 504, with exponential
+backoff and a `Retry-After` up to 60 s (a longer one ends the retries).
+`request_with_retry` offers the same bounds to an adapter that does its own spacing (without
+408 and the date form of `Retry-After`). `FetchContext.skip` reports an item
+the vendor has nothing for (EDGAR company facts answers 404 for a CIK that never filed XBRL)
+in the report's `skipped` list without halting. `full_file=True` diffs against what the log shows for that
 connector and reports vanished keys and the share of past values that changed;
 `revision_incident_threshold` turns a large share into a data incident. Vanished keys are
 reported, never retracted automatically. Connectors are discovered from the
@@ -164,7 +179,18 @@ reflects the vendor's current tagging. Tests use synthetic data.
 on `<log>.lock` and reloads before it plans and writes, so two processes cannot fork the chain;
 a plan made before another writer appended is refused (`planned_head`). An ingest journals a
 `started` entry (with the log head before and after) under that lock before it writes, so an
-interrupted ingest is visible (`interrupted_ingests`). `write_cut` needs a new or empty
+interrupted ingest is visible (`interrupted_ingests`). A failed append is cut back to the size
+before it, and `halted_no_rows_written` is reported only once that size is confirmed
+(otherwise `append_rollback_failed_log_state_unknown`). Under the writer lock, a last line
+without its newline is finished when it verifies and dropped when it is torn; readers leave
+the file alone and skip a torn last line. `recover_log`, run by each ingest and before a cut,
+then drops the rows of a batch whose writer died part way: the newest `started` entry has no
+report, its `log_head_after` is not in the log and every row after `log_head_before` is that
+batch's. Repairs are journaled (`torn_tail_repaired`, `partial_batch_rolled_back`). Journal
+lines that cannot be read are skipped and reported by each ingest as
+`journal_unreadable_lines`; when one follows the newest readable `started` entry it may hide a
+newer batch, so nothing is rolled back. Every
+other damage, a newline-terminated bad last line included, stays `LogTampered`. `write_cut` needs a new or empty
 directory. A dated-rows file listed in a snapshot manifest but not stored inline (chunked,
 over 16 MiB) is refused with `dated_rows_invalid`, not read as undeclared.
 
@@ -177,10 +203,14 @@ every decision must name). Agent scopes are `data:read` and `data:propose`.
 |---|---|---|---|
 | list connectors (id, version, licence label, `known_at` basis, request schema, limits, secret *names*) | `GET /data/connectors` | `tessera_data_connectors` | `connectors` |
 | list / read requests | `GET /data/requests`, `GET /data/requests/{id}` | `tessera_data_requests`, `tessera_data_request` | `requests`, `request` |
-| ingest journal (with interrupted ingests) | `GET /data/journal/{connector}` | `tessera_data_journal` | `journal` |
+| ingest journal (with interrupted ingests and dry runs) | `GET /data/journal/{connector}` | `tessera_data_journal` | `journal` |
 | verify the log chain | `GET /data/logs/{connector}/verify` | `tessera_data_verify_log` | `verify` |
 | propose an ingest | `POST /data/ingests` | `tessera_data_propose_ingest` | `propose-ingest` |
 | run an ingest (owner) | `POST /data/ingests/{id}/run` | none | `run` |
+| validate an ingest, writing no row (owner) | `POST /data/connectors/{connector}/validate` | none | `validate` |
+| replay a download from custody (owner) | `POST /data/connectors/{connector}/replay` | none | `replay` |
+| copy a connector's log and custody, or one executed cut, to the storage again (owner) | `POST /data/connectors/{connector}/resync` | none | `resync [--cut]` |
+| clear stale `running` requests (owner) | `POST /data/requests/clear-stale` | none | `clear-stale` |
 | propose a cut | `POST /data/cuts` | `tessera_data_propose_cut` | `propose-cut` |
 | execute a cut (owner) | `POST /data/cuts/{id}/execute` | none | `execute` |
 | export a cut's files | `GET /data/cuts/{id}/export` | `tessera_data_cut_export` | `export` |
@@ -194,16 +224,66 @@ window days, cost per run), narrowed by the operator's `research-data.json` (mod
 state directory; lists each runnable connector, its settings and limits, a
 `daily_cost_cents_max` that defaults to 0, and `secrets: {name: "credential-ref:…"}`). Secret
 values live in `research-data-secrets/` (0700/0600), are resolved only at run time, and are
-redacted from errors; a request or a payload reference that contains one is refused. No SQLite
+redacted from errors; a request or a payload reference that contains one is refused. Runs per
+day are checked twice. The operator's limit counts succeeded and running runs only. The
+connector's declared limit protects the vendor, so it also counts failed runs, except one whose
+report has `vendor_response_received: false`; `null` (the connector does not count responses)
+and older reports count. No SQLite
 write transaction is held while a connector downloads or a cut is written. Rows, logs, raw
 custody and cuts are files under the operator's `data_root`, behind the small
 `DatedDataStorage` interface (`dated_data_store.LocalDatedDataStorage`), so the platform
 storage layer can replace them later; nothing here writes to project artifacts or remote
 buckets.
 
+**Connector operations.** `validate` runs the fetch, `normalize`, every row check and the
+append plan, and writes no row. It makes no request record and spends no daily run, but a
+declared cost is recorded in its audit event and counts towards `daily_cost_cents_max`, because
+the vendor was called. Its payloads are kept in custody with a `validated` journal entry, so the
+same bytes can be written later.
+
+`replay` runs the installed connector's `normalize` over an earlier complete download, from an
+ingest or a validation, halted or not. It never calls `fetch`, costs nothing and spends no
+daily run. It is recorded as an ingest request whose `request.replay_of` names the download.
+Rows keep the `known_at` the download's own ingest would have given them; `recorded_at` is the
+replay:
+
+- `late_arrival` defaults by basis, as in `ingest`. For a `source` connector (`keep_source`) a
+  late arrival is filed at its source time and never replaces a newer release;
+- with `restamp`, a late arrival is judged against the releases recorded before the download and
+  re-stamped to the download's `retrieved_at`, so a replay cannot change as-of reads before the
+  download. A release recorded after the download does not make a row late: the row keeps its own
+  time and fills in history (still reported as a late arrival);
+- a value that differs from one recorded for the same `known_at`, or from what this same
+  download already recorded, is a revision in place, re-stamped to the replay like any other.
+
+A replay halts rather than put an older value over one a later download recorded. Downloads journaled before this change do
+not say they are complete and cannot be replayed.
+
+`resync` never calls the vendor. It first repairs what a killed ingest left in the local log
+(`recover_log`), so part of a batch is never copied. With a cut id it publishes the local files of a succeeded cut
+whose publication failed, after checking them against the recorded manifest and repeating the
+sealed-window check, and records the new `storage_sync` in the cut request.
+
+A cleared run is a failed one: it frees the operator's daily run and still counts towards the
+connector's declared limit. `clear-stale`
+marks `running` requests older than `max_age_seconds` (an hour by default), or one named request,
+`failed` with `cleared_stale_running`, and never one the service is executing.
+`suggested_next_window` in the connector list is the inclusive window after the furthest day a
+succeeded ingest reached, through today and within the window limit. It is per connector: it
+does not know that two requests asked for different series or tickers.
+
+A halted batch names the row (1-based), its key and the actual and allowed lengths. Secret
+files are checked before a run is marked or a vendor called (`connector_secret_unavailable`
+names the connector and the file), and `deploy-check` reports them as
+`config.connector_secrets` without reading a value.
+
+`tessera_control.connector_http` holds the shared request spacing (per host, across the
+connectors of one process, not across processes) and the bounded retry of transport errors and
+HTTP 408, 429, 500, 502, 503 and 504, with both forms of `Retry-After` capped at 60 seconds
+(or, with `stop_beyond_cap`, a longer one ending the retries).
 
 Sealed windows by date ([ADR 0345](0345-sealed-window-by-date.md)) narrow the cut routes: for
-a connector a locked plan's sealed window names, proposing, executing and exporting a cut (and
+a connector a locked plan's sealed window names, proposing, executing, exporting and republishing (`resync --cut`) a cut (and
 its availability read) refuse with `sealed_window_refused` unless the cut is an `as_of_cut`
 whose `event_bound` is before the window or whose `event_floor` is after it; every
 `log_export` of that connector refuses; unreadable windows refuse every cut of every connector
@@ -219,9 +299,12 @@ whose `event_bound` is before the window or whose `event_floor` is after it; eve
   an input known to be later than `as_of` or the fold's train end.
 - Availability is still read only from inline snapshot files: cut smaller or per fold.
 - The kit trusts a `source`-basis connector's publication time for a key's first release.
-  Late arrivals and in-place revisions are re-stamped by default.
-- A run whose process dies stays `running`; the journal's `started` entry shows it. Clearing
-  it is an owner step not built yet.
+  In-place revisions are re-stamped; late arrivals are too for a `retrieved` connector.
+- A log written before late arrivals kept their source time is not rewritten: an older value it
+  re-stamped as the newest stays visible. Ingest into a fresh log to correct it.
+- A run whose process dies stays `running` and holds its daily run until the owner clears it
+  (`clear-stale`). The journal's `started` entry shows whether its rows were written; clearing
+  the request changes no row.
 - Not built here: server-held log custody (D-5), a delegated rule for running ingests, a
   scheduled ingest runner, a dated entity master, coverage audits, and EDGAR acceptance times
   from the submissions API.

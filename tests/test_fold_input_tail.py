@@ -126,7 +126,7 @@ def test_last_test_session_bar_is_refused_at_a_standard_time_fold_end(env, tmp_p
     check_spec_availability(_fold_db(env, _cut(tmp_path, june, june_end, "jun_end"), **folds), spec)
 
 
-# A plan-declared test-input tail (docs/decisions/event-bounded-cuts-and-test-input-tail.md).
+# A plan-declared test-input tail (docs/decisions/0348-event-bounded-cuts-and-test-input-tail.md).
 
 CALENDAR = [
     "2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18",

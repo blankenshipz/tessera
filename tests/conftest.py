@@ -18,9 +18,21 @@ import pytest
 from tessera_control.approval_trust import AUTOMATION_KEY
 from tessera_control.store import Store
 
+# Off by default: a schema version raised without its migration must fail the suite, not be
+# papered over. Set to 1 only while working on a change stacked on migrations not merged yet.
+BRIDGE_ENV = "TESSERA_ALLOW_UNLANDED_MIGRATION_BRIDGE"
+
+
+def _bridge_allowed() -> bool:
+    return os.environ.get(BRIDGE_ENV) == "1"
+
 
 def _bridge_unlanded_migrations() -> None:
     """Pass-through steps for schema versions whose migrations live on changes not merged yet.
+
+    Does nothing unless ``TESSERA_ALLOW_UNLANDED_MIGRATION_BRIDGE=1``. Even then it cannot mask
+    a gap in the source: ``tessera_control.migrations`` checks its own chain at import, before
+    this can run. It only fills versions a test session adds after the import.
 
     A change that owns a reserved schema number above the base's latest cannot migrate an old
     database on its own: the versions in between belong to other changes. Until they land, tests
@@ -29,6 +41,8 @@ def _bridge_unlanded_migrations() -> None:
     and this does nothing once the chain has no gap. Tests only; the product code has no such
     shim.
     """
+    if not _bridge_allowed():
+        return
     from tessera_control import migrations
 
     def bump(target):
@@ -182,13 +196,16 @@ def _campaign_providers_default():
 
 @pytest.fixture(autouse=True)
 def _stand_in_for_unlanded_schema_versions(monkeypatch):
-    """Tests only: a version this tree skips is bridged by a no-op advance.
+    """Tests only: a version this tree skips is bridged by a no-op advance, when
+    ``TESSERA_ALLOW_UNLANDED_MIGRATION_BRIDGE=1`` (see ``_bridge_unlanded_migrations``).
 
     Schema versions are reserved by the number allocator ahead of the merges that bring their
     migrations (80 and 81 here). Production code never skips a version: a database at 79 is
     refused as unsupported until those migrations are registered. This fixture lets the
     migration tests walk the chain in the meantime, and does nothing once every version below
     the latest has a real migration."""
+    if not _bridge_allowed():
+        return
     from tessera_control import migrations
 
     def advance(next_version):

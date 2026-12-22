@@ -9,6 +9,10 @@ Permissions reuse the data API's: ``data:read`` agents read, ``data:propose`` ag
 propose and withdraw their own proposals, and only the instance owner (``human_session`` or
 the labelled root owner credential) runs a build, approves a policy, resolves a review item
 or rejects a proposal. Reads take ``as_of_cursor`` and answer with ``cursor``.
+
+A plan-sealed window (ADR 0345) binds every caller, the owner included: a read dated on or
+after its first day is refused (``sealed_window_refused``) and every other read is clamped to
+facts dated before it (``clamped_by_sealed_window`` in the answer).
 """
 
 from __future__ import annotations
@@ -37,6 +41,7 @@ from .service import (
     SecmasterService,
     flagged,
     locked_plan_pin,
+    sealed_ceiling,
 )
 
 PREFIX = "/trading/data/secmaster"
@@ -74,6 +79,9 @@ CONFLICT_CODES: dict[str, str] = {
     "proposal_not_yours": "only the proposer withdraws a proposal",
     "idempotency_key_reused": "the key was used for a different proposal",
     "review_not_recorded": "the decision could not be written to the review log",
+    "sealed_window_refused": "the read is dated on or after the first day a locked plan seals for "
+    "the security master's sources",
+    "plan_seal_unreadable": "the sealed windows cannot be read, so every dated read is refused",
     CURSOR_MOVED: "the data state changed since as_of_cursor; read again without it",
     CURSOR_UNSTABLE: "the data state kept changing during the read; retry",
 }
@@ -189,6 +197,7 @@ def _service(store) -> SecmasterService:
         store.storage(),
         settings=settings,
         plan_pin=lambda: locked_plan_pin(store.database_path),
+        ceiling=lambda: sealed_ceiling(store.database_path),
     )
 
 
@@ -209,13 +218,16 @@ def _read(store, actor, read, as_of_cursor):
     return flagged(pinned_read(service.revision, lambda: _call(read, service), as_of_cursor))
 
 
-_READS = _conflicts(
+_READ_CODES = (
     "trading_module_disabled",
     "data_not_configured",
     "data_config_invalid",
     CURSOR_MOVED,
     CURSOR_UNSTABLE,
 )
+_READS = _conflicts(*_READ_CODES)  # no dated fact: policies and proposals
+_DATED_READS = _conflicts(*_READ_CODES, "plan_seal_unreadable")  # clamped, never dated
+_DAY_READS = _conflicts(*_READ_CODES, "plan_seal_unreadable", "sealed_window_refused")
 _DECIDE = (
     "trading_module_disabled",
     "proposal_not_pending",
@@ -236,12 +248,12 @@ def build_router() -> APIRouter:
         dependencies=[Depends(external_actor), Depends(_gate)],
     )
 
-    @router.get("/status", response_model=ReadOut, responses=_READS)
+    @router.get("/status", response_model=ReadOut, responses=_DATED_READS)
     def status(actor: Actor, store: Store, as_of_cursor: AsOfCursor = None):
         """Log heads, the current final-return policy, coverage and pending proposals."""
         return _read(store, actor, lambda s: s.status(), as_of_cursor)
 
-    @router.get("/universe", response_model=ReadOut, responses=_READS)
+    @router.get("/universe", response_model=ReadOut, responses=_DAY_READS)
     def universe(
         actor: Actor,
         store: Store,
@@ -252,7 +264,7 @@ def build_router() -> APIRouter:
         """Securities listed on ``on`` (dead ones included), using facts known at ``as_of``."""
         return _read(store, actor, lambda s: s.universe(on, as_of), as_of_cursor)
 
-    @router.get("/resolve", response_model=ReadOut, responses=_READS)
+    @router.get("/resolve", response_model=ReadOut, responses=_DAY_READS)
     def resolve(
         actor: Actor,
         store: Store,
@@ -264,7 +276,7 @@ def build_router() -> APIRouter:
         """Who held ``ticker`` on ``on``. A recycled symbol resolves to the holder then."""
         return _read(store, actor, lambda s: s.resolve(ticker, on, as_of), as_of_cursor)
 
-    @router.get("/securities/{security_id}", response_model=ReadOut, responses=_READS)
+    @router.get("/securities/{security_id}", response_model=ReadOut, responses=_DATED_READS)
     def security(
         security_id: SecurityId,
         actor: Actor,
@@ -288,6 +300,7 @@ def build_router() -> APIRouter:
             "policy_is_resolver_default",
             "accept_assumed_not_planned",
             "plan_unreadable",
+            "plan_seal_unreadable",
             CURSOR_MOVED,
             CURSOR_UNSTABLE,
         ),
@@ -315,14 +328,14 @@ def build_router() -> APIRouter:
             as_of_cursor,
         )
 
-    @router.get("/audit", response_model=ReadOut, responses=_READS)
+    @router.get("/audit", response_model=ReadOut, responses=_DATED_READS)
     def audit(
         actor: Actor, store: Store, as_of: Instant | None = None, as_of_cursor: AsOfCursor = None
     ):
         """Coverage: classified delistings, mergers with terms, unmatched, EDGAR-only."""
         return _read(store, actor, lambda s: s.audit(as_of), as_of_cursor)
 
-    @router.get("/review", response_model=ReadOut, responses=_READS)
+    @router.get("/review", response_model=ReadOut, responses=_DATED_READS)
     def review(
         actor: Actor, store: Store, as_of: Instant | None = None, as_of_cursor: AsOfCursor = None
     ):

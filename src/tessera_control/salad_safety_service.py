@@ -47,6 +47,7 @@ from .remote_execution_models import (
     derived_salad_argv,
     route_window_limit,
 )
+from .route_width import UNSHARED_BUDGET_WIDTH_MAX, request_budget_report
 from .salad_call_stats import SaladCallStats, stale_resend
 from .salad_custody import CustodyBinding, SaladCustody, private_database
 from .salad_events import empty_record
@@ -87,6 +88,7 @@ from .salad_limiter import (
     validate_requests_per_minute,
 )
 from .salad_presend import PRESEND_DETAILS
+from .salad_request_ledger import RequestLedger, ledger_path
 from .salad_secret_files import PrivateFileSecretResolver
 from .salad_workload_contract import (
     INPUT_RANGE_BYTES,
@@ -434,6 +436,46 @@ def unseen_run_gap_seconds(frames):
     return UNSEEN_RUN_GAP_SECONDS + (frames - 1) * EXTRA_FRAME_PASS_SECONDS
 
 
+# ADR 0349: concurrent frame reads (``frame_read_concurrency``, 1..8, default 1: the serial pass
+# above). A pass takes its frames in batches of that many. For each batch the loop thread first
+# accounts and prices every frame and decides which are polled, then the polls' provider reads
+# (EXTRA_FRAME_BATCH_REQUESTS each, one after the other) run side by side on short-lived threads,
+# then the loop thread alone judges and stops frame by frame. So a frame's own serial share is
+# its price read plus the stop, the close check or the probe's two reads
+# (EXTRA_FRAME_SERIAL_REQUESTS), and each batch adds one frame's reads, whatever its size.
+# The pinned seconds split EXTRA_FRAME_PASS_SECONDS, so one frame per batch is the serial gap.
+FRAME_READ_CONCURRENCY_LIMIT = 8
+EXTRA_FRAME_SERIAL_REQUESTS = 3
+EXTRA_FRAME_BATCH_REQUESTS = 2
+EXTRA_FRAME_SERIAL_SECONDS = 8.0
+EXTRA_FRAME_BATCH_SECONDS = 8.0
+# The loop thread waits this long for a batch: the bound one read's own ``alarm_budget`` has.
+FRAME_READ_WAIT_SECONDS = 6.0
+assert EXTRA_FRAME_SERIAL_REQUESTS + EXTRA_FRAME_BATCH_REQUESTS == EXTRA_FRAME_PASS_REQUESTS
+assert EXTRA_FRAME_SERIAL_SECONDS + EXTRA_FRAME_BATCH_SECONDS == EXTRA_FRAME_PASS_SECONDS
+assert EXTRA_FRAME_SERIAL_REQUESTS * PROVIDER_READ_SECONDS <= EXTRA_FRAME_SERIAL_SECONDS
+assert EXTRA_FRAME_BATCH_REQUESTS * PROVIDER_READ_SECONDS <= FRAME_READ_WAIT_SECONDS
+assert FRAME_READ_WAIT_SECONDS <= EXTRA_FRAME_BATCH_SECONDS
+
+
+def effective_read_concurrency(frames, read_concurrency):
+    """Frames read side by side: the setting above ORIGINAL_MAX_OPEN_BILLABLE_FRAMES frames,
+    else 1. Up to four frames the pass, its gap and its charge stay exactly the serial ones."""
+    return 1 if frames <= ORIGINAL_MAX_OPEN_BILLABLE_FRAMES else min(read_concurrency, frames)
+
+
+def concurrent_run_gap_seconds(frames, read_concurrency=1):
+    """``unseen_run_gap_seconds`` for a guardian that reads ``read_concurrency`` frames at once:
+    each further frame adds its serial share and each further batch one frame's reads. With a
+    concurrency of 1 it is exactly the serial gap."""
+    batches = math.ceil(frames / effective_read_concurrency(frames, read_concurrency))
+    return (
+        UNSEEN_RUN_GAP_SECONDS
+        + (frames - 1) * EXTRA_FRAME_SERIAL_SECONDS
+        + (batches - 1) * EXTRA_FRAME_BATCH_SECONDS
+    )
+
+
 assert unseen_run_gap_seconds(1) == UNSEEN_RUN_GAP_SECONDS
 for _frames in range(1, MAX_OPEN_BILLABLE_FRAMES_LIMIT + 1):
     assert (
@@ -446,7 +488,15 @@ for _frames in range(1, MAX_OPEN_BILLABLE_FRAMES_LIMIT + 1):
     )
     # The guardian's post-start read retry never outlasts the gap admission charges.
     assert POSTSTART_READ_WINDOW_SECONDS <= unseen_run_gap_seconds(_frames)
-del _frames
+    # Concurrent reads never admit a longer gap than the serial pass, and one at a time is it.
+    assert concurrent_run_gap_seconds(_frames) == unseen_run_gap_seconds(_frames)
+    for _reads in range(1, FRAME_READ_CONCURRENCY_LIMIT + 1):
+        assert (
+            UNSEEN_RUN_GAP_SECONDS
+            <= concurrent_run_gap_seconds(_frames, _reads)
+            <= unseen_run_gap_seconds(_frames)
+        )
+del _frames, _reads
 
 
 def log_unclosed_refusal(error, channel):
@@ -797,26 +847,32 @@ def liveness_bound_max_seconds(frames):
 LIVENESS_BOUND_CEILING_SECONDS = liveness_bound_max_seconds(MAX_OPEN_BILLABLE_FRAMES_LIMIT)
 
 
-def frame_tick_interval_seconds(frames):
+def frame_tick_interval_seconds(frames, read_concurrency=1):
     """ADR 0238: the worst interval between two guardian ticks of one frame when up to
     ``frames`` frames may bill at once. Each pass starts one frame later (``_loop_pass``), so
     once per cycle a frame moves from first in one pass to last in the next: one start-to-start
     gap plus most of the next pass, at most twice the admitted pass gap. Clamped to
     liveness_bound_max_seconds (which it never exceeds for an admitted frame count). The
     guardian's missed-poll clock defaults to this, never to the start-to-start gap alone."""
-    return min(2 * unseen_run_gap_seconds(frames), liveness_bound_max_seconds(frames))
+    return min(
+        2 * concurrent_run_gap_seconds(frames, read_concurrency),
+        liveness_bound_max_seconds(frames),
+    )
 
 
-def admission_gap_seconds(frames):
+def admission_gap_seconds(frames, read_concurrency=1):
     """Unseen billed time charged on top of the running window: at admission, when accrual is
     backdated without an earlier unseen poll, and at begin-once. For the original range 1..4 it
     is the pass gap, exactly as before. Above it, a frame's own deadline and running cap are
     only checked when the pass reaches that frame, and with the rotation two ticks of one frame
     may be up to frame_tick_interval_seconds apart, so that whole interval is charged: a stop
-    found late never bills past what admission counted. More frames only ever charge more."""
+    found late never bills past what admission counted. More frames only ever charge more.
+
+    ``read_concurrency`` is the guardian's own (ADR 0349). Control and the live check know only
+    the frame count and charge the serial gap, never less than the guardian does."""
     if frames <= ORIGINAL_MAX_OPEN_BILLABLE_FRAMES:
         return unseen_run_gap_seconds(frames)
-    return frame_tick_interval_seconds(frames)
+    return frame_tick_interval_seconds(frames, read_concurrency)
 
 
 def running_window_seconds(argv_binding, max_seconds, remaining):
@@ -860,7 +916,13 @@ for _frames in range(1, MAX_OPEN_BILLABLE_FRAMES_LIMIT + 1):
     if _frames > 1:
         # The charge never shrinks as the count grows.
         assert admission_gap_seconds(_frames) >= admission_gap_seconds(_frames - 1)
-del _frames
+        for _reads in range(1, FRAME_READ_CONCURRENCY_LIMIT + 1):
+            assert (
+                admission_gap_seconds(_frames - 1, _reads)
+                <= admission_gap_seconds(_frames, _reads)
+                <= admission_gap_seconds(_frames)
+            )
+del _frames, _reads
 
 
 # ADR 0228: a settled frame's group is deleted no sooner than this after the guardian first
@@ -1156,7 +1218,9 @@ def frame_verdict(status, reason):
     return "open"
 
 
-def liveness_bounds(max_open_billable_frames, heartbeat_silence_seconds, missed_poll_seconds):
+def liveness_bounds(
+    max_open_billable_frames, heartbeat_silence_seconds, missed_poll_seconds, read_concurrency=1
+):
     """ADR 0238: the (heartbeat silence, missed poll) bounds for ``max_open_billable_frames``.
 
     Heartbeat silence defaults to the admitted pass gap for that frame count
@@ -1166,15 +1230,17 @@ def liveness_bounds(max_open_billable_frames, heartbeat_silence_seconds, missed_
     bound below its floor (the same default), above liveness_bound_max_seconds for the frame count
     (LIVENESS_BOUND_MAX_SECONDS for counts 1..4), or not a finite
     number is refused with a closed message naming it (the guardian then refuses to start): a
-    slow healthy pass must never read as a silent controller or a missed poll."""
-    gap = unseen_run_gap_seconds(max_open_billable_frames)
+    slow healthy pass must never read as a silent controller or a missed poll.
+
+    Concurrent frame reads (ADR 0349) lower both defaults with the gap; the ceiling stays."""
+    gap = concurrent_run_gap_seconds(max_open_billable_frames, read_concurrency)
     bounds = []
     for name, value, floor, refusal in (
         ("heartbeat_silence", heartbeat_silence_seconds, gap, "_below_pass_gap"),
         (
             "missed_poll",
             missed_poll_seconds,
-            frame_tick_interval_seconds(max_open_billable_frames),
+            frame_tick_interval_seconds(max_open_billable_frames, read_concurrency),
             "_below_frame_interval",
         ),
     ):
@@ -1223,6 +1289,7 @@ def validate_service_parameters(
     first_call_deadline_seconds=DEFAULT_FIRST_CALL_SECONDS,
     salad_requests_per_minute=DEFAULT_REQUESTS_PER_MINUTE,
     custody_observation_max_age_seconds=0,
+    frame_read_concurrency=1,
 ):
     """Refuse (ValueError, a closed message naming the setting) a service parameter out of range.
 
@@ -1268,7 +1335,19 @@ def validate_service_parameters(
         or not 1 <= max_open_billable_frames <= MAX_OPEN_BILLABLE_FRAMES_LIMIT
     ):
         raise ValueError("invalid_max_open_billable_frames")
-    liveness_bounds(max_open_billable_frames, heartbeat_silence_seconds, missed_poll_seconds)
+    # ADR 0349: 1 (default, the serial pass) to FRAME_READ_CONCURRENCY_LIMIT, restart-only. It
+    # takes effect only above four frames (``effective_read_concurrency``).
+    if (
+        type(frame_read_concurrency) is not int
+        or not 1 <= frame_read_concurrency <= FRAME_READ_CONCURRENCY_LIMIT
+    ):
+        raise ValueError("invalid_frame_read_concurrency")
+    liveness_bounds(
+        max_open_billable_frames,
+        heartbeat_silence_seconds,
+        missed_poll_seconds,
+        frame_read_concurrency,
+    )
     if total_cap_cents is not None and (
         type(total_cap_cents) is not int or not 1 <= total_cap_cents <= 1_000_000
     ):
@@ -1313,6 +1392,17 @@ def validate_service_parameters(
 GROUP_LABEL_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 
 
+class _FrameRead:
+    """One provider read made ahead of its frame's turn (ADR 0349). Its thread writes ``result``
+    or ``error`` and then ``done``; the loop thread looks at them only once ``done``."""
+
+    __slots__ = ("provider_id", "began", "result", "error", "done")
+
+    def __init__(self, provider_id, began, error=None):
+        self.provider_id, self.began = provider_id, began
+        self.result, self.error, self.done = None, error, error is not None
+
+
 class SaladSafetyService(ContainerExitWatch):
     """Single-thread service owns all SQLite connections and guardian execution."""
 
@@ -1344,6 +1434,8 @@ class SaladSafetyService(ContainerExitWatch):
         first_call_deadline_seconds=DEFAULT_FIRST_CALL_SECONDS,
         salad_requests_per_minute=DEFAULT_REQUESTS_PER_MINUTE,
         custody_observation_max_age_seconds=0,
+        frame_read_concurrency=1,
+        request_ledger=None,
     ):
         # Named, validated settings, one validator shared with ``--check-config``: see
         # validate_service_parameters for each range.
@@ -1361,9 +1453,11 @@ class SaladSafetyService(ContainerExitWatch):
             first_call_deadline_seconds=first_call_deadline_seconds,
             salad_requests_per_minute=salad_requests_per_minute,
             custody_observation_max_age_seconds=custody_observation_max_age_seconds,
+            frame_read_concurrency=frame_read_concurrency,
         )
         self.first_call_deadline_seconds = first_call_deadline_seconds
-        self.limiter = SaladLimiter(salad_requests_per_minute)
+        # ADR 0349: ``request_ledger`` also counts the executor's requests on the same key.
+        self.limiter = SaladLimiter(salad_requests_per_minute, shared=request_ledger)
         self.limiter_sleep, self.limiter_monotonic = time.sleep, time.monotonic
         # Lane 7: reservation -> last successful provider observation (memory only, so a restart
         # reads fresh); used only while the setting is above 0 (``_custody_cache_hit``).
@@ -1377,16 +1471,33 @@ class SaladSafetyService(ContainerExitWatch):
         self.group_label = group_label
         # ADR 0238: liveness clocks sized to the admitted pass gap for the frame count.
         self.heartbeat_silence_seconds, self.missed_poll_seconds = liveness_bounds(
-            max_open_billable_frames, heartbeat_silence_seconds, missed_poll_seconds
+            max_open_billable_frames,
+            heartbeat_silence_seconds,
+            missed_poll_seconds,
+            frame_read_concurrency,
         )
         self.restart_resume_seconds = restart_resume_seconds
         self.allocation_deadline_seconds = allocation_deadline_seconds
         self.provisioning_deadline_seconds = provisioning_deadline_seconds
         self.max_open_billable_frames = max_open_billable_frames
-        self.unseen_run_gap_seconds = unseen_run_gap_seconds(max_open_billable_frames)
+        self.frame_read_concurrency = effective_read_concurrency(
+            max_open_billable_frames, frame_read_concurrency
+        )
+        # Concurrent reads (loop thread only, except where noted): the batch's finished reads by
+        # reservation, the read threads still alive, polls planned but not yet sent, and when the
+        # read now being judged began (None: it was made just now, on this thread).
+        self._frame_reads = {}
+        self._frame_read_threads = []
+        self._planned_polls = 0
+        self._read_began = None
+        self.unseen_run_gap_seconds = concurrent_run_gap_seconds(
+            max_open_billable_frames, frame_read_concurrency
+        )
         # What admission, backdated accrual and begin-once charge: the pass gap for counts 1..4,
         # the per-frame tick interval above them (admission_gap_seconds).
-        self.admission_gap_seconds = admission_gap_seconds(max_open_billable_frames)
+        self.admission_gap_seconds = admission_gap_seconds(
+            max_open_billable_frames, frame_read_concurrency
+        )
         self.total_cap_cents = total_cap_cents
         # Optional: where the guardian pulls input snapshots from (loopback HTTP or HTTPS).
         self.inputs = (
@@ -1899,6 +2010,8 @@ class SaladSafetyService(ContainerExitWatch):
         self.guardian.close()
         self.custody.db.close()
         self.db.close()
+        if self.limiter.shared is not None:
+            self.limiter.shared.close()
 
     def _frame_note(self, reservation, kind, detail=None, *, once=False):
         """Append one row to the reservation's frame record. The caller owns the transaction.
@@ -1992,6 +2105,17 @@ class SaladSafetyService(ContainerExitWatch):
         return dict(row)
 
     def _send(self, row, action, provider_id=None):
+        if action in ("read_instance", "read_group"):
+            self._read_began = None
+            made = getattr(self, "_frame_reads", None)
+            read = made.pop(row.get("reservation"), None) if made else None
+            if read is not None and action == "read_instance" and read.provider_id == provider_id:
+                # This poll's read, already made beside the batch's others: it answers or fails
+                # here exactly as it did there, once. A retry of it reads the provider again.
+                self._read_began = read.began
+                if read.error is not None:
+                    raise read.error
+                return read.result
         with alarm_budget(6):
             return self._bounded_send(row, action, provider_id)
 
@@ -4364,9 +4488,16 @@ class SaladSafetyService(ContainerExitWatch):
             provider_id=row["provider_id"],
             allocation=row["allocation"],
             machine=row["machine"],
-            wall=self.clock(),
-            mono=mono,
+            wall=self._read_time(),
+            # A read made ahead of its turn is as old as it is, on both clocks.
+            mono=mono - max(0.0, self.clock() - self._read_time()),
         )
+
+    def _read_time(self):
+        """When the provider read being judged began (ADR 0349): now, unless it was made ahead of
+        its turn beside a batch's other reads. An older sighting is only ever recorded as old."""
+        began = getattr(self, "_read_began", None)
+        return self.clock() if began is None else began
 
     def _custody_cache_hit(self, path, row, status, acknowledging):
         """Lane 7: the exact predicate under which a custody call is answered from the last
@@ -4510,7 +4641,7 @@ class SaladSafetyService(ContainerExitWatch):
         pending = self._pending(row)
         if pending is None or pending.get("flagged") or row.get("allocation_uncertain"):
             return  # a failed-closed change is never undone by a later read (review B1)
-        now = self.clock()
+        now = self._read_time()
         if pending.get("allocation") is not None:
             # The bound identity again: the candidate is dropped, the bound clock keeps running.
             self._store_pending(
@@ -4529,7 +4660,7 @@ class SaladSafetyService(ContainerExitWatch):
         was first read); otherwise records this read as the pending change and returns False.
         The bound clock (``since``) starts at the first unconfirmed sighting and never restarts
         while a change is pending."""
-        now = self.clock()
+        now = self._read_time()  # the gap is between the reads, not between their judgements
         pending = self._pending(row)
         self._allocation_read(row, "differs", allocation=allocation, machine=machine, shape=shape)
         same = (
@@ -4781,7 +4912,7 @@ class SaladSafetyService(ContainerExitWatch):
         )
         status = self.guardian.status(assignment.binding.operation)
         stopping = status["reason"] != "armed" or row["recovery"]
-        now = self.clock()
+        now = self._read_time()
         if _running(observation):
             # Billing may have begun any time after the last poll that did not see
             # the instance running; start accrual there, conservatively.
@@ -4870,7 +5001,7 @@ class SaladSafetyService(ContainerExitWatch):
             allocation,
             assignment.image_digest,
             state,
-            self.clock(),
+            self._read_time(),
             prior_allocation_id=row["allocation"],
             instance_count=_instance_count(observation),
             group_started=_group_started(observation),
@@ -5814,6 +5945,12 @@ class SaladSafetyService(ContainerExitWatch):
             # Open billable frames counted at the end of the last pass (None before one).
             open_frames=self.last_pass_open_frames,
             max_open_billable_frames=self.max_open_billable_frames,
+            # ADR 0349: only when frames are read side by side.
+            **(
+                {"frame_read_concurrency": self.frame_read_concurrency}
+                if self.frame_read_concurrency > 1
+                else {}
+            ),
         )
 
     def _note_frame_tick(self, reservation, at):
@@ -5894,6 +6031,31 @@ class SaladSafetyService(ContainerExitWatch):
             self._polled_at.pop(gone, None)
             self._slow_poll.discard(gone)
             self._stop_intent_at.pop(gone, None)
+        if self.frame_read_concurrency > 1:
+            busy = self._loop_batches(frames)
+        else:
+            busy = self._loop_frames(frames)
+        if self.total_cap_cents is not None:
+            # After every frame was accounted and polled: the aggregate over all frames.
+            self._enforce_total_cap()
+        if busy is None:
+            # Guardian health (pass metrics): the frames this pass counts as open, judged as
+            # the reserve fence judges them. Only this pass's frames: closed ones are final.
+            try:
+                self.last_pass_open_frames = sum(
+                    1 for reservation in frames if self._counts_open(self._row(reservation))
+                ) + sum(1 for needs_operator in self._pass_idle.values() if needs_operator)
+            except Exception:  # noqa: BLE001 - a metric never fails the pass
+                self.last_pass_open_frames = None
+        if busy is not None:
+            raise busy  # ``loop`` journals it; loop_at is not advanced (admission closed)
+        self.loop_at = self.clock()
+        self.last_pass_seconds = max(0.0, self.loop_at - self._pass_started)
+        self._note_alive(self.loop_at)
+
+    def _loop_frames(self, frames):
+        """The serial pass: every frame's whole turn, one after the other. Returns the last
+        locked-database error, or None."""
         busy = None
         for index, reservation in enumerate(frames):
             if index:
@@ -5913,23 +6075,119 @@ class SaladSafetyService(ContainerExitWatch):
                     # ADR 0287: the frame is still failed closed above; a locked service
                     # database also keeps admission closed (the pass reads unready below).
                     busy = error
-        if self.total_cap_cents is not None:
-            # After every frame was accounted and polled: the aggregate over all frames.
-            self._enforce_total_cap()
-        if busy is None:
-            # Guardian health (pass metrics): the frames this pass counts as open, judged as
-            # the reserve fence judges them. Only this pass's frames: closed ones are final.
+        return busy
+
+    def _loop_batches(self, frames):
+        """The pass with concurrent frame reads (ADR 0349), ``frame_read_concurrency`` frames at
+        a time. Only the provider reads of the frames to be polled run beside each other; every
+        decision, database write, custody step and stop stays on this thread, in frame order.
+
+        IPC is answered between batches, never inside one: nothing may change a frame (a cancel,
+        a start admission, a custody call's own read) between its read and its judgement. A
+        frame's failure is handled as in the serial pass and never reaches another frame."""
+        busy = None
+        size = self.frame_read_concurrency
+        for first in range(0, len(frames), size):
+            if first:
+                self._drain_ipc_mid_pass()
+            planned = {}
+            self._planned_polls = 0
             try:
-                self.last_pass_open_frames = sum(
-                    1 for reservation in frames if self._counts_open(self._row(reservation))
-                ) + sum(1 for needs_operator in self._pass_idle.values() if needs_operator)
-            except Exception:  # noqa: BLE001 - a metric never fails the pass
-                self.last_pass_open_frames = None
-        if busy is not None:
-            raise busy  # ``loop`` journals it; loop_at is not advanced (admission closed)
-        self.loop_at = self.clock()
-        self.last_pass_seconds = max(0.0, self.loop_at - self._pass_started)
-        self._note_alive(self.loop_at)
+                for reservation in frames[first : first + size]:
+                    try:
+                        at = self.clock()
+                        self._note_frame_tick(reservation, at)
+                        plan = self._frame_plan(reservation, at)
+                    except Exception as error:  # never KeyboardInterrupt/SystemExit
+                        self._loop_frame_failed(reservation, error)
+                        if is_db_busy(error):
+                            busy = error
+                        continue
+                    if plan is not None:
+                        planned[reservation] = (at, *plan)
+                        self._planned_polls += 1
+                self._planned_polls = 0
+                self._read_frames(planned)
+                for reservation, (at, row, promoted) in planned.items():
+                    try:
+                        if not self._start_may_be_in_flight(reservation):
+                            self._frame_poll(reservation, at, row, promoted)
+                    except Exception as error:  # never KeyboardInterrupt/SystemExit
+                        self._loop_frame_failed(reservation, error)
+                        if is_db_busy(error):
+                            busy = error
+                    finally:
+                        # Each read serves its own frame's turn or nothing.
+                        self._frame_reads.pop(reservation, None)
+                        self._read_began = None
+            finally:
+                self._planned_polls, self._read_began = 0, None
+                self._frame_reads.clear()
+        return busy
+
+    def _read_frames(self, planned):
+        """Make the batch's provider reads side by side and keep each answer or failure for its
+        own frame's turn (``_send``). At most ``frame_read_concurrency`` read threads are ever
+        alive; a frame without one, and a batch of one, reads in its turn as the serial pass."""
+        self._frame_read_threads = [t for t in self._frame_read_threads if t.is_alive()]
+        room = self.frame_read_concurrency - len(self._frame_read_threads)
+        if len(planned) < 2 or room < 2:
+            return
+        # The kept-open connection stays this thread's; the read threads open their own.
+        self.provider_session.bind()
+        started = []
+        for reservation, (_, row, promoted) in list(planned.items())[:room]:
+            read = _FrameRead(row["provider_id"], self.clock())
+            thread = threading.Thread(
+                target=self._read_frame,
+                args=(read, dict(row), promoted),
+                name="frame-read",
+                daemon=True,
+            )
+            try:
+                thread.start()
+            except RuntimeError:
+                break  # no thread to be had: the rest read in their turn
+            self._frame_read_threads.append(thread)
+            started.append((reservation, read, thread))
+        give_up = time.monotonic() + FRAME_READ_WAIT_SECONDS
+        for reservation, read, thread in started:
+            thread.join(max(0.0, give_up - time.monotonic()))
+            # A read not finished in time failed by timing out; its late answer is never used.
+            self._frame_reads[reservation] = (
+                read
+                if read.done
+                else _FrameRead(read.provider_id, read.began, TimeoutError("service_deadline"))
+            )
+
+    def _read_frame(self, read, row, promoted):
+        """One frame's read, on its own thread: the provider request and nothing else."""
+        try:
+            with (
+                self._calling("poll_stopping" if row["recovery"] else "poll"),
+                self._promoted(promoted),
+            ):
+                read.result = self._bounded_send(row, "read_instance", read.provider_id)
+        except Exception as error:  # noqa: BLE001 - raised again in the frame's turn
+            read.error = error
+        read.done = True
+
+    def _start_may_be_in_flight(self, reservation):
+        """True when this frame's early read must not be judged: it shows a stopped group of a
+        frame being stopped that never ran, while a create or start admitted just before may
+        still land (DISPATCH_CHAIN_SECONDS). Judged, it would confirm a stop the start then
+        undoes. The frame stays due, so the next pass reads it again; the window is short and
+        nothing new is admitted to a frame that is being stopped."""
+        read = self._frame_reads.get(reservation)
+        observation = getattr(getattr(read, "result", None), "observation", None)
+        if type(observation) is not dict or observation.get("state") != "stopped":
+            return False
+        row = self._row(reservation)
+        if row["seen_running"] or row["begun"] or row["last_ready_at"] is None:
+            return False
+        if read.began > row["last_ready_at"] + DISPATCH_CHAIN_SECONDS:
+            return False
+        return bool(row["recovery"]) or self.guardian.status(row["operation"])["reason"] != "armed"
 
     def _idle_never_bound_frames(self, now):
         """Settled never-bound frames this pass skips: closed by an earlier pass of this process
@@ -6036,7 +6294,8 @@ class SaladSafetyService(ContainerExitWatch):
         POLL_MAX_DEFER_PRESTART_SECONDS (not yet seen running), and the measured pass pace
         leaves room before the missed-poll bound. A skip never moves ``last_poll``."""
         limiter = getattr(self, "limiter", None)
-        if limiter is None or limiter.admit("P2", 2):
+        # Polls of this batch already decided but not yet sent hold their room (ADR 0349).
+        if limiter is None or limiter.admit("P2", 2 * (1 + getattr(self, "_planned_polls", 0))):
             return "send"
         try:
             state = self.guardian.db.execute(
@@ -6063,6 +6322,13 @@ class SaladSafetyService(ContainerExitWatch):
 
     def _loop_frame(self, reservation, now):
         """One frame's share of a guardian pass: account, poll, stop and close checks."""
+        planned = self._frame_plan(reservation, now)
+        if planned is not None:
+            self._frame_poll(reservation, now, *planned)
+
+    def _frame_plan(self, reservation, now):
+        """The first half of a frame's turn: account, price, expire, and decide its poll.
+        ``(row, promoted)`` when the frame is to be polled now, else None (nothing more to do)."""
         row = self._row(reservation)
         if self._lost_create_closed(row):
             # The late-group watch must run even when closing fails: this frame has no
@@ -6254,8 +6520,13 @@ class SaladSafetyService(ContainerExitWatch):
             if decision == "defer":
                 return  # skipped for rate: not a failed read; next_poll and last_poll unchanged
             promoted = decision == "promote"
+        return row, promoted
+
+    def _frame_poll(self, reservation, now, row, promoted):
+        """The second half: the guardian's tick (observe, judge, stop) and the close check."""
         unseen_before = row["last_unseen_at"]
-        tick_at = self.clock()
+        read = getattr(self, "_frame_reads", {}).get(reservation)
+        tick_at = self.clock() if read is None else read.began
         self._polled_at[reservation] = tick_at
         try:
             stops = getattr(self, "_stops_sent", 0)
@@ -7992,6 +8263,8 @@ GUARDIAN_CONFIG_OPTIONAL = {
     "salad_requests_per_minute": "int",
     # v0.150.0 lane 7: 0..30 seconds, default 0 (off: every custody call reads fresh).
     "custody_observation_max_age_seconds": "number",
+    # ADR 0349: 1..8, default 1 (frames are read one after the other); above four frames only.
+    "frame_read_concurrency": "int",
 }
 # Optional keys whose JSON null means "not set" (the service accepted null for these).
 GUARDIAN_CONFIG_NULLABLE = frozenset(
@@ -8084,6 +8357,8 @@ def validate_guardian_config(cfg):
     }
     if cfg.get("salad_requests_per_minute") is not None:
         params["salad_requests_per_minute"] = cfg["salad_requests_per_minute"]
+    if "frame_read_concurrency" in cfg:
+        params["frame_read_concurrency"] = cfg["frame_read_concurrency"]
     if cfg.get("group_label") is not None:
         # Passed only when set, so an unlabelled config builds exactly today's service.
         params["group_label"] = cfg["group_label"]
@@ -8377,6 +8652,14 @@ def prepare_guardian_startup(config_path):
     return cfg, params, resolver
 
 
+def guardian_request_ledger(cfg, params):
+    """The request count shared with the executor's live checks (ADR 0349), or None: a guardian
+    of at most four frames, or one without a unix socket, keeps only its own limiter."""
+    if params["max_open_billable_frames"] <= UNSHARED_BUDGET_WIDTH_MAX:
+        return None
+    return RequestLedger(ledger_path(cfg["unix_socket"])) if cfg.get("unix_socket") else None
+
+
 def _refused(error):
     print(str(error), file=sys.stderr)
     print('{"state":"unavailable","reason":"config_refused"}')
@@ -8410,6 +8693,9 @@ def main(argv=None):
                     "program": "salad-guardian",
                     "status": "ok",
                     "widths": {"max_open_billable_frames": params["max_open_billable_frames"]},
+                    **request_budget_report(
+                        cfg.get("unix_socket"), params["max_open_billable_frames"]
+                    ),
                     # Compared across several guardians by deploy-check: unique labels and a
                     # summed total cap within the program budget.
                     "guardian": {
@@ -8461,6 +8747,7 @@ def main(argv=None):
                 destination=cfg["destination"],
                 verifier=jwt,
                 control_origin=cfg.get("control_origin"),
+                request_ledger=guardian_request_ledger(cfg, params),
                 **params,
             )
         )

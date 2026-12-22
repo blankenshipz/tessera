@@ -200,6 +200,23 @@ class RunLog:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def events_after(self, run_id: str, seq: int, limit: int | None = None) -> list[dict]:
+        """The run's events past ``seq``, oldest first (at most ``limit``)."""
+        rows = self.db.execute(
+            "SELECT * FROM agent_run_events WHERE run_id=? AND seq>? ORDER BY seq LIMIT ?",
+            (run_id, seq, -1 if limit is None else limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def last_state(self, run_id: str) -> dict | None:
+        """The run's newest ``state`` row: its state and code without folding the log."""
+        row = self.db.execute(
+            "SELECT * FROM agent_run_events WHERE run_id=? AND kind='state' "
+            "ORDER BY seq DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        return None if row is None else dict(row)
+
     def verify(self, run_id: str) -> list[dict]:
         """Every row and body of the run, checked; raises ``RunLogCorrupt`` on any mismatch."""
         run = self.run(run_id)

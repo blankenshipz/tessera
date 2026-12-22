@@ -132,28 +132,105 @@ def load_data_config(state_dir: Path) -> ResearchDataConfig | None:
     return config
 
 
+def _secret_file(state_dir: Path, ref: str) -> Path:
+    """The ref's file, checked but not read. Errors name it relative to the state directory."""
+    name = ref.split(":", 1)[1]
+    shown = f"{SECRETS_DIR}/{name}"
+    directory = Path(state_dir) / SECRETS_DIR
+    path = directory / name
+    try:
+        _private(directory, directory=True)
+    except FileNotFoundError:
+        raise DataConfigError(f"{shown} is missing ({SECRETS_DIR} does not exist)") from None
+    except OSError:
+        raise DataConfigError(f"{shown} is not readable by this service") from None
+    try:
+        _private(path, directory=False)
+        size = path.lstat().st_size
+    except FileNotFoundError:
+        raise DataConfigError(f"{shown} is missing") from None
+    except OSError:
+        raise DataConfigError(f"{shown} is not readable by this service") from None
+    except DataConfigError as error:
+        raise DataConfigError(f"{SECRETS_DIR}/{error}") from None
+    if not os.access(path, os.R_OK):
+        raise DataConfigError(f"{shown} is not readable by this service")
+    if size == 0:
+        raise DataConfigError(f"{shown} is empty or malformed")
+    return path
+
+
 def resolve_secrets(state_dir: Path, refs: dict[str, str], needed: tuple[str, ...]) -> dict:
     """Secret values for ``needed`` names. Refuses a missing ref or an unsafe file."""
     missing = [name for name in needed if name not in refs]
     if missing:
         raise DataConfigError("the operator config names no secret ref for " + ", ".join(missing))
-    directory = Path(state_dir) / SECRETS_DIR
-    if needed:
-        if not directory.exists():
-            raise DataConfigError(f"{SECRETS_DIR} does not exist")
-        _private(directory, directory=True)
     values = {}
     for name in needed:
-        ref = refs[name].split(":", 1)[1]
-        path = directory / ref
-        if not path.exists():
-            raise DataConfigError(f"secret ref {ref!r} has no file")
-        _private(path, directory=False)
-        value = path.read_text(encoding="utf-8").strip()
+        path = _secret_file(state_dir, refs[name])
+        shown = f"{SECRETS_DIR}/{path.name}"
+        try:
+            value = path.read_text(encoding="utf-8").strip()
+        except UnicodeDecodeError:
+            raise DataConfigError(f"{shown} is empty or malformed") from None
+        except OSError:
+            raise DataConfigError(f"{shown} is not readable by this service") from None
         if not value or re.search(r"\s", value):
-            raise DataConfigError(f"secret ref {ref!r} is empty or malformed")
+            raise DataConfigError(f"{shown} is empty or malformed")
         values[name] = value
     return values
+
+
+def connector_secrets_finding(state_dir: Path):
+    """The deploy check's view of the connectors' secret files (one ``Finding``): each exists,
+    is private and is readable by this user. Never reads a value."""
+    from .deploy_check import Finding
+
+    check_id = "config.connector_secrets"
+    try:
+        config = load_data_config(Path(state_dir))
+    except DataConfigError as error:
+        return Finding(check_id, "config", "fail", str(error)[:300])
+    except OSError:
+        return Finding(check_id, "config", "fail", f"{CONFIG_FILE} is not readable.")
+    if config is None:
+        return Finding(check_id, "config", "skipped", f"{CONFIG_FILE} is not configured.")
+    try:
+        from .research_data_commands import available_connectors
+
+        needed = {
+            cid: tuple(cls.secret_names)
+            for cid, cls, _error in available_connectors()
+            if cls is not None
+        }
+    except Exception:  # noqa: BLE001 - a broken plugin must not break the deploy check
+        needed = {}
+    problems, checked = [], 0
+    for connector_id, operator in sorted(config.connectors.items()):
+        for name in sorted({*operator.secrets, *needed.get(connector_id, ())}):
+            checked += 1
+            if name not in operator.secrets:
+                problems.append(f"{connector_id}: no secret ref for {name}")
+                continue
+            try:
+                _secret_file(Path(state_dir), operator.secrets[name])
+            except DataConfigError as error:
+                problems.append(f"{connector_id}: {error}")
+    if problems:
+        return Finding(
+            check_id,
+            "config",
+            "warn",
+            "A connector's secret file is missing or not usable; its ingests will be refused.",
+            {"problems": problems[:50]},
+        )
+    return Finding(
+        check_id,
+        "config",
+        "ok",
+        "Every connector secret file is present and private.",
+        {"checked": checked},
+    )
 
 
 def write_private(path: Path, text: str) -> None:

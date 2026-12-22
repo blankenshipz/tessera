@@ -11,6 +11,8 @@ The response contains `receipt` and `snapshot`. The snapshot includes its ID,
 pinned digest, original manifest (including source-root metadata and exclusions),
 and files with `relative_path` and `content_base64`. Existing bounds limit inputs
 to 16 MiB and 1,000 files, with a 1 MiB manifest; base64 increases transport size.
+An operator can raise the byte limit; an inline snapshot above 16 MiB is then delivered in chunks
+([larger inputs](workspace-adoption.md#larger-inputs-cut-exports-inline-snapshots-inputs-per-stage)).
 Original provenance/classification labels remain unchanged. The separate human
 public release authorizes this destination; it does not prove source accuracy.
 

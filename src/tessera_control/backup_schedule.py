@@ -36,6 +36,7 @@ from . import (
     storage_retention,
     storage_retention_pacing,
 )
+from .storage_retention_abandoned import quarantine_bytes, relieve
 from .storage_retention_backups import (
     MAIN_SERIES,
     SNAPSHOT_DEFERRED_LIVE,
@@ -124,7 +125,13 @@ def _recent_db_errors() -> list[str]:
 
 def _backup_unrecorded(state_dir: Path, output: Path, *, max_bytes: int) -> dict[str, Any]:
     """An online backup that leaves the health record to the pass (after verification)."""
-    return recovery.backup_state(state_dir, output, max_bytes=max_bytes, record_health=False)
+    return recovery.backup_state(
+        state_dir,
+        output,
+        max_bytes=max_bytes,
+        record_health=False,
+        in_place=True,  # ``output`` is the pass's own staging directory, kept as evidence
+    )
 
 
 @dataclass
@@ -956,6 +963,32 @@ def _defer_locked(state_dir: Path, run: _Pass, recent: list[str]) -> dict[str, A
     return run.finish("skipped", REASON_DEFERRED)
 
 
+def _drop_incomplete(
+    run: _Pass,
+    root: Path,
+    policy: RetentionPolicy,
+    *,
+    why: str,
+    enough: Callable[[], bool],
+    content: bool,
+) -> tuple[int, int]:
+    """Remove directories that never became a backup, and with ``content`` other quarantined ones
+    under the restorable floor, before any real bundle is planned (ADR 0352). Recorded on the
+    pass receipt; returns how many went and their bytes. Never raises."""
+    try:
+        relief = relieve(root, policy, now=run.now, why=why, enough=enough, content=content)
+    except Exception as error:  # noqa: BLE001 - the guarded prune still runs
+        log.error("incomplete backup directories not removed: %s", type(error).__name__)
+        return 0, 0
+    if relief.removed:
+        run.receipt.setdefault("incomplete_removed", []).extend(relief.removed)
+    if relief.failed:
+        run.receipt.setdefault("incomplete_failed", []).extend(relief.failed)
+    if relief.quarantine_refused:
+        run.receipt["quarantine_drop_refused"] = relief.quarantine_refused
+    return len(relief.removed), relief.bytes_freed
+
+
 def _pre_prune(
     state_dir: Path,
     policy: RetentionPolicy,
@@ -1010,6 +1043,20 @@ def _pre_prune(
                 return {**result, "status": "complete"}
         except OSError:
             return {**result, "status": "refused", "reason": "disk_unreadable"}
+
+    def enough() -> bool:
+        try:
+            return projected() >= threshold
+        except OSError:
+            return False
+
+    count, freed = _drop_incomplete(
+        run, root, policy, why="disk_pressure", enough=enough, content=True
+    )
+    if count:
+        result.update(incomplete_removed=count, incomplete_bytes_freed=freed)
+        if enough():
+            return {**result, "status": "complete"}
     floor = result["floor"]
     try:
         plan = storage_retention.build_plan(
@@ -1019,7 +1066,10 @@ def _pre_prune(
             backups_only=True,
             min_current_main=floor,
             free_bytes=projected,
+            disk_pressure=True,
         )
+        if not plan.deletions() and count:
+            return {**result, "status": "complete"}  # nothing more, but space was freed
         if not plan.deletions():
             return {**result, "status": "refused", "reason": "nothing_removable_above_floor"}
         applied = storage_retention.run(
@@ -1132,6 +1182,13 @@ def _locked_pass(
                     run.receipt.setdefault("evidence_dropped", []).extend(dropped)
                     room = disk_guard.check_backup_room(root, estimate, thresholds, usage=usage)
             if not room.get("ok") and apply and prune_enabled(policy):
+                # What never was a backup goes before any backup, too (ADR 0352).
+                count, _freed = _drop_incomplete(
+                    run, root, policy, why="disk_room", enough=lambda: False, content=False
+                )
+                if count:
+                    room = disk_guard.check_backup_room(root, estimate, thresholds, usage=usage)
+            if not room.get("ok") and apply and prune_enabled(policy):
                 # Recorded apart from ``retention`` (the post-backup prune), which still runs
                 # once a backup is written: this prune's floor counted only the old backups.
                 # In the migration transition (after a migrating deploy, until the strict floor
@@ -1198,6 +1255,7 @@ def _locked_pass(
                     {"status": "failed", "reason": storage_retention._reason(error)}
                 ]
             run.save()
+    run.receipt["quarantine_bytes"] = quarantine_bytes(root)
     try:
         after = _disk_view(usage, root, thresholds)
         run.receipt["disk"]["after"] = after

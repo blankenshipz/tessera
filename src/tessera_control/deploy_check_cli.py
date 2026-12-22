@@ -123,6 +123,7 @@ def gather(
 
     findings: list[Finding] = []
     if state_dir is not None:
+        from .research_data_config import connector_secrets_finding
         from .storage_backends import deploy_findings
 
         findings.append(deploy_state.check_schema(state_dir))
@@ -131,7 +132,8 @@ def gather(
         findings.extend(deploy_stored_state.check_stored_state(state_dir))
         # platform storage: bucket profiles, stage-output placement, optional R2 plugin
         findings.extend(deploy_findings(state_dir))
-    findings.extend(sc.check_all(list(startup_checks)))
+        findings.append(connector_secrets_finding(state_dir))
+    findings.extend(sc.check_all(list(startup_checks), state_dir=state_dir))
     for index, path in enumerate([*executor_configs, *live_configs], start=1):
         findings.extend(deploy_config.check_config(path, label=str(index)))
     if providers_file is not None:

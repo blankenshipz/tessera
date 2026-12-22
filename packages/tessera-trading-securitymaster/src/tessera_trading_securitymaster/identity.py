@@ -241,6 +241,20 @@ def filer_span(spans: dict[str, dict[str, Any]]) -> FilerSpan | None:
     )
 
 
+def spans_before(spans: dict[str, dict[str, Any]], day_text: str) -> dict[str, dict[str, Any]]:
+    """Filing-span facts read on or after ``day_text``, cut to what they prove about filings
+    before it (a date seal). ``last_periodic`` goes even when it is earlier: a last date also says
+    that none followed it. The form counts carry no dates; a page's are kept unless all of the
+    page is later."""
+    out = {}
+    for page, span in spans.items():
+        if (span.get("first_filed") or day_text) < day_text:
+            out[page] = {**span, "last_filed": None, "last_periodic": None}
+        else:
+            out[page] = {"pages_expected": span.get("pages_expected")}
+    return out
+
+
 def terminal_filing(filings: list[Any], span: FilerSpan | None, rule: IdentityRule) -> Any:
     """The filer's last listing-ending filing, unless a periodic report follows it (then
     the ending was another class's, or the issuer relisted)."""

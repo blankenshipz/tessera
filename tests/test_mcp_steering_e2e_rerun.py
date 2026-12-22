@@ -94,6 +94,9 @@ def test_one_campaign_is_steered_start_to_finish_over_mcp_tools(tmp_path):
     spec = _spec(
         "e2e-rerun", _stage(env, "s1"), _stage(env, "s2", upstream="s1"), _stage(env, "s3"), cap=10
     )
+    # A v2 spec's default lets an independent stage run after a failure (ADR 0234); fail fast
+    # here, so s3's failure leaves s2 unreached and both are re-run.
+    spec["on_stage_failure"] = "stop"
     assert steer("tessera_validate_campaign_spec", spec=spec)
     first = steer("tessera_submit_campaign", spec=spec, idempotency_key="e2e-submit")
     a = first["id"]
@@ -339,8 +342,9 @@ def _one_stage_campaign(tmp_path, v1=False):
 def test_a_lost_worker_lease_is_visible_over_mcp_and_stays_with_a_person(tmp_path):
     """Fault: the worker starts the container and every report is lost, then the lease lapses.
     Control cannot tell this from a launch that never happened, so the attempt is `unknown`, the
-    campaign `blocked` and the grant unresolved. The agent can see it and stop the campaign; it
-    cannot reconcile the grant (no tool), and nothing reconciles it on its behalf."""
+    campaign `blocked` and the grant unresolved. The agent can see it and stop the campaign: the
+    cancel finishes past the unknown attempt (ADR 0216) with its grant revoked and its hold still
+    held. The agent cannot reconcile the grant (no tool), and nothing does it on its behalf."""
     sched, steer, c = _one_stage_campaign(tmp_path)
     world = sched.world
     starts: list[str] = []
@@ -357,7 +361,8 @@ def test_a_lost_worker_lease_is_visible_over_mcp_and_stays_with_a_person(tmp_pat
     assert [a["status"] for a in view["attempts"]] == ["unknown"]
     grants = steer("tessera_campaign_grants", campaign_id=c)["grants"]
     assert [g["grant_status"] for g in grants] == ["active"]  # unresolved: a person's evidence
-    assert steer("tessera_campaign_budget", campaign_id=c)["held_cents"] > 0
+    held = steer("tessera_campaign_budget", campaign_id=c)["held_cents"]
+    assert held > 0
     retries = steer("tessera_campaign_retries", campaign_id=c)
     assert retries["campaign_id"] == c
     # It cannot resolve it: the server registers no reconcile tool and no unconditional approve
@@ -379,15 +384,20 @@ def test_a_lost_worker_lease_is_visible_over_mcp_and_stays_with_a_person(tmp_pat
     )
     for _ in range(6):
         world.runner.tick()
-    assert world.row("SELECT status FROM execution_grants")["status"] == "active"
-    assert world.status(c) not in {"succeeded", "failed"}  # never reported as an outcome
-    # No receipt exists until a campaign is terminal, so the outcome cannot be read yet.
-    with pytest.raises(ToolError, match="404"):
-        steer("tessera_get_campaign_receipt", campaign_id=c)
-    # The stop is recorded, but a blocked campaign with an unresolved grant stays blocked until
-    # a person reconciles it with evidence: the agent's cancel does not clear it.
+    # Revoked, never reconciled: a person still has to resolve it with evidence.
+    assert world.row("SELECT status FROM execution_grants")["status"] == "cancel_requested"
+    assert not _events(sched.env, "execution.grant_reconciled%")
+    # The cancel finishes, but the attempt stays unknown and nothing is settled or released.
+    assert world.status(c) == "cancelled", dump(world, c)
+    assert latest(world, c)["status"] == "unknown"
+    budget = steer("tessera_campaign_budget", campaign_id=c)
+    assert budget["held_cents"] == held and budget["settled_cents"] == 0
     assert [e["campaign_id"] for e in _events(sched.env, "campaign.cancel_requested")] == [c]
-    assert world.status(c) == "blocked"
+    (kept,) = _events(sched.env, "campaign.cancel_held_unknown")
+    assert kept["campaign_id"] == c
+    # The terminal receipt is readable and reports the unknown, not an outcome.
+    receipt = steer("tessera_get_campaign_receipt", campaign_id=c)["receipt"]
+    assert [a["status"] for s in receipt["stages"] for a in s["attempts"]] == ["unknown"]
 
 
 def test_a_refused_launch_is_reconciled_by_the_platform_and_the_agent_sees_it(

@@ -604,6 +604,11 @@ route stopped (the route may still be running). A blocked or paused campaign giv
 no executor leased, so they free their slots at once. Unset means unbounded, as before; record it whenever the executor is narrower than the
 project concurrency. Any other value refuses the file.
 
+A width above 4 in control, the executor or the guardian also needs the control database in WAL
+mode, and a request count shared by the executor and guardian. From v0.153.0 the services refuse to
+start without WAL (`salad_width_needs_wal`). Follow
+[running more than four Salad routes](operations/salad-width.md).
+
 ### Registering providers and profiles
 
 Contract: [ADR 0081](decisions/0081-validated-provider-registration.md). Instead of editing the file by
@@ -649,6 +654,7 @@ A CPU and a GPU Salad profile (example values; the credential is a reference, ne
  "allowed_image_digests": ["sha256:<64 hex>"], "max_run_cents": 50, "max_task_cents": 50}
 ```
 
+`custody_host` must be an exact `*.ts.net` hostname; the one above is a placeholder.
 The GPU profile is the same with `"gpu_class": "<GPU class UUID>"` instead of `cpu_rate`.
 A CPU profile may add `"fallback_profiles": ["cpu-2c-4g-alt"]` (one to three other CPU
 profiles of the same file, each its own entry; optional, absent by default).

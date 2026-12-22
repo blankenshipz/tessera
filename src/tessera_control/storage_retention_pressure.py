@@ -24,6 +24,13 @@ the same on every tick, through the same code path:
    the receipt then carries ``floor_mode: "transition"`` and the kept bundles' schemas. A
    current-schema backup on disk that fails verification keeps the strict floor instead; the
    receipt then carries ``transition_blocked`` (a plain reason).
+5. Last resort in that transition: once the floor's two verified full bundles include one of
+   this release's schema, every current-schema bundle verifies and nothing else is removable,
+   the deploy's pre-migration snapshot may go too (``pressure_snapshot_release``), even if that
+   does not reach the threshold. The receipt then carries ``released_snapshot``, ``kept_full``,
+   ``pin_released`` and ``pin_released_reason``. Never while work is live or cannot be read,
+   whatever the free space: the step ends ``refused`` / ``snapshot_release_deferred_live``.
+   ``snapshot_release_refused`` says why a snapshot had to stay. No other pin is released here.
 
 At most one prune runs per tick: the step does not run when the scheduled pass already deleted
 a backup in this tick (a ``skipped`` / ``pruned_this_tick`` receipt), nor when ``auto_apply`` is
@@ -31,6 +38,13 @@ set (the tick's own apply already covers disk pressure). These stay-out receipts
 while the newest pressure receipt is a refusal or failure, so that alert is not hidden.
 A repeated identical refusal or skip updates the newest pressure receipt instead of adding one.
 The step never raises.
+
+Before any backup is planned the step removes what never was one: abandoned and stale staging
+directories, quarantined staging, then (under the restorable floor) other quarantined content
+(``storage_retention_abandoned.relieve``, ADR 0352). They are listed in ``deleted``; a step that
+removed only those ends ``complete`` / ``incomplete_directories_removed``. A ``refused`` receipt
+lists what no rule tracks (``skipped``, ``untracked_bytes``), and every receipt of a prune says
+``quarantine_bytes``.
 
 Receipts are ``<stamp>Z-<run id>.pressure.json`` in the retention receipt directory; the newest
 ``PRESSURE_KEEP`` are kept.
@@ -50,6 +64,8 @@ from typing import Any
 
 from . import maintenance_lock, storage_retention
 from . import storage_retention_pacing as pacing
+from .storage_retention_abandoned import Relief, quarantine_bytes, relieve
+from .storage_retention_backups import list_backups
 from .storage_retention_models import (
     RetentionPolicy,
     disk_pressure_enabled,
@@ -65,6 +81,7 @@ KIND = "disk_pressure_prune"
 # A repeated refusal or skip refreshes the newest receipt for this long, then a new one is written.
 REPEAT_WINDOW = timedelta(hours=24)
 _RECEIPT_BYTES = 1 << 20
+_SKIPPED_ROWS = 20  # largest first, in a refused receipt
 ALERTING = frozenset({"refused", "failed"})
 
 
@@ -117,6 +134,8 @@ def _parse(value: Any) -> datetime | None:
 class _Step:
     def __init__(self, state_dir: Path, policy: RetentionPolicy, now: datetime) -> None:
         self.state_dir, self.now = state_dir, now
+        self.backup_root = None if policy.backup_root is None else Path(policy.backup_root)
+        self.relief = Relief()
         self.run_id = uuid.uuid4().hex
         stamp = now.astimezone(UTC).strftime("%Y%m%dT%H%M%S%f")
         self.name = f"{stamp}Z-{self.run_id}{PRESSURE_SUFFIX}"
@@ -143,12 +162,50 @@ class _Step:
             "alerts": [],
         }
 
+    def _merge_relief(self) -> None:
+        """Count what went before the backups plan with what the plan deleted."""
+        relief = self.relief
+        if relief.quarantine_refused:
+            self.receipt["quarantine_drop_refused"] = relief.quarantine_refused
+        self.receipt["deleted"] = [
+            {**item, "backup_id": None} for item in relief.removed
+        ] + self.receipt["deleted"]
+        self.receipt["failed"] = [
+            {**item, "backup_id": None} for item in relief.failed
+        ] + self.receipt["failed"]
+        self.receipt["bytes_freed"] += relief.bytes_freed
+
+    def _diagnose(self, status: str) -> None:
+        """What an operator needs to see on a prune's receipt: quarantine bytes and, when it was
+        refused, the directories no rule tracks. Informational: never raises."""
+        if self.backup_root is None or status not in {"refused", "complete", "failed"}:
+            return
+        try:
+            self.receipt["quarantine_bytes"] = quarantine_bytes(self.backup_root)
+            if status != "refused":
+                return
+            _, skipped = list_backups(self.backup_root, verify=False)
+            skipped.sort(key=lambda item: -int(item.get("size_bytes") or 0))
+            self.receipt["untracked_bytes"] = sum(int(s.get("size_bytes") or 0) for s in skipped)
+            self.receipt["skipped"] = skipped[:_SKIPPED_ROWS]
+        except Exception as error:  # noqa: BLE001 - the refusal matters more than its detail
+            log.warning("disk pressure receipt detail not read: %s", type(error).__name__)
+
     def finish(self, status: str, reason: str | None = None) -> dict[str, Any]:
+        if self.relief.removed and reason == "nothing_removable_above_floor":
+            # Space was freed, only not from a backup; the next tick refuses if that is too little.
+            status, reason = "complete", "incomplete_directories_removed"
+        if self.relief.failed and status == "complete":
+            status, reason = "failed", "some_deletions_failed"
+        self._merge_relief()
+        self._diagnose(status)
         self.receipt.update(status=status, reason=reason, finished_at=_now().isoformat())
         if status in ALERTING:
             self.receipt["alerts"] = [f"disk_pressure_prune_{status}"]
         try:
-            if status in {"refused", "skipped"} and self._refresh_repeat():
+            # A receipt that records a removal is never folded into an earlier one.
+            foldable = status in {"refused", "skipped"} and not self.relief.removed
+            if foldable and self._refresh_repeat():
                 return self.receipt
             storage_retention._write_receipt(receipt_dir(self.state_dir), self.name, self.receipt)
             for old in _receipts(self.state_dir)[PRESSURE_KEEP:]:
@@ -173,7 +230,9 @@ class _Step:
         count = previous.get("repeat_count")
         previous["repeat_count"] = (count if isinstance(count, int) else 1) + 1
         previous["last_seen_at"] = self.now.isoformat()
-        previous["free_bytes"] = self.receipt["free_bytes"]
+        for key in ("free_bytes", "quarantine_bytes", "untracked_bytes", "skipped", "failed"):
+            if key in self.receipt:
+                previous[key] = self.receipt[key]
         storage_retention._write_receipt(receipt_dir(self.state_dir), path.name, previous)
         self.receipt = previous
         return True
@@ -319,7 +378,7 @@ def _pressure(
             return step.finish("skipped", "pass_busy")
         stack.enter_context(pacing.verification_pass())
         stack.enter_context(pacing.pacing(pacing.Pacer(pacing.read_mib_per_second(policy), probe)))
-        return _locked(state_dir, policy, step, reader)
+        return _locked(state_dir, policy, step, reader, probe)
 
 
 def _defer_for_live_work(
@@ -358,12 +417,43 @@ def _defer_for_live_work(
     return True
 
 
+def _relieved_without_backups(
+    step: _Step, policy: RetentionPolicy, reader: Callable[[], int]
+) -> bool:
+    """Remove what never was a backup, and quarantined content; True when that alone brought free
+    space back above the threshold, so no backup has to go."""
+    assert policy.backup_root is not None and policy.disk_free_min_bytes is not None
+    threshold = policy.disk_free_min_bytes
+
+    def enough() -> bool:
+        try:
+            return int(reader()) >= threshold
+        except Exception:  # noqa: BLE001 - unreadable: the guarded plan decides
+            return False
+
+    step.relief = relieve(
+        Path(policy.backup_root), policy, now=step.now, why="disk_pressure", enough=enough
+    )
+    if not step.relief.removed or not enough():
+        return False
+    step.receipt["free_after_bytes"] = int(reader())
+    return True
+
+
 def _locked(
-    state_dir: Path, policy: RetentionPolicy, step: _Step, reader: Callable[[], int]
+    state_dir: Path,
+    policy: RetentionPolicy,
+    step: _Step,
+    reader: Callable[[], int],
+    live: Callable[[], bool],
 ) -> dict[str, Any]:
     floor = storage_retention.timer_min_current(policy)
     assert policy.backup_root is not None and policy.disk_free_min_bytes is not None
-    from .storage_retention_backups import finish_deleting, nothing_removable
+    from .storage_retention_backups import (
+        finish_deleting,
+        nothing_removable,
+        snapshot_waits_for_current,
+    )
 
     # A deletion a stopped pass left half done is finished first (never counted as a backup).
     finished = finish_deleting(Path(policy.backup_root))
@@ -381,6 +471,8 @@ def _locked(
                 return step.finish("complete", "failed_backup_evidence_removed")
         except Exception:  # noqa: BLE001 - fall through to the guarded plan
             pass
+    if _relieved_without_backups(step, policy, reader):
+        return step.finish("complete", "incomplete_directories_removed")
     try:
         # Decided from manifests alone: a pass with nothing to delete hashes nothing.
         if nothing_removable(
@@ -389,7 +481,11 @@ def _locked(
             now=step.now,
             free_bytes=reader,
             min_current_main=floor,
+            pressure_snapshot_release=True,
         ):
+            waiting = snapshot_waits_for_current(Path(policy.backup_root))
+            if waiting:
+                step.receipt["snapshot_release_refused"] = waiting
             return step.finish("refused", "nothing_removable_above_floor")
     except Exception:  # noqa: BLE001 - fall through to the verified plan
         pass
@@ -399,14 +495,20 @@ def _locked(
             policy,
             now=step.now,
             backups_only=True,
+            disk_pressure=True,
             min_current_main=floor,
             free_bytes=reader,
+            pressure_snapshot_release=True,
         )
     except Exception as error:  # noqa: BLE001 - restorability not proven: nothing is deleted
         return step.finish("refused", f"plan_failed: {storage_retention._reason(error)}")
     step.receipt["plan_digest"] = plan.digest()
     from .storage_retention_backups import (
+        SNAPSHOT_DEFERRED_LIVE,
+        SNAPSHOT_DEFERRED_LIVE_REASON,
         is_transition_plan,
+        snapshot_kept,
+        snapshot_released,
         transition_blocked,
         transition_floor,
         transition_unchecked,
@@ -428,8 +530,22 @@ def _locked(
         if unchecked:
             # A current-schema backup could not be checked (not corruption): kept, not counted.
             step.receipt["transition_unchecked"] = unchecked
+    kept = snapshot_kept(plan.skipped)
+    if kept:
+        step.receipt["snapshot_release_refused"] = kept
     if not plan.deletions():
         return step.finish("refused", "nothing_removable_above_floor")
+    if snapshot_released(plan.candidates) is not None:
+        try:
+            busy = bool(live())
+        except Exception:  # noqa: BLE001 - unreadable counts as live
+            busy = True
+        if busy:
+            # The apply would refuse for the same reason; deciding here writes no retention
+            # receipt per tick. Refused, not skipped: the pressure is not relieved. Unlike
+            # ``_defer_for_live_work`` this has no bound: the snapshot never goes while live.
+            step.receipt["snapshot_release_deferred"] = SNAPSHOT_DEFERRED_LIVE_REASON
+            return step.finish("refused", SNAPSHOT_DEFERRED_LIVE)
     try:
         result = storage_retention.run(
             state_dir,
@@ -442,9 +558,14 @@ def _locked(
             holding_pass_lock=True,
             disk_pressure=True,
             free_bytes=reader,
+            pressure_snapshot_release=True,
+            live=live,
         )
     except Exception as error:  # noqa: BLE001 - refused with its own retention receipt
-        return step.finish("refused", storage_retention._reason(error))
+        reason = storage_retention._reason(error)
+        if reason == SNAPSHOT_DEFERRED_LIVE:  # work became live after the check above
+            step.receipt["snapshot_release_deferred"] = SNAPSHOT_DEFERRED_LIVE_REASON
+        return step.finish("refused", reason)
     step.receipt["retention_run_id"] = result.get("run_id")
     step.receipt["deleted"] = [
         {
@@ -460,6 +581,11 @@ def _locked(
         for item in result.get("failed", [])
     ]
     step.receipt["bytes_freed"] = result.get("bytes_freed", 0)
+    for key in ("pin_released", "pin_released_reason", "kept_full", "released_snapshot"):
+        if result.get(key):
+            step.receipt[key] = result[key]
+    if any(f.get("reason") == SNAPSHOT_DEFERRED_LIVE for f in result.get("failed", [])):
+        step.receipt["snapshot_release_deferred"] = SNAPSHOT_DEFERRED_LIVE_REASON
     try:
         step.receipt["free_after_bytes"] = int(reader())
     except Exception:  # noqa: BLE001 - informational only

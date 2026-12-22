@@ -253,14 +253,16 @@ def test_registered_alternates_submit_and_the_stored_spec_lists_them(tmp_path):
 def test_alternates_need_the_prestart_move_bound(tmp_path):
     """A move to the next profile happens only before any possible start (ADR 0169) and is
     bounded by ``retry.max_class_fallbacks``; it never spends a scientific attempt. A stage that
-    lists alternates with that bound at 0 could never reach them: refused at submit, however
-    many scientific attempts it allows."""
+    lists alternates with that bound set to 0 could never reach them: refused at submit, however
+    many scientific attempts it allows. Left unset, the bound defaults to 1
+    (tests/test_campaign_validation_problems.py)."""
     world = SaladWorld(tmp_path)
     _multi(
         world, _alt("gpu-alt", route_max_seconds=1600), _alt("gpu-third", route_max_seconds=1700)
     )
     for attempts in (1, 3):
-        spec = _spec(world, ["gpu-alt", "gpu-third"], retry={"max_attempts": attempts})
+        retry = {"max_attempts": attempts, "max_class_fallbacks": 0}
+        spec = _spec(world, ["gpu-alt", "gpu-third"], retry=retry)
         with pytest.raises(Conflict, match=r"retry\.max_class_fallbacks is 0"):
             _submit(world, spec)
     status, _ = _submit(

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import stat
 import time
 import uuid
@@ -40,7 +41,14 @@ from typing import Any
 
 from . import maintenance_lock
 from .db_compact import SIDECARS, _check_state, _header_journal, _open, _probe
-from .store import DATABASE_NAME, StoreError, _connect, bounded_lock_wait
+from .route_width import ROLLBACK_JOURNAL_WIDTH_MAX
+from .store import (
+    CONTROL_BUSY_TIMEOUT_SECONDS,
+    DATABASE_NAME,
+    StoreError,
+    _connect,
+    bounded_lock_wait,
+)
 
 RECEIPT_DIR = "db-journal-mode"
 MODES = ("wal", "delete")
@@ -48,6 +56,88 @@ _HEADER = {"wal": "wal", "delete": "rollback"}
 # How long a stopping service waits for the final checkpoint before giving up (it is best effort).
 STOP_CHECKPOINT_WAIT_SECONDS = 5.0
 _LOG = logging.getLogger(__name__)
+
+
+FINDING_WIDTH_NEEDS_WAL = "salad_width_needs_wal"
+
+
+class JournalModeUnreadable(RuntimeError):
+    """The control database exists but its journal mode could not be read (a lock held past the
+    wait, no permission, a damaged file). A runtime failure, not a refused configuration: the
+    start fails and a supervisor may try again (``exit_codes``)."""
+
+
+def _read_journal_mode(state_dir: Path, wait_seconds: float) -> str | None:
+    """The control database's journal mode, or None when there is no database.
+
+    Raises ``JournalModeUnreadable`` when there is one and SQLite cannot read it. Asked of
+    SQLite on a read-only connection, never read raw from the header: closing a raw descriptor
+    would cancel this process's own locks on the file (ADR 0314)."""
+    database = Path(state_dir).absolute() / DATABASE_NAME
+    try:
+        if not database.is_file():
+            return None
+        connection = sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, timeout=wait_seconds)
+        try:
+            return str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error) as error:
+        # SQLite's short reason ("database is locked"); an OSError's text would name the path.
+        reason = str(error) if isinstance(error, sqlite3.Error) else type(error).__name__
+        raise JournalModeUnreadable(
+            f"the control database's journal mode could not be read ({reason})"
+        ) from error
+
+
+def recorded_journal_mode(state_dir: Path) -> str | None:
+    """The control database's journal mode (``wal``, ``delete``, ...), or None when there is no
+    database or it cannot be read. For reports only; a start uses ``width_needs_wal_refusal``,
+    which keeps those two cases apart."""
+    try:
+        return _read_journal_mode(state_dir, 5)
+    except JournalModeUnreadable:
+        return None
+
+
+def width_needs_wal_refusal(
+    state_dir: Path,
+    setting: str,
+    width: object,
+    *,
+    wait_seconds: float = CONTROL_BUSY_TIMEOUT_SECONDS,
+) -> str | None:
+    """The named refusal of a route width above ROLLBACK_JOURNAL_WIDTH_MAX unless the control
+    database is known to be in WAL mode, else None (ADR 0349). Changes nothing.
+
+    An absent database is refused too: the services never create one (``tessera init`` and
+    ``tessera restore`` do, on the rollback journal), so one that appears between this check and
+    the service's own open would be the wrong kind. A lock is waited out for ``wait_seconds``,
+    as every control connection does; a mode that still cannot be read raises
+    ``JournalModeUnreadable``. In no case does the caller go on without having read ``wal``."""
+    if type(width) is not int or width <= ROLLBACK_JOURNAL_WIDTH_MAX:
+        return None
+    try:
+        mode = _read_journal_mode(state_dir, wait_seconds)
+    except JournalModeUnreadable as error:
+        raise JournalModeUnreadable(
+            f"{FINDING_WIDTH_NEEDS_WAL}: {setting} is {width}, which needs the control database "
+            f"in WAL mode, but {error}; not started. Try again, or lower the width"
+        ) from error
+    if mode == "wal":
+        return None
+    if mode is None:
+        return (
+            f"{FINDING_WIDTH_NEEDS_WAL}: {setting} is {width}, which needs the control database "
+            "in WAL mode, but the state directory has no control database; create it with "
+            "`tessera init` or `tessera restore`, then run `tessera db journal-mode --to wal`, "
+            "or lower the width"
+        )
+    return (
+        f"{FINDING_WIDTH_NEEDS_WAL}: {setting} is {width}, but the control database uses the "
+        f"{mode} journal, which carries at most {ROLLBACK_JOURNAL_WIDTH_MAX} concurrent Salad "
+        "routes; stop every service and run `tessera db journal-mode --to wal`, or lower the width"
+    )
 
 
 def sidecar_sizes(database: Path) -> dict[str, int]:

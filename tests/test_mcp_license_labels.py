@@ -78,9 +78,9 @@ def test_it_follows_the_snapshot_read_scope(tmp_path):
 def test_a_hostile_snapshot_id_never_becomes_a_different_route(tmp_path):
     seen: list = []
     client = _client(tmp_path, seen)
-    for bad in ("..", "", "x" * 400):
+    for bad in ("..", "", "x" * 400, "a/b", "a/b?x=1", "a\\b", "a\x00b"):
         with pytest.raises(ControlError):
             asyncio.run(client.snapshot_license_labels(bad))
     assert seen == []
-    asyncio.run(client.snapshot_license_labels("a/b?x=1"))  # one quoted segment, no new route
-    assert seen[0][1] == "/projects/proj1/snapshots/a%2Fb%3Fx%3D1/license-labels"
+    asyncio.run(client.snapshot_license_labels("ab?x=1"))  # one quoted segment, no query
+    assert seen[0][1] == "/projects/proj1/snapshots/ab%3Fx%3D1/license-labels"

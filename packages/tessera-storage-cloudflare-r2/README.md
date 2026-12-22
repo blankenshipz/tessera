@@ -12,13 +12,29 @@ Tessera core never imports it; uninstalling it leaves the built-in `local` provi
   `If-Match`). Every read is checked against the sha256 recorded at write time.
 - `supports_object_lock` and `immutable_custody` are **false**: this plugin does not set or
   verify R2 bucket locks. The platform's `s3-compatible-v1` backend owns that.
-- **Licensed data is refused.** A connector whose declared licence label is licensed (any
-  label outside the public set, or a connector that cannot be loaded and classified) is
-  never synced, and its log or custody is never pulled through this plugin; a cut whose
-  manifest names such a source, or records no sources at all (no manifest, no `sources`
-  key, an empty list), is never published or pulled. The refusal happens before any request,
-  including the remote HEAD of `has_log` and the remote GET of `verify_connector`. Licensed data is placed only through the core `platform.artifacts` provider under
-  an owner-approved licence policy.
+- **Licensed data stays local.** A connector whose declared licence label is licensed (any
+  label outside the public set, or a connector that cannot be loaded and classified) works on
+  the local copy only, and no request is ever sent for it: `has_log`, `log` and `custody`
+  answer from local files (`has_log` is `false` without one, so listing
+  connectors keeps working beside a licensed one), and `sync_connector` and `verify_connector` return
+  `{"skipped": "licensed_local_only"}`. An ingest therefore succeeds with
+  `storage_sync: {"ok": true, "skipped": "licensed_local_only"}`: **there is no remote copy**.
+  A cut whose manifest names such a source is skipped the same way. A cut that records no
+  sources at all (no or unreadable manifest, no `sources` key, an empty list) is refused, and a
+  remote cut is pulled only when every source is unlicensed. Licensed data is placed only
+  through the core `platform.artifacts` provider under an owner-approved licence policy.
+- **Transient failures are retried.** Transport errors and HTTP 408, 429, 500, 502, 503 and 504
+  get at most 3 attempts with jittered backoff (`Retry-After` is honoured, capped at 20 s).
+  Every write is conditional or content-checked, so a retry cannot overwrite other data. An
+  error that outlasts the retries has `retryable: true`; other 4xx replies are never retried.
+- **Listing connectors stays quick in an outage.** With no local log, `has_log` sends one HEAD
+  (no retry, at most 5 s). The process remembers the answer or the failure for 60 s; a sync or
+  a pulled log clears it. A log another instance has just synced can go unseen that long.
+- **A failed sync does not fail the ingest.** The rows are already in the local log, so the
+  request succeeds with `storage_sync: {"ok": false, "error", "retryable"}`. Copy them later
+  with `tessera data resync <connector_id>` (owner only); never pay for a second ingest. A cut
+  is recorded the same way: publish its local files again with
+  `tessera data resync <connector_id> --cut <cut_id>`.
 - Requires a `tessera-control` that ships `tessera_control.s3_errors` (Tessera 0.151.1 or
   later). The core distribution version is not bumped per release, so pip cannot enforce
   this; on an older core the plugin fails to import and `deploy-check` reports it as

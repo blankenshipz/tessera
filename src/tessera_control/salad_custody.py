@@ -39,6 +39,20 @@ from .salad_workload_contract import (
 
 # Chunk calls an inventory accepts: twice its planned chunks plus a fixed slack.
 CHUNK_RETRY_SLACK = 16
+# ``PRAGMA user_version`` of the custody store. 0 is a store written before it was stamped; it
+# has the same tables or fewer and is upgraded in place on open. Raise it with a schema change
+# an older build could not read.
+CUSTODY_SCHEMA_VERSION = 1
+
+
+def refuse_newer_schema(db: sqlite3.Connection, supported: int, code: str) -> int:
+    """The stored ``user_version``; ``ValueError(code)`` when a newer build wrote the store.
+
+    Called before any schema change, so a refused store is left exactly as it was."""
+    stored = db.execute("PRAGMA user_version").fetchone()[0]
+    if stored > supported:
+        raise ValueError(code)
+    return stored
 
 
 def private_database(path: Path, timeout: float = 5) -> sqlite3.Connection:
@@ -100,6 +114,13 @@ class SaladCustody:
     def __init__(self, path: Path, *, clock=time.time):
         self.db = private_database(path)
         self.clock = clock
+        try:
+            stored = refuse_newer_schema(
+                self.db, CUSTODY_SCHEMA_VERSION, "custody_schema_from_newer_release"
+            )
+        except Exception:
+            self.db.close()
+            raise
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS inventories (
                 binding TEXT PRIMARY KEY, byte_cap INTEGER, file_cap INTEGER,
@@ -126,6 +147,9 @@ class SaladCustody:
             self.db.execute("ALTER TABLE inventories ADD COLUMN chunk_calls INTEGER DEFAULT 0")
         if "chunked" not in {r[1] for r in self.db.execute("PRAGMA table_info(files)")}:
             self.db.execute("ALTER TABLE files ADD COLUMN chunked INTEGER NOT NULL DEFAULT 0")
+        if stored < CUSTODY_SCHEMA_VERSION:
+            # Last: an open interrupted above stays unstamped and is upgraded again.
+            self.db.execute(f"PRAGMA user_version={CUSTODY_SCHEMA_VERSION}")
 
     def register(
         self,

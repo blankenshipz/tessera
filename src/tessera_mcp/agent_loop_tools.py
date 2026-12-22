@@ -22,7 +22,12 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from tessera_agent.standing_loop import KillSwitch
-from tessera_mcp.client import ControlClient, segment
+from tessera_mcp.client import (
+    ControlClient,
+    ControlNotSent,
+    ControlOutcomeUnknown,
+    segment,
+)
 
 UNCERTAIN_CAP = 50
 REASON_CAP = 200
@@ -199,7 +204,10 @@ def register_agent_loop_tools(
 
         The platform record needs the `loop:pause` scope and names the calling principal; a
         credential without it is refused and no marker is created. The record says a pause was
-        requested, not that the loop saw it. Pause only. There is deliberately no resume tool:
+        requested, not that the loop saw it. If control cannot be reached or gives no usable
+        answer, the marker is still created and the result has `recorded` null and
+        `record_error` "control_unavailable": the loop is paused, but the platform may hold no
+        record of it. Pause only. There is deliberately no resume tool:
         lifting a pause is the operator's act (delete the marker file). This never removes or
         modifies an existing marker. It cannot cancel in-flight calls, campaigns, workers or
         routes; the kill switch touches nothing else. Refused when the marker's parent directory
@@ -207,16 +215,22 @@ def register_agent_loop_tools(
         """
         if not isinstance(reason, str):
             raise ValueError("reason must be a string.")
-        recorded: dict[str, Any] | None = None
-        if client is not None:
-            project = segment(client.config.project_id)
-            recorded = await client.request_agent_loop_pause(
-                project,
-                {"reason": reason[:REASON_CAP] or "pause"},
-                "loop-pause-" + uuid.uuid4().hex,
-            )
+        # Checked before anything is sent: a recorded pause must be able to take effect.
         dir_fd = _open_private_parent(marker_path)
         try:
+            outcome: dict[str, Any] = {"recorded": None}
+            if client is not None:
+                project = segment(client.config.project_id)
+                try:
+                    outcome["recorded"] = await client.request_agent_loop_pause(
+                        project,
+                        {"reason": reason[:REASON_CAP] or "pause"},
+                        "loop-pause-" + uuid.uuid4().hex,
+                    )
+                except (ControlNotSent, ControlOutcomeUnknown):
+                    # ADR 0089: an outage must not disarm the kill switch. A definite refusal
+                    # (4xx) is another ControlError and still stops here, without a marker.
+                    outcome["record_error"] = "control_unavailable"
             try:
                 fd = os.open(
                     marker_path.name,
@@ -225,9 +239,9 @@ def register_agent_loop_tools(
                     dir_fd=dir_fd,
                 )
             except FileExistsError:
-                return {"engaged": True, "already": True, "recorded": recorded}
+                return {"engaged": True, "already": True, **outcome}
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump({"paused_by": "mcp", "reason": reason[:REASON_CAP]}, handle)
         finally:
             os.close(dir_fd)
-        return {"engaged": True, "already": False, "recorded": recorded}
+        return {"engaged": True, "already": False, **outcome}

@@ -447,7 +447,9 @@ def _config(path):
     }
     if (
         type(value) is not dict
-        or set(value) - {WATCH_SIGNALS_KEY, ROUTE_WINDOW_KEY, RUNNING_OBSERVE_KEY} != keys
+        or set(value)
+        - {WATCH_SIGNALS_KEY, ROUTE_WINDOW_KEY, RUNNING_OBSERVE_KEY, SHARED_BUDGET_KEY}
+        != keys
         or value["schema"] != "tessera.salad.live-config.v1"
     ):
         raise ValueError("closed server config required")
@@ -512,6 +514,8 @@ def _config(path):
         _watch_signals_path(value[WATCH_SIGNALS_KEY])
     if RUNNING_OBSERVE_KEY in value:
         running_observe_interval(value[RUNNING_OBSERVE_KEY])
+    if value.get(SHARED_BUDGET_KEY, True) is not True:
+        raise ValueError("shared request budget flag must be true or absent")
     return value, policy, hashlib.sha256(raw).hexdigest()
 
 
@@ -523,6 +527,13 @@ WATCH_SIGNALS_KEY = "watch_signals_file"
 ROUTE_WINDOW_KEY = "route_window"
 # Optional bounded setting: seconds between two provider observes of a route last read running.
 RUNNING_OBSERVE_KEY = "running_observe_interval_seconds"
+# Optional, only ever true (ADR 0349): the executor runs more than four routes, so this route's
+# provider requests are counted in the ledger beside the guardian's socket, and an observe that
+# finds no room there is put off for a bounded time. Absent: today's uncounted requests.
+SHARED_BUDGET_KEY = "shared_request_budget"
+# While the group is being created or its stop confirmed, an observe is put off at most this
+# long; on a running route the ledger's own longer bound applies (the guardian decides stops).
+EDGE_OBSERVE_DEFER_SECONDS = 30
 # While the last fresh observe affirmatively read the group running (and names no reallocation
 # and no desired stop) and the guardian's evidence shows no stop signal, later passes reuse that
 # state instead of spending three provider reads on it. Only the observe is spaced out: the
@@ -636,6 +647,7 @@ class SaladLiveSession:
         self._seen_output = None
         # The route's fixed proposal, read once by ``execution_authority`` (bounded).
         self._authority_proposal = None
+        self._request_gate = None  # ADR 0349: set only with ``shared_request_budget``
         try:
             self.config, policy, self.config_digest = _config(self.config_file)
             auth = Store(Path(self.config["state_dir"]))
@@ -655,6 +667,13 @@ class SaladLiveSession:
                     self.config["guardian_socket"], service_uid=self.config["guardian_uid"]
                 ),
             )
+            if self.config.get(SHARED_BUDGET_KEY):
+                from .salad_request_ledger import ExecutorRequestGate, RequestLedger, ledger_path
+
+                self._request_gate = ExecutorRequestGate(
+                    RequestLedger(ledger_path(self.config["guardian_socket"]))
+                )
+                self.server.transport.attach(gate=self._request_gate)
             adapter = SaladTrustedAdapter(self.server, self.config["route_id"])
             self.dispatcher = RemoteDispatcher(
                 self.server.store, worker, {policy.target.selection.target_digest: adapter}
@@ -662,11 +681,19 @@ class SaladLiveSession:
             self.custody = SafetyHTTPSClient(**self.config["custody"])
             self.state(self.config["route_id"])
         except Exception:
-            self.resolver.close()
+            self.close()
             raise ValueError("trusted session composition unavailable") from None
 
     def close(self):
         self.resolver.close()
+        if self._request_gate is not None:
+            self._request_gate.ledger.close()
+
+    def observe_deferred(self, age):
+        """ADR 0349: whether the shared request count has no room for an observe now, ``age``
+        seconds after the last one. Always False without ``shared_request_budget``; never asked
+        about a create, start or stop."""
+        return self._request_gate is not None and self._request_gate.observe_deferred(age)
 
     def control_readiness(self):
         """Control's own readiness probe (the HTTP API gate's ``backend_status``): ``"ready"``
@@ -743,6 +770,8 @@ class SaladLiveSession:
                 self.server.safety.reserve(state)
             status = self._exchange(self._body(route, "status"))
             _require_exposure_within_cap(state, status, execution["max_cost_cents"], time.time())
+            if self._request_gate is not None:
+                self._request_gate.await_launch()  # bounded; before the preflight's own clock
         # An observe is a read: its tighter bound keeps the next heartbeat inside the
         # guardian's silence bound (a timeout is a skippable read stall in the driver).
         with _calling("RemoteDispatcher.dispatch"):
@@ -2927,6 +2956,19 @@ def _drive(
         observes["failed"] = 0
         return observed
 
+    def observe_deferred(last_at, longest=None):
+        """ADR 0349: True to reuse the state observed at ``last_at`` for this pass because the
+        shared request count has no room, at most ``longest`` seconds. The heartbeat, the cancel
+        check and the guardian status read of the pass are made either way."""
+        ask = getattr(session, "observe_deferred", None)
+        if last_at is None or not callable(ask):
+            return False
+        age = clock() - last_at
+        if (longest is not None and age >= longest) or ask(age) is not True:
+            return False
+        receipt["observes_rate_deferred"] = receipt.get("observes_rate_deferred", 0) + 1
+        return True
+
     def heartbeat():
         started = clock()
         if beats["ok_at"] is None:
@@ -3219,10 +3261,17 @@ def _drive(
             stopped_since = None
             settle_started = clock()
             settle_retried = False
+            settle_read_at = None
             for _ in range(max_polls):
                 # The guardian beat first: the authority read never delays it.
                 settle_beat()
                 control_check()
+                if clock() < deadline and observe_deferred(
+                    settle_read_at, EDGE_OBSERVE_DEFER_SECONDS
+                ):
+                    sleep(min(interval, max(0, deadline - clock())))
+                    continue
+                settle_read_at = clock()
                 try:
                     state = settle_read()
                 except Exception as error:
@@ -3292,9 +3341,9 @@ def _drive(
                 beat_then_check(launched)
                 began = clock()
                 where["step"] = "observe"
-                reused = (
-                    last_running["state"] is not None
-                    and began - last_running["at"] < running_observe_seconds
+                reused = last_running["state"] is not None and (
+                    began - last_running["at"] < running_observe_seconds
+                    or observe_deferred(last_running["at"])
                 )
                 if reused:
                     observed = last_running["state"]
@@ -3602,7 +3651,7 @@ def _drive(
                 reused = (
                     tail_observed["stopped"] >= TAIL_STOPPED_READS
                     and began - tail_observed["at"] < TAIL_STOPPED_OBSERVE_SECONDS
-                )
+                ) or observe_deferred(tail_observed["at"], EDGE_OBSERVE_DEFER_SECONDS)
                 try:
                     if reused:
                         state = tail_observed["state"]

@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
-from check_mcp_control import call, session
+from check_mcp_control import add_temp_root, call, session, temp_root
 
 from tessera_control.store import initialize_state
 
@@ -612,10 +612,10 @@ async def acceptance(root):
 
 
 def main():
-    argparse.ArgumentParser(description=__doc__).parse_args()
-    with tempfile.TemporaryDirectory(
-        prefix="tessera-mcp-full-", dir="/private/tmp/opencode"
-    ) as directory:
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_temp_root(parser)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="tessera-mcp-full-", dir=temp_root(args)) as directory:
         asyncio.run(asyncio.wait_for(acceptance(Path(directory)), timeout=240))
 
 

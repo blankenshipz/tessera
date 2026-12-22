@@ -74,6 +74,13 @@ without a person seeing why the first run's money bought nothing.
 - Specs that listed alternates under ADR 0151's draft rule need `retry.max_class_fallbacks` of at
   least 1 (submit refuses alternates that could never be reached); `retry.max_attempts` no longer
   has to cover the list.
+- **Amendment (2026-12-21).** A freshly submitted stage that lists alternates and leaves
+  `retry.max_class_fallbacks` unset gets 1, written in before the digest like the ADR 0215 default,
+  so the approver sees the extra hold and the digest binds it. One move, not one per alternate,
+  because each move adds a hold. An explicit 0 is still refused, and so is a stage the extra hold
+  does not fit. Nothing is applied when a stored spec is read or re-run. No recorded digest,
+  receipt or idempotent replay changes: such a request was always refused before, so none was
+  stored, and the request digest is still taken from what the author wrote.
 - Existing specs, their digests and receipts without alternates are unchanged.
 - Out of scope: moves between *providers* the spec lists, which keep their own contracts: ADR
   0058's infrastructure reroute to a `retry.reroute_providers` target and ADR 0060's placement

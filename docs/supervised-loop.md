@@ -9,6 +9,9 @@ cluster, provider or paid-compute support, and the full MCP acceptance in
 [agent authority interface](agent-authority-interface.md) and
 [ordinary Docker control](ordinary-docker-control.md); they are not repeated here.
 
+This page covers an agent that **you** run in your own MCP client. For agents that Tessera runs,
+see [hosted agents](hosted-agents.md), which also compares the different kinds of agent.
+
 All HTTP mutations need an `Idempotency-Key`. Commands marked **human** use the
 owner credential; commands marked **agent** run inside the MCP client.
 
@@ -170,8 +173,10 @@ those routes return 403 even with every read scope
 
 ## What this does not do
 
-- No auto-approval: every promotion and decline is a typed human decision, and
-  approval grants no execution authority.
+- No auto-approval in this loop: every promotion and decline is a typed human decision, and
+  approval grants no execution authority. Campaigns are different: an owner can sign a delegation
+  that lets the platform approve them within written limits
+  ([delegated approver](delegated-approver.md)).
 - Results are recorded data, not verified science. Measurements are human-entered
   or derived and not verified by Tessera.
 - No live provider evidence. Default tests fake external effects; nothing here

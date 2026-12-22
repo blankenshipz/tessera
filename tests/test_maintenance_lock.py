@@ -132,6 +132,7 @@ def test_hold_is_a_no_op_while_this_process_holds_the_exclusive_lock(state):
 def _executor_main(monkeypatch, state, build):
     class Config:
         state_dir = state
+        max_concurrent_paid_routes = 1
 
     monkeypatch.setattr(executor_module, "load_config", lambda path: Config())
     monkeypatch.setattr(executor_module, "build_executor", build)

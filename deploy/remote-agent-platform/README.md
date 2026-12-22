@@ -323,7 +323,9 @@ and its policy `chem-researcher.policy.json` beside it: replace `PROJECT_ID`, th
 and submitting campaigns within the caps, research/review jobs (submit, read the job and its
 receipt digests, list and read findings; the host credential needs `review:submit` and
 `review:read`) and campaign logs (`campaign:logs`), notes and memory, `ask_owner` and one level of
-subtasks; each run is at most 24 steps and 1800 s; a schedule tick wakes the agent every 6 h.
+subtasks; each run is at most 24 steps and 1800 s; a schedule tick wakes the agent every 6 h
+(`schedule_hours`, or `schedule_minutes` from 1 to 10080; not both). The unit polls every 15 s
+(`--poll-seconds 15`); remove any drop-in that lowers it.
 The files must be root-owned and not group/other-writable, or the agent does not run. Changing a
 policy file is the owner's (operator's) act; an agent can only read its caps
 (`read_agent_budget`).
@@ -386,9 +388,10 @@ tessera agent host chem-researcher (--principal-id ID | --release) [--reason TEX
 ```
 
 A message is data for the agent, never a grant: it cannot approve, raise a cap or change the
-toolset. `say`, an answer to a closed run, and a proposal's campaign finishing or failing each
-wake the agent as a new run with a new run identity; an answer to a `waiting_owner` run resumes
-that run. A closed run is never rerun. The agent's reply is its run's final text, shown by
+toolset. `say`, an answer to a closed run, and a proposal's campaign being approved, blocked,
+finished, failed, stopped or cancelled each wake the agent as a new run with a new run identity;
+an answer to a `waiting_owner` run resumes that run, and so does the campaign a
+`waiting_campaign` run waits for. A closed run is never rerun. The agent's reply is its run's final text, shown by
 `log` and as `last reply` in `status`. `approve` is the ordinary owner approval of the
 proposal's campaign, at the spec digest you reviewed (`tessera campaign get`).
 
@@ -461,9 +464,77 @@ with its reason and outcome. Control events carry the reason too.
 
 **Follow-ups.** (a) a control-side record of executor heartbeat/renewal give-ups and lease
 expiries; (b) a way to judge a "healthy stage" when a lease is lost; (c) auto-executing the
-end-hung recommendation from the watchdog (a decision for Zach); (d) pause/resume flapping
+end-hung recommendation from the watchdog (a decision for the owner); (d) pause/resume flapping
 metrics; (e) verify or enable the executor's exit report after a fence; (f) refused owner calls
 leave no record; (g) the owner digest is still built from host records, not server facts.
+
+## The delegated approver
+
+`tessera-approver.service` ([ADR 0353](../../docs/decisions/0353-delegated-approver-service.md))
+asks the control plane to approve campaigns under an owner-signed delegation, so in-cap work does
+not wait for a person. The control plane decides each request from the delegation's terms. It is a
+separate party from the agents: its own user, state directory, run tree and credential.
+
+1. **Sign a delegation** (a person): `POST /projects/{id}/approval-delegations`. Name its id in the
+   agent's policy (`auto_approve.delegation_id` and `max_campaign_cents`).
+2. **Enroll the approver's own agent credential** with `campaign:decide_delegated` and
+   `loop:pause`, without any submit scope, for the destination `approver.local`. Put the token in
+   `/etc/tessera/credentials/approver-token` (root, 0600). Never reuse `agents-agent-token`: the
+   start refuses a credential that can submit, and the server refuses the submitting principal.
+3. **Bind its name** so no other credential can report as it and its credential can be renewed:
+   `tessera agent host delegated-approver --principal-id APPROVER_PRINCIPAL_ID --reason "approver"`.
+   Renew it like the agent host's (`tessera agent renew-host delegated-approver`, see above).
+4. **Write `/etc/tessera/approver/approver.json`** (root-owned, not group/other-writable):
+
+   ```json
+   {
+     "version": 1,
+     "project_id": "PROJECT_ID",
+     "delegation_ids": ["DELEGATION_ID"],
+     "approve_reruns": false,
+     "approve_unrouted": false
+   }
+   ```
+
+   `approve_reruns` also asks for re-runs. `approve_unrouted` also asks for campaigns that no agent
+   host reported a route for (including one whose host has not reported yet). Both are off unless
+   set, and those campaigns wait for the owner. A campaign routed to the owner or to another
+   delegation is never asked for under this one.
+5. **Create the `tessera-approver` system user, check, then enable.** The token is readable by root
+   only and the state directory belongs to the service user, so run the checks through systemd:
+
+   ```sh
+   approver() {
+     sudo systemd-run --pipe --wait --collect -p User=tessera-approver -p Group=tessera-approver \
+       -p UMask=0077 -p StateDirectory=tessera-approver -p StateDirectoryMode=0700 \
+       -p LoadCredential=approver-token:/etc/tessera/credentials/approver-token \
+       /opt/tessera/venv/bin/python -m tessera_agent.delegated_approver "$@" \
+       --config /etc/tessera/approver/approver.json --state-dir /var/lib/tessera-approver \
+       --control-url http://127.0.0.1:8000 --destination approver.local
+   }
+   approver check
+   approver once --dry-run
+   sudo systemctl enable --now tessera-approver.service
+   ```
+
+   `check` tests the configuration, credential and delegations and asks for nothing. `once
+   --dry-run` lists what it would ask for and exits 0 when the listing worked. The code
+   `flags_unread` is expected before the service's first report (there is no inbox to read the
+   pause and kill flags from yet); later it means the service would ask for nothing. A dry run
+   sends no request and no report, but it creates the state directory, lock and empty ledger and
+   takes the lock, so stop the service first.
+
+`GET /projects/{id}/unattended-authority` shows the delegations and what is left of them, approver
+health, and what still needs a person. An approver that is `degraded` may still be approving: its
+`serving` field says which delegations it asks under. On the host, `/var/lib/tessera-approver/decisions.jsonl`
+records every request and answer, and `health.json` the last tick. An escalated campaign is asked
+about once. To ask again, stop the service, run `sudo -u tessera-approver
+/opt/tessera/venv/bin/python -m tessera_agent.delegated_approver recheck CAMPAIGN_ID --state-dir
+/var/lib/tessera-approver`, and start it.
+
+To stop it: `tessera agent pause delegated-approver`, the project kill flag, the marker
+`/var/lib/tessera-approver/delegated-approver.kill`, or `systemctl stop`. Revoking the delegation
+ends its authority on the server.
 
 ## Evidence and limitations
 

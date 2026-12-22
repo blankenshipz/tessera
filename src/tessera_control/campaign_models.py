@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,12 +29,20 @@ from pydantic import (
 
 from .artifact_limits import ABSOLUTE_MAX_ARTIFACT_BYTES
 from .availability import AvailableAt, parse_available_at
+from .campaign_problems import Problem, SpecProblems, distinct, safe_key
 from .campaign_providers import TrustClass
-from .campaign_seals import validate_seals
+from .campaign_seals import seal_problems
 from .data_class import OUTPUT_DATA_CLASS, PRIVATE_DERIVED, PUBLIC, DataClass
 from .egress_models import EgressPolicy
 from .evaluation_models import MetricCategory, stored_metric_categories
 from .gate_evidence_models import OutcomeId
+from .input_limits import (
+    ABSOLUTE_MAX_STAGE_DATA_INPUTS,
+    DEFAULT_MAX_STAGE_DATA_INPUTS,
+    ENV_MAX_STAGE_DATA_INPUTS,
+    check_input_count,
+    operator_input_limits,
+)
 from .models import RawString4000, Sha256Digest, StrictDuration
 from .public_fetch_models import canonical_public_host, public_fetch_host
 from .research_experiments import MAX_EXPERIMENT_BINDINGS, ExperimentBinding
@@ -545,9 +554,12 @@ class CampaignSpec(_Strict):
 
     @model_validator(mode="after")
     def _structure(self) -> CampaignSpec:
-        for stage in self.stages:
-            _check_v1_shape(stage)
-        validate_structure(normalize(self))
+        shape = [
+            problem
+            for index, stage in enumerate(self.stages)
+            for problem in _v1_shape_problems(stage, f"stages[{index}]")
+        ]
+        _raise_structure(normalize(self), shape)
         return self
 
 
@@ -570,7 +582,8 @@ MAX_STAGES_V2 = 64
 MAX_INPUT_EDGES_V2 = 512
 # Data inputs per v2 stage. ADR 0121: the stage's ADR 0095 ``code_input`` (one pinned snapshot
 # input it names) is not a data input, so a stage that names one may hold one more input.
-MAX_STAGE_DATA_INPUTS = 8
+# 8 unless the operator raises it (TESSERA_MAX_STAGE_DATA_INPUTS, at most 64).
+MAX_STAGE_DATA_INPUTS = operator_input_limits().max_stage_data_inputs
 MAX_SPEC_BYTES_V2 = 1024 * 1024
 MAX_OUTPUT_BYTES = ABSOLUTE_MAX_ARTIFACT_BYTES
 
@@ -909,7 +922,27 @@ class GateEvidenceSpec(_Strict):
     split_lock_ids: Annotated[list[Identifier], Field(min_length=2, max_length=64)] | None = None
     seed: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
     metrics: Annotated[list[GateMetricDeclaration], Field(min_length=1, max_length=16)]
-    test_inputs: Annotated[list[Key], Field(min_length=1, max_length=8)] | None = None
+    # At most as many as a stage may hold data inputs: 8, or TESSERA_MAX_STAGE_DATA_INPUTS.
+    test_inputs: (
+        Annotated[
+            list[Key],
+            Field(
+                min_length=1,
+                max_length=ABSOLUTE_MAX_STAGE_DATA_INPUTS,
+                json_schema_extra={"maxItems": MAX_STAGE_DATA_INPUTS},
+            ),
+        ]
+        | None
+    ) = None
+
+    @field_validator("test_inputs")
+    @classmethod
+    def _test_input_count(cls, value):
+        if value is not None:
+            check_input_count(
+                len(value), MAX_STAGE_DATA_INPUTS, DEFAULT_MAX_STAGE_DATA_INPUTS, "test inputs"
+            )
+        return value
 
     @model_validator(mode="after")
     def _one_lock_form(self):
@@ -1180,7 +1213,16 @@ class StageV2(_Strict):
     retry: RetryPolicy = RetryPolicy()
     scratch_bytes: ScratchBytes | None = None
     # At most MAX_STAGE_DATA_INPUTS data inputs plus the code input (ADR 0121, ``_input_limit``).
-    inputs: Annotated[list[StageInputV2], Field(min_length=1, max_length=MAX_STAGE_DATA_INPUTS + 1)]
+    # ``max_length`` is the absolute ceiling; ``_input_count`` applies the configured limit, which
+    # the published schema shows.
+    inputs: Annotated[
+        list[StageInputV2],
+        Field(
+            min_length=1,
+            max_length=ABSOLUTE_MAX_STAGE_DATA_INPUTS + 1,
+            json_schema_extra={"maxItems": MAX_STAGE_DATA_INPUTS + 1},
+        ),
+    ]
     outputs: Annotated[list[OutputSpec], Field(min_length=1, max_length=128)]
     metrics: Annotated[list[MetricSpec], Field(max_length=16)] = []
     stop_when: Annotated[list[StopRule], Field(max_length=8)] = []
@@ -1286,6 +1328,17 @@ class StageV2(_Strict):
             )
         return self
 
+    @field_validator("inputs")
+    @classmethod
+    def _input_count(cls, value):
+        check_input_count(
+            len(value),
+            MAX_STAGE_DATA_INPUTS + 1,
+            DEFAULT_MAX_STAGE_DATA_INPUTS + 1,
+            "stage inputs, the code input included",
+        )
+        return value
+
     @model_validator(mode="after")
     def _input_limit(self) -> StageV2:
         # ADR 0121: the one named code input sits outside the data-input limit; any other input
@@ -1298,9 +1351,11 @@ class StageV2(_Strict):
             and item.kind == "snapshot"
         ]
         if len(self.inputs) - min(len(code), 1) > MAX_STAGE_DATA_INPUTS:
+            configured = MAX_STAGE_DATA_INPUTS != DEFAULT_MAX_STAGE_DATA_INPUTS
             raise ValueError(
                 f"Stage {self.key} has more than {MAX_STAGE_DATA_INPUTS} data inputs (only a "
                 "code_input naming one of its pinned snapshot inputs is outside that limit)"
+                + (f"; {ENV_MAX_STAGE_DATA_INPUTS} sets it" if configured else "")
             )
         return self
 
@@ -1415,6 +1470,35 @@ class PreflightMark(_Strict):
         return value
 
 
+WAVE_LABEL_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+MAX_WAVE_BUDGET_CENTS = 1_000_000
+
+
+class CampaignMetadata(_Strict):
+    """Descriptive labels of a campaign: which wave it belongs to and which arm and seed it is.
+
+    Labels only. No check, approval, placement or budget rule reads them, so
+    ``wave_budget_ceiling`` (cents) states what the submitter asked the wave to stay within; it
+    is not an approval and does not bind one campaign's cap. They are part of the spec digest."""
+
+    wave_label: Annotated[str, StringConstraints(pattern=WAVE_LABEL_PATTERN)] | None = None
+    arm: Annotated[str, StringConstraints(pattern=WAVE_LABEL_PATTERN)] | None = None
+    seed: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)] | None = None
+    wave_budget_ceiling: (
+        Annotated[int, Field(strict=True, ge=0, le=MAX_WAVE_BUDGET_CENTS)] | None
+    ) = None
+
+    @model_validator(mode="after")
+    def _not_empty(self) -> CampaignMetadata:
+        if all(value is None for value in self.__dict__.values()):
+            raise ValueError("metadata must set at least one field")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent(self, handler):
+        return {key: value for key, value in handler(self).items() if value is not None}
+
+
 class CampaignSpecV2(_Strict):
     version: Literal[2]
     name: Annotated[str, StringConstraints(min_length=1, max_length=200)]
@@ -1458,30 +1542,75 @@ class CampaignSpecV2(_Strict):
         Annotated[list[ExperimentBinding], Field(min_length=1, max_length=MAX_EXPERIMENT_BINDINGS)]
         | None
     ) = None
+    # Wave, arm and seed labels; absent keeps every existing digest.
+    metadata: CampaignMetadata | None = None
 
-    @model_validator(mode="after")
-    def _preflight_shape(self) -> CampaignSpecV2:
+    def _preflight_problems(self) -> Iterator[Problem]:
         if self.preflight_of is None:
             if self.preflight is not None and self.preflight.budget_cap_cents > (
                 self.budget_cap_cents
             ):
-                raise ValueError("preflight.budget_cap_cents exceeds the campaign budget_cap_cents")
-            return self
+                yield Problem(
+                    "preflight_cap_exceeds_campaign",
+                    "preflight.budget_cap_cents",
+                    "preflight.budget_cap_cents exceeds the campaign budget_cap_cents",
+                )
+            return
         if self.preflight is not None:
-            raise ValueError("A preflight campaign cannot itself ask for a preflight")
+            yield Problem(
+                "preflight_of_preflight",
+                "preflight",
+                "A preflight campaign cannot itself ask for a preflight",
+            )
         if self.seals is not None:
-            raise ValueError("A preflight campaign cannot declare seals")
-        for stage in self.stages:
+            yield Problem("preflight_sealed", "seals", "A preflight campaign cannot declare seals")
+        for index, stage in enumerate(self.stages):
             if (
                 stage.evaluation is not None
                 or stage.gate_evidence is not None
                 or stage.roles is not None
             ):
-                raise ValueError(
+                yield Problem(
+                    "preflight_scored",
+                    f"stages[{index}]",
                     f"Preflight stage {stage.key} cannot declare evaluation, gate_evidence or "
-                    "roles: preflight outputs are never scored"
+                    "roles: preflight outputs are never scored",
                 )
-        return self
+
+    def _binding_problems(self) -> Iterator[Problem]:
+        """The research module, experiment and size rules of the spec as a whole."""
+        if (self.module_id is None) != (self.module_digest is None):
+            yield Problem(
+                "module_pin_incomplete",
+                "module_id" if self.module_id is None else "module_digest",
+                "module_id and module_digest must be set together",
+            )
+        if self.experiments is not None:
+            for index in _repeats([binding.experiment_id for binding in self.experiments]):
+                yield Problem(
+                    "duplicate_experiment",
+                    f"experiments[{index}].experiment_id",
+                    "experiments must name each experiment once",
+                )
+            gated = {stage.key for stage in self.stages if stage.gate_evidence is not None}
+            for index, binding in enumerate(self.experiments):
+                for position, key in enumerate(binding.stage_keys or ()):
+                    if key not in gated:
+                        yield Problem(
+                            "experiment_stage_not_gated",
+                            f"experiments[{index}].stage_keys[{position}]",
+                            f"experiment {binding.experiment_id} names stage {key}, which has "
+                            "no gate_evidence",
+                        )
+        if self.config_digest is not None and self.module_id is None:
+            yield Problem(
+                "config_without_module",
+                "config_digest",
+                "config_digest requires module_id and module_digest",
+            )
+        encoded = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        if len(encoded.encode()) > MAX_SPEC_BYTES_V2:
+            yield Problem("spec_too_large", "spec", "Campaign spec exceeds 1 MiB of canonical JSON")
 
     @field_validator("not_before")
     @classmethod
@@ -1528,30 +1657,14 @@ class CampaignSpecV2(_Strict):
             value.pop("config_digest", None)
         if self.experiments is None:
             value.pop("experiments", None)
+        if self.metadata is None:
+            value.pop("metadata", None)
         return value
 
     @model_validator(mode="after")
     def _structure(self) -> CampaignSpecV2:
-        if (self.module_id is None) != (self.module_digest is None):
-            raise ValueError("module_id and module_digest must be set together")
-        if self.experiments is not None:
-            ids = [binding.experiment_id for binding in self.experiments]
-            if len(set(ids)) != len(ids):
-                raise ValueError("experiments must name each experiment once")
-            gated = {stage.key for stage in self.stages if stage.gate_evidence is not None}
-            for binding in self.experiments:
-                for key in binding.stage_keys or ():
-                    if key not in gated:
-                        raise ValueError(
-                            f"experiment {binding.experiment_id} names stage {key}, which has "
-                            "no gate_evidence"
-                        )
-        if self.config_digest is not None and self.module_id is None:
-            raise ValueError("config_digest requires module_id and module_digest")
-        encoded = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
-        if len(encoded.encode()) > MAX_SPEC_BYTES_V2:
-            raise ValueError("Campaign spec exceeds 1 MiB of canonical JSON")
-        validate_structure(normalize(self))
+        found = [*self._preflight_problems(), *self._binding_problems()]
+        _raise_structure(_normalize_v2(self, found), found)
         if self.preflight is not None:
             # ADR 0276: refused here rather than stranded at admission: some stage must be
             # derivable into a valid preflight spec.
@@ -1560,7 +1673,9 @@ class CampaignSpecV2(_Strict):
             try:
                 derive_preflight(self)
             except PreflightError as error:
-                raise ValueError(str(error)) from None
+                raise SpecProblems(
+                    [Problem("preflight_underivable", "preflight", str(error))]
+                ) from None
         return self
 
 
@@ -1607,18 +1722,31 @@ def parse_spec_json(text: str, *, providers: bool = False) -> CampaignSpec | Cam
     return spec
 
 
-def _check_v1_shape(stage: StageSpec) -> None:
+def _v1_shape_problems(stage: StageSpec, at: str) -> Iterator[Problem]:
     """v1 field rules tied to its two backends (v2 stages are checked by their provider)."""
+    label = f"Stage {stage.key}"
     if stage.backend == LOCAL_CPU_BACKEND and stage.env is not None:
-        raise ValueError(f"Stage {stage.key}: env is not supported for {LOCAL_CPU_BACKEND}")
+        yield Problem(
+            "env_unsupported", f"{at}.env", f"{label}: env is not supported for {LOCAL_CPU_BACKEND}"
+        )
     if stage.scratch_bytes is not None and stage.backend != LOCAL_CPU_BACKEND:
-        raise ValueError(
-            f"Stage {stage.key}: scratch_bytes is supported only for {LOCAL_CPU_BACKEND}"
+        yield Problem(
+            "scratch_unsupported",
+            f"{at}.scratch_bytes",
+            f"{label}: scratch_bytes is supported only for {LOCAL_CPU_BACKEND}",
         )
     if stage.egress is not None and stage.backend != LOCAL_CPU_BACKEND:
-        raise ValueError(f"Stage {stage.key}: egress is supported only for {LOCAL_CPU_BACKEND}")
+        yield Problem(
+            "egress_unsupported",
+            f"{at}.egress",
+            f"{label}: egress is supported only for {LOCAL_CPU_BACKEND}",
+        )
     if (stage.salad is not None) != (stage.backend == SALAD_BACKEND):
-        raise ValueError(f"Stage {stage.key}: salad is required for, and only for, {SALAD_BACKEND}")
+        yield Problem(
+            "salad_backend_mismatch",
+            f"{at}.salad",
+            f"{label}: salad is required for, and only for, {SALAD_BACKEND}",
+        )
 
 
 # -- normal form -----------------------------------------------------------------------
@@ -1920,12 +2048,20 @@ def _normalize_v1(spec: CampaignSpec) -> NormalSpec:
     )
 
 
-def _normalize_v2(spec: CampaignSpecV2) -> NormalSpec:
+def _normalize_v2(spec: CampaignSpecV2, problems: list[Problem] | None = None) -> NormalSpec:
+    """A stage input whose source does not resolve raises, or with ``problems`` is recorded
+    there and kept without the outputs it could not resolve, so the other checks still run."""
+
+    def refuse(problem: Problem) -> None:
+        if problems is None:
+            raise SpecProblems([problem])
+        problems.append(problem)
+
     declared = {stage.key: {out.name: out.path for out in stage.outputs} for stage in spec.stages}
     stages = []
-    for stage in spec.stages:
+    for index, stage in enumerate(spec.stages):
         inputs: list[NormalInput] = []
-        for item in stage.inputs:
+        for position, item in enumerate(stage.inputs):
             if isinstance(item, SnapshotSource):
                 inputs.append(
                     NormalInput(
@@ -1937,21 +2073,33 @@ def _normalize_v2(spec: CampaignSpecV2) -> NormalSpec:
                     )
                 )
             elif isinstance(item, StageOutputSource):
+                at = f"stages[{index}].inputs[{position}]"
                 upstream = declared.get(item.stage)
+                missing = [name for name in item.outputs if name not in (upstream or {})]
                 if upstream is None:
-                    raise ValueError(f"Stage {stage.key} input {item.name} names unknown stage")
-                missing = [name for name in item.outputs if name not in upstream]
-                if missing:
-                    raise ValueError(
-                        f"Stage {stage.key} input {item.name} uses undeclared outputs "
-                        f"of {item.stage}: {sorted(missing)}"
+                    upstream = {}
+                    refuse(
+                        Problem(
+                            "unknown_stage",
+                            f"{at}.stage",
+                            f"Stage {stage.key} input {item.name} names unknown stage",
+                        )
+                    )
+                elif missing:
+                    refuse(
+                        Problem(
+                            "undeclared_output",
+                            f"{at}.outputs",
+                            f"Stage {stage.key} input {item.name} uses undeclared outputs "
+                            f"of {item.stage}: {sorted(missing)}",
+                        )
                     )
                 inputs.append(
                     NormalInput(
                         "stage",
                         item.name,
                         stage=item.stage,
-                        paths=tuple(upstream[name] for name in item.outputs),
+                        paths=tuple(upstream[name] for name in item.outputs if name in upstream),
                     )
                 )
             elif isinstance(item, PublicArtifactSource):
@@ -2141,6 +2289,10 @@ def stage_classes(
     """
     normal = normalize(spec)
     topological_order(normal)  # raises ValueError on a cycle
+    return _declared_classes(normal)
+
+
+def _declared_classes(normal: NormalSpec) -> dict[str, tuple[DataClass, DataClass]]:
     classes: dict[str, tuple[DataClass, DataClass]] = {}
     for stage in normal.stages:
         restricted = any(
@@ -2242,46 +2394,96 @@ def stage_execution_spec(
     return _provider(stage.provider).execution_spec(stage, input_digest)
 
 
-def _validate_build(spec: NormalSpec, stage: NormalStage) -> None:
+def _repeats(values: Iterable[Any]) -> list[int]:
+    """The positions of values already seen earlier in the list."""
+    seen: set[Any] = set()
+    found = []
+    for index, value in enumerate(values):
+        if value in seen:
+            found.append(index)
+        seen.add(value)
+    return found
+
+
+def _build_problems(spec: NormalSpec, stage: NormalStage, at: str) -> Iterator[Problem]:
     """ADR 0123: the shape of an image-build stage; every rule here fails closed."""
     label = f"Stage {stage.key}"
     if stage.build is None:
         if stage.runtime == BUILD_RUNTIME:
-            raise ValueError(f"{label}: runtime {BUILD_RUNTIME} requires a build section")
+            yield Problem(
+                "build_required",
+                f"{at}.build",
+                f"{label}: runtime {BUILD_RUNTIME} requires a build section",
+            )
         return
     if stage.runtime != BUILD_RUNTIME:
-        raise ValueError(f"{label}: a build stage's runtime is {BUILD_RUNTIME}")
+        yield Problem(
+            "build_runtime",
+            f"{at}.runtime",
+            f"{label}: a build stage's runtime is {BUILD_RUNTIME}",
+        )
     if list(stage.argv) != list(BUILD_ARGV):
-        raise ValueError(f"{label}: a build stage's argv is exactly {list(BUILD_ARGV)}")
+        yield Problem(
+            "build_argv",
+            f"{at}.argv",
+            f"{label}: a build stage's argv is exactly {list(BUILD_ARGV)}",
+        )
     if stage.env is not None:
-        raise ValueError(f"{label}: a build stage declares no env")
+        yield Problem("build_env", f"{at}.env", f"{label}: a build stage declares no env")
     if stage.egress is not None:
-        raise ValueError(
+        yield Problem(
+            "build_egress",
+            f"{at}.egress",
             f"{label}: a build stage must not declare egress (the provider derives the narrow "
-            "allowlist from the registry hosts of the build)"
+            "allowlist from the registry hosts of the build)",
         )
     if stage.code_input is not None:
-        raise ValueError(f"{label}: a build stage has no code_input (its context is the build)")
+        yield Problem(
+            "build_code_input",
+            f"{at}.code_input",
+            f"{label}: a build stage has no code_input (its context is the build)",
+        )
     if stage.alternates or stage.retry.reroute_providers:
-        raise ValueError(f"{label}: a build stage has no alternate_providers or reroute")
+        yield Problem(
+            "build_alternates",
+            f"{at}.alternate_providers" if stage.alternates else f"{at}.retry.reroute_providers",
+            f"{label}: a build stage has no alternate_providers or reroute",
+        )
     if stage.gate_evidence is not None or stage.evaluation is not None:
-        raise ValueError(f"{label}: a build stage has no gate_evidence or evaluation")
+        yield Problem(
+            "build_scored",
+            f"{at}.gate_evidence" if stage.gate_evidence is not None else f"{at}.evaluation",
+            f"{label}: a build stage has no gate_evidence or evaluation",
+        )
     if len(stage.outputs) != 1 or stage.outputs[0].kind != "log":
-        raise ValueError(f"{label}: a build stage declares exactly one output, of kind log")
+        yield Problem(
+            "build_outputs",
+            f"{at}.outputs",
+            f"{label}: a build stage declares exactly one output, of kind log",
+        )
     context = stage.build["context_input"]
     named = [item for item in stage.inputs if item.name == context]
-    if not named or named[0].kind != "snapshot":
-        raise ValueError(
-            f"{label}: build context_input {context!r} must name a pinned snapshot input"
+    pinned = bool(named) and named[0].kind == "snapshot"
+    if not pinned:
+        yield Problem(
+            "build_context_input",
+            f"{at}.build.context_input",
+            f"{label}: build context_input {context!r} must name a pinned snapshot input",
         )
-    if named[0].data_class != PUBLIC:
-        raise ValueError(
+    elif named[0].data_class != PUBLIC:
+        yield Problem(
+            "build_context_private",
+            f"{at}.build.context_input",
             f"{label}: the build context must be a public snapshot (it is baked into the pushed "
-            "image layers, so private data is never a build context)"
+            "image layers, so private data is never a build context)",
         )
     if len(stage.inputs) != 1:
-        raise ValueError(f"{label}: a build stage has exactly its one context input")
-    for other in spec.stages:
+        yield Problem(
+            "build_inputs",
+            f"{at}.inputs",
+            f"{label}: a build stage has exactly its one context input",
+        )
+    for other in spec.stages if pinned else ():
         if other.key == stage.key or other.code_input is None:
             continue
         code = next((i for i in other.inputs if i.name == other.code_input), None)
@@ -2290,191 +2492,345 @@ def _validate_build(spec: NormalSpec, stage: NormalStage) -> None:
             and code.kind == "snapshot"
             and code.snapshot_id == named[0].snapshot_id
         ):
-            raise ValueError(
+            yield Problem(
+                "build_context_is_code",
+                f"{at}.build.context_input",
                 f"{label}: its build context snapshot is stage {other.key}'s code_input; "
-                "private code is never baked into a pushed image"
+                "private code is never baked into a pushed image",
             )
 
 
 def validate_structure(spec: NormalSpec) -> None:
-    """Raise ValueError with a precise message when the DAG is not well formed."""
-    keys = [stage.key for stage in spec.stages]
-    if len(set(keys)) != len(keys):
-        raise ValueError("Campaign stage keys must be unique")
+    """Raise ``SpecProblems`` (a ValueError) with every problem when the DAG is not well formed.
+
+    The order is fixed: stage by stage in spec order, then the rules over the whole spec."""
+    _raise_structure(spec, ())
+
+
+def _raise_structure(spec: NormalSpec, earlier: Iterable[Problem]) -> None:
+    """``validate_structure`` with the problems already found on the way to the normal form."""
+    found = list(earlier)
+    try:
+        found.extend(_structure_problems(spec, frozenset(item.path for item in found)))
+    except Exception:
+        # A check that breaks on a malformed spec must not hide why it is malformed.
+        if not found:
+            raise
+    if found:
+        raise SpecProblems(distinct(found))
+
+
+def _structure_problems(spec: NormalSpec, earlier: frozenset[str]) -> Iterator[Problem]:
+    v1 = spec.version == 1
+    outputs_field = "output_paths" if v1 else "outputs"
+    provider_field = "backend" if v1 else "provider"
+    for index in _repeats(stage.key for stage in spec.stages):
+        yield Problem(
+            "duplicate_stage_key", f"stages[{index}].key", "Campaign stage keys must be unique"
+        )
     stages = {stage.key: stage for stage in spec.stages}
-    for stage in spec.stages:
-        names = [item.name for item in stage.inputs]
-        if len(set(names)) != len(names):
-            raise ValueError(f"Stage {stage.key} input names must be unique")
+    for index, stage in enumerate(spec.stages):
+        at = f"stages[{index}]"
+        label = f"Stage {stage.key}"
+        for position in _repeats(item.name for item in stage.inputs):
+            yield Problem(
+                "duplicate_input_name",
+                f"{at}.inputs[{position}].name",
+                f"{label} input names must be unique",
+            )
         if len({o.name for o in stage.outputs}) != len(stage.outputs) or len(
             {o.path for o in stage.outputs}
         ) != len(stage.outputs):
-            raise ValueError(f"Stage {stage.key} output names and paths must be unique")
+            yield Problem(
+                "duplicate_output",
+                f"{at}.{outputs_field}",
+                f"{label} output names and paths must be unique",
+            )
         if stage.code_input is not None:
             named = [item for item in stage.inputs if item.name == stage.code_input]
             if not named:
-                raise ValueError(
-                    f"Stage {stage.key} code_input {stage.code_input!r} names no input of the stage"
+                yield Problem(
+                    "unknown_code_input",
+                    f"{at}.code_input",
+                    f"{label} code_input {stage.code_input!r} names no input of the stage",
                 )
-            if named[0].kind != "snapshot":
-                raise ValueError(
-                    f"Stage {stage.key} code_input {stage.code_input!r} must be a pinned snapshot "
-                    f"input, not a {named[0].kind} input (its digest is not known at submit)"
+            elif named[0].kind != "snapshot":
+                yield Problem(
+                    "code_input_not_snapshot",
+                    f"{at}.code_input",
+                    f"{label} code_input {stage.code_input!r} must be a pinned snapshot "
+                    f"input, not a {named[0].kind} input (its digest is not known at submit)",
                 )
-        _validate_build(spec, stage)
+        yield from _build_problems(spec, stage, at)
         public = [item for item in stage.inputs if item.kind == "public_artifact"]
         if public:
             if len(public) > MAX_PUBLIC_INPUTS_PER_STAGE:
-                raise ValueError(
-                    f"Stage {stage.key} declares more than {MAX_PUBLIC_INPUTS_PER_STAGE} "
-                    "public_artifact inputs"
+                yield Problem(
+                    "too_many_public_inputs",
+                    f"{at}.inputs",
+                    f"{label} declares more than {MAX_PUBLIC_INPUTS_PER_STAGE} "
+                    "public_artifact inputs",
                 )
             if sum(len(item.public_files) for item in public) > MAX_PUBLIC_FILES_PER_STAGE:
-                raise ValueError(
-                    f"Stage {stage.key} fetches more than {MAX_PUBLIC_FILES_PER_STAGE} "
-                    "public files in total"
+                yield Problem(
+                    "too_many_public_files",
+                    f"{at}.inputs",
+                    f"{label} fetches more than {MAX_PUBLIC_FILES_PER_STAGE} public files in total",
                 )
             if stage.egress is not None:
-                raise ValueError(
-                    f"Stage {stage.key}: a stage with public_artifact inputs must not declare "
-                    "egress (the provider derives the fetch allowlist from the pinned hosts)"
+                yield Problem(
+                    "egress_with_public_inputs",
+                    f"{at}.egress",
+                    f"{label}: a stage with public_artifact inputs must not declare "
+                    "egress (the provider derives the fetch allowlist from the pinned hosts)",
                 )
-        for item in stage.inputs:
+        for position, item in enumerate(stage.inputs):
             if item.kind != "stage":
                 continue
+            source = f"{at}.inputs[{position}]"
             if item.stage == stage.key:
-                raise ValueError(f"Stage {stage.key} cannot consume its own outputs")
-            if item.stage not in stages:
-                raise ValueError(f"Stage {stage.key} input {item.name} names unknown stage")
-            undeclared = set(item.paths) - set(stages[item.stage].output_paths)
-            if undeclared:
-                raise ValueError(
-                    f"Stage {stage.key} input {item.name} uses undeclared outputs "
-                    f"of {item.stage}: {sorted(undeclared)}"
+                yield Problem(
+                    "self_input", f"{source}.stage", f"{label} cannot consume its own outputs"
+                )
+            elif item.stage not in stages:
+                yield Problem(
+                    "unknown_stage",
+                    f"{source}.stage",
+                    f"{label} input {item.name} names unknown stage",
+                )
+            elif undeclared := set(item.paths) - set(stages[item.stage].output_paths):
+                yield Problem(
+                    "undeclared_output",
+                    f"{source}.paths",
+                    f"{label} input {item.name} uses undeclared outputs "
+                    f"of {item.stage}: {sorted(undeclared)}",
                 )
         metric_names = [metric.name for metric in stage.metrics]
-        if len(set(metric_names)) != len(metric_names):
-            raise ValueError(f"Stage {stage.key} metric names must be unique")
-        for metric in stage.metrics:
+        for position in _repeats(metric_names):
+            yield Problem(
+                "duplicate_metric",
+                f"{at}.metrics[{position}].name",
+                f"{label} metric names must be unique",
+            )
+        for position, metric in enumerate(stage.metrics):
             if metric.path not in stage.output_paths:
-                raise ValueError(f"Stage {stage.key} metric {metric.name} path is not an output")
+                yield Problem(
+                    "metric_path_not_output",
+                    f"{at}.metrics[{position}].path",
+                    f"{label} metric {metric.name} path is not an output",
+                )
         if stage.gate_evidence is not None:
             # A retry re-admits the same variant, and one seed binds once per variant and
             # lock (no seed shopping), so a retry could never bind. Refuse the combination.
             if stage.retry.max_attempts > 1:
-                raise ValueError(
-                    f"Stage {stage.key} gate_evidence requires retry.max_attempts of 1"
+                yield Problem(
+                    "gate_evidence_retry",
+                    f"{at}.retry.max_attempts",
+                    f"{label} gate_evidence requires retry.max_attempts of 1",
                 )
             declared = [m.name for m in stage.gate_evidence.metrics]
             if len(set(declared)) != len(declared) or not set(declared) <= set(metric_names):
-                raise ValueError(
-                    f"Stage {stage.key} gate_evidence metrics must be unique stage metrics"
+                yield Problem(
+                    "gate_evidence_metrics",
+                    f"{at}.gate_evidence.metrics",
+                    f"{label} gate_evidence metrics must be unique stage metrics",
                 )
             # A test-window input is bound by its fold's test end (gate-v2 12.1), which only a
             # pinned snapshot of this stage can carry; anything else fails closed.
             snapshots = {item.name for item in stage.inputs if item.kind == "snapshot"}
-            for name in stage.gate_evidence.test_inputs or ():
+            for position, name in enumerate(stage.gate_evidence.test_inputs or ()):
                 if name not in snapshots:
-                    raise ValueError(
-                        f"Stage {stage.key} gate_evidence test_inputs must name snapshot "
-                        "inputs of the stage"
+                    yield Problem(
+                        "gate_evidence_test_input",
+                        f"{at}.gate_evidence.test_inputs[{position}]",
+                        f"{label} gate_evidence test_inputs must name snapshot inputs of the stage",
                     )
-        for rule in stage.stop_when:
+        for position, rule in enumerate(stage.stop_when):
             if rule.metric not in metric_names:
-                raise ValueError(f"Stage {stage.key} stop rule names unknown metric")
-        for check in stage.completion:
-            for name in (check.metric, check.other):
+                yield Problem(
+                    "unknown_metric",
+                    f"{at}.stop_when[{position}].metric",
+                    f"{label} stop rule names unknown metric",
+                )
+        for position, check in enumerate(stage.completion):
+            for field in ("metric", "other"):
+                name = getattr(check, field)
                 if name is not None and name not in metric_names:
-                    raise ValueError(f"Stage {stage.key} completion check names unknown metric")
-        for metric in stage.metrics:
+                    yield Problem(
+                        "unknown_metric",
+                        f"{at}.completion[{position}].{field}",
+                        f"{label} completion check names unknown metric",
+                    )
+        for position, metric in enumerate(stage.metrics):
             if metric.required is False and metric.name in metric_read_by(stage):
-                raise ValueError(
-                    f"Stage {stage.key} metric {metric.name} is read by a gate, stop rule, "
-                    "resource limit or completion check, so it cannot be required: false"
+                yield Problem(
+                    "optional_metric_is_read",
+                    f"{at}.metrics[{position}].required",
+                    f"{label} metric {metric.name} is read by a gate, stop rule, "
+                    "resource limit or completion check, so it cannot be required: false",
                 )
         limits = stage.retry.resource_limit_metrics
         if len(set(limits)) != len(limits) or not set(limits) <= set(metric_names):
-            raise ValueError(
-                f"Stage {stage.key}: resource_limit_metrics must be distinct metrics of the stage"
+            yield Problem(
+                "resource_limit_metrics",
+                f"{at}.retry.resource_limit_metrics",
+                f"{label}: resource_limit_metrics must be distinct metrics of the stage",
             )
         stopping = {rule.metric for rule in stage.stop_when} & set(limits)
         if stopping:
-            raise ValueError(
-                f"Stage {stage.key}: resource_limit_metrics must not also be stop_when metrics "
-                f"({', '.join(sorted(stopping))}): one meaning per metric (ADR 0067)"
+            yield Problem(
+                "resource_limit_is_stop_metric",
+                f"{at}.retry.resource_limit_metrics",
+                f"{label}: resource_limit_metrics must not also be stop_when metrics "
+                f"({', '.join(sorted(stopping))}): one meaning per metric (ADR 0067)",
             )
         if stage.evaluation is not None:
-            _validate_evaluation(spec, stage)
+            yield from _evaluation_problems(spec, index, stage)
         reroutes = stage.retry.reroute_providers
         if len(set(reroutes)) != len(reroutes) or stage.provider in reroutes:
-            raise ValueError(f"Stage {stage.key}: reroute_providers must be distinct from it")
+            yield Problem(
+                "duplicate_reroute",
+                f"{at}.retry.reroute_providers",
+                f"{label}: reroute_providers must be distinct from it",
+            )
         banned = set(reroutes) & set(spec.forbid_providers)
         if banned:
-            raise ValueError(
-                f"Stage {stage.key}: reroute provider {sorted(banned)[0]} is forbidden"
+            yield Problem(
+                "forbidden_provider",
+                f"{at}.retry.reroute_providers",
+                f"{label}: reroute provider {sorted(banned)[0]} is forbidden",
             )
         # An enabled infrastructure retry or class fallback is another attempt with its own
         # hold, so it counts (billable providers included); with both off this is the formula
         # as it always was.
         worst_hold = stage.max_exposure_cents * stage.retry.worst_case_attempts
         if worst_hold > EXPERIMENT_CEILING_CENTS:
-            raise ValueError(
-                f"Stage {stage.key} max_exposure_cents x (max_attempts + infra_retries"
+            yield Problem(
+                "worst_case_over_ceiling",
+                f"{at}.max_exposure_cents",
+                f"{label} max_exposure_cents x (max_attempts + infra_retries"
                 f"{' + max_class_fallbacks' if stage.retry.max_class_fallbacks else ''}"
                 f"{' + startup_retries' if stage.retry.startup_retries else ''}) = "
                 f"{worst_hold} "
-                f"exceeds the experiment budget ceiling of {EXPERIMENT_CEILING_CENTS} cents"
+                f"exceeds the experiment budget ceiling of {EXPERIMENT_CEILING_CENTS} cents",
             )
         if stage.max_exposure_cents > spec.budget_cap_cents:
-            raise ValueError(f"Stage {stage.key} hold exceeds the campaign budget cap")
+            yield Problem(
+                "hold_over_campaign_cap",
+                f"{at}.max_exposure_cents",
+                f"{label} hold exceeds the campaign budget cap",
+            )
         if stage.provider in spec.forbid_providers:
-            raise ValueError(f"Stage {stage.key}: provider {stage.provider} is forbidden")
+            yield Problem(
+                "forbidden_provider",
+                f"{at}.{provider_field}",
+                f"{label}: provider {stage.provider} is forbidden",
+            )
         if len(set(stage.candidate_ids)) != len(stage.candidate_ids):
-            raise ValueError(f"Stage {stage.key}: provider candidates must be distinct")
-        for item in stage.alternates:
+            yield Problem(
+                "duplicate_candidate",
+                f"{at}.alternate_providers",
+                f"{label}: provider candidates must be distinct",
+            )
+        for position, item in enumerate(stage.alternates):
             if item.provider in spec.forbid_providers:
-                raise ValueError(f"Stage {stage.key}: provider {item.provider} is forbidden")
+                yield Problem(
+                    "forbidden_provider",
+                    f"{at}.alternate_providers[{position}].provider",
+                    f"{label}: provider {item.provider} is forbidden",
+                )
             if (
                 item.max_exposure_cents is not None
                 and item.max_exposure_cents > stage.max_exposure_cents
             ):
                 # The stage's own value is the per-run cap the approver saw (ADR 0060).
-                raise ValueError(
-                    f"Stage {stage.key}: candidate {item.provider} estimate exceeds the "
-                    "stage's max_exposure_cents"
+                yield Problem(
+                    "candidate_over_stage_cap",
+                    f"{at}.alternate_providers[{position}].max_exposure_cents",
+                    f"{label}: candidate {item.provider} estimate exceeds the "
+                    "stage's max_exposure_cents",
                 )
     # ADR 0121: a stage's code input is not a data edge, as it is outside the per-stage limit.
     data_edges = sum(len(stage.inputs) - (stage.code_input is not None) for stage in spec.stages)
     if data_edges > spec.max_edges:
-        raise ValueError(f"Campaign declares more than {spec.max_edges} stage inputs in total")
+        yield Problem(
+            "too_many_inputs",
+            "stages",
+            f"Campaign declares more than {spec.max_edges} stage inputs in total",
+        )
     # ADR 0164: no stage reads sealed data, directly or through lineage, without its role.
-    validate_seals(spec)
-    classes = stage_classes(spec)
-    for stage in spec.stages:
+    yield from seal_problems(spec)
+    try:
+        topological_order(_resolved_edges(spec, stages))
+    except ValueError as error:
+        yield Problem("stage_cycle", "stages", str(error))
+    classes = _declared_classes(spec)
+    for index, stage in enumerate(spec.stages):
+        at = f"stages[{index}]"
+        label = f"Stage {stage.key}"
         input_class = classes[stage.key][0]
         if stage.egress is not None and input_class == "private_derived":
-            raise ValueError(f"Stage {stage.key}: private-derived inputs cannot use egress")
+            yield Problem(
+                "egress_with_private_inputs",
+                f"{at}.egress",
+                f"{label}: private-derived inputs cannot use egress",
+            )
         if (
             stage.send_classes is not None
             and input_class == "private_derived"
             and "private_derived" not in stage.send_classes
         ):
-            raise ValueError(
-                f"Stage {stage.key}: send_classes excludes private_derived but the stage "
-                "has non-public inputs"
+            yield Problem(
+                "send_classes_exclude_inputs",
+                f"{at}.send_classes",
+                f"{label}: send_classes excludes private_derived but the stage "
+                "has non-public inputs",
             )
-        if _PROVIDER_CHECKS.get():
-            for candidate in placement_candidates(stage):
-                _validate_provider(candidate)
+        # A v1 stage whose fields do not fit its backend has nothing its provider could judge.
+        misshapen = v1 and any(path.startswith(f"{at}.") for path in earlier)
+        if _PROVIDER_CHECKS.get() and not misshapen:
+            for position, candidate in enumerate(placement_candidates(stage)):
+                yield from _provider_problems(candidate, candidate_path(index, position), v1)
 
 
-def _validate_evaluation(spec: NormalSpec, stage: NormalStage) -> None:
+def candidate_path(index: int, position: int) -> str:
+    """Where a stage's placement candidate is written: the stage itself, then each entry of
+    its ``alternate_providers``."""
+    at = f"stages[{index}]"
+    return at if position == 0 else f"{at}.alternate_providers[{position - 1}]"
+
+
+def _resolved_edges(spec: NormalSpec, stages: dict[str, NormalStage]) -> NormalSpec:
+    """``spec`` without the stage inputs already reported as naming no other stage, so they are
+    not reported again as a cycle."""
+    return dataclasses.replace(
+        spec,
+        stages=tuple(
+            dataclasses.replace(
+                stage,
+                inputs=tuple(
+                    item
+                    for item in stage.inputs
+                    if item.kind != "stage" or (item.stage in stages and item.stage != stage.key)
+                ),
+            )
+            for stage in spec.stages
+        ),
+    )
+
+
+def _evaluation_problems(spec: NormalSpec, index: int, stage: NormalStage) -> Iterator[Problem]:
     """ADR 0068: the shape of an evaluation stage and its one-time holdout claim."""
+    at = f"stages[{index}]"
     label = f"Stage {stage.key}"
     evaluation = stage.evaluation
     assert evaluation is not None
     if not stage.metrics:
-        raise ValueError(f"{label}: an evaluation stage must declare the metrics it scores")
+        yield Problem(
+            "evaluation_without_metrics",
+            f"{at}.metrics",
+            f"{label}: an evaluation stage must declare the metrics it scores",
+        )
     if evaluation.final:
         consumers = sorted(
             other.key
@@ -2482,96 +2838,185 @@ def _validate_evaluation(spec: NormalSpec, stage: NormalStage) -> None:
             if any(item.kind == "stage" and item.stage == stage.key for item in other.inputs)
         )
         if consumers:
-            raise ValueError(
+            yield Problem(
+                "final_evaluation_consumed",
+                f"{at}.evaluation.final",
                 f"{label}: a final evaluation stage's outputs cannot feed another stage "
-                f"({consumers[0]})"
+                f"({consumers[0]})",
             )
     holdout = evaluation.holdout
     if holdout is None:
         return
+    claim = f"{at}.evaluation.holdout"
     if not evaluation.final:
-        raise ValueError(f"{label}: only a stage designated final may open a holdout claim")
+        yield Problem(
+            "holdout_not_final",
+            f"{at}.evaluation.final",
+            f"{label}: only a stage designated final may open a holdout claim",
+        )
     source = next((item for item in stage.inputs if item.name == holdout.input), None)
     if source is None or source.kind not in {"snapshot", "artifact"}:
-        raise ValueError(
-            f"{label}: holdout input {holdout.input!r} must name a snapshot or artifact input"
+        yield Problem(
+            "holdout_input",
+            f"{claim}.input",
+            f"{label}: holdout input {holdout.input!r} must name a snapshot or artifact input",
         )
-    pinned = source.digest if source.kind == "snapshot" else source.sha256
-    if pinned != holdout.partition_digest:
-        raise ValueError(f"{label}: holdout partition_digest does not match its input's digest")
-    if source.kind == "snapshot" and source.data_class == PUBLIC:
-        raise ValueError(f"{label}: a sealed partition cannot be declared public")
+    else:
+        pinned = source.digest if source.kind == "snapshot" else source.sha256
+        if pinned != holdout.partition_digest:
+            yield Problem(
+                "holdout_digest_mismatch",
+                f"{claim}.partition_digest",
+                f"{label}: holdout partition_digest does not match its input's digest",
+            )
+        if source.kind == "snapshot" and source.data_class == PUBLIC:
+            yield Problem(
+                "holdout_public",
+                f"{claim}.input",
+                f"{label}: a sealed partition cannot be declared public",
+            )
     # One-time means one scorer run: a retry, including an infrastructure retry, would let a
     # scorer that exits on purpose see the partition again (no score shopping).
     if stage.retry.max_attempts != 1 or stage.retry.infra_retries:
-        raise ValueError(
-            f"{label}: a holdout claim requires retry.max_attempts of 1 and no infra_retries"
+        yield Problem(
+            "holdout_retry",
+            f"{at}.retry",
+            f"{label}: a holdout claim requires retry.max_attempts of 1 and no infra_retries",
         )
     if stage.retry.startup_retries:
         # ADR 0270: a startup retry is another attempt; a holdout keeps its single attempt.
-        raise ValueError(f"{label}: a holdout claim allows no startup_retries")
-    for other in spec.stages:
+        yield Problem(
+            "holdout_startup_retry",
+            f"{at}.retry.startup_retries",
+            f"{label}: a holdout claim allows no startup_retries",
+        )
+    shared = False
+    for position, other in enumerate(spec.stages):
         if other.key == stage.key:
             continue
-        for item in other.inputs:
+        for item_position, item in enumerate(other.inputs):
             if holdout.partition_digest in input_digests(item):
-                raise ValueError(
+                shared = True
+                yield Problem(
+                    "sealed_partition_shared",
+                    f"stages[{position}].inputs[{item_position}]",
                     f"Stage {other.key}: input {item.name!r} is the sealed partition of "
-                    f"{stage.key}; only its holdout stage may read it"
+                    f"{stage.key}; only its holdout stage may read it",
                 )
     claims = [
         (other.holdout.partition_digest, other.holdout.claim_scope)
         for other in spec.stages
         if other.holdout is not None
     ]
-    if claims.count((holdout.partition_digest, holdout.claim_scope)) > 1:
-        raise ValueError(f"{label}: two stages claim the same sealed partition and scope")
+    if not shared and claims.count((holdout.partition_digest, holdout.claim_scope)) > 1:
+        yield Problem(
+            "duplicate_holdout_claim",
+            claim,
+            f"{label}: two stages claim the same sealed partition and scope",
+        )
 
 
 def _validate_provider(stage: NormalStage) -> None:
-    provider = _provider(stage.provider)
-    descriptor = provider.descriptor
+    """Raise ValueError when the stage's provider cannot run it as written."""
+    problems = list(_provider_problems(stage, "stage", False))
+    if problems:
+        raise SpecProblems(problems)
+
+
+def _provider_problems(stage: NormalStage, at: str, v1: bool) -> Iterator[Problem]:
     label = f"Stage {stage.key}"
+    provider_path = f"{at}.{'backend' if v1 else 'provider'}"
+    config_path = f"{at}.{'salad' if v1 else 'provider_config'}"
+    try:
+        provider = _provider(stage.provider)
+    except ValueError as error:
+        yield Problem("unknown_provider", provider_path, str(error))
+        return
+    descriptor = provider.descriptor
+    fits = True
     if stage.runtime not in descriptor.runtimes:
-        raise ValueError(f"{label}: provider {stage.provider} has no runtime {stage.runtime}")
+        fits = False
+        yield Problem(
+            "runtime_unsupported",
+            f"{at}.runtime",
+            f"{label}: provider {stage.provider} has no runtime {stage.runtime}",
+        )
     if is_adapter_request(stage.provider_config):
         # ADR 0076: a request, expanded by submit before anything is digested or stored. A
         # request that is still here when a stage is run is refused by the full model.
         try:
             SaladAdapterRequest.model_validate(stage.provider_config)
         except ValidationError:
-            raise ValueError(f"{label}: invalid salad adapter request") from None
+            yield Problem(
+                "invalid_provider_config", config_path, f"{label}: invalid salad adapter request"
+            )
         if stage.provider != SALAD_PROVIDER or stage.runtime != SALAD_RUNTIME:
-            raise ValueError(f"{label}: only a salad candidate takes the stage adapter")
+            yield Problem(
+                "adapter_provider",
+                config_path,
+                f"{label}: only a salad candidate takes the stage adapter",
+            )
         return
     model = provider.config_model
     if model is None:
         if stage.provider_config:
-            raise ValueError(f"{label}: provider {stage.provider} takes no provider_config")
+            fits = False
+            yield Problem(
+                "invalid_provider_config",
+                config_path,
+                f"{label}: provider {stage.provider} takes no provider_config",
+            )
     else:
         try:
             model.model_validate(stage.provider_config)
         except ValidationError as error:
-            first = error.errors()[0] if error.errors() else {}
-            where = ".".join(str(part) for part in first.get("loc", ()))
-            raise ValueError(
-                f"{label}: invalid provider_config {where}: {str(first.get('msg', ''))[:200]}"
-            ) from None
+            fits = False
+            for item in error.errors():
+                parts = [p if isinstance(p, int) else safe_key(p) for p in item.get("loc", ())]
+                where = ".".join(str(part) for part in parts)
+                yield Problem(
+                    "invalid_provider_config",
+                    config_path
+                    + "".join(f"[{p}]" if isinstance(p, int) else f".{p}" for p in parts),
+                    f"{label}: invalid provider_config {where}: {str(item.get('msg', ''))[:200]}",
+                )
     limits = descriptor.output_limits
+    outputs_path = f"{at.split('.')[0]}.{'output_paths' if v1 else 'outputs'}"
     if len(stage.outputs) > limits.max_files:
-        raise ValueError(f"{label}: provider {stage.provider} allows {limits.max_files} outputs")
+        yield Problem(
+            "too_many_outputs",
+            outputs_path,
+            f"{label}: provider {stage.provider} allows {limits.max_files} outputs",
+        )
     if stage.max_output_bytes > limits.max_total_bytes:
-        raise ValueError(f"{label}: outputs exceed the provider's {limits.max_total_bytes} bytes")
+        yield Problem(
+            "outputs_too_large",
+            outputs_path,
+            f"{label}: outputs exceed the provider's {limits.max_total_bytes} bytes",
+        )
     if any(item.max_bytes > limits.max_file_bytes for item in stage.outputs):
-        raise ValueError(f"{label}: an output exceeds the provider's per-file limit")
+        yield Problem(
+            "output_too_large",
+            outputs_path,
+            f"{label}: an output exceeds the provider's per-file limit",
+        )
     if any(item.evidence is not None for item in stage.outputs) and (
         "ingest_evidence_rows" not in descriptor.delegable_steps
     ):
         # Fail closed at submission and approval: a provider that cannot take the ingest step
         # would otherwise run a stage whose rows could never reach a gate (ADR 0052).
-        raise ValueError(f"{label}: provider {stage.provider} cannot deliver evidence_rows outputs")
-    provider.validate_stage(stage)
-    provider.execution_spec(stage, "0" * 64)
+        yield Problem(
+            "evidence_rows_unsupported",
+            outputs_path,
+            f"{label}: provider {stage.provider} cannot deliver evidence_rows outputs",
+        )
+    if not fits:
+        return  # the provider's own rules read the runtime and config refused above
+    try:
+        provider.validate_stage(stage)
+        provider.execution_spec(stage, "0" * 64)
+    except ValueError as error:
+        yield Problem("provider_refused_stage", at, str(error))
 
 
 def spec_digest(spec: CampaignSpec | CampaignSpecV2) -> str:

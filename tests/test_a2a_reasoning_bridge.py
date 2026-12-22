@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from urllib.error import HTTPError
 
 import pytest
 from test_remote_reasoning_runtime import Harness
@@ -295,3 +296,68 @@ def test_bridge_claim_fences_caller_completion_and_canceled_effect_gate(setup):
     with pytest.raises(PeerConflict):
         with bridge.effect_gate():
             raise AssertionError("canceled task cannot enter an external effect")
+
+
+def outcomes(setup):
+    outbox = setup["peer"].provenance_outbox("tenant", "sender", setup["task"]["id"])
+    return {entry["envelope"]["record"]["outcome"] for entry in outbox}
+
+
+@pytest.mark.parametrize("canceled", [True, False])
+def test_late_cancel_or_shutdown_keeps_a_completed_run_outcome(setup, monkeypatch, canceled):
+    """The process dies after the run completed but before the peer ledger observed it."""
+    setup["harness"].observation["outcome"] = "succeeded"
+    bridge = setup["build"]()
+
+    def crash(*args, **kwargs):
+        raise OSError("synthetic crash before observation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(setup["peer"], "reasoning_observation", crash)
+        with pytest.raises(OSError):
+            bridge.tick()
+    assert setup["runtime"].get("critic-run-1")["state"] == "completed"
+    restarted = setup["build"]()
+    if canceled:
+        setup["peer"].cancel("tenant", "sender", setup["task"]["id"])
+    else:
+        restarted.shutdown_requested = True
+    assert restarted.tick()["state"] == "completed"
+    assert setup["runtime"].get("critic-run-1")["state"] == "completed"
+    assert "interrupt" not in setup["harness"].calls
+    assert "succeeded" in outcomes(setup)
+    state = restarted.get_task()["status"]["state"]
+    assert state == ("TASK_STATE_CANCELED" if canceled else "TASK_STATE_COMPLETED")
+
+
+@pytest.mark.parametrize(
+    "status,denied", [(403, True), (404, True), (429, False), (503, False), (None, False)]
+)
+def test_control_outage_fails_closed_without_claiming_a_denial(setup, monkeypatch, status, denied):
+    control, original = setup["control"], setup["control"].call
+
+    def call(method, path):
+        if not path.startswith("/agent-contexts/"):
+            return original(method, path)
+        # The same shape JsonEndpoint raises: one code, the HTTP reply only as context.
+        try:
+            raise TimeoutError if status is None else HTTPError(path, status, "", {}, None)
+        except OSError:
+            raise RuntimeBlocked("endpoint_unavailable_or_invalid") from None
+
+    monkeypatch.setattr(control, "call", call)
+    assert setup["build"]().tick()["state"] == "stop_acknowledged"
+    assert not setup["harness"].calls
+    assert ("denied" in outcomes(setup)) is denied
+    assert "unknown" in outcomes(setup)
+
+
+def test_verifier_outage_is_not_recorded_as_a_denial(setup):
+    class Outage(Exception):
+        authority_unavailable = True
+
+    async def verifier(identity, fence):
+        raise Outage
+
+    assert setup["build"](exchange_verifier=verifier).tick()["state"] == "stop_acknowledged"
+    assert not setup["harness"].calls and "denied" not in outcomes(setup)

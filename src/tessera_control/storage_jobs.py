@@ -1,21 +1,26 @@
 """Platform-owned storage jobs: interfaces and a reconcile dry run (lane 4).
 
-Skeletons only. Nothing here is scheduled, registered with a timer, or run by the API; an
-operator (or a later platform scheduler, after review) calls them explicitly. No job
-deletes, tombstones or rewrites anything yet.
+Nothing here schedules itself, is registered with a timer, or is run by the API; an operator
+calls these explicitly. The one job with a scheduled entry point is
+``StageOutputPlacementJob``, through ``storage_placement_run`` (``tessera storage
+placement-run`` and its example timer); the others are interfaces, dry runs or explicit
+clean-up. No job deletes, tombstones or rewrites a published object; ``settle_uncertain``
+only resolves publishes that never became live.
 
 * ``ScrubJob``: re-reads references at ``sha256`` level in bounded batches and marks
   mismatches ``degraded`` (``verify_remote_references`` already implements one batch).
 * ``ReconcileJob``: compares the reference rows with a backend's inventory.
   ``reconcile_dry_run`` is implemented: it lists ``missing`` (a live reference with no
   object), ``size_mismatch`` and ``orphan`` (an object under the profile's prefix that no
-  reference or artifact placement names). It reads the backend listing only.
+  reference or artifact placement names). It reads the backend listing only. References
+  whose publish failed without proof that nothing was left behind are ``unconfirmed``.
+* ``settle_uncertain``: resolves those, and stale open uploads, for one profile.
 * ``LicenceCancelPlan``: for a cancelled licence, which references its policy's
   ``on_cancel`` would keep or tombstone, and which are still locked (``retain_until``).
 * ``StageOutputPlacementJob``: places a bounded batch of succeeded stage outputs on the
   ``artifact_large`` profile and reads each back hashed (``stage_output_storage``). Unplaced
-  when no profile is configured; never scheduled here (a later scheduler calls
-  ``run_batch``), and never run inside a campaign runner tick.
+  when no profile is configured; ``storage_placement_run`` calls ``run_batch`` in bounded
+  runs, never inside a campaign runner tick.
 """
 
 from __future__ import annotations
@@ -25,7 +30,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from .storage_refs import LIVE_REF_STATES, StorageRef, live_references
+from .storage_refs import (
+    LIVE_REF_STATES,
+    UNCONFIRMED_ABORTS_FROM,
+    StorageRef,
+    live_references,
+)
 from .store import LOCAL_ORG_ID
 
 MAX_FINDINGS = 1000
@@ -84,11 +94,12 @@ class ReconcileReport:
     missing: list[str] = field(default_factory=list)  # reference ids
     size_mismatch: list[str] = field(default_factory=list)  # reference ids
     orphans: list[str] = field(default_factory=list)  # opaque object keys (never names)
+    unconfirmed: list[str] = field(default_factory=list)  # reference ids (failed publishes)
     truncated: bool = False
 
     @property
     def ok(self) -> bool:
-        return not (self.missing or self.size_mismatch or self.orphans)
+        return not (self.missing or self.size_mismatch or self.orphans or self.unconfirmed)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -102,6 +113,7 @@ class ReconcileReport:
             "references": self.references,
             "size_mismatch": self.size_mismatch,
             "truncated": self.truncated,
+            "unconfirmed": self.unconfirmed,
         }
 
 
@@ -158,7 +170,21 @@ def reconcile_dry_run(connection: sqlite3.Connection, registry, profile_id: str)
     for name, ref in expected.items():
         if name not in seen:
             _note(report.missing, ref.ref_id, report)
+    for (ref_id,) in connection.execute(
+        f"SELECT r.ref_id {UNCONFIRMED_ABORTS_FROM} AND r.profile_id=? AND r.backend_kind=? "
+        "ORDER BY r.ref_id",
+        (profile_id, backend.kind),
+    ):
+        _note(report.unconfirmed, ref_id, report)
     return report
+
+
+def settle_uncertain(state_dir: Path, registry, profile_id: str) -> list[dict[str, str]]:
+    """Resolve one profile's stale open uploads and unconfirmed aborts
+    (``StoragePublisher.settle_stale_uploads``). An ``uncertain`` outcome stays tracked."""
+    from .storage_publish import StoragePublisher
+
+    return StoragePublisher(Path(state_dir), registry).settle_stale_uploads(profile_id=profile_id)
 
 
 def licence_cancel_plan(
@@ -166,7 +192,9 @@ def licence_cancel_plan(
 ):
     """Dry run for a cancelled licence: what the approved (or revoked) policy's ``on_cancel``
     asks for. Lists reference ids only; changes nothing. ``held`` references (restored but
-    not yet verified) are listed apart: ``verify-refs --release-held`` releases them."""
+    not yet verified) are listed apart: ``verify-refs --release-held`` releases them.
+    ``unconfirmed`` lists publishes in progress or failed without proof of absence: a copy may
+    exist, so the licence is not cleared while any remains."""
     from .licensed_admission import cancelling_policy
 
     found = cancelling_policy(connection, licence_label, org_id)
@@ -176,6 +204,11 @@ def licence_cancel_plan(
         f"AND licence_label=? AND state IN ({marks}) ORDER BY ref_id",
         (org_id, licence_label, *sorted(LIVE_REF_STATES)),
     ).fetchall()
+    unconfirmed = connection.execute(
+        "SELECT ref_id FROM storage_object_refs WHERE org_id=? AND licence_label=? "
+        "AND state='publishing' ORDER BY ref_id",
+        (org_id, licence_label),
+    ).fetchall()
     action = "tombstone" if found["policy"]["on_cancel"] == "delete" else "keep"
     plan = {"licence_label": licence_label, "on_cancel": found["policy"]["on_cancel"]}
     plan["policy_digest"] = found["digest"]
@@ -183,5 +216,6 @@ def licence_cancel_plan(
     plan["dry_run"] = True
     plan[action] = [row[0] for row in rows if not row[2]]
     plan["held"] = [row[0] for row in rows if row[2]]
+    plan["unconfirmed"] = [row[0] for row in unconfirmed]
     plan["locked_until"] = {row[0]: row[1] for row in rows if row[1] and row[1] > now}
     return plan

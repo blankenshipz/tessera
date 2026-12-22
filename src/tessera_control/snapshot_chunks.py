@@ -154,6 +154,53 @@ def read_chunk(
     return meta, content
 
 
+def _inline_content(connection, snapshot_id: str, entry: dict[str, Any], column: str):
+    """``column`` (fixed SQL over ``content``) of one inline file whose size is as listed."""
+    row = connection.execute(
+        f"SELECT {column} AS part FROM snapshot_files "  # noqa: S608 - fixed expressions
+        "WHERE snapshot_id = ? AND relative_path = ? AND length(content) = ?",
+        (snapshot_id, entry["relative_path"], entry["size"]),
+    ).fetchone()
+    if row is None or not isinstance(row["part"], bytes):
+        raise Conflict("Snapshot file integrity check failed.")
+    return row["part"]
+
+
+def inline_chunk_index(
+    connection: sqlite3.Connection, snapshot_id: str, entries: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The chunk index of an inline snapshot, for delivering a large one in chunks.
+
+    Each file is read once and re-hashed against the manifest, so the chunk hashes returned
+    describe verified bytes."""
+    index: list[dict[str, Any]] = []
+    for entry in entries:
+        content = _inline_content(connection, snapshot_id, entry, "content")
+        if hashlib.sha256(content).hexdigest() != entry["sha256"]:
+            raise Conflict("Snapshot file integrity check failed.")
+        for item in chunk_plan([entry]):
+            part = content[item["offset"] : item["offset"] + item["size"]]
+            index.append({**item, "seq": len(index), "sha256": hashlib.sha256(part).hexdigest()})
+    return index
+
+
+def read_inline_chunk(
+    connection: sqlite3.Connection, snapshot_id: str, entries: list[dict[str, Any]], seq: int
+) -> tuple[dict[str, Any], bytes]:
+    """One chunk of an inline snapshot, by the same plan as ``inline_chunk_index``.
+
+    Its hash describes the bytes read now. The worker compares it with the index it was given and
+    re-hashes the whole file against the manifest, so bytes changed since then never verify."""
+    plan = chunk_plan(entries)
+    if not 0 <= seq < len(plan):
+        raise NotFound("Snapshot chunk was not found.")
+    item = plan[seq]
+    entry = next(e for e in entries if e["relative_path"] == item["relative_path"])
+    column = f"substr(content, {int(item['offset']) + 1}, {int(item['size'])})"
+    content = _inline_content(connection, snapshot_id, entry, column)
+    return {**item, "sha256": hashlib.sha256(content).hexdigest()}, content
+
+
 def check_chunk_metadata(
     connection: sqlite3.Connection, owner_id: str, entries: list[dict[str, Any]]
 ) -> None:

@@ -22,6 +22,8 @@ so an as-of cut shows the value that was published at that time, not today's rev
   series id and the API key.
 * A vintage dated at the real-time origin (`1776-07-04`) or after the download date is
   implausible and halts the ingest; nothing from it is written.
+* A request is tried three times on a transport error or HTTP 429, 500, 502, 503 or 504, with
+  backoff and a numeric `Retry-After` up to 60 s.
 * The FRED API key is a secret named `api_key`. The operator maps it in
   `research-data.json` (`"secrets": {"api_key": "credential-ref:fred"}`); it is sent only as
   a query parameter to the API, never stored in a payload reference, a log, an error or a

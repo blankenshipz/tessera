@@ -58,6 +58,7 @@ STATUSES = (
     "special_file",
 )
 DEFAULT_MAX_LISTED = 1000
+SYMBOLS_CSV = "symbols.csv"  # the vendor's lifecycle table, at the archive root
 MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 _CHUNK = 1024 * 1024
 _SHA = re.compile(r"[a-f0-9]{64}")  # fullmatch: ``$`` would admit a trailing newline
@@ -271,7 +272,7 @@ def _coverage(
     out: dict[str, dict[str, Any]] = {}
     symbols: dict[str, set[str]] = {}
     for relative in present:
-        if not relative.endswith(".csv") or relative == "symbols.csv":
+        if not relative.endswith(".csv") or relative == SYMBOLS_CSV:
             continue
         name = _dataset(relative)
         item = out.setdefault(
@@ -321,7 +322,11 @@ def archive_status(
     ``files`` lists only entries whose status is not ``ok`` (at most ``max_listed``; the
     ``counts`` always cover everything). Raises :class:`ArchiveStatusError` with
     ``archive_missing``, ``archive_unreadable`` or ``manifest_missing``. Malformed content
-    never raises: it is reported per file or per manifest with a fixed status."""
+    never raises: it is reported per file or per manifest with a fixed status.
+
+    ``symbols_csv`` says whether the root ``symbols.csv`` (the vendor's lifecycle table) is
+    there. An archive without it can still verify (``state`` ``ok``): a partial sample whose
+    manifests never listed one is intact, only incomplete."""
     root = _root(archive_root)
     present: list[str] = []
     links: set[str] = set()
@@ -389,6 +394,7 @@ def archive_status(
         counts[result["status"]] += 1
     problems = [checked[key] for key in sorted(checked) if checked[key]["status"] != "ok"]
     bad_manifest = any(m["state"] != "ok" for m in manifest_reports)
+    symbols = checked.get(SYMBOLS_CSV, {"status": "missing"})["status"]
     limit = max(0, max_listed)
     return {
         "state": "ok" if not problems and not bad_manifest else "mismatch",
@@ -397,6 +403,10 @@ def archive_status(
         "files": problems[:limit],
         "files_truncated": len(problems) > limit,
         "coverage": coverage,
+        "symbols_csv": {
+            "present": SYMBOLS_CSV in present or SYMBOLS_CSV in links or SYMBOLS_CSV in odd,
+            "status": symbols,
+        },
     }
 
 

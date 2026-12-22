@@ -164,3 +164,16 @@ no receipt above the threshold, an earlier refusal not hidden, the early pass af
 edit, no early pass without one) and `tests/test_backup_schedule_evidence.py` (stubbed
 no-op and refused scheduled prunes, and the real `recent_verified_backup` skip, leave the
 pressure prune its turn).
+
+## Amendment (Unreleased, ADR 0311): the pre-migration snapshot under pressure
+
+In a migration transition the step may, as a last resort, release the deploy's newest
+pre-migration snapshot, which narrows "never a rollback bundle" in the invariants above for that
+one bundle. It needs at least two distinct verified full backups in the floor, one of them of
+this release's schema, every current-schema backup on disk verifying, no other deletion in the
+plan and nothing live; the floor is re-hashed at apply. Partial relief is allowed. While work is
+live the step ends `refused` / `snapshot_release_deferred_live`. The flag
+(`pressure_snapshot_release`) is separate from the room prune's `release_room_pin`, which stays
+refused with `disk_pressure`. Afterwards, rollback to the pre-migration state is only to the kept
+full backups. See the ADR 0311 amendment for the full conditions. Tests:
+`tests/test_storage_retention_pressure_snapshot.py`.

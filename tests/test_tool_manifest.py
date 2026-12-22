@@ -358,9 +358,10 @@ def test_v2_fields_carry_the_modules_meaning(manifest):
         body = entries[key]["input_schema"]["properties"]["body"]["$ref"].rsplit("/", 1)[1]
         assert "preview_digest" in manifest["$defs"][body]["required"]
     paid = {key: e["cost_class"] for key, e in entries.items() if e["cost_class"] != "free"}
-    assert paid == {("POST", "/data/ingests/{request_id}/run"): "metered_provider"} or (
-        not _data_installed() and paid == {}
-    )
+    assert paid == {
+        ("POST", "/data/ingests/{request_id}/run"): "metered_provider",
+        ("POST", "/data/connectors/{connector_id}/validate"): "metered_provider",
+    } or (not _data_installed() and paid == {})
     for key, entry in entries.items():
         assert entry["subtask_inheritable"] is (entry["permission"] in ("read", "propose"))
         pinned = "as_of_cursor" in entry["input_schema"].get("properties", {})

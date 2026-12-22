@@ -18,6 +18,14 @@ Builder input from a downloaded HistoricalData.net library (the same operator-on
   is not checksum-verified here: the archive verifies the bars it ingests). The bars
   themselves stay in the historicaldata log.
 
+``symbols.csv`` is checked against a manifest that lists it. Its facts are ``confidence=high``
+only then; a file no manifest lists gives ``confidence=medium`` facts marked
+``vendor_unverified``. With ``symbols: optional`` a library that has no ``symbols.csv`` (a
+partial vendor sample) still builds: the edges index is marked ``"symbols": "missing"`` and
+every priced file gives a *provisional* lifecycle, its symbol and delisting date read from the
+file name and its span from the bars, all ``confidence=low`` with a ``vendor.symbols_missing``
+fact the resolver turns into a review item. A file with no priced row gives none.
+
 Every fact is a dated row on the vendor lifecycle entity (``historicaldata.net:SYM`` or
 ``historicaldata.net:SYM@delisted:DATE``), ``known_at`` = the download time (the vendor
 told us then), with a ``cite`` (file and line) and ``confidence`` attribute. The legacy
@@ -73,7 +81,8 @@ from ._scope import (
 from .identity import GAP_SCAN_WEEKDAYS, weekdays_between
 
 SOURCE = "historicaldata.net"
-SYMBOLS_REFERENCE = "secmaster-vendor:symbols.csv"
+SYMBOLS_REFERENCE = "secmaster-vendor:symbols.csv"  # listed in no manifest: unverified
+SYMBOLS_VERIFIED_REFERENCE = "secmaster-vendor:symbols.csv?verified=manifest"
 INDEX_REFERENCE = "secmaster-vendor:edges-index:day_by_symbol"
 INDEX_VERSION = "secmaster-edges-index-v3"
 # v1 indexes (first/last rows only) still normalize; the resolver flags their lifecycles
@@ -87,18 +96,24 @@ MAX_FILES = 100_000
 
 
 class VendorRequest(BaseModel):
-    """What an agent may propose: which collection's edges to index. Paths are fixed."""
+    """What an agent may propose: which collection's edges to index. Paths are fixed.
+
+    ``symbols: optional`` lets a library without ``symbols.csv`` build provisional
+    lifecycles; a ``symbols.csv`` that is present is always read, and a broken one refused."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
     collection: Literal["day_by_symbol"] = "day_by_symbol"
     require_manifest: bool = True
+    symbols: Literal["required", "optional"] = "required"
 
 
 class VendorLifecycleConnector(Connector):
     connector_id = VENDOR_CONNECTOR_ID
     # 2: ``vendor.price_entity`` (the opaque historicaldata bar entity of each lifecycle).
-    connector_version = "2"
+    # 3: ``symbols.csv`` facts are ``high`` only when a manifest verified the file;
+    # provisional lifecycles for a library without one.
+    connector_version = "3"
     licence_label = "historicaldata-net-license"
     known_at_basis = "source"
     request_model = VendorRequest
@@ -147,11 +162,38 @@ class VendorLifecycleConnector(Connector):
             )
         except ValueError:
             raise ConnectorError("the vendor lifecycle request is invalid") from None
-        symbols = self._read("symbols.csv")
-        yield RawPayload(SYMBOLS_REFERENCE, symbols, context.now(), "text/csv")
+        path = self._root / "symbols.csv"
+        missing = parsed.symbols == "optional" and not path.exists() and not path.is_symlink()
+        if not missing:
+            symbols = self._read("symbols.csv")
+            verified = self._verify_symbols(symbols)
+            reference = SYMBOLS_VERIFIED_REFERENCE if verified else SYMBOLS_REFERENCE
+            yield RawPayload(reference, symbols, context.now(), "text/csv")
         index = self._edges(parsed.collection, require_manifest=parsed.require_manifest)
+        if missing:
+            index["symbols"] = "missing"
         content = json.dumps(index, sort_keys=True, separators=(",", ":")).encode("ascii")
         yield RawPayload(INDEX_REFERENCE, content, context.now(), "application/json")
+
+    def _verify_symbols(self, content: bytes) -> bool:
+        """True when a manifest lists ``symbols.csv`` and its size and SHA-256 match; False
+        when none lists it (or the root manifest is not the vendor's format, so it vouches for
+        nothing). A listed file that does not match is refused.
+
+        The library's root manifest names it by path; a collection manifest cannot (its names
+        are relative to its own folder), so only the root one can vouch for it."""
+        path = self._root / "manifest.json"
+        if not path.exists() and not path.is_symlink():
+            return False
+        content_of_manifest = self._read("manifest.json")
+        try:
+            manifest = parse_manifest(content_of_manifest, "manifest.json")
+        except ConnectorError:
+            return False
+        if manifest.entry_for("symbols.csv") is None:
+            return False
+        manifest.verify("symbols.csv", content)
+        return True
 
     def _edges(self, collection: str, *, require_manifest: bool) -> dict[str, Any]:
         folder = self._root / collection
@@ -245,8 +287,12 @@ class VendorLifecycleConnector(Connector):
     # -- normalize ---------------------------------------------------------------------
 
     def normalize(self, payload: RawPayload) -> Iterable[Observation]:
-        if payload.reference == SYMBOLS_REFERENCE:
-            yield from symbols_facts(payload.content, payload.retrieved_at)
+        if payload.reference in (SYMBOLS_REFERENCE, SYMBOLS_VERIFIED_REFERENCE):
+            yield from symbols_facts(
+                payload.content,
+                payload.retrieved_at,
+                verified=payload.reference == SYMBOLS_VERIFIED_REFERENCE,
+            )
         elif payload.reference == INDEX_REFERENCE:
             yield from index_facts(payload.content, payload.retrieved_at)
         else:
@@ -366,7 +412,16 @@ def parse_history(text: str, where: str) -> list[tuple[str, str]]:
     return out
 
 
-def symbols_facts(content: bytes, retrieved_at: str) -> Iterator[Observation]:
+def symbols_facts(
+    content: bytes, retrieved_at: str, *, verified: bool = False
+) -> Iterator[Observation]:
+    """One lifecycle's facts per row. Unless a manifest ``verified`` the file, nothing but the
+    download vouches for it, so its facts are ``medium`` and marked ``vendor_unverified``."""
+    trust = (
+        {"vendor_verified": "manifest"}
+        if verified
+        else {"confidence": "medium", "vendor_unverified": "true"}
+    )
     reader = csv.DictReader(io.StringIO(_text(content), newline=""))
     if reader.fieldnames is None or not set(SYMBOLS_COLUMNS) <= set(reader.fieldnames):
         raise ConnectorError("symbols.csv lacks documented columns")
@@ -413,7 +468,7 @@ def symbols_facts(content: bytes, retrieved_at: str) -> Iterator[Observation]:
                 value,
                 dimension=dimension,
                 source_known_at=retrieved_at,
-                attributes=_attrs(cite),
+                attributes=_attrs(cite, **trust),
             )
 
         # One row per download: the resolver only uses lifecycles in the latest snapshot,
@@ -450,9 +505,14 @@ def index_facts(content: bytes, retrieved_at: str) -> Iterator[Observation]:
         raise ConnectorError("the edges index is not JSON") from None
     if not isinstance(index, dict) or index.get("version") not in INDEX_VERSIONS:
         raise ConnectorError("the edges index has the wrong version")
+    symbols = index.get("symbols")
+    if symbols not in (None, "missing"):
+        raise ConnectorError("the edges index names an unknown symbols state")
     for item in index.get("files", []):
         entity = item["lifecycle"]
         sha = item["sha256"][:16]
+        if symbols == "missing" and item.get("first") is not None:
+            yield from _provisional_facts(item, sha, retrieved_at)
         if index["version"] != INDEX_VERSIONS[0]:
             yield from _scan_facts(item, entity, sha, retrieved_at)
         price_entity = item.get("price_entity")
@@ -499,6 +559,34 @@ def index_facts(content: bytes, retrieved_at: str) -> Iterator[Observation]:
                 source_known_at=retrieved_at,
                 attributes=_attrs(f"{SOURCE}:{item['name']}#L{point['line']}", file_sha256=sha),
             )
+
+
+def _provisional_facts(
+    item: Mapping[str, Any], sha: str, retrieved_at: str
+) -> Iterator[Observation]:
+    """A lifecycle known only from its price file: the symbol and delisting date of its name,
+    anchored at its first priced day. No history, name, exchange, CIK or FIGI is guessed."""
+    named = parse_file_name(item["name"])
+    if named.symbol is None or named.lifecycle != item["lifecycle"]:
+        raise ConnectorError(f"{item['name']}: the file name does not match its lifecycle")
+    anchor = day_time(item["first"]["date"])
+    facts: list[tuple[str, str, Any]] = [
+        ("vendor.seen", retrieved_at, True),
+        ("vendor.symbols_missing", retrieved_at, True),
+        ("vendor.symbol", anchor, named.symbol),
+        ("vendor.status", anchor, "delisted" if named.delisted_at else "active"),
+    ]
+    if named.delisted_at:
+        facts.append(("vendor.delisted_at", day_time(named.delisted_at), named.delisted_at))
+    for field, event_time, value in facts:
+        yield Observation(
+            item["lifecycle"],
+            field,
+            event_time,
+            value,
+            source_known_at=retrieved_at,
+            attributes=_attrs(f"{SOURCE}:{item['name']}", confidence="low", file_sha256=sha),
+        )
 
 
 def _is_price_entity(value: Any) -> bool:

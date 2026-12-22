@@ -24,7 +24,8 @@ link whose capability path and query are both shorter than 8 characters is refus
 fragment that short cannot be redacted safely. An optional header secret (``api_key`` +
 ``auth_header``) is supported for operators whose delivery needs one; it is not documented by
 the vendor.
-Requests are spaced, retried with backoff on 429/5xx/transport errors, and every file is
+Requests are spaced, retried with backoff on 408/429/5xx/transport errors (both forms of
+``Retry-After`` are honoured, up to 60 s), and every file is
 verified against the manifest (size + SHA-256) before it is yielded.
 """
 
@@ -40,13 +41,17 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from tessera_control.connector_kit import (
+    RETRY_AFTER_CAP_SECONDS,
     Connector,
     ConnectorError,
     ConnectorLimits,
     FetchContext,
     Observation,
     RawPayload,
+    RetryPolicy,
+    limiter_for,
     redacted_http_logs,
+    send_with_retry,
 )
 
 from ._common import (
@@ -58,6 +63,7 @@ from ._common import (
     require_trading_scope,
 )
 from .hdnet import (
+    COVERAGE_START,
     DAILY_MANIFEST,
     Manifest,
     bar_observations,
@@ -72,10 +78,8 @@ Symbol = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9.\-]{0
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _HEADER = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
 _TEMPLATE_FIELDS = {"link", "link_path", "link_query", "path"}
-_RETRY_STATUS = {429, 500, 502, 503, 504}
 MIN_INTERVAL_FLOOR = 0.25
 MAX_RETRIES_CAP = 5
-MAX_RETRY_AFTER_SECONDS = 60.0
 DEFAULT_MAX_BYTES = 1024 * 1024 * 1024
 MIN_SECRET_CHARS = 8  # shorter text cannot be redacted without hiding ordinary log text
 # Rendered in place of {path} to learn how httpx prints the link around a file path.
@@ -113,6 +117,8 @@ class HistoricalDataHttpConnector(Connector):
     limits = ConnectorLimits(max_runs_per_day=4, max_window_days=3660, cost_cents_per_run=1)
     module_scope: ClassVar[str] = MODULE_SCOPE
     data_class: ClassVar[str] = DATA_CLASS
+    # The first day the vendor covers; the parser refuses an earlier row.
+    coverage_start: ClassVar[str] = COVERAGE_START
 
     @classmethod
     def from_operator(cls, settings: Mapping[str, Any], secrets: Mapping[str, str]):
@@ -233,7 +239,14 @@ class HistoricalDataHttpConnector(Connector):
         self._client = client
         self._sleep = sleep
         self._monotonic = monotonic
-        self._last_request: float | None = None
+        self._limiter = limiter_for(sleep, monotonic)
+        # One subscriber, so no jitter; every allowed retry may use its full wait.
+        self._retry = RetryPolicy(
+            max_retries=max_retries,
+            base_delay_seconds=self.min_interval_seconds,
+            max_total_wait_seconds=max_retries * RETRY_AFTER_CAP_SECONDS,
+            jitter=0.0,
+        )
 
     def __repr__(self) -> str:  # never show the link or the key
         return "HistoricalDataHttpConnector()"
@@ -327,51 +340,40 @@ class HistoricalDataHttpConnector(Connector):
         sent = str(httpx.URL(url))  # the form httpx logs
         if not (sent.startswith(self._sent_prefix) and sent.endswith(self._sent_suffix)):
             log_secrets = (*log_secrets, sent)  # a path changed the link's form: hide it all
-        for attempt in range(self.max_retries + 1):
-            self._space()
-            try:
-                # A redirect is never followed: it could carry the secret to another host.
-                # httpx logs the request URL (the link) at INFO: redact it there.
-                with redacted_http_logs(log_secrets):
-                    response = client.get(url, headers=headers, follow_redirects=False)
-            except httpx.HTTPError as failure:
-                # Fixed text: an httpx error carries the URL, and the URL is the link.
-                if attempt < self.max_retries:
-                    self._backoff(attempt, None)
-                    continue
-                raise ConnectorError(
-                    f"historicaldata.net {path}: request failed ({type(failure).__name__})"
-                ) from None
-            status = response.status_code
-            if status in _RETRY_STATUS and attempt < self.max_retries:
-                self._backoff(attempt, response.headers.get("Retry-After"))
-                continue
-            if status in (401, 403, 404, 410):
-                raise ConnectorError(
-                    f"historicaldata.net {path}: HTTP {status} (expired link or not entitled)"
-                )
-            if status != 200:
-                raise ConnectorError(f"historicaldata.net {path}: HTTP {status}")
-            content = response.content
-            if len(content) > self.max_bytes:
-                raise ConnectorError(f"historicaldata.net {path}: over {self.max_bytes} bytes")
-            if any(secret.encode() in content for secret in self._hidden):
-                raise ConnectorError(f"historicaldata.net {path}: echoed a secret; refusing it")
-            return content
-        raise ConnectorError("historicaldata.net request failed after retries")  # pragma: no cover
 
-    def _space(self) -> None:
-        if self._last_request is not None:
-            wait = self.min_interval_seconds - (self._monotonic() - self._last_request)
-            if wait > 0:
-                self._sleep(wait)
-        self._last_request = self._monotonic()
+        def send() -> httpx.Response:
+            # A redirect is never followed: it could carry the secret to another host.
+            # httpx logs the request URL (the link) at INFO: redact it there.
+            with redacted_http_logs(log_secrets):
+                return client.get(url, headers=headers, follow_redirects=False)
 
-    def _backoff(self, attempt: int, retry_after: str | None) -> None:
-        delay = self.min_interval_seconds * (2**attempt)
-        if retry_after is not None and retry_after.strip().isdigit():
-            delay = max(delay, float(retry_after.strip()))
-        self._sleep(min(delay, MAX_RETRY_AFTER_SECONDS))
+        try:
+            response = send_with_retry(
+                send,
+                host=self._host,
+                limiter=self._limiter,
+                min_interval_seconds=self.min_interval_seconds,
+                policy=self._retry,
+                sleep=self._sleep,
+            )
+        except httpx.HTTPError as failure:
+            # Fixed text: an httpx error carries the URL, and the URL is the link.
+            raise ConnectorError(
+                f"historicaldata.net {path}: request failed ({type(failure).__name__})"
+            ) from None
+        status = response.status_code
+        if status in (401, 403, 404, 410):
+            raise ConnectorError(
+                f"historicaldata.net {path}: HTTP {status} (expired link or not entitled)"
+            )
+        if status != 200:
+            raise ConnectorError(f"historicaldata.net {path}: HTTP {status}")
+        content = response.content
+        if len(content) > self.max_bytes:
+            raise ConnectorError(f"historicaldata.net {path}: over {self.max_bytes} bytes")
+        if any(secret.encode() in content for secret in self._hidden):
+            raise ConnectorError(f"historicaldata.net {path}: echoed a secret; refusing it")
+        return content
 
     # -- normalize ---------------------------------------------------------------------
 

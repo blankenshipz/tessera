@@ -10,13 +10,12 @@ Streaming, push, extended cards and ListTasks explicitly return unsupported.
 
 ## Install and operate
 
-The packaging owner must add optional extra `a2a = ["a2a-sdk[http-server]==1.2.1"]`
-and update the lock. The A2A lane intentionally does not edit shared packaging.
-Until then, install Tessera and that pinned SDK into an isolated environment:
+The optional extra `a2a` installs the pinned SDK. Install Tessera with it into an
+isolated environment:
 
 ```sh
-python -m pip install /path/to/tessera 'a2a-sdk[http-server]==1.2.1'
-python -m tessera_control.a2a_peer --config /private/peer.json --port 8771
+python -m pip install '/path/to/tessera[a2a]'
+tessera-a2a-peer --config /private/peer.json --port 8771
 ```
 
 Run independently under an ordinary service supervisor, retaining the SQLite
@@ -100,7 +99,19 @@ Authenticated task reads and local cancellation remain available after execution
 authority expires. A canceled/completed task cannot accept a fresh message.
 Same message ID/content replays its current task without duplicate task/event;
 same ID/different content conflicts. State, message replay index and local events
-commit in one SQLite transaction. Tenant and sender scope applies to every access.
+commit in one SQLite transaction. Tenant and sender scope applies to every access;
+a peer bearer enrolled for another project cannot read the task either.
+
+A refused request returns JSON-RPC `-32602` (or a task error). `-32603` means the peer
+could not decide: the control plane was unreachable, answered 429/5xx or unusably, or the
+ledger was busy. Treat the outcome as unknown, not denied, and retry with the same message
+ID and content, which cannot create a second task. Peer handler errors never carry raw
+exception text.
+
+`--deliver-provenance` starts one bounded delivery pass per accepted message on a background
+worker. The reply waits at most two seconds for it, so a slow collector cannot time the
+sender out. Failed or incomplete passes are logged, and their records stay pending for the
+next message or `drain-outbox`. A bounded pass takes the least-attempted records first.
 
 ## Verification and evidence
 
@@ -133,8 +144,8 @@ its processes. Do not point it at ports already owned by running services.
 
 ## Integration hooks and remaining work
 
-- Packaging owner: optional pinned dependency and lock; optional console entry
-  `tessera-a2a-peer = "tessera_control.a2a_peer:main"` (module launch already works).
+- Packaging: the `a2a` extra and the `tessera-a2a-peer` command are in place;
+  `python -m tessera_control.a2a_peer` works too.
 - No control schema/API/store edit is needed: peer state is an independent ledger;
   control schema must include the authority lane's additive grant tables/routes.
 - Bridge delivery now joins typed peer/runtime outcome records to the scoped
@@ -217,7 +228,10 @@ resume. SIGTERM/SIGINT also request a bounded interrupt. An interrupt acknowledg
 is not provider/compute termination proof: task metadata always retains
 `termination_verified: false`; failed interrupts remain `stop_unknown`. Cancellation
 wins over a concurrent completion publication and late external result messages
-cannot complete a WORKING or canceled bridge-owned task. Linked compute jobs are
+cannot complete a WORKING or canceled bridge-owned task. A run that had already ended keeps
+its recorded outcome when a cancel or shutdown arrives later; nothing is interrupted.
+A control-plane outage during a check also stops the run, but is recorded as an unknown
+outcome, never as a permission denial. Linked compute jobs are
 not implicitly canceled by this protocol operation.
 
 Runtime completion publishes a **reasoning session outcome reference**, not a

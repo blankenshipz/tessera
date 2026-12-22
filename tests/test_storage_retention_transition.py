@@ -256,7 +256,7 @@ def test_an_old_format_cache_file_is_ignored_without_crashing(tmp_path):
 
 def test_once_current_backups_exist_the_strict_floor_applies_again(tmp_path):
     state, root = setup(tmp_path)
-    deployed(root)
+    snapshot = deployed(root)
     make_bundle(root, 1, 0.2)
     # one current-schema backup: still the transition, now with it first in the floor
     plan = storage_retention.build_plan(
@@ -273,9 +273,13 @@ def test_once_current_backups_exist_the_strict_floor_applies_again(tmp_path):
     result = pressure_pass(state, now=NOW, free_bytes=LOW)
     receipt = pressure_receipt(state)
     assert "floor_mode" not in receipt
-    # two current-schema backups: the normal floor; older full bundles are never deleted by it
-    assert {"backup-old-0", "backup-old-1", "backup-old-2"} <= set(names(root))
-    assert (result["status"], result["reason"]) == ("refused", "nothing_removable_above_floor")
+    # two current-schema backups: the normal floor. The older schema keeps its three newest
+    # rollback points (the snapshot and two full bundles); the full bundle beyond them goes.
+    assert result["status"] == "complete", result
+    assert [d["path"] for d in receipt["deleted"]] == ["backup-old-0"]
+    assert receipt["deleted"][0]["reasons"] == ["disk_pressure", sb.OLDER_BEYOND_PINS]
+    kept = ["backup-1", "backup-2", "backup-old-1", "backup-old-2", snapshot.name]
+    assert names(root) == sorted(kept)
     plan = storage_retention.build_plan(
         state,
         storage_retention.load_policy(state),
@@ -397,7 +401,7 @@ def snapshot_at(root: Path, when: datetime) -> Path:
     return make_snapshot(root, (NOW - when) / timedelta(days=1), schema=OLD, configs=False)
 
 
-def test_the_incident_shape_keeps_the_newest_older_full_bundle_and_the_snapshot(tmp_path):
+def test_the_incident_shape_keeps_two_full_bundles_and_releases_the_snapshot_last(tmp_path):
     """3 older full bundles + the deploy's snapshot; the room prune makes the first current
     backup, then disk pressure: the floor is the current backup and the newest older full
     bundle (the snapshot is an extra beside it, never part of the two)."""
@@ -426,16 +430,17 @@ def test_the_incident_shape_keeps_the_newest_older_full_bundle_and_the_snapshot(
     assert result["backup"]["verified"] is True
     (fresh,) = [n for n in names(root) if n.startswith("backup-auto-")]
     # disk pressure right after: one current-schema backup, the transition floor still applies
-    pressed = pressure_pass(state, now=now + timedelta(hours=2), free_bytes=LOW)
+    pressed = pressure_pass(state, now=now + timedelta(hours=2), free_bytes=LOW, live=lambda: False)
     assert pressed["status"] in {"complete", "refused"}, pressed
     assert {fresh, snapshot.name, "backup-old-2"} <= set(names(root))
     assert "backup-old-0" not in names(root)
     receipt = pressure_receipt(state)
     assert receipt["floor_mode"] == "transition"
     assert {k["name"] for k in receipt["transition_floor"]} == {fresh, "backup-old-2"}
-    # a further pass never goes below current + snapshot + newest older full bundle
-    pressure_pass(state, now=now + timedelta(hours=4), free_bytes=LOW)
-    assert {fresh, snapshot.name, "backup-old-2"} <= set(names(root))
+    # nothing else is left to remove: a further pass releases the snapshot, never a floor bundle
+    pressure_pass(state, now=now + timedelta(hours=4), free_bytes=LOW, live=lambda: False)
+    assert {fresh, "backup-old-2"} <= set(names(root))
+    assert snapshot.name not in names(root)
 
 
 def test_a_snapshot_never_stands_in_for_the_newest_older_full_bundle(tmp_path):

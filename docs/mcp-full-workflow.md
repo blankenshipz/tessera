@@ -95,6 +95,9 @@ To exercise the entire protocol/control boundary in owned temporary loopback sta
 python scripts/check_mcp_workflow_local.py
 ```
 
+The `check_mcp_control.py`, `check_mcp_workflow_local.py` and `check_mcp_artifact_resource.py` checks keep
+their state in the system temporary directory; pass `--temp-root DIR` to use another existing one.
+
 This generates its own private credentials and uses human HTTP/ordinary workspace
 CLI for approved **synthetic** resources, plus worker HTTP for package preparation.
 It never starts a worker executor, contacts a cluster/provider, runs inference, or

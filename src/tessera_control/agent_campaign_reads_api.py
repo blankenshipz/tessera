@@ -2,6 +2,7 @@
 
 from fastapi import APIRouter, Query, Request
 
+from .campaign_results_digest import MAX_WAVE_PAGE, read_wave_digest
 from .external_agent_api import Actor
 from .route_access import declare_routes
 
@@ -42,6 +43,20 @@ def stage_status(campaign_id: str, request: Request, actor: Actor):
 @router.get("/campaigns/{campaign_id}/watch-facts")
 def watch_facts(campaign_id: str, request: Request, actor: Actor):
     return request.app.state.agent_campaign_reads.campaign_watch_facts(actor, campaign_id)
+
+
+@router.get("/projects/{project_id}/campaign-waves/{wave_label}/results-digest")
+def wave_results_digest(
+    project_id: str,
+    wave_label: str,
+    request: Request,
+    actor: Actor,
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
+    limit: int = Query(default=MAX_WAVE_PAGE, ge=1, le=MAX_WAVE_PAGE),
+):
+    """Every campaign sharing a wave label: counts, total cost and per-stage results."""
+    store = request.app.state.agent_campaign_reads
+    return read_wave_digest(store, actor, project_id, wave_label, offset, limit)
 
 
 @router.get("/campaigns/{campaign_id}/grants")
@@ -95,6 +110,7 @@ declare_routes(
         "GET /campaigns/{campaign_id}/logs": "read",
         "GET /campaigns/{campaign_id}/stage-status": "read",
         "GET /campaigns/{campaign_id}/watch-facts": "read",
+        "GET /projects/{project_id}/campaign-waves/{wave_label}/results-digest": "read",
         "GET /campaigns/{campaign_id}/grants": "read",
         "GET /campaigns/{campaign_id}/retries": "read",
         "GET /campaigns/{campaign_id}/holdout": "read",

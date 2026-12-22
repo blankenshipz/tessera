@@ -7,6 +7,7 @@ Isolated orchestration (fake sessions, a fake clock). Never provider evidence; n
 """
 
 import inspect
+import json
 
 import pytest
 from test_salad_live_check_running_cancel import DeployingSession, RunningSession
@@ -18,6 +19,7 @@ from tessera_control.salad_live_check import (
     RUNNING_OBSERVE_INTERVAL_BOUNDS,
     RUNNING_OBSERVE_INTERVAL_SECONDS,
     RUNNING_OBSERVE_KEY,
+    SHARED_BUDGET_KEY,
     _drive,
     _guardian_stop_signal,
     _reusable_running,
@@ -116,8 +118,37 @@ def test_run_passes_the_bounded_setting_and_the_config_key_is_optional():
     assert "running_observe_interval(session.config.get(RUNNING_OBSERVE_KEY))" in source
     assert RUNNING_OBSERVE_KEY == "running_observe_interval_seconds"
     loader = inspect.getsource(live)
-    assert "{WATCH_SIGNALS_KEY, ROUTE_WINDOW_KEY, RUNNING_OBSERVE_KEY} != keys" in loader
+    # The exact closed set of optional keys (whitespace aside: the expression spans lines).
+    assert (
+        "or set(value) - {WATCH_SIGNALS_KEY, ROUTE_WINDOW_KEY, RUNNING_OBSERVE_KEY, "
+        "SHARED_BUDGET_KEY} != keys or value["
+    ) in " ".join(loader.split())
     assert "running_observe_interval(value[RUNNING_OBSERVE_KEY])" in loader
+
+
+def test_the_shared_budget_key_is_optional_and_only_ever_true(tmp_path, monkeypatch):
+    from test_salad_live_check import concrete_session
+
+    session, _h, path = concrete_session(tmp_path, monkeypatch)
+    session.close()
+    document = json.loads(path.read_text())
+    assert SHARED_BUDGET_KEY == "shared_request_budget"
+    assert SHARED_BUDGET_KEY not in document
+    assert SHARED_BUDGET_KEY not in live._config(path)[0]
+
+    def rewrite(extra):
+        path.write_text(json.dumps(document | extra))
+        path.chmod(0o600)
+
+    rewrite({SHARED_BUDGET_KEY: True})
+    assert live._config(path)[0][SHARED_BUDGET_KEY] is True
+    for bad in (False, None, 1, 0, "true", {}):
+        rewrite({SHARED_BUDGET_KEY: bad})
+        with pytest.raises(ValueError, match="shared request budget flag must be true or absent"):
+            live._config(path)
+    rewrite({SHARED_BUDGET_KEY: True, "other": 1})
+    with pytest.raises(ValueError, match="closed server config"):
+        live._config(path)
 
 
 def test_prestart_interval_unchanged():

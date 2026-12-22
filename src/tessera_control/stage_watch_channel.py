@@ -17,9 +17,10 @@ channel holds no credential beyond the ``worker`` principal its caller already a
 and it can reach nothing but this one append-only, operational-only route.
 
 ``SaladRouteWatch`` and ``build_salad_route_watch`` are the executor-side glue (ADR 0111):
-one ``StageWatchRunner`` per executor, ticked from a daemon thread while a route's child
-process runs. Off unless the executor config enables it; this module does not import the
-watcher itself (only ``build_salad_route_watch`` and ``SaladRouteWatch.begin`` do).
+one ``StageWatchRunner`` per executor, following every in-flight route (ADR 0349) and ticked
+from one daemon thread while any route's child process runs. Off unless the executor config
+enables it; this module does not import the watcher itself (only ``build_salad_route_watch``
+and ``SaladRouteWatch.begin`` do).
 """
 
 from __future__ import annotations
@@ -139,15 +140,16 @@ def _no_docker(*_args: Any, **_kwargs: Any) -> Any:
 
 
 class SaladRouteWatch:
-    """Watch one Salad route at a time beside the executor's blocking child process.
+    """Watch every in-flight Salad route, one watcher each, beside their child processes.
 
-    Descriptive only: it starts a remote watcher (``on_start_remote``), ticks it from one
-    daemon thread while the child runs, then ends it with a bounded flush. It has no stop,
-    cancel or retry path, holds no management credential, and every call is caught, so it can
-    never raise into the executor or change a route's result. The runner is touched by the
-    ticker thread only while the child runs and by the calling thread only before the thread
-    starts and after it was joined; if a join times out the watch is disabled for this
-    process (pending reports resume on the next start from the durable outbox).
+    Descriptive only: it starts a remote watcher per route (``on_start_remote``), ticks them all
+    from one daemon thread while any child runs, then ends each with a bounded flush. The
+    runner already serves its watchers round-robin inside one tick budget, so more routes never
+    make a tick longer. It has no stop, cancel or retry path, holds no management credential,
+    and every call is caught, so it can never raise into the executor or change a route's
+    result. One lock guards the runner; when it cannot be had, or the last join times out, the
+    watch is disabled for this process (pending reports resume on the next start from the
+    durable outbox).
     """
 
     def __init__(self, runner: Any, poll_seconds: float) -> None:
@@ -156,6 +158,21 @@ class SaladRouteWatch:
         self.errors = 0
         self._thread: Any = None
         self._disabled = False
+        self._runner_lock = threading.Lock()
+        self._routes = 0  # bodies of ``ticking`` now running (the executor's pass thread only)
+        self._stop: threading.Event | None = None
+
+    @contextmanager
+    def _exclusive(self) -> Iterator[bool]:
+        """The runner for this thread alone; False (and disabled) when a tick will not end."""
+        held = not self._disabled and self._runner_lock.acquire(timeout=TICKER_JOIN_SECONDS)
+        if not held:
+            self._disabled = True
+        try:
+            yield held
+        finally:
+            if held:
+                self._runner_lock.release()
 
     def begin(
         self,
@@ -170,79 +187,91 @@ class SaladRouteWatch:
         try:
             from tessera_worker.stage_watch_runner import RemoteOperationInfo
 
-            if self._disabled:
-                return None
-            path = self.runner.signals_path(operation_id)
-            if path is None:
-                return None
-            self.runner.on_start_remote(
-                RemoteOperationInfo(
-                    operation_id=operation_id,
-                    lease_id=lease_id,
-                    epoch=epoch,
-                    stage_key=stage_key,
-                    provider=SALAD_PROVIDER,
-                    deadline_seconds=deadline_seconds,
-                    plan_digest=None,
+            with self._exclusive() as held:
+                if not held:
+                    return None
+                path = self.runner.signals_path(operation_id)
+                if path is None:
+                    return None
+                self.runner.on_start_remote(
+                    RemoteOperationInfo(
+                        operation_id=operation_id,
+                        lease_id=lease_id,
+                        epoch=epoch,
+                        stage_key=stage_key,
+                        provider=SALAD_PROVIDER,
+                        deadline_seconds=deadline_seconds,
+                        plan_digest=None,
+                    )
                 )
-            )
-            if operation_id not in self.runner.active_operations:
-                return None  # refused (no kill switch, unknown provider, ...): no watch
-            return Path(path)
+                if operation_id not in self.runner.active_operations:
+                    return None  # refused (no kill switch, unknown provider, ...): no watch
+                return Path(path)
         except Exception:
             self.errors += 1
             return None
 
     @contextmanager
     def ticking(self) -> Iterator[None]:
-        """Tick the runner every ``poll_seconds`` from a daemon thread while the body runs."""
-        stop = threading.Event()
-        thread = None
+        """Tick the runner every ``poll_seconds`` from a daemon thread while the body runs. The
+        bodies of several routes may overlap (entered and left on one thread): they share one
+        ticker, which ends with the last of them."""
+        self._routes += 1
         try:
-            if not self._disabled:
+            if self._stop is None and not self._disabled:
+                stop = threading.Event()
                 thread = threading.Thread(
                     target=self._tick_until, args=(stop,), name="salad-stage-watch", daemon=True
                 )
                 thread.start()
-                self._thread = thread
+                self._thread, self._stop = thread, stop
         except Exception:
             self.errors += 1
-            thread = None
         try:
             yield
         finally:
-            stop.set()
-            if thread is not None:
+            self._routes -= 1
+            if self._routes == 0 and self._stop is not None:
+                self._stop.set()
+                self._stop = None
                 try:
-                    thread.join(TICKER_JOIN_SECONDS)
-                    if thread.is_alive():
+                    self._thread.join(TICKER_JOIN_SECONDS)
+                    if self._thread.is_alive():
                         self._disabled = True  # never touch the runner from two threads
                 except Exception:
                     self.errors += 1
                     self._disabled = True
 
     def end(self, operation_id: str) -> None:
-        """The child returned: end the watcher, flush a few times, then let it go."""
+        """The route's child returned: end its watcher, flush a few times, then let it go. The
+        other routes' watchers go on."""
         if self._disabled:
             return
         try:
-            self.runner.on_end(operation_id)
-            for _ in range(FINAL_FLUSH_TICKS):
-                if operation_id not in self.runner.active_operations:
-                    break
-                self.runner.tick()
-            if operation_id in self.runner.active_operations:
-                # Nothing observes this route any more, so its snapshot only goes stale: forget
-                # the watcher rather than sample it on later ticks. Pending reports stay in the
-                # outbox and resume (flush only) on the next start.
-                self.runner.close()
+            with self._exclusive() as held:
+                if not held:
+                    return
+                self.runner.on_end(operation_id)
+                for _ in range(FINAL_FLUSH_TICKS):
+                    if operation_id not in self.runner.active_operations:
+                        break
+                    self.runner.tick()
+                if operation_id in self.runner.active_operations:
+                    # Nothing observes this route any more, so its snapshot only goes stale:
+                    # forget the watcher rather than sample it on later ticks. Pending reports
+                    # stay in the outbox and resume (flush only) on the next start.
+                    if self._routes:
+                        self.runner._forget(operation_id)
+                    else:
+                        self.runner.close()
         except Exception:
             self.errors += 1
 
     def _tick_until(self, stop: threading.Event) -> None:
-        while not stop.wait(self.poll_seconds):
+        while not stop.wait(self.poll_seconds) and not self._disabled:
             try:
-                self.runner.tick()
+                with self._runner_lock:
+                    self.runner.tick()
             except Exception:
                 self.errors += 1
 

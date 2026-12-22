@@ -122,6 +122,13 @@ def test_tools_are_opt_in_and_approval_is_not_exposed(tmp_path):
         "tessera_render_campaign_spec",
         "tessera_submit_rendered_campaign",
         "tessera_campaign_wave_receipts",
+        # Compact results (one campaign, a labelled wave), stage comparison and the arms x seeds
+        # wave: a dry run and an ordinary all-or-nothing submission.
+        "tessera_campaign_results",
+        "tessera_campaign_wave_results",
+        "tessera_campaign_comparison",
+        "tessera_expand_campaign_wave",
+        "tessera_submit_campaign_wave",
         # ADR 0122: the delegated approval tool (other delegation tools have no "campaign").
         "tessera_delegated_approve_campaign",
     }

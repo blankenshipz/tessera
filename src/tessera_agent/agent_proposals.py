@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -283,6 +285,58 @@ def state_for_campaign(campaign: Mapping[str, Any]) -> str | None:
     return _FROM_CAMPAIGN.get(status)
 
 
+def _short(value: Any, limit: int) -> str | None:
+    """One printable line of at most ``limit`` characters, or None when there is no text."""
+    if not isinstance(value, str):
+        return None
+    text = " ".join("".join(c if c.isprintable() else " " for c in value).split())
+    return (text if len(text) <= limit else text[: limit - 1] + "…") or None
+
+
+def campaign_outcome(view: Mapping[str, Any]) -> dict[str, Any]:
+    """A campaign view in a few bounded facts: its status, its stop reason, the newest failure
+    class and stage counts. A fact the view does not hold is absent."""
+    out: dict[str, Any] = {"campaign_status": _short(view.get("status"), 40)}
+    reason = _short(view.get("stop_reason"), 160)
+    if reason:
+        out["reason"] = reason
+    attempts = view.get("attempts")
+    for attempt in reversed(attempts if isinstance(attempts, list) else []):
+        found = _short(attempt.get("failure_class"), 64) if isinstance(attempt, Mapping) else None
+        if found:
+            out["failure_class"] = found
+            break
+    stages = view.get("stages")
+    stages = [s for s in stages if isinstance(s, Mapping)] if isinstance(stages, list) else []
+    if stages:
+        counts = Counter(s.get("status") for s in stages)
+        out["stages"] = {
+            "total": len(stages),
+            "done": counts["succeeded"],
+            "failed": counts["failed"],
+        }
+    return out
+
+
+@dataclass(frozen=True)
+class Moved:
+    """One proposal ``follow`` moved: its new view, the wake reasons its campaign's transition
+    gives and the compact item a wake carries."""
+
+    proposal: dict
+    state_changed: bool
+    reasons: tuple[str, ...]
+    item: dict[str, Any]
+
+
+_ENDED = {
+    "succeeded": "campaign_finished",
+    "failed": "campaign_failed",
+    "stopped": "campaign_stopped",
+    "cancelled": "campaign_cancelled",
+}
+
+
 def sync(
     log: ProposalLog,
     read_campaign: Any,
@@ -290,12 +344,27 @@ def sync(
     now: float,
     agent: str | None = None,
 ) -> list[dict]:
+    """``follow``, returning only the proposals whose state changed."""
+    moved = follow(log, read_campaign, now=now, agent=agent)
+    return [m.proposal for m in moved if m.state_changed]
+
+
+def follow(
+    log: ProposalLog,
+    read_campaign: Any,
+    *,
+    now: float,
+    agent: str | None = None,
+) -> list[Moved]:
     """Move each open proposal along its campaign's status (``read_campaign(id) -> view``, or
     None when it cannot be read: the proposal is left as it is and still counts as live).
     Intermediate states are appended in order (``submitted`` -> ``approved`` -> ``running``),
-    so the log reads as the campaign moved. Returns the proposals that changed."""
-    order = ["submitted", "approved", "running"]
-    changed = []
+    so the log reads as the campaign moved.
+
+    A blocked campaign's proposal stays ``running``; entering or leaving ``blocked`` is
+    recorded as an annotation (``campaign_status``), so each block is seen once, also across a
+    restart. One proposal that cannot be recorded never hides the others' transitions."""
+    moved = []
     for proposal in log.list(agent=agent):
         campaign_id = proposal.get("campaign_id")
         if proposal["state"] not in LIVE or not campaign_id:
@@ -304,15 +373,34 @@ def sync(
             view = read_campaign(campaign_id)
         except Exception:  # noqa: BLE001 - unreadable: no change (fail closed: still live)
             view = None
-        target = state_for_campaign(view) if isinstance(view, Mapping) else None
-        if target is None or target == proposal["state"]:
+        if not isinstance(view, Mapping):
             continue
+        try:
+            found = _advance(log, proposal, view, now)
+        except Exception:  # noqa: BLE001 - this proposal only; it stays as recorded
+            continue
+        if found is not None:
+            moved.append(found)
+    return moved
+
+
+def _advance(log: ProposalLog, proposal: dict, view: Mapping[str, Any], now: float) -> Moved | None:
+    before, status = proposal["state"], view.get("status")
+    if not isinstance(status, str):
+        return None
+    target = state_for_campaign(view)
+    was_blocked = proposal.get("campaign_status") == "blocked"
+    changed = target is not None and target != before
+    if not changed and was_blocked == (status == "blocked"):
+        return None
+    if changed:
+        order = ["submitted", "approved", "running"]
         steps = [target]
-        if target in order and order.index(target) > order.index(proposal["state"]):
-            steps = order[order.index(proposal["state"]) + 1 : order.index(target) + 1]
-        elif target in {"finished", "failed"} and proposal["state"] == "submitted":
+        if target in order and order.index(target) > order.index(before):
+            steps = order[order.index(before) + 1 : order.index(target) + 1]
+        elif target in {"finished", "failed"} and before == "submitted":
             steps = ["approved", "running", target]
-        elif target in {"finished", "failed"} and proposal["state"] == "approved":
+        elif target in {"finished", "failed"} and before == "approved":
             steps = ["running", target]
         for state in steps:
             found = log.record(
@@ -322,10 +410,24 @@ def sync(
                 state=state,
                 now=now,
                 pid=proposal["proposal_id"],
-                campaign_status=view.get("status"),
+                campaign_status=status,
             )
-        changed.append(found)
-    return changed
+    else:
+        found = log.annotate(proposal["proposal_id"], now=now, campaign_status=status)
+    reasons = []
+    if changed and status in _ENDED:
+        reasons.append(_ENDED[status])
+    elif changed and before == "submitted":
+        reasons.append("campaign_approved")
+    if status == "blocked" and not was_blocked:
+        reasons.append("campaign_blocked")
+    item = {
+        "proposal_id": proposal["proposal_id"],
+        "campaign_id": proposal.get("campaign_id"),
+        "state": found["state"],
+        **campaign_outcome(view),
+    }
+    return Moved(found, changed, tuple(reasons), item)
 
 
 def _stamp(at: float | None) -> str:
@@ -399,11 +501,14 @@ __all__ = [
     "LIVE",
     "STATES",
     "TERMINAL",
+    "Moved",
     "ProposalLog",
+    "campaign_outcome",
     "charged",
     "data_scopes",
     "describe_request",
     "export",
+    "follow",
     "proposal_id",
     "state_for_campaign",
     "summary_line",

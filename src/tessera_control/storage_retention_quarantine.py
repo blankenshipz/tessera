@@ -303,7 +303,8 @@ def purge_quarantine(
     Does nothing unless that key is set. Before the first removal the same guard as every
     platform deletion runs: at least ``backup_min_restorable`` current-schema bundles must
     re-verify (full re-hash). A refusal returns one entry with ``status`` ``refused``. A
-    directory without a readable sidecar is never purged (its age is unknown)."""
+    directory without a readable sidecar (its write failed after the move) is as old as its
+    newest change, and must also have been quiet for ``UNRESTORABLE_QUIET``."""
     days = getattr(policy, "backup_quarantine_delete_after_days", None)
     if days is None:
         return []
@@ -322,6 +323,9 @@ def purge_quarantine(
         when = _quarantined_at(holding, name)
         try:
             plain = (holding / name).is_dir() and not (holding / name).is_symlink()
+            if when is None and plain:
+                changed = _newest_change(holding / name)
+                when = changed if changed <= now - UNRESTORABLE_QUIET else None
         except OSError:
             plain = False
         if when is not None and plain and when <= now - timedelta(days=days):

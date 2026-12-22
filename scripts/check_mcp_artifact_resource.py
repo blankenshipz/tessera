@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
-from check_mcp_control import call, session
+from check_mcp_control import add_temp_root, call, session, temp_root
 from mcp.shared.exceptions import McpError
 
 
@@ -209,9 +209,10 @@ async def acceptance(root, js_sdk):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--js-sdk", type=Path, required=True)
+    add_temp_root(parser)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(
-        prefix="tessera-mcp-artifact-", dir="/private/tmp/opencode"
+        prefix="tessera-mcp-artifact-", dir=temp_root(args)
     ) as directory:
         asyncio.run(acceptance(Path(directory), args.js_sdk))
 

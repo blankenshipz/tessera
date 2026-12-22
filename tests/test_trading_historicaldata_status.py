@@ -503,3 +503,30 @@ def test_the_tool_is_read_only_scoped_and_absent_off_scope(trading):
     assert register_status_tools(_Server(), client, frozenset({"data:propose"})) == []
     trading["on"] = False
     assert register_status_tools(_Server(), client) == []
+
+
+# -- symbols.csv presence ----------------------------------------------------------------
+
+
+def test_a_sample_without_symbols_csv_is_flagged_though_its_files_verify(tmp_path):
+    status = archive_status(_archive(tmp_path))
+    assert status["state"] == "ok"
+    assert status["symbols_csv"] == {"present": False, "status": "missing"}
+
+
+@pytest.mark.parametrize("listed", ["ok", "digest_mismatch", "extra"])
+def test_a_present_symbols_csv_reports_whether_a_manifest_vouches_for_it(tmp_path, listed):
+    root = _archive(tmp_path)
+    (root / "symbols.csv").write_bytes(b"symbol\nAAA\n")
+    if listed != "extra":
+        body = b"symbol\nAAA\n" if listed == "ok" else b"symbol\nBBB\n"
+        (root / "manifest.json").write_bytes(_manifest({"symbols.csv": body}))
+    assert archive_status(root)["symbols_csv"] == {"present": True, "status": listed}
+
+
+def test_a_symbols_csv_a_manifest_lists_but_the_disk_lacks_is_not_present(tmp_path):
+    root = _archive(tmp_path)
+    (root / "manifest.json").write_bytes(_manifest({"symbols.csv": b"symbol\nAAA\n"}))
+    status = archive_status(root)
+    assert status["state"] == "mismatch"
+    assert status["symbols_csv"] == {"present": False, "status": "missing"}

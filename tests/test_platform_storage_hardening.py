@@ -426,7 +426,9 @@ def test_a_head_with_the_right_size_and_wrong_sha256_does_not_confirm_a_publish(
     with pytest.raises(StorageRefError, match="storage_publish_unconfirmed"):
         _publish(publisher, b"size matches, digest does not")
     [ref] = _refs(state)
-    assert lied == [ref["ref_id"]] and ref["state"] == "aborted"
+    # the governance lock refuses the clean-up delete, so the object stays tracked
+    assert lied == [ref["ref_id"]] and ref["state"] == "publishing" and len(fake.objects) == 1
+    assert [row["ref_id"] for row in publisher.unconfirmed_aborts()] == [ref["ref_id"]]
     assert publisher.uploads("aborted") and publisher.uploads("completed") == []
 
 
@@ -449,11 +451,19 @@ def test_settle_needs_the_recorded_sha256_to_activate(tmp_path):
     [upload] = publisher.uploads("open")
     [key] = fake.keys()
     body, meta = fake.objects[key]
-    fake.objects[key] = (body, {**meta, "x-amz-meta-tessera-sha256": "0" * 64})
+    # wrong digest, and its lock has run out: it can be removed
+    fake.objects[key] = (
+        body,
+        {
+            **meta,
+            "x-amz-meta-tessera-sha256": "0" * 64,
+            "x-amz-object-lock-retain-until-date": "2026-01-01T00:00:00Z",
+        },
+    )
     assert publisher.settle_stale_uploads() == [
         {"upload_id": upload["upload_id"], "outcome": "expired"}
     ]
-    assert publisher.get(upload["ref_id"]).state == "aborted"
+    assert publisher.get(upload["ref_id"]).state == "aborted" and fake.objects == {}
 
 
 def test_a_lost_put_response_is_finished_not_orphaned(tmp_path):
@@ -475,6 +485,187 @@ def test_a_lost_put_response_is_finished_not_orphaned(tmp_path):
             _publish(publisher, b"never written", profile_id=R2_PROFILE)
         assert dropped.value.kind == "transport"
         assert len(publisher.uploads("aborted")) == 1 and len(standin.objects) == 1
+
+
+# -- P1-10: a possibly-present remote object always stays tracked ----------------------------------
+
+LICENSED = {
+    "retention_class": "dated_licensed",
+    "data_class": "licensed",
+    "licence_label": "vendor-x",
+    "logical_scope": "dated:vendor.x",
+}
+
+
+@pytest.fixture
+def uncertain(tmp_path):
+    """A lock-free R2 stand-in with a second profile and an approved one-copy policy."""
+    from platform_storage_fixture import (
+        R2_PROFILE,
+        r2_config,
+        r2_profile,
+        r2_state,
+        standin_registry,
+    )
+    from s3_standin import S3StandIn
+
+    with S3StandIn() as standin:
+        profiles = {R2_PROFILE: r2_profile(), "r2-other": r2_profile(prefix="replica")}
+        config = r2_config(placement={"dated_licensed": R2_PROFILE}, **profiles)
+        state = r2_state(tmp_path, standin, config)
+        policy = {**POLICY, "allowed_providers": ["cloudflare-r2"], "allowed_regions": ["auto"]}
+        _approve_policy(state, policy)
+        publisher = StoragePublisher(
+            state, standin_registry(state, standin), admission=admission_gate(state)
+        )
+        yield state, standin, publisher
+
+
+def _lose_put(standin, publisher, content=b"licensed bytes", **outage):
+    """A licensed PUT that lands while its reply, the HEAD and the DELETE all fail."""
+    from s3_standin import Fault
+
+    standin.inject(Fault("PUT", lose_response=True))
+    for op in ("HEAD", "DELETE"):
+        standin.inject(Fault(op, **outage))
+    with pytest.raises(S3BackendError):
+        _publish(publisher, content, **LICENSED)
+    standin.clear_faults()
+    [row] = publisher.unconfirmed_aborts()
+    return publisher.get(row["ref_id"])
+
+
+@pytest.mark.parametrize("outage", [{"status": 503}, {"status": 403}, {"drop_connection": True}])
+def test_an_unprovable_abort_stays_tracked_and_counts_as_a_licensed_copy(uncertain, outage):
+    from tessera_control.licensed_admission import _copies
+    from tessera_control.storage_jobs import reconcile_dry_run
+
+    state, standin, publisher = uncertain
+    ref = _lose_put(standin, publisher, **outage)
+    assert ref.state == "publishing" and len(standin.objects) == 1
+    assert publisher.find(ref.logical_scope) == []  # never served as a live reference
+    connection = _db(state)
+    try:
+        assert _copies(connection, ref.sha256, "vendor-x") == {f"s3-compatible-v1/{ref.profile_id}"}
+        plan = licence_cancel_plan(connection, "vendor-x", "2026-11-27T00:00:00Z")
+        assert plan["unconfirmed"] == [ref.ref_id] and plan["tombstone"] == []
+        report = reconcile_dry_run(connection, publisher.registry, ref.profile_id)
+    finally:
+        connection.close()
+    assert report.unconfirmed == [ref.ref_id] and report.orphans == [] and not report.ok
+    with pytest.raises(LicensedAdmissionRefused, match="cloud_copies_exceeded"):
+        _publish(publisher, b"licensed bytes", **LICENSED, profile_id="r2-other")
+    assert publisher.delete(ref.ref_id) == "deleted"
+    assert standin.objects == {} and publisher.get(ref.ref_id).state == "deleted"
+    assert publisher.unconfirmed_aborts() == []
+
+
+def test_a_refused_delete_keeps_an_unconfirmed_abort_retryable(uncertain):
+    from s3_standin import Fault
+
+    _state, standin, publisher = uncertain
+    ref = _lose_put(standin, publisher, status=503)
+    standin.inject(Fault("DELETE", status=503))
+    with pytest.raises(S3BackendError):
+        publisher.delete(ref.ref_id)
+    assert [row["ref_id"] for row in publisher.unconfirmed_aborts()] == [ref.ref_id]
+    assert publisher.delete(ref.ref_id) == "deleted" and standin.objects == {}
+
+
+def test_reconcile_settles_unconfirmed_aborts_by_removing_them(uncertain, capsys):
+    from tessera_control.cli import parser
+    from tessera_control.storage_cli import run
+
+    state, standin, publisher = uncertain
+    ref = _lose_put(standin, publisher, status=503)
+    command = ["storage", "reconcile", "--state-dir", str(state), "--profile", ref.profile_id]
+    assert run(parser().parse_args(command), registry=publisher.registry) == 1
+    assert json.loads(capsys.readouterr().out)["unconfirmed"] == [ref.ref_id]
+    arguments = parser().parse_args([*command, "--settle-uncertain"])
+    assert run(arguments, registry=publisher.registry) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert [item["outcome"] for item in report["settled"]] == ["aborted"]
+    assert report["dry_run"] is False and report["ok"] is True
+    assert standin.objects == {} and publisher.get(ref.ref_id).state == "aborted"
+
+
+def test_republishing_adopts_the_landed_object_and_never_sends_a_second_copy(uncertain):
+    from s3_standin import Fault
+
+    _state, standin, publisher = uncertain
+    ref = _lose_put(standin, publisher, status=503)
+    standin.inject(Fault("HEAD", status=503))
+    with pytest.raises(StorageRefError, match="storage_publish_in_progress"):
+        _publish(publisher, b"licensed bytes", **LICENSED)
+    again = _publish(publisher, b"licensed bytes", **LICENSED)
+    assert again.ref_id == ref.ref_id and again.state == "active"
+    assert [seen.method for seen in standin.requests].count("PUT") == 1
+
+
+def test_a_successful_cleanup_delete_confirms_the_abort(uncertain):
+    from s3_standin import Fault
+
+    state, standin, publisher = uncertain
+    standin.inject(Fault("PUT", lose_response=True))
+    standin.inject(Fault("HEAD", status=503))
+    with pytest.raises(S3BackendError):
+        _publish(publisher, b"licensed bytes", **LICENSED)
+    assert standin.objects == {} and publisher.unconfirmed_aborts() == []
+    assert [ref["state"] for ref in _refs(state)] == ["aborted"]
+
+
+@pytest.mark.parametrize("outage", [{"status": 503}, {"drop_connection": True}])
+def test_settle_during_an_outage_is_uncertain_and_leaves_the_rows_open(uncertain, outage):
+    from s3_standin import Fault
+
+    _state, standin, publisher = uncertain
+    real_finish, publisher.stale_upload_seconds = publisher._finish, 0
+
+    def died(*args, **kwargs):
+        raise RuntimeError("process died after the PUT landed")
+
+    publisher._finish = died
+    with pytest.raises(RuntimeError):
+        _publish(publisher, b"licensed bytes", **LICENSED)
+    publisher._finish = real_finish
+    [upload] = publisher.uploads("open")
+    standin.inject(Fault("HEAD", **outage))
+    outcome = {"upload_id": upload["upload_id"], "outcome": "uncertain"}
+    assert publisher.settle_stale_uploads() == [outcome]
+    assert publisher.uploads("open") == [upload] and publisher.uploads("expired") == []
+    assert publisher.get(upload["ref_id"]).state == "publishing"
+    assert publisher.settle_stale_uploads() == [{**outcome, "outcome": "completed"}]
+
+
+@pytest.mark.parametrize("body", [b"<not xml", b"\xff\xfe", b" " * (8 * MIB + 1)])
+@pytest.mark.parametrize("landed", [True, False])
+def test_an_unreadable_complete_reply_is_never_read_as_absent(tmp_path, body, landed):
+    from tessera_control.storage_backends import BackendRegistry
+
+    fake, unreadable = FakeS3(), [True]
+
+    def handle(request):
+        completing = request.method == "POST" and "uploadId" in request.url.params
+        if not completing or not unreadable:
+            return fake.handle(request)
+        unreadable.clear()
+        if landed:
+            fake.handle(request)
+        return httpx.Response(200, content=body)
+
+    state = platform_state(tmp_path)
+    reg = BackendRegistry(state, transport=httpx.MockTransport(handle), min_part_size=1)
+    publisher = StoragePublisher(state, reg)
+    content = os.urandom(6 * MIB)
+    if landed:  # one HEAD proves it
+        assert _publish(publisher, content).state == "active"
+        return
+    with pytest.raises(S3BackendError, match="malformed XML reply") as caught:
+        _publish(publisher, content)
+    assert caught.value.retryable
+    [upload] = publisher.uploads("open")  # still resumable: nothing was aborted
+    assert len(fake.uploads) == 1
+    assert publisher.resume(upload["upload_id"], io.BytesIO(content)).state == "active"
 
 
 # -- F9: held references are released after a verified restore -----------------------------------

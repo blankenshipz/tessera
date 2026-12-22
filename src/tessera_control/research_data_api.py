@@ -16,7 +16,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import (
     BaseModel,
@@ -32,7 +32,11 @@ from .execution_api import Key
 from .external_agent_api import Actor
 from .licensed_admission import POLICY_CONFLICT_CODES, LicencePolicy
 from .research_api_errors import CodedErrorRoute, RefusalOut
-from .research_data_commands import ResearchDataStore
+from .research_data_commands import (
+    DEFAULT_STALE_SECONDS,
+    MIN_STALE_SECONDS,
+    ResearchDataStore,
+)
 from .research_read_cursor import CURSOR_MOVED, CURSOR_UNSTABLE, AsOfCursor, pinned_read
 from .route_access import declare_routes
 
@@ -56,12 +60,21 @@ DATA_CONFLICT_CODES: dict[str, str] = {
     "connector_broken": "the connector's entry point failed to load",
     "connector_not_runnable": "the connector has no control-API runner or request schema",
     "connector_not_configured": "the operator config does not list the connector",
-    "connector_secret_unavailable": "a secret ref the connector needs is missing or unsafe",
+    "connector_secret_unavailable": "a secret the connector needs has no ref, or its file is "
+    "missing, unreadable or unsafe (the detail names the connector and the file)",
     "ingest_request_invalid": "the request does not match the connector's request schema, "
     "or names a secret-looking field",
     "ingest_window_too_long": "the window is longer than the connector or operator allows",
-    "ingest_rate_limited": "the connector already ran its allowed runs this UTC day",
+    "ingest_rate_limited": "the connector already ran its allowed runs this UTC day "
+    "(failed runs and replays do not count)",
     "ingest_cost_limited": "the declared cost would pass the operator's daily_cost_cents_max",
+    "connector_replay_unavailable": "custody holds no complete download that matches; run or "
+    "validate the ingest again",
+    "data_request_not_running": "the request is not running, so there is nothing to clear",
+    "data_request_active": "this service is still executing the request",
+    "cut_files_missing": "the cut has no local files to publish",
+    "cut_files_changed": "the cut's local files are not the ones it recorded",
+    "connector_log_missing": "the connector has no local log or custody to sync",
     "data_not_configured": "the operator has not configured research data",
     "data_config_invalid": "research-data.json is unsafe or invalid",
     "data_request_not_pending": "the request was already run, rejected or withdrawn",
@@ -262,6 +275,47 @@ class DecideRequest(_In):
     rationale: Rationale | None = None
 
 
+class ValidateConnector(_In):
+    """An ingest to try out, as in ``ProposeIngest``. No row is written."""
+
+    request: dict[str, Any]
+    window: Window
+    full_file: bool = False
+
+
+class ReplayConnector(_In):
+    """Which earlier download to write: its ``ingest_id`` (from the journal), or its exact
+    ``request`` and ``window``, or neither for the newest complete one."""
+
+    ingest_id: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")] | None = None
+    request: dict[str, Any] | None = None
+    window: Window | None = None
+    rationale: Rationale | None = None
+
+    @model_validator(mode="after")
+    def _shape(self) -> ReplayConnector:
+        if (self.request is None) != (self.window is None):
+            raise ValueError("request and window go together")
+        return self
+
+
+class ClearStaleRuns(_In):
+    """``request_id`` names one request whatever its age; otherwise every running request at
+    least ``max_age_seconds`` old, of one connector when ``connector_id`` is given."""
+
+    request_id: RequestId | None = None
+    connector_id: ConnectorId | None = None
+    max_age_seconds: Annotated[int, Field(ge=MIN_STALE_SECONDS, le=31_536_000)] = (
+        DEFAULT_STALE_SECONDS
+    )
+
+
+class ResyncConnector(_In):
+    """``cut_id`` publishes that executed cut's files instead of the log and custody."""
+
+    cut_id: RequestId | None = None
+
+
 class CheckAvailability(_In):
     """A campaign spec as you would submit it; nothing is stored or submitted."""
 
@@ -272,6 +326,12 @@ class LimitsOut(_Out):
     max_runs_per_day: int
     max_window_days: int
     cost_cents_per_run: int
+
+
+class SuggestedWindowOut(_Out):
+    start: str
+    end: str
+    after_request_id: str
 
 
 class ConnectorOut(_Out):
@@ -286,9 +346,18 @@ class ConnectorOut(_Out):
     secret_names: list[str] = []
     declared_limits: LimitsOut | None = None
     limits: LimitsOut | None = None
+    suggested_next_window: SuggestedWindowOut | None = Field(
+        default=None,
+        description="Inclusive days after the furthest window a succeeded ingest reached, "
+        "through today (UTC) and within the window limit. It is per connector, whatever each "
+        "request asked for. Null before the first succeeded ingest, or when it is up to date.",
+    )
     runnable: bool = False
     configured: bool = False
-    has_log: bool = False
+    has_log: bool | None = Field(
+        default=False, description="Null when the storage could not answer (``storage_error``)."
+    )
+    storage_error: str | None = None
 
 
 class StorageProviderOut(_Out):
@@ -433,8 +502,31 @@ class JournalOut(_Out):
     connector_id: str
     ingests: list[dict[str, Any]]
     interrupted: list[dict[str, Any]]
+    repairs: list[dict[str, Any]] = []
+    validations: list[dict[str, Any]] = []
     raw_payloads: int
     cursor: str
+
+
+class ValidateOut(_Out):
+    """``started`` is only the answer to a same-key retry: read the journal's ``validations``
+    for that ``ingest_id``."""
+
+    connector_id: str
+    ingest_id: str
+    status: Literal["started", "validated", "halted"]
+    report: dict[str, Any] | None = None
+
+
+class ClearStaleOut(_Out):
+    cleared: list[str]
+    active: list[str] = Field(description="Old enough, but this service is executing them.")
+
+
+class ResyncOut(_Out):
+    connector_id: str
+    cut_id: str | None = None
+    storage_sync: dict[str, Any]
 
 
 class LogVerifyOut(_Out):
@@ -443,6 +535,7 @@ class LogVerifyOut(_Out):
     entries: int | None = None
     head: str | None = None
     knowable_through: str | None = None
+    torn_tail_bytes: int | None = None
     problem: str | None = None
     cursor: str
 
@@ -593,7 +686,8 @@ def list_sealed_windows(
 def read_journal(
     connector_id: ConnectorId, actor: Actor, store: Data, as_of_cursor: AsOfCursor = None
 ) -> dict[str, Any]:
-    """Finished ingest reports, and ``started`` entries with no report (``interrupted``)."""
+    """Finished ingest reports, ``started`` entries with no report (``interrupted``), and dry
+    runs (``validations``)."""
     return _pinned(store, lambda: store.journal(actor, connector_id), as_of_cursor)
 
 
@@ -761,8 +855,102 @@ def run_ingest(
     request_id: RequestId, body: DecideRequest, actor: Actor, key: Key, store: Data
 ) -> JSONResponse:
     """Owner only. Runs the proposed ingest now and returns the recorded outcome. A replay of
-    the same idempotency key returns the ``running`` record; read the request for the result."""
+    the same idempotency key returns the ``running`` record; read the request for the result.
+    ``storage_sync`` in the result says whether the rows also reached the configured storage; a
+    failure there leaves the ingest ``succeeded`` (resync it, do not run it again)."""
     return _result(store.run_ingest(actor, key, request_id, body.model_dump(mode="json")))
+
+
+_RUNNABLE = (
+    "data_not_configured",
+    "data_config_invalid",
+    "connector_unknown",
+    "connector_broken",
+    "connector_not_configured",
+    "connector_not_runnable",
+    "connector_secret_unavailable",
+    "ingest_request_invalid",
+    "ingest_window_too_long",
+    "storage_unavailable",
+)
+
+
+@router.post(
+    "/data/connectors/{connector_id}/validate",
+    response_model=ValidateOut,
+    responses=_conflicts(*_RUNNABLE, "ingest_cost_limited"),
+)
+def validate_connector(
+    connector_id: ConnectorId, body: ValidateConnector, actor: Actor, key: Key, store: Data
+) -> JSONResponse:
+    """Owner only. Fetches from the vendor, checks every row and reports what an ingest would
+    append, but writes no row and spends no daily run. A declared cost still counts towards
+    ``daily_cost_cents_max``. The download is kept, so ``replay`` can write it."""
+    payload = body.model_dump(mode="json")
+    return _result(store.validate_connector(actor, connector_id, key, payload))
+
+
+@router.post(
+    "/data/connectors/{connector_id}/replay",
+    response_model=DataRequestOut,
+    responses=_conflicts(*_RUNNABLE, "connector_replay_unavailable"),
+)
+def replay_connector(
+    connector_id: ConnectorId, body: ReplayConnector, actor: Actor, key: Key, store: Data
+) -> JSONResponse:
+    """Owner only. Writes the rows of an earlier download from custody with the installed
+    connector version: no vendor request, daily run or cost. Rows keep the ``known_at`` of the
+    download. Recorded as an ingest request whose ``request.replay_of`` names the download."""
+    payload = body.model_dump(mode="json")
+    return _result(store.replay_connector(actor, connector_id, key, payload))
+
+
+@router.post(
+    "/data/requests/clear-stale",
+    response_model=ClearStaleOut,
+    responses=_conflicts("data_request_not_running", "data_request_active"),
+)
+def clear_stale_requests(
+    body: ClearStaleRuns, actor: Actor, key: Key, store: Data
+) -> dict[str, Any]:
+    """Owner only. Marks requests a dead process left ``running`` as ``failed``
+    (``cleared_stale_running``). Never one this service is still executing."""
+    return store.clear_stale_running(actor, key, **body.model_dump(mode="json"))
+
+
+@router.post(
+    "/data/connectors/{connector_id}/resync",
+    response_model=ResyncOut,
+    responses=_conflicts(
+        "connector_log_missing",
+        "cut_not_ready",
+        "cut_files_missing",
+        "cut_files_changed",
+        "data_request_kind_mismatch",
+        "data_not_configured",
+        "data_config_invalid",
+        "connector_unknown",
+        "connector_broken",
+        "storage_unavailable",
+        *_SEALED,
+    ),
+)
+def resync_connector(
+    connector_id: ConnectorId,
+    actor: Actor,
+    key: Key,
+    store: Data,
+    body: Annotated[ResyncConnector, Body(default_factory=ResyncConnector)],
+) -> dict[str, Any]:
+    """Owner only. Copies the connector's local log and custody to the configured storage
+    again, after an ingest whose ``storage_sync`` failed. Idempotent, and never calls the
+    vendor. ``skipped`` says why there was nothing to copy (``licensed_local_only`` or
+    ``local_storage``). With ``cut_id``, publishes that succeeded cut's local files instead,
+    after a cut whose ``storage_publish`` failed, and records the new state in the cut
+    request. A cut that can reach a sealed window is refused (ADR 0345)."""
+    if body.cut_id is not None:
+        return store.resync_cut(actor, connector_id, body.cut_id, key)
+    return store.resync_connector(actor, connector_id, key)
 
 
 @router.post(
@@ -954,6 +1142,9 @@ declare_routes(
     {
         "POST /data/availability-check": "read",
         "GET /data/connectors": "read",
+        "POST /data/connectors/{connector_id}/replay": "owner",
+        "POST /data/connectors/{connector_id}/resync": "owner",
+        "POST /data/connectors/{connector_id}/validate": "owner",
         "POST /data/cuts": "propose",
         "POST /data/fold-cuts": "propose",
         "POST /data/fold-cuts/plan": "read",
@@ -975,6 +1166,7 @@ declare_routes(
         "GET /data/requests": "read",
         "GET /data/requests/{request_id}": "read",
         "GET /data/sealed-windows": "read",
+        "POST /data/requests/clear-stale": "owner",
         "POST /data/requests/{request_id}/reject": "owner",
         "POST /data/requests/{request_id}/withdraw": "propose",
         "GET /data/snapshots/{snapshot_id}/availability": "read",

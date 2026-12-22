@@ -498,12 +498,14 @@ def test_quarantine_reports_the_move_when_the_sidecar_cannot_be_written(tmp_path
     assert record["moved_to"].startswith(".quarantine/") and record["sidecar_error"] == "OSError"
     assert not partial.exists() and (root / record["moved_to"]).is_dir()
     assert not (root / f"{record['moved_to']}.json").exists()
-    # without a sidecar its age is unknown, so purge leaves it alone
+    # without a sidecar its newest change is its age: kept while young, purged once old enough
     pol = RetentionPolicy(backup_quarantine_delete_after_days=1)
     make_bundle(root, "backup-1", 1, 3)
     make_bundle(root, "backup-2", 2, 2)
-    assert purge_quarantine(root, pol, now=T0 + timedelta(days=400)) == []
+    assert purge_quarantine(root, pol, now=datetime.now(UTC) + timedelta(hours=23)) == []
     assert (root / record["moved_to"]).is_dir()
+    [purged] = purge_quarantine(root, pol, now=datetime.now(UTC) + timedelta(hours=25))
+    assert purged["status"] == "purged" and not (root / record["moved_to"]).exists()
 
 
 def _health_row(state: Path) -> dict:

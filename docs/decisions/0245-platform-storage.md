@@ -129,7 +129,10 @@ anything licensed outside `dated_licensed` as before. The class itself is gated:
 publisher refuses `artifact_large` unless the admission is the stage-output gate. Labels can
 still grow after placement (a re-run merges output labels; snapshot labels are revisable):
 such an output reads `placed_licensed_violation` in status, is listed as a failing outcome by
-every `place-stage-outputs` run and is refused by `fetch_stage_output`; its off-box copy is
+every `place-stage-outputs` run (stages with an off-box copy are classified page by page
+until the cap on listed violations is exceeded; `violations_truncated` then says that more
+exist) and is refused by
+`fetch_stage_output`; its off-box copy is
 not deleted automatically (an owner decision). A policy-governed lane for licensed outputs
 would need its own decision.
 
@@ -151,6 +154,15 @@ upload) only when both the size and the recorded sha256 metadata match. A single
 reply was lost is checked with one HEAD before it is aborted, so an object it did write is
 finished rather than orphaned.
 
+**An unprovable abort stays tracked.** A reference becomes `aborted` only when nothing can be
+left on the backend: the provider refused the write, a HEAD found nothing, or a DELETE was
+accepted. Otherwise the reference stays `publishing` and its upload record says `aborted` (an
+*unconfirmed abort*; both states already exist, so there is no schema change). It counts as a
+licensed copy and is listed by the licence-cancel plan and `reconcile`; `delete`,
+`reconcile --settle-uncertain` and a publish of the same object resolve it. A stale upload
+whose HEAD fails stays `open`, and an unreadable 200 reply to CompleteMultipartUpload is
+retryable, never proof of absence.
+
 **Errors carry a closed S3 code.** A failed reply is reported as `HTTP <status> (<Code>)` with
 the code from a fixed allowlist (else `other`); the provider's message, resource and request
 id are never read. httpx's request-URL log lines are reduced to the scheme.
@@ -159,9 +171,10 @@ id are never read. httpx's request-URL log lines are reduced to the scheme.
 DELETE; 1 s to 7 days; redacted `repr`) exists for verification; no product path issues one,
 and a licensed reference is never presigned (`presign_licensed_refused`).
 
-**The optional `cloudflare.r2` research-data plugin refuses licensed data.** It refuses,
-before any request, to sync or read through a connector whose declared label is licensed or
-cannot be classified, and to publish or pull a cut whose manifest names such a source.
+**The optional `cloudflare.r2` research-data plugin keeps licensed data local.** For a
+connector whose declared label is licensed or cannot be classified, and for a cut whose
+manifest names such a source, sync and publish are no-ops (`skipped: licensed_local_only`) and
+reads use local files only, without any request. Pulling such a cut is refused.
 Licensed data leaves the machine only through `platform.artifacts` under an approved policy.
 Stage outputs never use the plugin; they work with it absent.
 

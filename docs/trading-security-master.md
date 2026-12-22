@@ -21,7 +21,10 @@ In the private `research-data.json`, give the two builders their settings:
 }
 ```
 
-`local_root` holds `symbols.csv` and `day_by_symbol/` with its manifest. EDGAR needs a real
+`local_root` holds `symbols.csv` and `day_by_symbol/` with its manifest. No locked plan is
+needed: a module enabled with `{"mode": "data_only"}` can build and read the master
+([data-only onboarding](trading-standalone-instance.md#onboard-data-before-any-plan-verified)).
+EDGAR needs a real
 contact User-Agent; requests are spaced at about 8 per second.
 
 ## Build and inspect (owner)
@@ -40,8 +43,90 @@ tessera trading secmaster policy list
 tessera trading secmaster policy approve --default | --file policy.json | --proposal <id> --digest <digest>
 ```
 
-Until the core mounts the `tessera.trading.cli` group, run it as
-`python -m tessera_trading_securitymaster.cli secmaster --state-dir <state> ...`.
+Core mounts the command under `tessera trading` while the package is installed (the
+`tessera.trading.cli` entry-point group); it refuses with `trading_module_disabled` until the
+module is enabled. It reads and writes the storage provider configured in
+`research-data.json`, the same one the API uses, and refuses if that provider cannot be opened.
+
+## Partial vendor samples and confidence
+
+A build needs `symbols.csv` unless it says otherwise. For a sample that has price files only,
+use `build --vendor --symbols-optional` (`{"vendor": {"symbols": "optional"}}` in the API); add
+`--no-manifest` (`"require_manifest": false`) if the price folder has no `manifest.json`. A
+`symbols.csv` that is present is always read, and refused if it is broken.
+
+| `symbols.csv` | Vendor facts | Marked |
+|---|---|---|
+| listed in the library's root `manifest.json`, size and SHA-256 match | `high` | |
+| listed, but does not match | build refused | |
+| listed in no manifest | `medium` | `vendor_unverified` on the rows |
+| absent, `symbols: optional` | `low`, provisional | `symbols_missing` flag and review item |
+
+A security's `vendor_confidence` is its weakest vendor fact. Rows written by earlier versions,
+which said `high` without a check, read as `medium`. A *provisional* lifecycle takes its symbol
+and delisting date from the file name and its span from the bars; no name, exchange, CIK or
+FIGI is guessed, and its delisting always needs review.
+
+A provisional security id can change when `symbols.csv` arrives: ids are anchored on the first
+symbol and date, which is the vendor's history when there is one and the first priced day when
+there is not. Do not pin provisional ids. Ids built from `symbols.csv` do not change.
+
+## Sealed windows
+
+When a locked plan seals the days of `trading.secmaster.vendor`, `trading.secmaster.edgar`,
+`trading.historicaldata.archive` or `trading.historicaldata.http`
+([ADR 0345](decisions/0345-sealed-window-by-date.md)), these reads obey it for every caller, the
+owner and the CLI included. `S` is the first sealed day of the earliest such window.
+
+- `universe` and `resolve` with `on` at or after `S`, also after the window, are refused with
+  `sealed_window_refused`: who is listed later shows what happened inside.
+- Every other read uses only facts dated before `S` and carries
+  `clamped_by_sealed_window: {"facts_dated_before": S}` whatever it found. A security that ended
+  on or after `S` reads like one still listed; one first listed on or after `S` is unknown.
+- The defect report and `identity-exclusions` are refused, and `identity-check` stores its
+  report but returns only digests and counts. Export them before locking the plan.
+- If the windows cannot be read, every dated read is refused with `plan_seal_unreadable`.
+
+Builds and owner decisions still write the full record, and security ids do not move. The name of
+a vendor file can carry its delisting date, so lifecycle names and file cites are masked for every
+file that had not ended before `S`, still listed or not, also on a piece of it that ended earlier.
+
+Under a seal the files are resolved a second time from facts dated before `S` only, and that is what
+the reads show. The first pass, over the full record, only fixes the ids. In the second:
+
+- A file that had not ended before `S` counts as listed, so it is linked to EDGAR like a survivor.
+  Only what EDGAR's tickers said before `S` links it, under the symbol it had then; a CIK linked
+  on or after `S` is not used, nor is what rests on it (flags, chains, matches of renamed rows).
+- Splits and flags use gaps that closed before `S`, filings filed before `S`, and what other files
+  held before `S`. A Form 25 or a new holder of the symbol after `S` changes nothing.
+- A split that rests on later evidence is not made: the file is shown whole, under the id of its
+  first piece, flagged `identity_gap` if it has an earlier long gap. The ids of its later pieces are
+  absent under the seal.
+- A chain or a whole file that only later evidence made is shown as separate securities. The first
+  keeps the id, and each later part has the id of its own first symbol and day.
+- Such a later part's id exists only under the seal. It is not in the unsealed master or in the
+  materialized `trading.secmaster.master` log, so anything pinned to it under a seal does not join
+  outside it. If its first symbol and day are also another security's, it gets the collision id and
+  the `anchor_collision` flag.
+
+EDGAR's filing span is stored as totals, not as dated reports. When it was read on or after `S`:
+
+- The date of the last periodic report is ignored, even when it is before `S`, because it also says
+  that none followed. A terminal filing before `S` therefore counts although the issuer reported
+  again before `S`, which can flag (`edgar_span_conflict`) or split a file the full record does not.
+- The counts of periodic and fund forms cannot be cut at `S`. A `vendor_type_conflict` can rest on
+  an issuer's first such form after `S`, when the issuer had filed something else before.
+
+Limits: when two files start with the same symbol on the same day, which of them has the
+collision id, and that id itself (a hash over the vendor file's name), can depend on facts after
+`S`, because ids do not move;
+a symbol renamed on or after `S` whose old row matches no file is still shown (`renamed_unlinked`);
+a file delisted before `S` shows no last trade if its rows run on to `S` or later;
+attributes without a date (name, type, exchange, FIGI, a vendor CIK) are the vendor's last known
+ones, and an identity refusal on a final return can rest on evidence dated after `S` (the code is
+shown, not the evidence). `status` leaves out the last ingest's payload references under a seal.
+Proposals people and agents wrote (`/proposals`), and the core `/data/ingests` records, are shown
+as written.
 
 ## API and agent tools
 

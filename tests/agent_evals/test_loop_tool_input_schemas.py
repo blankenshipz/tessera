@@ -344,6 +344,19 @@ def _example(world: EvalWorld, name: str, campaign: dict, stage: str) -> dict:
         "tessera_submit_campaign": {"spec": world.spec({"budget_cap_cents": 10})},
         "tessera_validate_campaign_spec": {"spec": world.spec({"budget_cap_cents": 10})},
         "tessera_submit_review_job": _job(world),
+        "tessera_campaign_comparison": base
+        | {
+            "baseline": stage,
+            "intervention": [stage],
+            "metric": ["score"],
+            "evaluation_input": ["code"],
+        },
+        "tessera_expand_campaign_wave": {
+            "template": world.spec({"budget_cap_cents": 10}),
+            "wave_label": "wave-1",
+            "arms": [{"name": "a"}],
+            "seeds": [0],
+        },
     }
     if name in examples:
         return examples[name]

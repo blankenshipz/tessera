@@ -8,6 +8,9 @@ come from Tiingo's tagging, whose timing is undocumented: by default they are kn
 article's ``known_at`` only when the article was downloaded soon after it was known, otherwise
 at the download time (and so is every row of such an article selected by a ticker or tag
 filter, because its presence in the result is itself the tag).
+
+Every row also names its ``custody``: how far its ``known_at`` can be trusted for a
+point-in-time test. It restates the tagging decision and never changes a ``known_at``.
 """
 
 from __future__ import annotations
@@ -34,7 +37,12 @@ from tessera_control.connector_kit import (
     Observation,
     RawPayload,
 )
-from tessera_control.dated_rows import format_utc, parse_utc
+from tessera_control.dated_rows import (
+    MAX_ATTRIBUTE_TEXT,
+    MAX_VALUE_TEXT,
+    format_utc,
+    parse_utc,
+)
 
 from ._http import (
     DEFAULT_LICENCE_LABEL,
@@ -47,12 +55,23 @@ from ._http import (
 )
 from ._time import ingest_window, news_known_at, parse_vendor_instant
 
-__all__ = ["NewsPolicy", "TiingoNewsConnector", "TiingoNewsRequest"]
+__all__ = [
+    "CUSTODY_FILTER_BACKFILL",
+    "CUSTODY_PIT_CLEAN",
+    "CUSTODY_TAG_BACKFILL",
+    "CUSTODY_VENDOR_ASSERTED",
+    "NewsPolicy",
+    "TiingoNewsConnector",
+    "TiingoNewsRequest",
+]
 
 NEWS_PATH = "/tiingo/news"
 MAX_TICKERS_PER_CALL = 25
-MAX_TEXT = 4096
-MAX_ATTRIBUTE = 256
+# The ``custody`` attribute of every row.
+CUSTODY_PIT_CLEAN = "pit_clean"  # known_at follows the article's own timestamps, or download
+CUSTODY_TAG_BACKFILL = "tag_backfill"  # a stale article's tags, known only at download
+CUSTODY_FILTER_BACKFILL = "filter_backfill"  # a stale article selected by today's tags
+CUSTODY_VENDOR_ASSERTED = "vendor_asserted"  # the trust_vendor policy: nothing checked
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 # Row text keeps newlines and tabs; every other C0 character and DEL becomes a space.
 _UNSAFE_TEXT = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -141,6 +160,10 @@ class TiingoNewsConnector(Connector):
 
     def __repr__(self) -> str:  # never show the token
         return f"TiingoNewsConnector(base_url={self._http.config.base_url!r})"
+
+    @property
+    def vendor_responses(self) -> int:
+        return self._http.responses
 
     def public_config(self) -> Mapping[str, Any]:
         return {
@@ -286,9 +309,10 @@ class TiingoNewsConnector(Connector):
             # The article is in this result only because Tiingo tags it now: every row is
             # known at download, not just the tag rows.
             known_at, basis = retrieved_at, "retrieved_filtered_stale_article"
+        custody, tag_custody = _custody(tagging, filtered)
         entity = f"tiingo.news:{article_id}"
 
-        def row(field, value, at=known_at, dimension="", attributes=(), on=entity):
+        def row(field, value, at=known_at, dimension="", attributes=(), on=entity, custody=custody):
             return Observation(
                 entity=on,
                 field=field,
@@ -296,7 +320,7 @@ class TiingoNewsConnector(Connector):
                 value=value,
                 dimension=dimension,
                 source_known_at=at,
-                attributes=tuple(sorted(attributes)),
+                attributes=tuple(sorted([*attributes, ("custody", custody)])),
             )
 
         title, title_sanitized = _clean_text(title)
@@ -310,27 +334,39 @@ class TiingoNewsConnector(Connector):
         if url is not None:
             title_attributes.append(("url", _attribute(url)))
             title_attributes.append(("url_sha256", _sha256(url)))
-        if len(title) > MAX_TEXT:
+        if len(title) > MAX_VALUE_TEXT:
             title_attributes.append(("title_truncated", "true"))
         if title_sanitized:
             title_attributes.append(("sanitized", "true"))
-        yield row("news.title", title[:MAX_TEXT], attributes=title_attributes)
+        yield row("news.title", title[:MAX_VALUE_TEXT], attributes=title_attributes)
         canonical = json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         yield row("news.digest", _sha256(canonical))
         if include_description and description:
             attributes = [("description_sha256", _sha256(description))]
             text, sanitized = _clean_text(description)
-            if len(text) > MAX_TEXT:
+            if len(text) > MAX_VALUE_TEXT:
                 attributes.append(("truncated", "true"))
             if sanitized:
                 attributes.append(("sanitized", "true"))
-            yield row("news.description", text[:MAX_TEXT], attributes=attributes)
+            yield row("news.description", text[:MAX_VALUE_TEXT], attributes=attributes)
         if tickers:
             value = "|".join(sorted(set(tickers)))
-            yield row("news.tickers", value, tagged_at, attributes=[("basis", tagging)])
+            yield row(
+                "news.tickers",
+                value,
+                tagged_at,
+                attributes=[("basis", tagging)],
+                custody=tag_custody,
+            )
         if tags:
             value = "|".join(sorted(set(tags)))
-            yield row("news.tags", value, tagged_at, attributes=[("basis", tagging)])
+            yield row(
+                "news.tags",
+                value,
+                tagged_at,
+                attributes=[("basis", tagging)],
+                custody=tag_custody,
+            )
         mentions = dict.fromkeys(t.upper() for t in tickers if _MENTION.match(t.upper()))
         for symbol in mentions:
             attributes = [("article", entity)]
@@ -343,6 +379,7 @@ class TiingoNewsConnector(Connector):
                 dimension=str(article_id),
                 attributes=attributes,
                 on=f"tiingo:{symbol}",
+                custody=tag_custody,
             )
 
     def _tagging_known_at(self, known_at: str, retrieved_at: str) -> tuple[str, str]:
@@ -352,6 +389,18 @@ class TiingoNewsConnector(Connector):
         if age.total_seconds() <= self.policy.tagging_fresh_seconds:
             return known_at, "fresh_article"
         return retrieved_at, "retrieved_stale_article"
+
+
+def _custody(tagging: str, filtered: bool) -> tuple[str, str]:
+    """``(text custody, tag custody)`` from the tagging basis. An unfiltered stale article's
+    text keeps its own ``known_at``, so only its tag rows are a backfill."""
+    if tagging == "trust_vendor":
+        return CUSTODY_VENDOR_ASSERTED, CUSTODY_VENDOR_ASSERTED
+    if tagging == "fresh_article":
+        return CUSTODY_PIT_CLEAN, CUSTODY_PIT_CLEAN
+    if filtered:
+        return CUSTODY_FILTER_BACKFILL, CUSTODY_FILTER_BACKFILL
+    return CUSTODY_PIT_CLEAN, CUSTODY_TAG_BACKFILL
 
 
 def _chunks(start: str, end: str, days: int) -> Iterable[tuple[str, str]]:
@@ -402,7 +451,7 @@ def _clean_text(text: str) -> tuple[str, bool]:
 
 def _attribute(text: str) -> str:
     """An attribute value: every control character becomes a space, then truncated."""
-    return _CONTROL.sub(" ", text)[:MAX_ATTRIBUTE]
+    return _CONTROL.sub(" ", text)[:MAX_ATTRIBUTE_TEXT]
 
 
 def _sha256(text: str) -> str:

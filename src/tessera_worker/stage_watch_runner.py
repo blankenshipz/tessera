@@ -419,6 +419,12 @@ class StageWatchRunner:
         finally:
             self._tick_deadline = None
 
+    def _forget(self, operation_id: str) -> None:
+        """Drop one watcher and leave the others (``close`` for a single operation, without its
+        last flush). Its pending reports stay in the outbox for the next runner. Never raises.
+        For ``SaladRouteWatch.end`` only: not part of the runner's pinned public surface."""
+        self._entries.pop(operation_id, None)
+
     def close(self) -> None:
         """One last flush within the tick budget, then forget every watcher. Never raises."""
         try:

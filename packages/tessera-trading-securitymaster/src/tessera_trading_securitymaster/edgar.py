@@ -202,32 +202,8 @@ class EdgarFilingsConnector(EdgarCompanyFactsConnector):
             if self._client is None:
                 client.close()
 
-    def _get(self, client: httpx.Client, url: str) -> bytes:
-        if self._last_request is not None:
-            wait = self.min_interval_seconds - (self._monotonic() - self._last_request)
-            if wait > 0:
-                self._sleep(wait)
-        self._last_request = self._monotonic()
-        accept = "application/json" if url.endswith(".json") else "text/html, text/plain"
-        headers = {
-            "User-Agent": self.user_agent,
-            "Accept": accept,
-            "Accept-Encoding": "gzip, deflate",
-        }
-        try:
-            response = client.get(url, headers=headers, timeout=self.timeout_seconds)
-        except httpx.HTTPError as failure:
-            raise ConnectorError(f"EDGAR request failed: {type(failure).__name__}") from None
-        if response.status_code in (403, 429):
-            raise ConnectorError(
-                f"EDGAR refused the request ({response.status_code}); check the User-Agent "
-                "and slow down (SEC fair access)"
-            )
-        if response.status_code != 200:
-            raise ConnectorError(f"EDGAR returned HTTP {response.status_code} for {url}")
-        if len(response.content) > self.max_bytes:
-            raise ConnectorError(f"EDGAR response is larger than {self.max_bytes} bytes")
-        return response.content
+    def _accept(self, url: str) -> str:
+        return "application/json" if url.endswith(".json") else "text/html, text/plain"
 
     # -- normalize ---------------------------------------------------------------------
 

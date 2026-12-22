@@ -91,7 +91,6 @@ def test_the_description_says_metadata_only_and_that_it_changes_nothing(tmp_path
 
 
 def test_registration_follows_the_live_provider_trust_scope(tmp_path):
-    assert mcp_server._has_provider_trust_scope(_client(tmp_path, []))
-    assert not mcp_server._has_provider_trust_scope(
-        _client(tmp_path, [], actions=("campaign:read",))
-    )
+    assert mcp_server._live_actions(_client(tmp_path, [])) & mcp_server.PROVIDER_TRUST_ACTIONS
+    other = mcp_server._live_actions(_client(tmp_path, [], actions=("campaign:read",)))
+    assert not other & mcp_server.PROVIDER_TRUST_ACTIONS

@@ -146,7 +146,9 @@ it, since it holds the database only; (3) every control database bundle as new a
 than the oldest floor bundle, ties and copies of one backup included. So the incident's disk,
 three schema-96 bundles, the snapshot and then the first schema-97 backup, keeps under any
 disk pressure at least the schema-97 backup and the newest schema-96 full bundle (the floor)
-plus the snapshot (an extra; only the scheduled room prune may release it, below); before
+plus, until the first schema-97 backup verifies, the snapshot (an extra; after that the
+scheduled room prune or, since the last amendment below, the disk-pressure pass may release
+it); before
 the first schema-97 backup the
 floor is the two newest schema-96 full bundles, never the snapshot. With two full bundles older
 snapshots are removed before any floor bundle; with one full bundle nothing older-schema is
@@ -194,7 +196,8 @@ with a plain, path-free reason.
 Releasing the pre-migration snapshot for room (owner decision, diskfix-1215, review R3: the
 platform manages its own disk). Under B-S2 the garage disk (two ~17 GB schema-96 full bundles,
 the 16 GB snapshot, 7.5 GB free, 22.4-22.7 GB needed) had nothing removable: the floor was
-exactly the two full bundles. The same room prune may now release the newest pre-migration
+exactly the two full bundles. (The disk-pressure pass may since release it too: "the
+disk-pressure pass may release the snapshot" below.) The same room prune may now release the newest pre-migration
 snapshot, as a last resort, only when all of these hold:
 (a) at least two distinct verified FULL bundles form the transition floor and remain after the
 deletion (current-schema or older-schema full bundles; a snapshot never counts); apply
@@ -362,8 +365,9 @@ Floor bundles of an older schema are rollback points for the previous release: t
 toward the transition floor after the rollback integrity check, but this release's restore
 rejects them and `retention verify` lists them as schema mismatch.
 
-When the snapshot can still be released, all of: a timer pass's room prune (never a manual
-pass, the pressure pass, a manual apply or the CLI); the migration transition (no strict floor
+When the snapshot can still be released for room, all of: a timer pass's room prune (never a
+manual pass, a manual apply or the CLI; the pressure pass has its own release, amendment
+below); the migration transition (no strict floor
 of `min_current_main` verified current-schema bundles yet), with at least two distinct verified
 full bundles in the floor, one of them of this release's schema (item 4), and every
 current-schema bundle verifying; nothing live; the backup
@@ -386,7 +390,8 @@ What holds: at least two distinct verified full bundles remain after every delet
 is never a candidate and is re-hashed before the first deletion); the newest backup is never
 taken by this release (a superseded bundle is strictly older than the whole floor); a bundle a
 restore holds is not removed (`bundle_hold`, unchanged); the plan/apply digest check is
-unchanged; the release is not available to a manual plan, a manual pass or the pressure pass.
+unchanged; the superseded release is not available to a manual plan, a manual pass or the
+pressure pass.
 The deploy's pre-migration snapshot is not taken on this disk at any step at the live sizes.
 The earlier last-resort release of that snapshot (owner decision diskfix-1215, above) still
 exists, narrowed by items 3 and 4: it never shares a pass with another deletion and never goes
@@ -423,6 +428,60 @@ nothing is deleted, until the operator frees room or changes the policy; a tick-
 does the same (item 4); only on day 2 (a schema-98 backup in the floor) can a shortfall
 release the snapshot alone as described above.
 
+### Amendment (Unreleased): the disk-pressure pass may release the snapshot
+
+On 21 December a migrating deploy (100 -> 102) left the garage disk with one schema-102 full
+backup, one schema-100 full backup and the deploy's 16.9 GB pre-migration snapshot, at 18.1 GB
+free against a 34.36 GB `disk_free_min_bytes`. The next backup fitted, so no room prune ran; the
+pressure pass could only report `nothing_removable_above_floor`, because the snapshot's one
+release belonged to the room prune. An operator removed it by hand.
+
+The disk-pressure pass (ADR 0289), and no other caller, may now release the newest
+pre-migration snapshot through a flag of its own, `pressure_snapshot_release`. `release_room_pin`
+stays refused together with `disk_pressure`: older full bundles (`older_full_for_room`,
+`superseded_rollback_for_room`) and current-schema backups (`current_beyond_floor_for_room`)
+remain room-prune releases only. All of these must hold:
+
+1. a backups-only timer apply with `disk_pressure`, enabled by the policy, with free space read
+   again at apply still below `disk_free_min_bytes`;
+2. the plan is a migration transition plan;
+3. the transition floor holds at least two distinct verified FULL bundles (a snapshot never
+   counts);
+4. at least one of them is of this release's schema;
+5. every current-schema control database bundle on disk verifies (none corrupt or unchecked);
+6. the target is the newest verified pre-migration snapshot, of the control series, of a schema
+   not newer than this release, and not a floor bundle;
+7. the plan deletes nothing else: ordinary disk-pressure deletions go first and the snapshot
+   waits for a later tick;
+8. nothing is live, read before the plan is applied and again right before the deletion;
+   unreadable counts as live. This has no time bound, unlike `pressure_defer_max_minutes`, and
+   holds below `disk_warn_free_bytes` too;
+9. apply re-hashes the floor and every current-schema bundle (never from the cache), and the
+   deletion re-verifies the snapshot.
+
+Partial relief is allowed (owner decision): unlike the room prune, the release does not have to
+reach the threshold, as ordinary disk-pressure deletions do not. The cost is that the rollback
+point may go while `disk_pressure_prune_refused` is still raised on later ticks.
+
+Receipts: the pressure receipt and its retention receipt carry `pin_released:
+"snapshot_for_room"` with a reason that names disk pressure, `kept_full` and
+`released_snapshot`. While work is live the pressure receipt is `refused` /
+`snapshot_release_deferred_live` with `snapshot_release_deferred`; no retention receipt is
+written and repeats fold. `snapshot_release_refused` says why a snapshot had to stay (fewer than
+two verified full backups, or none of this release's schema).
+
+This changes the GB-74 end state above: on that disk the pressure pass releases the snapshot one
+hour after the first schema-98 backup, which brings free space back above the 32 GiB threshold.
+The steady state is then the two newest schema-98 backups without the snapshot.
+
+Operator consequence: after the release, rolling back to the state before the migration is only
+possible from the kept full bundles (an older-schema one with the older release's restore). To
+keep the snapshot, copy it off the disk. A snapshot directory that holds only a manifest never
+verifies: it is reported as skipped, never counted, never released and not cleaned up
+automatically. The deploy, the pre-write prune, the post-backup prune, manual and agent runs and
+the `auto_apply` tick are unchanged and never release the snapshot under pressure. Tests:
+`tests/test_storage_retention_pressure_snapshot.py`.
+
 ## Consequences
 
 Safety: outside the migration transition the floor never drops below two verified
@@ -431,9 +490,9 @@ never drops below two distinct verified FULL backups of the current or an older 
 deleting the last one; snapshots do not count toward the two: a pre-migration snapshot never
 satisfies or fills the floor and is only an extra), plus, as extras, the newest pre-migration
 snapshot and the newest full bundle of each older schema (released only by a timer pass's room
-prune: such a full bundle when older than the floor while a verified current-schema backup and
-another verified full backup remain; the snapshot as a last resort for room while at least two
-verified full bundles remain, every current-schema backup verifies and nothing is live; after
+prune, or for the snapshot also by the disk-pressure pass: such a full bundle when older than the floor while a verified current-schema backup and
+another verified full backup remain; the snapshot as a last resort while at least two
+verified full bundles remain, one of them of this release's schema, every current-schema backup verifies and nothing is live; after
 the transition, older-schema full bundles and then current-schema backups older than the
 strict floor, for room only), and it is not entered
 while a current-schema backup on disk is corrupt or incomplete. The cost of the snapshot

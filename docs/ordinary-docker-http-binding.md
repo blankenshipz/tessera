@@ -62,7 +62,7 @@ Remaining live prerequisites: approved Linux/amd64 image built from `Dockerfile.
 human enrollment of its **actual resulting digest**, current original worker
 credential/normal TLS chain, fixed approved daemon endpoint, installed exclusive
 supervision and actual isolation/deadline/output enforcement witnesses. No image
-build, credential read, installed migration, Docker, SSH, garage or deployment
+build, credential read, installed migration, Docker, SSH, self-hosted control host or deployment
 occurred during these source tests. Real off-host success/restart/cancellation,
 planner/critic integration and laptop-off proof remain unverified.
 
@@ -161,7 +161,7 @@ lint/format passed. Prior 89 adapter and 31 service tests are reused, not rerun.
 
 Only the HTTP client, its test and this document are added at this checkpoint.
 No control source/test edits, runtime/profile edits, live auth reads, Docker, SSH,
-garage, image pull/build, migration, install, inference, commit or full gate ran.
+self-hosted control host, image pull/build, migration, install, inference, commit or full gate ran.
 Parent should request the exact readback extension from the existing backend owner
 and rebind this same worker to finish protocol/service/CLI integration and targeted
 authority/restart/custody tests. Guard prerequisites remain: approved linux/amd64

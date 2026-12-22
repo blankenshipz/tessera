@@ -133,7 +133,8 @@ get one extension. An unknown namespace returns 404.
 
 The route checks a HistoricalData vendor archive against its manifests. The
 response is `{"state": "ok" | "mismatch", "manifests": [...], "counts": {...},
-"files": [...], "files_truncated": bool, "coverage": {...}}`:
+"files": [...], "files_truncated": bool, "coverage": {...},
+"symbols_csv": {"present": bool, "status": ...}}`:
 
 - `files` lists each file whose status is not `ok`: `missing`,
   `digest_mismatch`, `outside_root`, `extra`, `invalid_name`, `invalid_entry`
@@ -141,6 +142,8 @@ response is `{"state": "ok" | "mismatch", "manifests": [...], "counts": {...},
   `special_file` (a FIFO, socket or device). Each entry gives the expected
   and actual SHA-256 and byte counts. At most 1000 are listed; past that,
   `files_truncated` is true. `counts` always covers every file.
+- `symbols_csv` says whether the vendor's lifecycle table `symbols.csv` is at the archive root.
+  Without it the archive is a partial sample, even when `state` is `ok`;
 - `coverage` gives, for each dataset, the number of files, rows and symbols and
   the first and last date.
 

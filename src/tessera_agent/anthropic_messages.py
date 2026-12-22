@@ -1237,9 +1237,13 @@ class AnthropicMessagesReasoning:
             raise self._uncertain(row, "model_call_unrecorded") from None
 
     def _turn(self, row: dict, state: dict) -> tuple[dict, float, int]:
-        """Preflight and one billed call; returns the accepted, model-checked response body."""
+        """Preflight and one billed call; returns the accepted, model-checked response body.
+
+        A non-empty ``state["system"]`` is sent (and counted) as the system prompt; without
+        one the request has no ``system`` key."""
         key = self._api_key()
-        request = {"model": self.model_id, "messages": state["messages"]}
+        system = {"system": state["system"]} if state.get("system") else {}
+        request = {"model": self.model_id, **system, "messages": state["messages"]}
         if state["tools"]:
             request["tools"] = state["tools"]
         status, headers, body = self._post(COUNT_URL, key, request, timeout=COUNT_TIMEOUT_SECONDS)
@@ -1255,6 +1259,7 @@ class AnthropicMessagesReasoning:
         request = {
             "model": self.model_id,
             "max_tokens": self.limits["max_output_tokens_per_call"],
+            **system,
             "messages": state["messages"],
         }
         if state["tools"]:

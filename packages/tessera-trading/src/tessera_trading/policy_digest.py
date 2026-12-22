@@ -3,7 +3,8 @@
     python -m tessera_trading.policy_digest POLICY.json
     python -m tessera_trading.policy_digest --example > example-policy.json
 
-The file must be a canonical ``PriceOnlyDelistingPolicy`` (see ``tessera_trading.delisting``);
+The file must be a canonical ``PriceOnlyDelistingPolicy`` (v1) or ``DualBoundDelistingPolicy``
+(v2, for a plan with ``delisting_policy_ref.bounds: "dual"``); see ``tessera_trading.delisting``;
 non-canonical bytes are refused because the gate stage's input digest must equal the pin.
 ``--example`` writes an obviously fake EXAMPLE policy; a LOCKED plan pinning its digest is
 refused (``delisting_policy_is_example``).
@@ -18,7 +19,7 @@ from pathlib import Path
 from tessera_trading.delisting import (
     EXAMPLE_POLICY,
     delisting_pin_problem,
-    load_price_only_policy,
+    load_delisting_policy,
 )
 
 
@@ -32,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.buffer.write(EXAMPLE_POLICY.canonical_bytes())
         return 0
     try:
-        policy = load_price_only_policy(args.path.read_bytes())
+        policy = load_delisting_policy(args.path.read_bytes())
     except (OSError, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 2

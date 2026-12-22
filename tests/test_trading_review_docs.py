@@ -31,7 +31,7 @@ def test_fold_inputs_doc_states_the_two_file_rule():
     text = _doc("trading-fold-inputs.md")
     assert "its snapshot holds only `dated-rows.json` and `dated-rows.jsonl`" in text
     assert "`test_input_snapshot_not_bare_cut`" in text
-    decision = _doc("decisions/event-bounded-cuts-and-test-input-tail.md")
+    decision = _doc("decisions/0348-event-bounded-cuts-and-test-input-tail.md")
     assert "An event-bounded snapshot holds only `dated-rows.json` and `dated-rows.jsonl`" in (
         decision
     )
@@ -41,7 +41,7 @@ def test_module_doc_links_fold_inputs_and_names_test_input_tail():
     text = _doc("trading-module-v1.md")
     assert "`test_input_tail` (`days`, `horizon_sessions`)" in text
     assert "[Trading fold inputs](trading-fold-inputs.md)" in text
-    assert "(decisions/event-bounded-cuts-and-test-input-tail.md)" in text
+    assert "(decisions/0348-event-bounded-cuts-and-test-input-tail.md)" in text
     assert "[Trading fold inputs](trading-fold-inputs.md)" in _doc("README.md")
 
 

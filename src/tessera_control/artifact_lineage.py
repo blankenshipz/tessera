@@ -222,6 +222,25 @@ def _scoped(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     return value
 
 
+def edge_would_cycle(
+    connection: sqlite3.Connection, project_id: str, child_node_id: str, parent_node_id: str
+) -> bool:
+    """Whether child -> parent would close a loop: the child is the parent or already one of
+    its ancestors, across all relations. A pure read; edges are append-only, so once true it
+    stays true."""
+    return (
+        connection.execute(
+            """WITH RECURSIVE up(node_id) AS (
+                SELECT ? UNION
+                SELECT e.parent_node_id FROM artifact_lineage_edges e
+                JOIN up ON e.child_node_id = up.node_id WHERE e.project_id = ?
+            ) SELECT 1 FROM up WHERE node_id = ?""",
+            (parent_node_id, project_id, child_node_id),
+        ).fetchone()
+        is not None
+    )
+
+
 def lineage_export_payload(connection: sqlite3.Connection, project_id: str) -> dict[str, Any]:
     """Deterministic, bounded lineage export for one project (caller checks tenancy)."""
     node_count = connection.execute(
@@ -421,15 +440,9 @@ class ArtifactLineageStore(Store):
                 "model_checkpoint",
             ):
                 raise Conflict("evaluated_on requires an evaluation or model_checkpoint child.")
-            cyclic = connection.execute(
-                """WITH RECURSIVE up(node_id) AS (
-                    SELECT ? UNION
-                    SELECT e.parent_node_id FROM artifact_lineage_edges e
-                    JOIN up ON e.child_node_id = up.node_id WHERE e.project_id = ?
-                ) SELECT 1 FROM up WHERE node_id = ?""",
-                (body["parent_node_id"], project_id, body["child_node_id"]),
-            ).fetchone()
-            if cyclic:
+            if edge_would_cycle(
+                connection, project_id, body["child_node_id"], body["parent_node_id"]
+            ):
                 raise Conflict("Lineage edge would create a cycle.")
             if connection.execute(
                 "SELECT 1 FROM artifact_lineage_edges "

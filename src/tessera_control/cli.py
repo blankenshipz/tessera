@@ -995,8 +995,9 @@ def parser() -> argparse.ArgumentParser:
     retention.add_argument(
         "--remove-unrestorable",
         action="store_true",
-        help="also list for removal control database backups restore definitely rejects; "
-        "refused unless at least two restorable ones remain "
+        help="also list for removal control database backups restore definitely rejects "
+        "(refused unless at least two restorable ones remain) and, first, unfinished backup "
+        "directories that never got a manifest "
         "(apply needs the same option as the plan it was listed from)",
     )
     retention.add_argument(
@@ -2067,7 +2068,17 @@ def main(argv: list[str] | None = None) -> int:
         return run_providers(arguments)
     if arguments.command == "deploy-rollback":
         from .deploy_upgrade_cli import run_rollback
+        from .plan_feature_floor import PlanFeatureFloorViolation, check_deploy_rollback
 
+        try:
+            check_deploy_rollback(arguments.plan, arguments.receipt)
+        except PlanFeatureFloorViolation as error:
+            print(f"deploy-rollback: {error}", file=sys.stderr)
+            return 2
+        except (OSError, AttributeError) as error:
+            # Fail closed: without the check the rollback does not run. Exit 1 as run_rollback.
+            print(f"deploy-rollback: floor check failed ({type(error).__name__})", file=sys.stderr)
+            return 1
         return run_rollback(arguments)
     if arguments.command == "deploy-upgrade":
         from .deploy_upgrade_cli import run as run_deploy_upgrade
@@ -2157,6 +2168,14 @@ def main(argv: list[str] | None = None) -> int:
         except StoreError as error:
             print(f"migrate failed: {error}", file=sys.stderr)
             return 1
+        from .plan_feature_floor import record_database_feature_floor
+
+        try:
+            record_database_feature_floor(arguments.state_dir)
+        except (ValueError, OSError) as error:
+            # The migration is committed, and deploy-rollback reads the database itself.
+            detail = getattr(error, "code", type(error).__name__)
+            print(f"warning: plan-feature floor not recorded ({detail})", file=sys.stderr)
         return 0
     if arguments.command == "db":
         from .db_cli import run_db

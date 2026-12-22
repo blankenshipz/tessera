@@ -140,8 +140,10 @@ def cancelling_policy(
 def _copies(
     connection: sqlite3.Connection, sha256: str, label: str, org_id: str = LOCAL_ORG_ID
 ) -> set[str]:
-    """Destinations already holding (or publishing) this object under this licence. Read in
-    the publisher's reservation transaction, so a concurrent publish cannot slip past."""
+    """Destinations that hold, or may hold, this object under this licence. ``publishing``
+    covers uploads in progress, stale ones and unconfirmed aborts (``storage_publish``): a copy
+    counts until the backend proves it absent. Read in the publisher's reservation
+    transaction, so a concurrent publish cannot slip past."""
     marks = ",".join("?" for _ in LIVE_REF_STATES)
     rows = connection.execute(
         "SELECT DISTINCT backend_kind || '/' || profile_id FROM storage_object_refs "

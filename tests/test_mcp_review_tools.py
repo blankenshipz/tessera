@@ -267,7 +267,6 @@ def _cli(tmp_path, monkeypatch, live):
             return None
 
     monkeypatch.setattr(module, "create_server", lambda client, **kw: built.append(kw) or Stub())
-    monkeypatch.setattr(module, "_has_provider_trust_scope", lambda client: False)
     monkeypatch.setattr(module, "_live_actions", live)
     return module, built
 

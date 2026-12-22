@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
@@ -523,7 +524,11 @@ def width_below_control_refusal(state_dir: Any) -> str | None:
     summed ``max_concurrent_paid_routes`` below control's ``salad_max_concurrent_routes``, else
     None. Control could otherwise grant routes the executor will never lease. Only fresh
     reports count (an old one is the executor's past config, and control is the service the
-    executor reports to); an unreadable or absent database is not a refusal here."""
+    executor reports to); an unreadable or absent database is not a refusal here.
+
+    Also refuses control's width above 4 unless the database is in WAL mode (ADR 0349): an absent
+    one is refused here, and one whose mode cannot be read raises ``JournalModeUnreadable``, so
+    serve does not start either way."""
     from pathlib import Path
 
     from .campaign_providers import get_provider
@@ -534,6 +539,17 @@ def width_below_control_refusal(state_dir: Any) -> str | None:
     except KeyError:
         return None
     width = getattr(provider, "route_width", None)
+    from .db_journal import JournalModeUnreadable, width_needs_wal_refusal
+
+    # ADR 0349: a width above 4 needs the control database in WAL mode.
+    try:
+        journal = width_needs_wal_refusal(Path(state_dir), "salad_max_concurrent_routes", width)
+    except JournalModeUnreadable as error:
+        # The caller prints only a generic line for a failure that is not a refused setting.
+        print(f"serve not started: {error}", file=sys.stderr)
+        raise
+    if journal is not None:
+        return journal
     workers = provider_workers(provider)
     path = Path(_database_path(Path(state_dir)))
     if width is None or not workers or not path.exists():

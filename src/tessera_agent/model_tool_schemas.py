@@ -24,6 +24,8 @@ import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from tessera_control.tool_registry import tool_description
+
 # Compact-JSON bytes above which a schema is sent as notation rather than JSON Schema.
 NOTATION_THRESHOLD = 4096
 DESCRIPTION_CAP = 1000
@@ -404,13 +406,29 @@ def _notation(schema: Mapping[str, Any]) -> tuple[str, dict] | None:
         return None
 
 
-def model_tools(entries: Iterable[Any]) -> list[dict]:
+def _purpose(entry: Any, described: bool) -> str:
+    """What the model is told the tool is for: the entry's own description or summary, else the
+    registry's (``tool_description``), else its side effects, else its permission."""
+    generic = f"{entry.permission} tool"
+    if described:
+        own = (getattr(entry, "description", None), getattr(entry, "summary", None))
+        for text in (*own, tool_description(entry.name)):
+            text = _description(text)
+            if text and text != generic:
+                return text[:DESCRIPTION_CAP]
+    return (entry.side_effects or generic)[:DESCRIPTION_CAP]
+
+
+def model_tools(entries: Iterable[Any], *, described: bool = True) -> list[dict]:
     """The model-facing tool list for manifest entries (``name``, ``side_effects``,
-    ``permission``, ``input_schema``), in the given order. Deterministic."""
+    ``permission``, ``input_schema``), in the given order. Deterministic.
+
+    ``described=False`` is the list as runs recorded before tool descriptions existed saw it:
+    their logged model-call digests cover those bytes, so resuming or replaying one needs it."""
     tools = []
     rendered: dict[str, str] = {}  # canonical full schema -> the tool that carries its notation
     for entry in entries:
-        description = (entry.side_effects or f"{entry.permission} tool")[:DESCRIPTION_CAP]
+        description = _purpose(entry, described)
         schema = strip_annotations(dict(entry.input_schema))
         tool = {"name": entry.name, "description": description, "input_schema": schema}
         if len(_compact(schema).encode()) > NOTATION_THRESHOLD:

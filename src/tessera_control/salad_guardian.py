@@ -20,8 +20,18 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .salad_custody import CustodyBinding, SaladCustody, private_database
+from .salad_custody import (
+    CustodyBinding,
+    SaladCustody,
+    private_database,
+    refuse_newer_schema,
+)
 from .salad_events import closed_record
+
+# ``PRAGMA user_version`` of the guardian database. 0 is a database written before it was
+# stamped; its additive columns are filled in on open. Raise it with a schema change an older
+# build could not read.
+GUARDIAN_SCHEMA_VERSION = 1
 
 # Guardian event kind prefix recording why a tick first decided to stop.
 STOP_CAUSE_PREFIX = "stop_cause:"
@@ -427,6 +437,14 @@ class SaladGuardian:
             os.close(self._lock_fd)
             self.db.close()
             raise ValueError("guardian_already_owned") from None
+        try:
+            stored_version = refuse_newer_schema(
+                self.db, GUARDIAN_SCHEMA_VERSION, "guardian_schema_from_newer_release"
+            )
+        except Exception:
+            os.close(self._lock_fd)
+            self.db.close()
+            raise
         self.custody, self.observe, self.stop, self.clock = custody, observe, stop, clock
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS assignments (
@@ -470,6 +488,9 @@ class SaladGuardian:
             # The first-call deadline counts from here. A row latched before this column (an
             # older build, a resume) gets the first later tick's clock: later, never earlier.
             self.db.execute("ALTER TABLE assignments ADD COLUMN instance_seen_at REAL")
+        if stored_version < GUARDIAN_SCHEMA_VERSION:
+            # Last: an open interrupted above stays unstamped and is upgraded again.
+            self.db.execute(f"PRAGMA user_version={GUARDIAN_SCHEMA_VERSION}")
         # Every process recovery is stop-only, even if a prior owner died before recording an
         # effect, except a bounded resume (ADR 0242): an operation the composing service names
         # in ``resume_operations`` (it already judged its own outage bound and in-memory state)

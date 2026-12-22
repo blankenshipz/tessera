@@ -1,10 +1,9 @@
-# NNNN — Unscored plan: a counted run that never takes a score
+# 0347 — Unscored plan: a counted run that never takes a score
 
 ## Status
 
-Draft. The number is a placeholder and is assigned when the change lands. It builds on the
-experiments and attempt ledger ADRs (0194, 0341), the plan binding draft
-(`adr-NNNN-plan-binding-draft.md`) and the Trading module (`docs/trading-module-v1.md`). It adds
+Accepted; implemented. It builds on the experiments and attempt ledger ADRs (0194, 0341),
+[ADR 0346](0346-plan-binding.md) and the Trading module (`docs/trading-module-v1.md`). It adds
 no schema migration.
 
 ## Context

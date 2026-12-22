@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 from typing import Protocol
 
-from .connector_kit import RawCustody
+from .connector_kit import INGEST_JOURNAL, RawCustody
 from .dated_rows import DatedRowLog
 
 _ID = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$")
@@ -53,6 +53,11 @@ class LocalDatedDataStorage:
 
     def custody(self, connector_id: str) -> RawCustody:
         return RawCustody(self.root / "custody" / self._connector(connector_id))
+
+    def has_local_custody(self, connector_id: str) -> bool:
+        """Whether this machine holds the connector's ingest journal (never asks a remote)."""
+        custody = self.root / "custody" / self._connector(connector_id)
+        return (custody / INGEST_JOURNAL).is_file()
 
     def cut_directory(self, cut_id: str) -> Path:
         if not isinstance(cut_id, str) or not _CUT_ID.match(cut_id):

@@ -49,6 +49,7 @@ from ._common import (
     require_trading_scope,
 )
 from .hdnet import (
+    COVERAGE_START,
     DAILY_MANIFEST,
     Manifest,
     bar_observations,
@@ -102,6 +103,8 @@ class HistoricalDataArchiveConnector(Connector):
     limits = ConnectorLimits(max_runs_per_day=24, max_window_days=36600, cost_cents_per_run=0)
     module_scope: ClassVar[str] = MODULE_SCOPE
     data_class: ClassVar[str] = DATA_CLASS
+    # The first day the vendor covers; the parser refuses an earlier row.
+    coverage_start: ClassVar[str] = COVERAGE_START
 
     @classmethod
     def from_operator(cls, settings: Mapping[str, Any], secrets: Mapping[str, str]):

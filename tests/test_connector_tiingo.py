@@ -1328,7 +1328,8 @@ def test_a_short_news_page_is_confirmed_so_a_clamped_limit_cannot_truncate(tmp_p
     report, log, custody = _ingest_news(_news(clamps_to_100)[0], tmp_path / "clamped")
     assert report.status == "halted" and "more news after a short page" in report.error
     assert [r.url.params["offset"] for r in clamped] == ["0", "100"]
-    assert list(log.rows()) == [] and custody.index() == []
+    # The pages read before the halt stay in custody; no row is written.
+    assert list(log.rows()) == [] and len(custody.index()) == len(report.payloads) == 2
     # An honest short page is confirmed by one empty page and the ingest goes ahead.
     feed = Feed(articles)
     report, _, _ = _ingest_news(_news(feed)[0], tmp_path / "honest")
@@ -1408,7 +1409,7 @@ def test_the_token_never_reaches_log_records(tmp_path, caplog):
         assert KEY not in repr(record.args) and KEY not in record.getMessage()
 
 
-def test_a_mid_run_failure_writes_no_rows_and_keeps_nothing_in_custody(tmp_path):
+def test_a_mid_run_failure_writes_no_rows_and_keeps_what_was_downloaded(tmp_path):
     served: list[httpx.Request] = []
 
     def second_page_fails(request):
@@ -1422,7 +1423,8 @@ def test_a_mid_run_failure_writes_no_rows_and_keeps_nothing_in_custody(tmp_path)
     )
     report, log, custody = _ingest_news(connector, tmp_path / "news")
     assert report.status == "halted" and "HTTP 500" in report.error and len(served) == 2
-    assert list(log.rows()) == [] and custody.index() == []
+    [kept] = custody.index()  # the first page only
+    assert list(log.rows()) == [] and json.loads(custody.read(kept["sha256"])) == [_article(1)]
     assert "halted_no_rows_written" in report.incidents
 
     def second_ticker_missing(request):
@@ -1434,7 +1436,8 @@ def test_a_mid_run_failure_writes_no_rows_and_keeps_nothing_in_custody(tmp_path)
         _eod(second_ticker_missing)[0], tmp_path / "eod", {"tickers": ["SYNA", "SYNB"]}
     )
     assert report.status == "halted" and "HTTP 404" in report.error
-    assert list(log.rows()) == [] and custody.index() == []
+    assert list(log.rows()) == [] and custody.index()
+    assert all("synb" not in entry["reference"].lower() for entry in custody.index())
 
 
 def test_the_same_article_in_two_pages_or_batches_is_stored_once(tmp_path):

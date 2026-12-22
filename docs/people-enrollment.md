@@ -31,6 +31,12 @@ Start a separate server with `--person-enrollment-tool` and the owner's credenti
 exclusively, and returns only ids, label, expiry and the path, never the token), `tessera_list_people` and
 `tessera_renew_person`.
 
+The credential file is written before the request is sent. A refusal deletes it. If the answer is lost, the
+file is kept and the error names its path and the idempotency key: repeat the identical call with that key,
+while the same server runs, to finish without enrolling anyone twice. After a server restart that replay is
+not available. If `tessera_list_people` shows the person, revoke that credential and enrol again; renewing only
+extends the expiry and cannot recover a lost token.
+
 ## Review jobs in default mode
 
 Only an agent holding `review:findings` can post findings, and only the owner issues agents, so posting agents

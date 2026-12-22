@@ -1522,6 +1522,64 @@
    "title": "BuildSpec",
    "type": "object"
   },
+  "CampaignMetadata": {
+   "additionalProperties": false,
+   "description": "Descriptive labels of a campaign: which wave it belongs to and which arm and seed it is.\n\nLabels only. No check, approval, placement or budget rule reads them, so\n``wave_budget_ceiling`` (cents) states what the submitter asked the wave to stay within; it\nis not an approval and does not bind one campaign's cap. They are part of the spec digest.",
+   "properties": {
+    "arm": {
+     "anyOf": [
+      {
+       "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Arm"
+    },
+    "seed": {
+     "anyOf": [
+      {
+       "maximum": 9.223372036854776e+18,
+       "minimum": 0.0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Seed"
+    },
+    "wave_budget_ceiling": {
+     "anyOf": [
+      {
+       "maximum": 1000000.0,
+       "minimum": 0.0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Wave Budget Ceiling"
+    },
+    "wave_label": {
+     "anyOf": [
+      {
+       "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Wave Label"
+    }
+   },
+   "title": "CampaignMetadata",
+   "type": "object"
+  },
   "CampaignSpec": {
    "additionalProperties": false,
    "description": "Spec version 1: unchanged shape and digests (ADR 0038).",
@@ -1679,6 +1737,16 @@
       }
      ],
      "title": "Max Parallel Stages"
+    },
+    "metadata": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/CampaignMetadata"
+      },
+      {
+       "type": "null"
+      }
+     ]
     },
     "module_digest": {
      "anyOf": [
@@ -2228,9 +2296,17 @@
      ]
     },
     "has_log": {
+     "anyOf": [
+      {
+       "type": "boolean"
+      },
+      {
+       "type": "null"
+      }
+     ],
      "default": false,
-     "title": "Has Log",
-     "type": "boolean"
+     "description": "Null when the storage could not answer (``storage_error``).",
+     "title": "Has Log"
     },
     "installed": {
      "title": "Installed",
@@ -2307,6 +2383,28 @@
      },
      "title": "Secret Names",
      "type": "array"
+    },
+    "storage_error": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Storage Error"
+    },
+    "suggested_next_window": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/SuggestedWindowOut"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "Inclusive days after the furthest window a succeeded ingest reached, through today (UTC) and within the window limit. It is per connector, whatever each request asked for. Null before the first succeeded ingest, or when it is up to date."
     }
    },
    "required": [
@@ -4556,6 +4654,84 @@
    "title": "ExecutionSpec",
    "type": "object"
   },
+  "ExpandWave": {
+   "additionalProperties": false,
+   "description": "What to expand. Counts, names and labels are checked by ``expand_wave``, which reports\nevery problem with a code instead of a bare 422.",
+   "properties": {
+    "arms": {
+     "items": {
+      "$ref": "#/$defs/WaveArm"
+     },
+     "maxItems": 256,
+     "title": "Arms",
+     "type": "array"
+    },
+    "mode": {
+     "default": "campaigns",
+     "description": "campaigns: one campaign per arm and seed. stages: one campaign with the templated stages repeated per arm and seed.",
+     "enum": [
+      "campaigns",
+      "stages"
+     ],
+     "title": "Mode",
+     "type": "string"
+    },
+    "predecessors": {
+     "maxProperties": 16,
+     "patternProperties": {
+      "^[a-z][a-z0-9_-]{0,31}$": {
+       "maxLength": 200,
+       "minLength": 1,
+       "type": "string"
+      }
+     },
+     "title": "Predecessors",
+     "type": "object"
+    },
+    "seeds": {
+     "items": {
+      "type": "integer"
+     },
+     "maxItems": 256,
+     "title": "Seeds",
+     "type": "array"
+    },
+    "template": {
+     "additionalProperties": true,
+     "description": "A version 2 campaign spec whose strings may hold {arm}, {seed}, {wave_label} and arm parameter placeholders. Write {{name}} for a literal {name}.",
+     "title": "Template",
+     "type": "object"
+    },
+    "wave_budget_ceiling": {
+     "anyOf": [
+      {
+       "maximum": 1000000.0,
+       "minimum": 0.0,
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "Most the campaign caps may add up to, in cents. Not an approval.",
+     "title": "Wave Budget Ceiling"
+    },
+    "wave_label": {
+     "description": "1-64 letters, digits, '.', '_' or '-'; shared by the wave.",
+     "maxLength": 200,
+     "title": "Wave Label",
+     "type": "string"
+    }
+   },
+   "required": [
+    "template",
+    "wave_label",
+    "arms",
+    "seeds"
+   ],
+   "title": "ExpandWave",
+   "type": "object"
+  },
   "ExperimentBinding": {
    "additionalProperties": false,
    "description": "A campaign spec's binding to a locked experiment version (ADR 0194).\n\n``role`` must equal the experiment's kind. A gate binding may name the stages (each with\n``gate_evidence``) the gate experiment governs. ``on_superseded`` is the admission policy when a\nnewer version of the experiment has been locked since: ``refuse`` (default) or ``allow``.",
@@ -6194,6 +6370,24 @@
     "raw_payloads": {
      "title": "Raw Payloads",
      "type": "integer"
+    },
+    "repairs": {
+     "default": [],
+     "items": {
+      "additionalProperties": true,
+      "type": "object"
+     },
+     "title": "Repairs",
+     "type": "array"
+    },
+    "validations": {
+     "default": [],
+     "items": {
+      "additionalProperties": true,
+      "type": "object"
+     },
+     "title": "Validations",
+     "type": "array"
     }
    },
    "required": [
@@ -6967,6 +7161,17 @@
       }
      ],
      "title": "Problem"
+    },
+    "torn_tail_bytes": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "title": "Torn Tail Bytes"
     }
    },
    "required": [
@@ -13487,6 +13692,30 @@
    "title": "SubmitReviewJob",
    "type": "object"
   },
+  "SuggestedWindowOut": {
+   "additionalProperties": true,
+   "properties": {
+    "after_request_id": {
+     "title": "After Request Id",
+     "type": "string"
+    },
+    "end": {
+     "title": "End",
+     "type": "string"
+    },
+    "start": {
+     "title": "Start",
+     "type": "string"
+    }
+   },
+   "required": [
+    "start",
+    "end",
+    "after_request_id"
+   ],
+   "title": "SuggestedWindowOut",
+   "type": "object"
+  },
   "UnlockRequirement": {
    "additionalProperties": false,
    "properties": {
@@ -14014,6 +14243,47 @@
     "cursor"
    ],
    "title": "VersionReadOut",
+   "type": "object"
+  },
+  "WaveArm": {
+   "additionalProperties": false,
+   "properties": {
+    "name": {
+     "description": "Unique arm name, used for {arm}.",
+     "maxLength": 200,
+     "title": "Name",
+     "type": "string"
+    },
+    "params": {
+     "additionalProperties": {
+      "anyOf": [
+       {
+        "maxLength": 4096,
+        "type": "string"
+       },
+       {
+        "type": "boolean"
+       },
+       {
+        "maximum": 9.223372036854776e+18,
+        "minimum": -9.223372036854776e+18,
+        "type": "integer"
+       },
+       {
+        "type": "number"
+       }
+      ]
+     },
+     "description": "Values for the template's {name} placeholders in this arm.",
+     "maxProperties": 64,
+     "title": "Params",
+     "type": "object"
+    }
+   },
+   "required": [
+    "name"
+   ],
+   "title": "WaveArm",
    "type": "object"
   },
   "Window": {
@@ -17017,6 +17287,288 @@
    "idempotent": true,
    "input_schema": {
     "properties": {
+     "baseline": {
+      "maxLength": 200,
+      "minLength": 1,
+      "title": "Baseline",
+      "type": "string"
+     },
+     "campaign_id": {
+      "title": "Campaign Id",
+      "type": "string"
+     },
+     "evaluation_input": {
+      "default": [],
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 8,
+      "title": "Evaluation Input",
+      "type": "array"
+     },
+     "intervention": {
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 8,
+      "title": "Intervention",
+      "type": "array"
+     },
+     "metric": {
+      "default": [],
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 16,
+      "title": "Metric",
+      "type": "array"
+     },
+     "select_by": {
+      "anyOf": [
+       {
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Select By"
+     },
+     "select_direction": {
+      "anyOf": [
+       {
+        "enum": [
+         "max",
+         "min"
+        ],
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Select Direction"
+     },
+     "test_input": {
+      "default": [],
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 8,
+      "title": "Test Input",
+      "type": "array"
+     },
+     "test_metric": {
+      "default": [],
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 16,
+      "title": "Test Metric",
+      "type": "array"
+     },
+     "validation_input": {
+      "default": [],
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 8,
+      "title": "Validation Input",
+      "type": "array"
+     },
+     "validation_metric": {
+      "default": [],
+      "items": {
+       "type": "string"
+      },
+      "maxItems": 16,
+      "title": "Validation Metric",
+      "type": "array"
+     }
+    },
+    "required": [
+     "campaign_id",
+     "baseline",
+     "intervention"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_input_schema": {
+    "properties": {
+     "baseline": {
+      "title": "Baseline",
+      "type": "string"
+     },
+     "campaign_id": {
+      "title": "Campaign Id",
+      "type": "string"
+     },
+     "evaluation_input": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Evaluation Input"
+     },
+     "intervention": {
+      "items": {
+       "type": "string"
+      },
+      "title": "Intervention",
+      "type": "array"
+     },
+     "metric": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Metric"
+     },
+     "select_by": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Select By"
+     },
+     "select_direction": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Select Direction"
+     },
+     "test_input": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Test Input"
+     },
+     "test_metric": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Test Metric"
+     },
+     "validation_input": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Validation Input"
+     },
+     "validation_metric": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Validation Metric"
+     }
+    },
+    "required": [
+     "campaign_id",
+     "baseline",
+     "intervention"
+    ],
+    "title": "tessera_campaign_comparisonArguments",
+    "type": "object"
+   },
+   "mcp_scope": "campaign:read",
+   "mcp_tool": "tessera_campaign_comparison",
+   "method": "GET",
+   "module": "platform",
+   "mutates": false,
+   "name": "tessera_campaign_comparison",
+   "output_schema": {
+    "additionalProperties": true,
+    "title": "Response Get Campaign Comparison Campaigns  Campaign Id  Comparison Get",
+    "type": "object"
+   },
+   "path": "/campaigns/{campaign_id}/comparison",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
      "campaign_id": {
       "title": "Campaign Id",
       "type": "string"
@@ -17524,6 +18076,63 @@
     ],
     "type": "object"
    },
+   "loop_callable": true,
+   "mcp_input_schema": {
+    "properties": {
+     "campaign_id": {
+      "title": "Campaign Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "campaign_id"
+    ],
+    "title": "tessera_campaign_resultsArguments",
+    "type": "object"
+   },
+   "mcp_scope": "campaign:read",
+   "mcp_tool": "tessera_campaign_results",
+   "method": "GET",
+   "module": "platform",
+   "mutates": false,
+   "name": "tessera_campaign_results",
+   "output_schema": {
+    "additionalProperties": true,
+    "title": "Response Get Campaign Results Digest Campaigns  Campaign Id  Results Digest Get",
+    "type": "object"
+   },
+   "path": "/campaigns/{campaign_id}/results-digest",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "campaign_id": {
+      "title": "Campaign Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "campaign_id"
+    ],
+    "type": "object"
+   },
    "loop_callable": false,
    "mcp_input_schema": {
     "properties": {
@@ -17834,6 +18443,83 @@
     "type": "object"
    },
    "path": "/campaigns/{campaign_id}/receipt",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
+     "limit": {
+      "default": 64,
+      "maximum": 64,
+      "minimum": 1,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "offset": {
+      "default": 0,
+      "maximum": 9223372036854775807,
+      "minimum": 0,
+      "title": "Offset",
+      "type": "integer"
+     },
+     "wave_label": {
+      "title": "Wave Label",
+      "type": "string"
+     }
+    },
+    "required": [
+     "wave_label"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_input_schema": {
+    "properties": {
+     "limit": {
+      "default": 64,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "offset": {
+      "default": 0,
+      "title": "Offset",
+      "type": "integer"
+     },
+     "wave_label": {
+      "title": "Wave Label",
+      "type": "string"
+     }
+    },
+    "required": [
+     "wave_label"
+    ],
+    "title": "tessera_campaign_wave_resultsArguments",
+    "type": "object"
+   },
+   "mcp_scope": "campaign:read",
+   "mcp_tool": "tessera_campaign_wave_results",
+   "method": "GET",
+   "module": "platform",
+   "mutates": false,
+   "name": "tessera_campaign_wave_results",
+   "output_schema": {},
+   "path": "/projects/{project_id}/campaign-waves/{wave_label}/results-digest",
    "permission": "read",
    "preview_commit": false,
    "refusal_codes": [
@@ -20906,6 +21592,236 @@
     "forbidden",
     "invalid",
     "invalid_request"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": false,
+   "idempotent": true,
+   "input_schema": {
+    "$defs": {
+     "WaveArm": {
+      "additionalProperties": false,
+      "properties": {
+       "name": {
+        "description": "Unique arm name, used for {arm}.",
+        "maxLength": 200,
+        "title": "Name",
+        "type": "string"
+       },
+       "params": {
+        "additionalProperties": {
+         "anyOf": [
+          {
+           "maxLength": 4096,
+           "type": "string"
+          },
+          {
+           "type": "boolean"
+          },
+          {
+           "maximum": 9.223372036854776e+18,
+           "minimum": -9.223372036854776e+18,
+           "type": "integer"
+          },
+          {
+           "type": "number"
+          }
+         ]
+        },
+        "description": "Values for the template's {name} placeholders in this arm.",
+        "maxProperties": 64,
+        "title": "Params",
+        "type": "object"
+       }
+      },
+      "required": [
+       "name"
+      ],
+      "title": "WaveArm",
+      "type": "object"
+     }
+    },
+    "additionalProperties": false,
+    "properties": {
+     "arms": {
+      "items": {
+       "$ref": "#/$defs/WaveArm"
+      },
+      "maxItems": 256,
+      "title": "Arms",
+      "type": "array"
+     },
+     "include_specs": {
+      "default": false,
+      "description": "Also return each expanded spec (large for a wide wave).",
+      "title": "Include Specs",
+      "type": "boolean"
+     },
+     "mode": {
+      "default": "campaigns",
+      "description": "campaigns: one campaign per arm and seed. stages: one campaign with the templated stages repeated per arm and seed.",
+      "enum": [
+       "campaigns",
+       "stages"
+      ],
+      "title": "Mode",
+      "type": "string"
+     },
+     "predecessors": {
+      "maxProperties": 16,
+      "patternProperties": {
+       "^[a-z][a-z0-9_-]{0,31}$": {
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+       }
+      },
+      "title": "Predecessors",
+      "type": "object"
+     },
+     "seeds": {
+      "items": {
+       "type": "integer"
+      },
+      "maxItems": 256,
+      "title": "Seeds",
+      "type": "array"
+     },
+     "template": {
+      "additionalProperties": true,
+      "description": "A version 2 campaign spec whose strings may hold {arm}, {seed}, {wave_label} and arm parameter placeholders. Write {{name}} for a literal {name}.",
+      "title": "Template",
+      "type": "object"
+     },
+     "wave_budget_ceiling": {
+      "anyOf": [
+       {
+        "maximum": 1000000.0,
+        "minimum": 0.0,
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Most the campaign caps may add up to, in cents. Not an approval.",
+      "title": "Wave Budget Ceiling"
+     },
+     "wave_label": {
+      "description": "1-64 letters, digits, '.', '_' or '-'; shared by the wave.",
+      "maxLength": 200,
+      "title": "Wave Label",
+      "type": "string"
+     }
+    },
+    "required": [
+     "template",
+     "wave_label",
+     "arms",
+     "seeds"
+    ],
+    "type": "object"
+   },
+   "loop_callable": true,
+   "mcp_input_schema": {
+    "properties": {
+     "arms": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "title": "Arms",
+      "type": "array"
+     },
+     "include_specs": {
+      "default": false,
+      "title": "Include Specs",
+      "type": "boolean"
+     },
+     "mode": {
+      "default": "campaigns",
+      "title": "Mode",
+      "type": "string"
+     },
+     "predecessors": {
+      "anyOf": [
+       {
+        "additionalProperties": {
+         "type": "string"
+        },
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Predecessors"
+     },
+     "seeds": {
+      "items": {
+       "type": "integer"
+      },
+      "title": "Seeds",
+      "type": "array"
+     },
+     "template": {
+      "additionalProperties": true,
+      "title": "Template",
+      "type": "object"
+     },
+     "wave_budget_ceiling": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Wave Budget Ceiling"
+     },
+     "wave_label": {
+      "title": "Wave Label",
+      "type": "string"
+     }
+    },
+    "required": [
+     "template",
+     "wave_label",
+     "arms",
+     "seeds"
+    ],
+    "title": "tessera_expand_campaign_waveArguments",
+    "type": "object"
+   },
+   "mcp_scope": "campaign:submit",
+   "mcp_tool": "tessera_expand_campaign_wave",
+   "method": "POST",
+   "module": "platform",
+   "mutates": false,
+   "name": "tessera_expand_campaign_wave",
+   "output_schema": {
+    "additionalProperties": true,
+    "title": "Response Expand Campaign Wave Projects  Project Id  Campaign Waves Expand Post",
+    "type": "object"
+   },
+   "path": "/projects/{project_id}/campaign-waves/expand",
+   "permission": "read",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found"
    ],
    "side_effects": null,
    "subtask_inheritable": true
@@ -29027,6 +29943,64 @@
       "title": "BuildSpec",
       "type": "object"
      },
+     "CampaignMetadata": {
+      "additionalProperties": false,
+      "description": "Descriptive labels of a campaign: which wave it belongs to and which arm and seed it is.\n\nLabels only. No check, approval, placement or budget rule reads them, so\n``wave_budget_ceiling`` (cents) states what the submitter asked the wave to stay within; it\nis not an approval and does not bind one campaign's cap. They are part of the spec digest.",
+      "properties": {
+       "arm": {
+        "anyOf": [
+         {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Arm"
+       },
+       "seed": {
+        "anyOf": [
+         {
+          "maximum": 9.223372036854776e+18,
+          "minimum": 0.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Seed"
+       },
+       "wave_budget_ceiling": {
+        "anyOf": [
+         {
+          "maximum": 1000000.0,
+          "minimum": 0.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Wave Budget Ceiling"
+       },
+       "wave_label": {
+        "anyOf": [
+         {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Wave Label"
+       }
+      },
+      "title": "CampaignMetadata",
+      "type": "object"
+     },
      "CampaignSpec": {
       "additionalProperties": false,
       "description": "Spec version 1: unchanged shape and digests (ADR 0038).",
@@ -29184,6 +30158,16 @@
          }
         ],
         "title": "Max Parallel Stages"
+       },
+       "metadata": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/CampaignMetadata"
+         },
+         {
+          "type": "null"
+         }
+        ]
        },
        "module_digest": {
         "anyOf": [
@@ -32061,6 +33045,68 @@
       "title": "BuildSpec",
       "type": "object"
      },
+     "CampaignMetadata": {
+      "additionalProperties": false,
+      "description": "Descriptive labels of a campaign: which wave it belongs to and which arm and seed it is.\n\nLabels only. No check, approval, placement or budget rule reads them, so\n``wave_budget_ceiling`` (cents) states what the submitter asked the wave to stay within; it\nis not an approval and does not bind one campaign's cap. They are part of the spec digest.",
+      "properties": {
+       "arm": {
+        "anyOf": [
+         {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Arm"
+       },
+       "seed": {
+        "anyOf": [
+         {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Seed"
+       },
+       "wave_budget_ceiling": {
+        "anyOf": [
+         {
+          "maximum": 1000000,
+          "minimum": 0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Wave Budget Ceiling"
+       },
+       "wave_label": {
+        "anyOf": [
+         {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Wave Label"
+       }
+      },
+      "title": "CampaignMetadata",
+      "type": "object"
+     },
      "CampaignSpec": {
       "additionalProperties": false,
       "description": "Spec version 1: unchanged shape and digests (ADR 0038).",
@@ -32223,6 +33269,17 @@
         ],
         "default": null,
         "title": "Max Parallel Stages"
+       },
+       "metadata": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/CampaignMetadata"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null
        },
        "module_digest": {
         "anyOf": [
@@ -35038,6 +36095,123 @@
    "idempotent": true,
    "input_schema": {
     "properties": {
+     "body": {
+      "$ref": "#/$defs/ExpandWave"
+     },
+     "project_id": {
+      "title": "Project Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "project_id",
+     "body"
+    ],
+    "type": "object"
+   },
+   "loop_callable": false,
+   "mcp_input_schema": {
+    "properties": {
+     "arms": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "title": "Arms",
+      "type": "array"
+     },
+     "idempotency_key": {
+      "title": "Idempotency Key",
+      "type": "string"
+     },
+     "mode": {
+      "default": "campaigns",
+      "title": "Mode",
+      "type": "string"
+     },
+     "predecessors": {
+      "anyOf": [
+       {
+        "additionalProperties": {
+         "type": "string"
+        },
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Predecessors"
+     },
+     "seeds": {
+      "items": {
+       "type": "integer"
+      },
+      "title": "Seeds",
+      "type": "array"
+     },
+     "template": {
+      "additionalProperties": true,
+      "title": "Template",
+      "type": "object"
+     },
+     "wave_budget_ceiling": {
+      "anyOf": [
+       {
+        "type": "integer"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Wave Budget Ceiling"
+     },
+     "wave_label": {
+      "title": "Wave Label",
+      "type": "string"
+     }
+    },
+    "required": [
+     "template",
+     "wave_label",
+     "arms",
+     "seeds",
+     "idempotency_key"
+    ],
+    "title": "tessera_submit_campaign_waveArguments",
+    "type": "object"
+   },
+   "mcp_scope": "campaign:submit",
+   "mcp_tool": "tessera_submit_campaign_wave",
+   "method": "POST",
+   "module": "platform",
+   "mutates": true,
+   "name": "tessera_submit_campaign_wave",
+   "output_schema": {},
+   "path": "/projects/{project_id}/campaign-waves",
+   "permission": "propose",
+   "preview_commit": false,
+   "refusal_codes": [
+    "forbidden",
+    "invalid",
+    "invalid_request",
+    "not_found"
+   ],
+   "side_effects": null,
+   "subtask_inheritable": true
+  },
+  {
+   "aliases": [],
+   "as_of_cursor": "none",
+   "available": true,
+   "cost_class": "free",
+   "data_class_out": "private_derived",
+   "idempotency_key_required": true,
+   "idempotent": true,
+   "input_schema": {
+    "properties": {
      "approval_id": {
       "title": "Approval Id",
       "type": "string"
@@ -35854,6 +37028,64 @@
       "title": "BuildSpec",
       "type": "object"
      },
+     "CampaignMetadata": {
+      "additionalProperties": false,
+      "description": "Descriptive labels of a campaign: which wave it belongs to and which arm and seed it is.\n\nLabels only. No check, approval, placement or budget rule reads them, so\n``wave_budget_ceiling`` (cents) states what the submitter asked the wave to stay within; it\nis not an approval and does not bind one campaign's cap. They are part of the spec digest.",
+      "properties": {
+       "arm": {
+        "anyOf": [
+         {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Arm"
+       },
+       "seed": {
+        "anyOf": [
+         {
+          "maximum": 9.223372036854776e+18,
+          "minimum": 0.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Seed"
+       },
+       "wave_budget_ceiling": {
+        "anyOf": [
+         {
+          "maximum": 1000000.0,
+          "minimum": 0.0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Wave Budget Ceiling"
+       },
+       "wave_label": {
+        "anyOf": [
+         {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "title": "Wave Label"
+       }
+      },
+      "title": "CampaignMetadata",
+      "type": "object"
+     },
      "CampaignSpec": {
       "additionalProperties": false,
       "description": "Spec version 1: unchanged shape and digests (ADR 0038).",
@@ -36011,6 +37243,16 @@
          }
         ],
         "title": "Max Parallel Stages"
+       },
+       "metadata": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/CampaignMetadata"
+         },
+         {
+          "type": "null"
+         }
+        ]
        },
        "module_digest": {
         "anyOf": [
@@ -38888,6 +40130,68 @@
       "title": "BuildSpec",
       "type": "object"
      },
+     "CampaignMetadata": {
+      "additionalProperties": false,
+      "description": "Descriptive labels of a campaign: which wave it belongs to and which arm and seed it is.\n\nLabels only. No check, approval, placement or budget rule reads them, so\n``wave_budget_ceiling`` (cents) states what the submitter asked the wave to stay within; it\nis not an approval and does not bind one campaign's cap. They are part of the spec digest.",
+      "properties": {
+       "arm": {
+        "anyOf": [
+         {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Arm"
+       },
+       "seed": {
+        "anyOf": [
+         {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Seed"
+       },
+       "wave_budget_ceiling": {
+        "anyOf": [
+         {
+          "maximum": 1000000,
+          "minimum": 0,
+          "type": "integer"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Wave Budget Ceiling"
+       },
+       "wave_label": {
+        "anyOf": [
+         {
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null,
+        "title": "Wave Label"
+       }
+      },
+      "title": "CampaignMetadata",
+      "type": "object"
+     },
      "CampaignSpec": {
       "additionalProperties": false,
       "description": "Spec version 1: unchanged shape and digests (ADR 0038).",
@@ -39050,6 +40354,17 @@
         ],
         "default": null,
         "title": "Max Parallel Stages"
+       },
+       "metadata": {
+        "anyOf": [
+         {
+          "$ref": "#/$defs/CampaignMetadata"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "default": null
        },
        "module_digest": {
         "anyOf": [

@@ -11,6 +11,12 @@ from dataclasses import asdict
 from typing import Any
 
 from .approval_trust import decision_provenance, require_decision_actor
+from .input_limits import (
+    ABSOLUTE_MAX_INLINE_SNAPSHOT_BYTES,
+    ENV_MAX_INLINE_SNAPSHOT,
+    inline_limit_note,
+    operator_input_limits,
+)
 from .store import (
     Conflict,
     Forbidden,
@@ -23,7 +29,8 @@ from .store import (
 )
 from .workspace import CapturedWorkspace, inventory_digest
 
-MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
+# Bytes one inline snapshot may hold: 16 MiB unless TESSERA_MAX_INLINE_SNAPSHOT_BYTES raises it.
+MAX_SNAPSHOT_BYTES = operator_input_limits().max_inline_snapshot_bytes
 MAX_SNAPSHOT_FILES = 1000
 
 
@@ -45,6 +52,11 @@ def create_snapshot_schema(connection: sqlite3.Connection) -> None:
         PRIMARY KEY (snapshot_id, relative_path)
         )"""
     )
+
+
+def _manifest_digest(manifest: dict[str, Any]) -> str:
+    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def _validate_capture(capture: CapturedWorkspace, expected_digest: str) -> dict[str, Any]:
@@ -86,7 +98,9 @@ def _validate_capture(capture: CapturedWorkspace, expected_digest: str) -> dict[
             raise StoreError("Snapshot bytes or provenance do not match the inventory.")
         total += len(payload)
         if total > MAX_SNAPSHOT_BYTES:
-            raise StoreError("Snapshot exceeds its byte bound.")
+            raise StoreError(
+                "Snapshot exceeds its byte bound" + inline_limit_note(MAX_SNAPSHOT_BYTES) + "."
+            )
     if total != inventory.total_bytes:
         raise StoreError("Snapshot total does not match the inventory.")
     manifest = asdict(inventory)
@@ -223,6 +237,8 @@ class SnapshotStore(Store):
         max_manifest = 4 * 1024 * 1024 if chunked else 1024 * 1024
         max_files = 10_000 if chunked else MAX_SNAPSHOT_FILES
         max_bytes = 2 * 1024**3 if chunked else MAX_SNAPSHOT_BYTES
+        # Retained under a higher limit than this process has: say so, not "integrity failed".
+        over_limit = False
         try:
             if not isinstance(encoded, str) or len(encoded.encode()) > max_manifest:
                 raise ValueError("manifest size")
@@ -236,9 +252,15 @@ class SnapshotStore(Store):
                 or not isinstance(manifest["exclusions"], list)
                 or len(manifest["exclusions"]) > 10000
                 or type(manifest["total_bytes"]) is not int
-                or not 0 <= manifest["total_bytes"] <= max_bytes
             ):
                 raise ValueError("manifest structure")
+            if not 0 <= manifest["total_bytes"] <= max_bytes:
+                over_limit = (
+                    not chunked
+                    and max_bytes < manifest["total_bytes"] <= ABSOLUTE_MAX_INLINE_SNAPSHOT_BYTES
+                    and _manifest_digest(manifest) == response["digest"]
+                )
+                raise ValueError("manifest size")
             paths = set()
             total = 0
             for entry in manifest["entries"]:
@@ -266,10 +288,14 @@ class SnapshotStore(Store):
                     or not all(isinstance(value, str) for value in exclusion.values())
                 ):
                     raise ValueError("manifest exclusion")
-            canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
-            if hashlib.sha256(canonical.encode()).hexdigest() != response["digest"]:
+            if _manifest_digest(manifest) != response["digest"]:
                 raise ValueError("manifest digest")
         except (ValueError, TypeError, KeyError, RecursionError):
+            if over_limit:
+                raise Conflict(
+                    f"Snapshot is larger than the inline limit in force ({max_bytes} bytes); "
+                    f"raise {ENV_MAX_INLINE_SNAPSHOT} to read it."
+                ) from None
             raise Conflict("Snapshot manifest integrity check failed.") from None
         response["manifest"] = manifest
         response["transfer_authorized"] = False

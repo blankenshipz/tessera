@@ -1,4 +1,4 @@
-# Tessera local macOS alpha quickstart
+# Tessera local alpha quickstart
 
 Use this path to preserve the question, method and evidence behind your next research
 decision, rather than reconstructing them from chat and result folders. This is
@@ -17,8 +17,9 @@ agent run or a scientifically validated conclusion.
 
 ## Prerequisites and setup
 
-On macOS, install Python 3.11+, [uv](https://docs.astral.sh/uv/getting-started/installation/),
-Node 22.12.0+, and npm. The Python control service and Electron desktop are
+Install Python 3.11+, [uv](https://docs.astral.sh/uv/getting-started/installation/),
+Node 22.12.0+, and npm. These steps work on macOS and Linux; only secret enrollment through the
+Keychain needs macOS. The Python control service and Electron desktop are
 separate installs. From a trusted Tessera checkout:
 
 ```sh

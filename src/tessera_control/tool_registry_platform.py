@@ -79,6 +79,10 @@ LOOP_CALLABLE_TOOLS = frozenset(
         "tessera_list_campaigns",
         "tessera_get_campaign_receipt",
         "tessera_campaign_report",
+        # Compact results: one campaign, a whole labelled wave, and arm-against-arm deltas
+        "tessera_campaign_results",
+        "tessera_campaign_wave_results",
+        "tessera_campaign_comparison",
         "tessera_campaign_outputs",
         "tessera_campaign_gate_decisions",
         "tessera_campaign_budget",
@@ -89,6 +93,11 @@ LOOP_CALLABLE_TOOLS = frozenset(
         "tessera_list_snapshots",
         "tessera_get_snapshot",
         "tessera_validate_campaign_spec",
+        # Dry run only. ``tessera_submit_campaign_wave`` is deliberately not here: the agent
+        # host charges its compute and concurrency caps on ``tessera_submit_campaign`` alone, so
+        # a loop-callable wave submit would skip them. A run submits the expanded specs one by
+        # one until the host's policy and preview/commit cover a wave.
+        "tessera_expand_campaign_wave",
         "tessera_list_approval_delegations",
         "tessera_get_approval_delegation",
         # campaign:logs: recorded attempt diagnostics (status, exit code, failure class); the

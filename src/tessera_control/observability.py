@@ -529,6 +529,9 @@ class OperatorObservabilityStore(Store):
             attempt_ledger = attempt_ledger_alerts.health_section(connection, actor["org_id"])
             if attempt_ledger["open_refusal_count"]:
                 alerts.append({"code": attempt_ledger_alerts.HEALTH_ALERT, "severity": "warning"})
+            from . import storage_refs_health
+
+            alerts.extend(storage_refs_health.alerts(connection, actor["org_id"]))
             return {
                 "projection_at": utc_now(),
                 "alerts": alerts,

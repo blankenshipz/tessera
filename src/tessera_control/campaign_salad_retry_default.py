@@ -21,6 +21,14 @@ values kept, never applied to a stored spec, skipped where the stage would not v
 Each key is tried on its own, infrastructure retries first, so one that does not fit never
 removes the other.
 
+``retry.max_class_fallbacks`` follows the same pattern for a stage that lists Salad
+``alternate_profiles``. The provider refuses such a stage at a bound of 0 (nothing could ever
+reach the alternates), so leaving it unset was always a 409; it now gets
+``ALTERNATES_DEFAULT_CLASS_FALLBACKS`` (1, one move, whatever the length of the list: each move
+adds a hold). It is tried before the optional defaults above, because the stage cannot be
+submitted without it. An explicit 0 is kept and still refused. No spec that was ever stored is
+affected: every stored spec with alternates already states its bound.
+
 "Unset" is read from the parsed request's ``model_fields_set``. ``RetryPolicy`` serializes a
 value equal to its model default as absent (digests of older specs hold), so a route that dumps
 its body and lets the store re-parse the dump would turn an explicit 0 into "unset" and default
@@ -45,6 +53,8 @@ SALAD_FALLBACK_INFRA_RETRIES = 2
 # ADR 0270: with the model default of 2 reallocation retries this makes a startup pool of 4
 # fresh attempts; the attempt-number cap of 5 per stage still binds.
 SALAD_DEFAULT_STARTUP_RETRIES = 2
+ALTERNATES_DEFAULT_CLASS_FALLBACKS = 1
+_CLASS_FALLBACKS = "max_class_fallbacks"
 _DEFAULTS = (
     ("infra_retries", SALAD_DEFAULT_INFRA_RETRIES),
     ("startup_retries", SALAD_DEFAULT_STARTUP_RETRIES),
@@ -63,9 +73,8 @@ def may_run_on_salad(stage: Any) -> bool:
     )
 
 
-def _profile_names(stage: Any) -> set[str]:
-    """Every Salad operator profile the stage names (v1 block, v2 candidate config or an adapter
-    request), primary and alternates."""
+def _salad_configs(stage: Any) -> list[dict[str, Any]]:
+    """Each Salad config of the stage: its v1 block, v2 candidate configs or adapter requests."""
     configs: list[Any] = []
     salad = getattr(stage, "salad", None)
     if salad is not None:
@@ -75,12 +84,18 @@ def _profile_names(stage: Any) -> set[str]:
     for item in getattr(stage, "alternate_providers", None) or ():
         if getattr(item, "provider", None) == SALAD_PROVIDER:
             configs.append(item.provider_config)
+    found = [config for config in configs if isinstance(config, dict)]
+    return [c["adapt"] if isinstance(c.get("adapt"), dict) else c for c in found]
+
+
+def lists_alternate_profiles(stage: Any) -> bool:
+    return any(config.get("alternate_profiles") for config in _salad_configs(stage))
+
+
+def _profile_names(stage: Any) -> set[str]:
+    """Every Salad operator profile the stage names, primary and alternates."""
     names: set[str] = set()
-    for config in configs:
-        if not isinstance(config, dict):
-            continue
-        if isinstance(config.get("adapt"), dict):
-            config = config["adapt"]
+    for config in _salad_configs(stage):
         if isinstance(config.get("profile"), str):
             names.add(config["profile"])
         names.update(n for n in config.get("alternate_profiles") or () if isinstance(n, str))
@@ -132,14 +147,19 @@ def _unset(stage: Any, name: str = "infra_retries") -> bool:
 
 def with_salad_infra_retry_default(spec: Any, profiles: Any = None) -> Any:
     """``spec`` with ``retry.infra_retries`` (ADR 0215) and ``retry.startup_retries`` (ADR 0270)
-    set to the Salad defaults on each Salad stage that left them unset and validates with them;
-    ``spec`` itself when nothing changes.
+    set to the Salad defaults on each Salad stage that left them unset and validates with them,
+    and ``retry.max_class_fallbacks`` on each that lists alternate profiles; ``spec`` itself
+    when nothing changes.
 
     Only for a freshly submitted spec (parsed from the request body, so ``model_fields_set``
     says what the author wrote), never for a stored spec or a re-run derived from one."""
     # Decided on the submitted spec only: a round trip through the dump drops an explicit 0
     # (it serializes as absent), so it must never be re-read from ``current``.
     targets = [
+        (index, _CLASS_FALLBACKS, ALTERNATES_DEFAULT_CLASS_FALLBACKS)
+        for index, stage in enumerate(spec.stages)
+        if lists_alternate_profiles(stage) and _unset(stage, _CLASS_FALLBACKS)
+    ] + [
         (index, name, value)
         for name, value in _DEFAULTS
         for index, stage in enumerate(spec.stages)
@@ -221,9 +241,14 @@ def author_spec_json(spec: Any) -> dict[str, Any]:
     for index, stage in enumerate(getattr(spec, "stages", None) or ()):
         if not may_run_on_salad(stage) or "retry" not in stage.model_fields_set:
             continue
+        names = [name for name, _ in _DEFAULTS]
+        if lists_alternate_profiles(stage):
+            # Only here: for any other stage the key would change the digest of a request that
+            # was accepted without it, and so break the replay of its idempotency key.
+            names.append(_CLASS_FALLBACKS)
         written = {
             name: getattr(stage.retry, name)
-            for name, _ in _DEFAULTS
+            for name in names
             if name in stage.retry.model_fields_set
         }
         if written:
@@ -244,10 +269,12 @@ def request_payload(body: Any, **dump: Any) -> dict[str, Any]:
 
 
 __all__ = [
+    "ALTERNATES_DEFAULT_CLASS_FALLBACKS",
     "SALAD_DEFAULT_INFRA_RETRIES",
     "SALAD_FALLBACK_INFRA_RETRIES",
     "SALAD_DEFAULT_STARTUP_RETRIES",
     "author_spec_json",
+    "lists_alternate_profiles",
     "may_run_on_salad",
     "request_payload",
     "with_salad_infra_retry_default",

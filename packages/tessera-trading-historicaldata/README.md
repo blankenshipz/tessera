@@ -46,6 +46,35 @@ security `price_entity_unindexed` (rebuild the index).
 > time (for example `lifecycle.delisted_at` and the security master), never from names. The download link, keys and purchased files belong in
 the private deployment, never here.
 
+**Provisional stamps.** A settled split is not known until 90 days after its ex-date, so a
+strict replay sees the raw price fall with no split. Beside each settled `split`, `dividend`,
+`dividend_type`, `volume` and `vwap` row there is now a `<field>.provisional` row: same value,
+`known_at` = the bar close, and a `basis` attribute. `provisional_observed` means the file was
+downloaded within 36 hours of the close; `provisional_backfilled` means today's value is only
+*assumed* to be what was shown then. Settled rows are unchanged. Say which one a study reads.
+
+**Coverage.** The vendor's data starts on 2003-10-01. Both connectors declare it as
+`coverage_start`, and a file with an earlier row is refused. A backbone cut at 2004 therefore
+has only about 15 months of history behind it: too little for a long trailing window.
+
+**Returns and audit** (pure functions; no log is written):
+
+* `total_return(prev_close, close, split, dividend, dividend_type)` is
+  `(close * share_multiplier + dividend) / prev_close - 1`; `gross_return` omits the `- 1`. A
+  split is `from:to`, so `1:3` triples the shares. It refuses (`ReturnRefused`) `ADJ:UNKNOWN`,
+  a `CUR:XXX` dividend and a dividend at or above the prior close. The value of shares received
+  in a spin-off is not in the vendor's row and is not included.
+* `event_factor` and `audit_factor` reproduce the vendor's adjustment for auditing only. They
+  differ from the return on dividend days by design.
+* `audit_corporate_actions(price_days(rows))` compares each day's events with the factor implied
+  by `adj_close`; `row_exclusion_declaration` turns the result into the stage's declaration.
+  `adj_*` is an audit oracle here, never a feature.
+  Both `adj_close` values of a pair must come from one download. A log keeps the first download
+  time of an unchanged value, so a day added by a later ingest is `ca_basis_mixed` there; to audit
+  it, pass the rows the connector reads from the one newest file.
+* `require_label_freezable` lets a label younger than 90 days be frozen only when that name and
+  day were checked and gave no finding.
+
 Design and verification notes: `DESIGN.md` (this package).
 
 ## Archive status (read-only)

@@ -170,9 +170,113 @@ The stage has a `code` block (`input`, `snapshot_digest`, `code_digest`, `approv
 and each attempt a `code_transfer` block. `granted: true` means the grant event exists; it does
 not by itself show the worker fetched and ran the code.
 
+## 7. Hosted agents (ADR 0256)
+
+Runs named agents that wake on events or a schedule, work within caps you set, and submit campaigns
+for approval. What they are and may do: [hosted agents](../hosted-agents.md).
+
+**Turn it on.** Follow [the agent platform guide](../../deploy/remote-agent-platform/README.md#talking-to-the-agents):
+
+1. Write a profile and a policy for each agent in `/etc/tessera/agents`, root-owned.
+2. Write this release's manifest there, as root:
+   `tessera mcp manifest --agent-view --out /etc/tessera/agents/platform-agent-manifest.json`.
+3. Bind the agent's name to the host's principal with `tessera agent host`.
+4. With no campaign running: `systemctl enable --now tessera-agents.service`.
+5. Enable `tessera-renew-agents.timer`, or the host's credential expires within 24 hours.
+
+To try it without a model or cost, use `"provider": "scripted"` in the profile.
+
+**Check it is in use:**
+
+```
+systemctl status tessera-agents.service
+tessera agent list --owner-header "$HEADER" --project-id "$PROJECT" --control-url "$CONTROL"
+tessera agent log AGENT --owner-header "$HEADER" --project-id "$PROJECT" --control-url "$CONTROL"
+```
+
+The list shows a recent report for each agent, and the log shows a run after the first wake. A
+service that exits 78 printed the reason as `start refused (<code>)`.
+
+## 8. Delegated approver (v0.153.0)
+
+Asks for approvals of campaigns that fit a delegation you signed. The platform still decides each
+one. What it asks for: [delegated approver](../delegated-approver.md).
+
+**Turn it on.** In short; the exact commands are in the section "The delegated approver" of
+[the agent platform guide](../../deploy/remote-agent-platform/README.md) shipped with v0.153.0:
+
+1. Sign the delegation, and name its id in the agent's policy.
+2. Enroll a separate agent credential that cannot submit.
+3. Bind the approver's name to that credential's principal:
+   `tessera agent host delegated-approver --principal-id APPROVER_PRINCIPAL_ID --reason "approver"`.
+4. Write `/etc/tessera/approver/approver.json`.
+5. Create the `tessera-approver` system user, run `check` and `once --dry-run` as that user, then
+   enable `tessera-approver.service`.
+
+**Check it is in use:**
+
+```
+curl -s -H "$(cat "$HEADER")" "$CONTROL/projects/$PROJECT/unattended-authority"
+```
+
+The delegation is listed under `may_run_unattended`, and the approver is shown as healthy. If a
+delegation is missing there, its campaigns still wait for you.
+
+## 9. More than four Salad routes at once (v0.153.0)
+
+Needs the control database in WAL mode and a shared request count. Follow
+[Salad width](salad-width.md).
+
+**Check it is in use:** `tessera status` shows the width you set as `Cloud width`, and
+`tessera deploy-check` passes `startup.route_width`, `startup.width_journal_mode` and
+`startup.request_budget`.
+
+## 10. Scheduled stage-output placement
+
+Copies succeeded stage outputs to your private bucket profile once an hour and reads each copy
+back. It never deletes local files, so it does not free disk space.
+
+**Before you turn it on:** the first placed output makes every later backup use backup format 3.
+Retention must be able to read that format, or it stops counting those backups as restorable.
+**In v0.153.0, leave the timer off on a live host unless the release notes say that retention reads
+backup format 3.** The same applies to placing outputs by hand.
+
+**Turn it on:**
+
+1. Configure an `artifact_large` bucket profile ([platform storage](../platform-storage.md#configure-bucket-profiles)).
+2. Test the bucket: `tessera storage preflight --state-dir STATE --profile ID`.
+3. Preview: `tessera storage place-stage-outputs --state-dir STATE --dry-run`.
+4. Create `/etc/tessera/stage-output-placement.admitted` and enable
+   `tessera-stage-output-placement.timer` (both unit files ship with v0.153.0).
+
+**Check it is in use:** `tessera storage stage-outputs --state-dir STATE` shows the status of each
+output, and `STATE/storage-placement/receipts/` has a receipt per run. If no bucket profile is set,
+the run prints `configured: false`, does nothing and writes no receipt. Licensed outputs stay local. Outputs uploaded in chunks are not placed yet and are reported as
+`local_corrupt`, although nothing is damaged.
+
+## 11. Scheduled backups (ADR 0285)
+
+`tessera serve` can back up the control database by itself. It is off by default.
+
+**Turn it on:** set a `backup_root` and `"scheduled_backup": true` in the retention policy, as shown
+in [scheduled backups](../recovery.md#scheduled-backups-retention-and-disk-guard), then restart
+control. Keep `backup_root` on another disk if you can. This also turns on the pruning of old
+backups by the rules in the same file.
+
+**Check it is in use:** a `backup-auto-...` directory appears in `backup_root` after the first
+interval, and disk space is reported by:
+
+```
+curl -s -H "$(cat "$HEADER")" "$CONTROL/operator/health"
+```
+
+These backups do not include the owner header, operator secrets or the research `data_root`.
+
 ## Order after a deploy
 
 1. Restart control with the flags in sections 2 and 4 (and 1 if you had disabled the scanner).
 2. `systemctl daemon-reload`, restart the poller (section 3), then admit and start the runner (4).
 3. Register the Salad profile if you have not (5).
-4. Run each check above and keep the output as your record that the feature is in use.
+4. Start the optional services you use: hosted agents (7), then the approver (8). Sections 9 to 11
+   are configuration changes; make them one at a time.
+5. Run each check above and keep the output as your record that the feature is in use.

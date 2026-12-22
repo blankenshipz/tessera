@@ -16,7 +16,10 @@ together with the times that make it point-in-time safe:
   without rewriting a byte of it.
 
 The log file is JSON Lines with a sha256 hash chain, so an edited or deleted line is detected
-when the log is opened. Corrections append; nothing is ever overwritten.
+when the log is opened. Corrections append; nothing is ever overwritten. A failed append is
+cut back to the size before it. A last line that a killed writer left without its newline is
+repaired by the next holder of the writer lock and never by a reader; any other damage is
+``LogTampered``.
 
 ``as_of(T)`` returns exactly what was knowable at ``T``: for every key, the latest release
 with ``known_at <= T`` (optionally also ``recorded_at <= R``), with ``superseded_at`` computed
@@ -36,13 +39,15 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import logging
 import math
 import os
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
 from typing import Any, Literal
 
@@ -53,18 +58,24 @@ CUT_VERSION = "tessera-dated-rows-v1"
 CUT_MANIFEST = "dated-rows.json"
 CUT_ROWS = "dated-rows.jsonl"
 GENESIS = "0" * 64
+# On a row stored later than its source time: the time the source itself gave (keep_source).
+SOURCE_TIME_ATTRIBUTE = "source_known_at"
+_logger = logging.getLogger(__name__)
 
 UTC_TIME_PATTERN = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?Z$"
 _UTC_TIME_RE = re.compile(UTC_TIME_PATTERN)
 _AS_OF_RE = re.compile(AVAILABLE_AT_PATTERN)
-_KEY_TEXT_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,256}$")
-_DIMENSION_RE = re.compile(r"^[^\x00-\x1f\x7f]{0,256}$")
+# The public row limits. Connectors import these instead of repeating the numbers.
+MAX_KEY_TEXT = 256  # ``entity``, ``field`` and ``dimension``, each
+MAX_ATTRIBUTES = 16
+MAX_ATTRIBUTE_NAME = 64
+MAX_ATTRIBUTE_TEXT = 256
+MAX_VALUE_TEXT = 4096
+_KEY_TEXT_RE = re.compile(rf"^[^\x00-\x1f\x7f]{{1,{MAX_KEY_TEXT}}}$")
+_DIMENSION_RE = re.compile(rf"^[^\x00-\x1f\x7f]{{0,{MAX_KEY_TEXT}}}$")
 _SOURCE_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$")
 _DIGEST_RE = re.compile(r"^[a-f0-9]{64}$")
 _LABEL_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
-MAX_ATTRIBUTES = 16
-MAX_ATTRIBUTE_TEXT = 256
-MAX_VALUE_TEXT = 4096
 
 Value = str | int | float | bool | None
 Key = tuple[str, str, str, str]
@@ -74,8 +85,78 @@ class DatedRowError(ValueError):
     """A row, log line or cut that breaks the dated-row contract."""
 
 
+class InvalidRow(DatedRowError):  # noqa: N818 - names the condition
+    """One observation of a batch breaks the row contract; the message says which one.
+
+    It gives the row's 1-based place, its key and the problem with actual and allowed lengths,
+    never the value. ``describe`` renders it again with ``clean`` applied to each text before
+    it is shortened, so a caller can redact a secret that shortening would otherwise split."""
+
+    def __init__(self, problem: str, obs: Any, index: int, total: int):
+        self.problem, self.obs, self.index, self.total = problem, obs, index, total
+        super().__init__(self.describe())
+
+    def describe(self, clean: Callable[[str], str] = str) -> str:
+        label = row_label(self.obs, self.index, self.total, clean=clean)
+        return f"{label}: {clean(self.problem)}"
+
+
+def row_label(
+    obs: Any, index: int, total: int | None = None, *, clean: Callable[[str], str] = str
+) -> str:
+    """``row 3 of 10 (1-based; entity='a', field='b', ...)``, long key parts shortened."""
+
+    def shown(value: Any) -> str:
+        text = clean(str(value))
+        return repr(text) if len(text) <= 80 else f"{text[:80]!r}... ({len(text)} characters)"
+
+    parts = ("entity", "field", "dimension", "event_time")
+    key = ", ".join(f"{name}={shown(getattr(obs, name))}" for name in parts)
+    return f"row {index}{'' if total is None else f' of {total}'} (1-based; {key})"
+
+
 class LogTampered(DatedRowError):  # noqa: N818 - names the condition
     """The log's hash chain does not verify: a line was edited, removed or reordered."""
+
+
+class AppendRollbackFailed(DatedRowError):  # noqa: N818 - names the condition
+    """An append failed and the file could not be confirmed back at its size before it."""
+
+
+def append_or_rollback(fd: int, data: bytes) -> None:
+    """Append ``data`` to ``fd`` and fsync. On any failure cut the file back to its size
+    before the append, fsync, confirm the size and re-raise. The caller holds the file's
+    writer lock, so nobody else's bytes can be cut."""
+    before = os.fstat(fd).st_size
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view) :]
+        os.fsync(fd)
+    except BaseException as failure:
+        try:
+            os.ftruncate(fd, before)
+            os.fsync(fd)
+            after = os.fstat(fd).st_size
+        except OSError as rollback:
+            raise AppendRollbackFailed(
+                f"the append failed ({type(failure).__name__}) and so did its rollback "
+                f"({type(rollback).__name__}); the file may hold part of the batch"
+            ) from failure
+        if after != before:
+            raise AppendRollbackFailed(
+                f"the append failed ({type(failure).__name__}) and the file is {after} bytes, "
+                f"not the {before} it had before"
+            ) from failure
+        raise
+
+
+def _fsync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def parse_utc(value: str, *, name: str = "time") -> datetime:
@@ -107,13 +188,24 @@ def format_utc(instant: datetime) -> str:
 def _check_value(value: Any) -> Value:
     if value is None or isinstance(value, bool | int | str):
         if isinstance(value, str) and len(value) > MAX_VALUE_TEXT:
-            raise DatedRowError("value text is too long")
+            raise DatedRowError(
+                f"value text is too long: {len(value)} characters, at most {MAX_VALUE_TEXT}"
+            )
         return value
     if isinstance(value, float):
         if not math.isfinite(value):
             raise DatedRowError("value must be finite")
         return value
     raise DatedRowError("value must be a JSON scalar (string, number, boolean or null)")
+
+
+def _text_problem(text: Any, maximum: int) -> str:
+    """Why a text failed its pattern: its type, its length or a control character."""
+    if not isinstance(text, str):
+        return f"it is {type(text).__name__}, not text"
+    if not text or len(text) > maximum:
+        return f"it has {len(text)} characters, at most {maximum} allowed"
+    return "it holds a control character"
 
 
 def same_value(a: Value, b: Value) -> bool:
@@ -150,9 +242,15 @@ class DatedRow:
         for name in ("entity", "field"):
             text = getattr(self, name)
             if not isinstance(text, str) or not _KEY_TEXT_RE.match(text):
-                raise DatedRowError(f"{name} must be 1-256 printable characters")
+                raise DatedRowError(
+                    f"{name} must be 1-{MAX_KEY_TEXT} printable characters: "
+                    + _text_problem(text, MAX_KEY_TEXT)
+                )
         if not isinstance(self.dimension, str) or not _DIMENSION_RE.match(self.dimension):
-            raise DatedRowError("dimension must be at most 256 printable characters")
+            raise DatedRowError(
+                f"dimension must be at most {MAX_KEY_TEXT} printable characters: "
+                + _text_problem(self.dimension, MAX_KEY_TEXT)
+            )
         parse_utc(self.event_time, name="event_time")
         known = parse_utc(self.known_at, name="known_at")
         recorded = parse_utc(self.recorded_at, name="recorded_at")
@@ -243,15 +341,24 @@ class DatedRow:
 
 def _check_attributes(attributes: Any) -> None:
     if not isinstance(attributes, tuple) or len(attributes) > MAX_ATTRIBUTES:
-        raise DatedRowError(f"attributes must be at most {MAX_ATTRIBUTES} pairs")
+        count = f": there are {len(attributes)}" if isinstance(attributes, tuple) else ""
+        raise DatedRowError(f"attributes must be at most {MAX_ATTRIBUTES} pairs{count}")
     names = [pair[0] for pair in attributes if isinstance(pair, tuple) and len(pair) == 2]
     if len(names) != len(attributes) or names != sorted(set(names)):
         raise DatedRowError("attributes must be unique sorted name/value pairs")
-    for name, text in attributes:
-        if not (isinstance(name, str) and _KEY_TEXT_RE.match(name) and len(name) <= 64):
-            raise DatedRowError("attribute names must be 1-64 printable characters")
+    for place, (name, text) in enumerate(attributes, start=1):
+        if not (
+            isinstance(name, str) and _KEY_TEXT_RE.match(name) and len(name) <= MAX_ATTRIBUTE_NAME
+        ):
+            raise DatedRowError(
+                f"attribute names must be 1-{MAX_ATTRIBUTE_NAME} printable characters: name "
+                f"{place}: {_text_problem(name, MAX_ATTRIBUTE_NAME)}"
+            )
         if not (isinstance(text, str) and len(text) <= MAX_ATTRIBUTE_TEXT):
-            raise DatedRowError("attribute values must be short strings")
+            raise DatedRowError(
+                f"attribute values must be short strings: {name!r}: "
+                + _text_problem(text, MAX_ATTRIBUTE_TEXT)
+            )
 
 
 @dataclass(frozen=True)
@@ -287,6 +394,29 @@ class NewObservation:
         return (self.entity, self.field, self.event_time, self.dimension)
 
 
+def _first_invalid(items: list[NewObservation], recorded_at: str) -> InvalidRow | None:
+    """The first observation, in the caller's order, that could never be a row."""
+    for index, obs in enumerate(items, start=1):
+        try:
+            DatedRow(
+                entity=obs.entity,
+                field=obs.field,
+                event_time=obs.event_time,
+                dimension=obs.dimension,
+                value=obs.value,
+                retracted=obs.retracted,
+                known_at=obs.known_at,
+                recorded_at=recorded_at,
+                release=1,
+                source=obs.source,
+                payload_sha256=obs.payload_sha256,
+                attributes=obs.attributes,
+            )
+        except (DatedRowError, TypeError) as problem:
+            return InvalidRow(str(problem), obs, index, len(items))
+    return None
+
+
 @dataclass
 class AppendResult:
     """What one atomic append did. Incidents name keys, never values."""
@@ -296,8 +426,21 @@ class AppendResult:
     corrections: int = 0
     late_arrivals: list[Key] = field(default_factory=list)
     revised_in_place: list[Key] = field(default_factory=list)
+    # keep_source only: one batch gave a key several values at one source time.
+    same_time_conflicts: list[Key] = field(default_factory=list)
+    # keep_source only: the source's latest value was appended again to stay the visible one.
+    reasserted: list[Key] = field(default_factory=list)
     # The log head the plan was made against; ``write`` refuses a plan for an older head.
     planned_head: str | None = None
+
+
+@dataclass(frozen=True)
+class ReplayedDownload:
+    """An earlier download whose rows are planned now (``DatedRowLog.plan(replayed=...)``)."""
+
+    retrieved_at: str  # the last payload's download time
+    finished_at: str  # when that download's own ingest or validation ended
+    payloads: frozenset[str]  # the sha256 of every payload
 
 
 def _canonical(payload: Any) -> str:
@@ -316,7 +459,13 @@ class DatedRowLog:
     then writes and fsyncs. Writers take an exclusive ``fcntl.flock`` on a sidecar
     ``<name>.lock`` file and reload the log under it, so two processes appending to one file
     serialize instead of breaking the chain (M-8). ``plan`` alone takes no lock; ``write``
-    refuses a plan made against an older head."""
+    refuses a plan made against an older head.
+
+    A last line without its newline is what a killed (or still running) writer leaves.
+    Opening the log never changes the file: an incomplete last line is left out and its size
+    is ``torn_tail_bytes``. ``locked()`` repairs it and records what it did in
+    ``tail_repairs``. A newline-terminated line that does not verify was complete once, so it
+    is damage (``LogTampered``) wherever it is."""
 
     def __init__(self, path: str | os.PathLike[str]):
         self.path = Path(path)
@@ -327,6 +476,8 @@ class DatedRowLog:
         self._max_recorded: datetime | None = None  # kept by _index, not rescanned
         self._encoded: tuple[Any, ...] | None = None  # the last encode, see encode()
         self._lock_depth = 0
+        self.torn_tail_bytes = 0  # an incomplete last line seen, and left alone, by a reader
+        self.tail_repairs: list[dict[str, Any]] = []  # repairs made by this object, in order
         if self.path.exists():
             self._load()
 
@@ -359,18 +510,75 @@ class DatedRowLog:
         """Re-read and re-verify the file (another process may have appended)."""
         self._rows, self._by_key, self._head, self._digests = [], {}, GENESIS, []
         self._max_recorded = None
+        self.torn_tail_bytes = 0
         if self.path.exists():
             self._load()
+
+    def _repair_tail(self, kind: str, start: int, tail: bytes) -> None:
+        """Under the writer lock only: finish or drop a last line that has no newline."""
+        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND)
+        try:
+            if kind == "newline_added":
+                append_or_rollback(fd, b"\n")
+            else:
+                os.ftruncate(fd, start)
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        self.tail_repairs.append(
+            {
+                "kind": kind,
+                "log_head": self._head,
+                "log_size": start + len(tail) + 1 if kind == "newline_added" else start,
+                "tail_bytes": len(tail),
+                "tail_sha256": hashlib.sha256(tail).hexdigest(),
+            }
+        )
+        _logger.warning("dated-row log tail repaired (%s, %d bytes)", kind, len(tail))
+
+    def rows_after(self, head: str) -> list[DatedRow] | None:
+        """The rows appended after ``head``; None when ``head`` is not in the chain."""
+        if head == GENESIS:
+            return list(self._rows)
+        try:
+            return self._rows[self._digests.index(head) + 1 :]
+        except ValueError:
+            return None
+
+    def roll_back_to(self, head: str) -> int:
+        """Drop every line after ``head`` and return how many. Only for a batch whose writer
+        died part way (``connector_kit.recover_log`` decides); needs the writer lock."""
+        if not self._lock_depth:
+            raise DatedRowError("roll_back_to needs the writer lock")
+        dropped = self.rows_after(head)
+        if dropped is None:
+            raise DatedRowError("cannot roll back to a head the log does not hold")
+        if not dropped:
+            return 0
+        keep = len(self._rows) - len(dropped)
+        with self.path.open("rb+") as handle:
+            size = sum(len(handle.readline()) for _ in range(keep))
+            handle.truncate(size)
+            os.fsync(handle.fileno())
+        self.reload()
+        _logger.warning("dated-row log: %d rows of an unfinished batch rolled back", len(dropped))
+        return len(dropped)
 
     # -- reading ---------------------------------------------------------------------------
 
     def _load(self) -> None:
         prev = GENESIS
+        offset = 0
+        unterminated: tuple[str, bytes] | None = None  # only the last line can be
         with self.path.open("rb") as handle:
             for number, raw in enumerate(handle, start=1):
+                complete = raw.endswith(b"\n")
                 try:
                     line = json.loads(raw)
                 except ValueError:
+                    if not complete:
+                        unterminated = ("torn_line_dropped", raw)
+                        break
                     raise LogTampered(f"line {number} is not JSON") from None
                 if not isinstance(line, dict) or set(line) != {"seq", "prev", "row", "digest"}:
                     raise LogTampered(f"line {number} is not a dated-row log entry")
@@ -385,7 +593,18 @@ class DatedRowLog:
                 self._index(row)
                 self._digests.append(line["digest"])
                 prev = line["digest"]
+                if complete:
+                    offset += len(raw)
+                else:
+                    unterminated = ("newline_added", raw)
         self._head = prev
+        if unterminated is None:
+            return
+        kind, tail = unterminated
+        if self._lock_depth:
+            self._repair_tail(kind, offset, tail)
+        elif kind == "torn_line_dropped":
+            self.torn_tail_bytes = len(tail)
 
     def _index(self, row: DatedRow) -> None:
         self._rows.append(row)
@@ -514,8 +733,30 @@ class DatedRowLog:
         observations: Iterable[NewObservation],
         *,
         recorded_at: str,
+        **options: Any,
+    ) -> AppendResult:
+        """Decide what ``append`` would write, without writing (rules and options: ``_plan``).
+
+        A batch that breaks the row contract raises ``InvalidRow`` naming its first bad row;
+        looking for it costs nothing while the batch is good."""
+        parse_utc(recorded_at, name="recorded_at")
+        items = list(observations)
+        try:
+            return self._plan(items, recorded_at=recorded_at, **options)
+        except (DatedRowError, TypeError) as failure:
+            invalid = _first_invalid(items, recorded_at)
+            if invalid is None:
+                raise
+            raise invalid from failure
+
+    def _plan(
+        self,
+        observations: Iterable[NewObservation],
+        *,
+        recorded_at: str,
         revision_known_at: str | None = None,
         late_arrival: Literal["restamp", "keep_source"] = "restamp",
+        replayed: ReplayedDownload | None = None,
     ) -> AppendResult:
         """Decide what ``append`` would write, without writing.
 
@@ -525,6 +766,13 @@ class DatedRowLog:
           re-stamped to ``revision_known_at`` (default ``recorded_at``) and reported.
         * One whose ``known_at`` is earlier than a recorded release of the same key is a
           late arrival: re-stamped (default) or kept at the source time, and reported.
+        * ``replayed`` re-stamps a late arrival as the ingest of that download would have, not
+          to ``recorded_at`` (``_replayed_late``). A revision in place is unaffected, and
+          ``keep_source`` needs no such rule: it files a late arrival at its source time.
+
+        The default suits times this store made (a ``retrieved`` basis): what arrives last is
+        the newest. ``keep_source`` is for a source's own publication times, and arrival order
+        then never decides which value is current; see ``_plan_sourced``.
         """
         recorded = parse_utc(recorded_at, name="recorded_at")
         restamp_text = revision_known_at or recorded_at
@@ -535,8 +783,11 @@ class DatedRowLog:
             raise DatedRowError("recorded_at is earlier than a recorded row; the clock went back")
         if late_arrival not in ("restamp", "keep_source"):
             raise DatedRowError("late_arrival must be restamp or keep_source")
-        pending: dict[Key, list[DatedRow]] = {}
         result = AppendResult(planned_head=self._head)
+        if late_arrival == "keep_source":
+            self._plan_sourced(result, observations, recorded, recorded_at, restamp_text)
+            return result
+        pending: dict[Key, list[DatedRow]] = {}
         ordered = sorted(
             observations, key=lambda o: (o.key, parse_utc(o.known_at, name="known_at"))
         )
@@ -562,8 +813,18 @@ class DatedRowLog:
                 known, known_text = restamp, restamp_text
             elif prior and known < max(r.known for r in prior):
                 result.late_arrivals.append(obs.key)
-                if late_arrival == "restamp":
+                if replayed is None:
                     known, known_text = restamp, restamp_text
+                else:
+                    decided = _replayed_late(obs, known, existing, batch, replayed)
+                    if decided == "recorded":
+                        result.unchanged += 1
+                        continue
+                    if decided == "revised":
+                        result.revised_in_place.append(obs.key)
+                        known, known_text = restamp, restamp_text
+                    elif decided is not None:
+                        known, known_text = parse_utc(decided), decided
             if known_text != obs.known_at:
                 after = _views(prior, known, None)
                 if after and _same_assertion(after[-1].row, obs):
@@ -589,6 +850,95 @@ class DatedRowLog:
             result.appended.append(row)
         return result
 
+    def _plan_sourced(
+        self,
+        result: AppendResult,
+        observations: Iterable[NewObservation],
+        recorded: datetime,
+        recorded_at: str,
+        restamp_text: str,
+    ) -> None:
+        """``plan`` with ``keep_source``: the source's times order the releases.
+
+        * A late arrival is stored at its source time, so it fills in history and never
+          supersedes a release the source published later.
+        * Several values one batch gives a key at one source time are a conflict inside the
+          source, not a revision over time. They are ordered by attributes (EDGAR's ``accn``
+          sorts first), then payload sha256, and the last one is the value at that time.
+        * A new value at a source time an earlier batch already recorded is a revision in
+          place: re-stamped, so earlier cuts keep their answer, with the source's own time in
+          the ``source_known_at`` attribute.
+        * Then the value with the latest source time must be the visible one. When a
+          re-stamped row hides it, it is appended once more at the re-stamp time.
+        """
+
+        def instant(obs: NewObservation) -> datetime:
+            return parse_utc(obs.known_at, name="known_at")
+
+        def add(prior: list[DatedRow], obs: NewObservation | DatedRow, at: str, source: str):
+            row = DatedRow(
+                entity=obs.entity,
+                field=obs.field,
+                event_time=obs.event_time,
+                dimension=obs.dimension,
+                value=_check_value(obs.value),
+                retracted=obs.retracted,
+                known_at=at,
+                recorded_at=recorded_at,
+                release=len(prior) + 1,
+                source=obs.source,
+                payload_sha256=obs.payload_sha256,
+                attributes=_with_source_time(obs.attributes, at, source),
+            )
+            if prior:
+                result.corrections += 1
+            prior.append(row)
+            result.appended.append(row)
+
+        ordered = sorted(
+            observations, key=lambda o: (o.key, instant(o), o.attributes, o.payload_sha256)
+        )
+        for key, group in groupby(ordered, key=lambda o: o.key):
+            prior = list(self._by_key.get(key, ()))
+            for known, same_time in groupby(group, key=instant):
+                if known > recorded:
+                    raise DatedRowError("known_at cannot be later than recorded_at")
+                claims = _distinct(same_time, result)
+                # What earlier batches recorded for this source time, oldest first.
+                before = [r for r in prior if _source_time(r) == known]
+                late = any(r.known > known for r in prior)
+                if len(claims) > 1 and not all(_holds(before, obs) for obs in claims):
+                    result.same_time_conflicts.append(key)
+                for obs in claims:
+                    visible_then = _views(prior, known, None)
+                    if _holds(before, obs) or (
+                        not before
+                        and len(claims) == 1  # a conflict is recorded whole, once
+                        and visible_then
+                        and _same_assertion(visible_then[-1].row, obs)
+                    ):
+                        result.unchanged += 1
+                    elif before:
+                        if not any(_same_assertion(before[-1], claim) for claim in claims):
+                            result.revised_in_place.append(key)
+                        add(prior, obs, restamp_text, obs.known_at)
+                    else:
+                        if late:
+                            result.late_arrivals.append(key)
+                        add(prior, obs, obs.known_at, obs.known_at)
+            # ``known`` and ``claims`` are now the batch's latest source time for this key.
+            newest = max(prior, key=lambda r: (_source_time(r), r.release))
+            current: NewObservation | DatedRow = newest
+            source_text = _source_time_text(newest)
+            if known >= _source_time(newest):
+                current, source_text = claims[-1], claims[-1].known_at
+            shown = _views(prior, None, None)[-1].row
+            if not _same_assertion(shown, current):
+                # An older revision_known_at could not take effect after ``shown``.
+                early = parse_utc(restamp_text) < shown.known
+                result.reasserted.append(key)
+                add(prior, current, shown.known_at if early else restamp_text, source_text)
+
     def append(self, observations: Iterable[NewObservation], **options: Any) -> AppendResult:
         """Under the writer lock: reload, validate the whole batch with ``plan``, append it."""
         with self.locked():
@@ -605,10 +955,14 @@ class DatedRowLog:
                 raise DatedRowError("the log changed since this plan; plan again")
             lines, head = self.encode(result)
             digests = [json.loads(line)["digest"] for line in lines]
-            with self.path.open("a", encoding="utf-8") as handle:
-                handle.write("".join(line + "\n" for line in lines))
-                handle.flush()
-                os.fsync(handle.fileno())
+            created = not self.path.exists()
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
+            try:
+                if created:  # before the rows, so a failure here writes none
+                    _fsync_directory(self.path.parent)
+                append_or_rollback(fd, "".join(line + "\n" for line in lines).encode("utf-8"))
+            finally:
+                os.close(fd)
             for row in result.appended:
                 self._index(row)
             self._digests.extend(digests)
@@ -645,7 +999,72 @@ class DatedRowLog:
         return lines, prev
 
 
-def _same_assertion(row: DatedRow, obs: NewObservation) -> bool:
+def _source_time_text(row: DatedRow) -> str:
+    """The source's own time for a row: ``known_at`` unless the row was stored later."""
+    return dict(row.attributes).get(SOURCE_TIME_ATTRIBUTE, row.known_at)
+
+
+def _source_time(row: DatedRow) -> datetime:
+    return parse_utc(_source_time_text(row), name=SOURCE_TIME_ATTRIBUTE)
+
+
+def _with_source_time(
+    attributes: tuple[tuple[str, str], ...], known_at: str, source_time: str
+) -> tuple[tuple[str, str], ...]:
+    if known_at == source_time:
+        return attributes
+    named = dict(attributes) | {SOURCE_TIME_ATTRIBUTE: source_time}
+    return tuple(sorted(named.items()))
+
+
+def _holds(rows: Iterable[DatedRow], obs: NewObservation) -> bool:
+    return any(_same_assertion(row, obs) for row in rows)
+
+
+def _distinct(claims: Iterable[NewObservation], result: AppendResult) -> list[NewObservation]:
+    """One observation per different assertion, each at its last place in the order."""
+    kept: list[NewObservation] = []
+    for obs in claims:
+        others = [k for k in kept if not _same_assertion(k, obs)]
+        result.unchanged += len(kept) - len(others)
+        kept = [*others, obs]
+    return kept
+
+
+def _replayed_late(
+    obs: NewObservation,
+    known: datetime,
+    existing: list[DatedRow],
+    batch: list[DatedRow],
+    download: ReplayedDownload,
+) -> str | None:
+    """When a late arrival of a replayed download becomes known: None for its own time, an
+    instant, ``recorded`` (nothing to write) or ``revised`` (a revision in place, known now).
+
+    Only releases recorded before the download make it late: the download's own ingest would
+    have filed it at its own time whatever was recorded afterwards. When it is late, it was
+    first held at the download, so that is when it became known."""
+    got = parse_utc(download.retrieved_at)
+    ended = max(got, parse_utc(download.finished_at))
+    newest = max(batch, key=lambda r: r.known, default=None)
+    if newest is not None and newest.known > ended:
+        # An older value of this batch was just revised to now; stay visible over it.
+        return newest.known_at
+    earlier = [
+        r
+        for r in existing
+        if r.recorded < got or (r.recorded == got and r.payload_sha256 not in download.payloads)
+    ]
+    if not any(known < r.known for r in (*earlier, *batch)):
+        return None
+    # What the download's own ingest, or a previous replay of it, re-stamped.
+    own = [r for r in existing if r.payload_sha256 in download.payloads and got <= r.known <= ended]
+    if any(_same_assertion(r, obs) for r in own):
+        return "recorded"
+    return "revised" if own else download.retrieved_at
+
+
+def _same_assertion(row: DatedRow | NewObservation, obs: NewObservation | DatedRow) -> bool:
     return row.retracted == obs.retracted and same_value(row.value, obs.value)
 
 

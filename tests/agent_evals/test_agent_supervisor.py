@@ -230,13 +230,15 @@ def test_owner_says_agent_reads_program_proposes_and_submits_a_real_campaign(rig
     # `tessera agent approve` is the ordinary owner approval; the next tick follows it.
     approved = rig.world.act({"do": "owner_approve", "campaign_id": rows[-1]["id"]}, None)
     assert approved["status"] in (200, 201), approved
+    rig.provider.queue.append([{"text": "Approved; I will look when it ends."}])
     rig.tick()
     (moved,) = rig.owner("GET", "/agent-experiment-proposals?state=running")[1]["proposals"]
     assert moved["proposal_id"] == proposal["proposal_id"]
-    # Nothing new to do: no new run, no model call.
+    # The approval woke the agent once; then nothing new to do: no new run, no model call.
+    assert len(rig.runs()) == 2 and "campaign_approved" in rig.provider.goals[1]
     calls = rig.provider.calls
     rig.tick()
-    assert rig.runs() == [run_id] and rig.provider.calls == calls
+    assert len(rig.runs()) == 2 and rig.provider.calls == calls
 
 
 def test_caps_refuse_at_the_tool_boundary(rig):

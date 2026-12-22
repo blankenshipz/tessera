@@ -44,6 +44,7 @@ from typing import Any
 
 from . import deploy_check, deploy_check_cli, deploy_services, deploy_state, recovery
 from . import deploy_config as config_fixes
+from .backup_staging import fsync_file, staged_backup
 from .migrations import LATEST_SCHEMA_VERSION
 from .startup_checks import StartupCheck
 from .store import DATABASE_NAME, StoreError, _parse_utc
@@ -191,26 +192,28 @@ def take_backup(
         raise ValueError(f"The database ({size} bytes) exceeds the backup bound of {limit} bytes.")
     if output.exists() or output.is_symlink() or not output.parent.is_dir():
         raise ValueError("The backup output must be a new directory under an existing directory.")
-    output.mkdir(mode=0o700)
-    destination = output / SNAPSHOT_NAME
-    source = sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)
-    try:
-        target = sqlite3.connect(destination)
+    # Hidden until complete: a stopped or failed backup never leaves the final name behind.
+    with staged_backup(output, kind="snapshot", manifest=SNAPSHOT_MANIFEST) as staging:
+        destination = staging / SNAPSHOT_NAME
+        source = sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)
         try:
-            source.backup(target)
+            target = sqlite3.connect(destination)
+            try:
+                source.backup(target)
+            finally:
+                target.close()
         finally:
-            target.close()
-    finally:
-        source.close()
-    os.chmod(destination, 0o600)
-    digest, length = _hash_file(destination)
-    manifest = {
-        "kind": "pre-migration-snapshot",
-        "schema_version": current,
-        "bytes": length,
-        "sha256": digest,
-    }
-    deploy_check.write_private_json(output / SNAPSHOT_MANIFEST, manifest)
+            source.close()
+        os.chmod(destination, 0o600)
+        fsync_file(destination)
+        digest, length = _hash_file(destination)
+        manifest = {
+            "kind": "pre-migration-snapshot",
+            "schema_version": current,
+            "bytes": length,
+            "sha256": digest,
+        }
+        deploy_check.write_private_json(staging / SNAPSHOT_MANIFEST, manifest)
     if refused is not None:
         return {**manifest, "checkpoint_refused": refused}
     return manifest

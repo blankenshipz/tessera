@@ -8,7 +8,7 @@ hook and requires the split lock's recorded tail to equal it
 (``tessera_control.fold_input_tail``); this module only validates the plan's value and writes it
 in the exact form core parses. Unset, it writes nothing, so existing policy records and digests
 do not move. See docs/trading-fold-inputs.md and
-docs/decisions/event-bounded-cuts-and-test-input-tail.md. Every malformed value raises
+docs/decisions/0348-event-bounded-cuts-and-test-input-tail.md. Every malformed value raises
 ``ValueError``.
 """
 
