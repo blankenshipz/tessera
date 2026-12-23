@@ -1,0 +1,302 @@
+"""Opt-in operator commands for compute vendors.
+
+``python -m tessera_control.compute_vendor_cli <command> --config /abs/file``. ``list`` reads
+no credential; ``check``, ``catalog`` and ``quote`` only read from the vendor. ``live-check``
+is a dry run unless ``--execute`` is given; with it, it rents one machine within
+``--max-cents``, waits for it to run, and always removes it again. It is never run by tests or
+CI, and nothing here is reachable from a campaign.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import secrets
+import signal
+import sys
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from typing import Any, get_args
+
+from .compute_vendor_errors import ComputeVendorError
+from .compute_vendor_money import SpendCaps
+from .compute_vendor_ops import (
+    bind_launch,
+    cleanup_by_token,
+    cleanup_workload,
+    deadline_passed,
+    launch_workload,
+    observe_workload,
+    read_with_retry,
+)
+from .compute_vendor_receipts import FileReceiptSink
+from .compute_vendors import (
+    ACTIVE_STATES,
+    CatalogQuery,
+    GpuTier,
+    LaunchBinding,
+    LaunchSpec,
+    ResourceProfile,
+    VendorUnavailable,
+    describe_vendors,
+    load_vendors_file,
+    open_vendor,
+    parse_vendors,
+    utc_text,
+)
+
+EXIT_FAILED = 1
+EXIT_UNSETTLED = 3
+EXIT_USAGE = 64
+RUNNING_WAIT_SECONDS = 600
+POLL_SECONDS = 10
+DEFAULT_COMMAND = ("sh", "-c", "nvidia-smi && sleep 20")
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"{self.prog}: error: {message}", file=sys.stderr)
+        raise SystemExit(EXIT_USAGE)
+
+
+class _Interrupted(BaseException):  # noqa: N818 - a signal, not an error
+    """SIGINT, SIGTERM or SIGHUP during a live check: leave, but through the cleanup."""
+
+
+def _command(text: str) -> tuple[str, ...]:
+    try:
+        value = json.loads(text)
+    except ValueError:
+        value = None
+    if not isinstance(value, list) or not value or not all(isinstance(v, str) for v in value):
+        raise argparse.ArgumentTypeError("a JSON list of strings is required")
+    return tuple(value)
+
+
+def _parser() -> _Parser:
+    parser = _Parser(prog="compute_vendor_cli", description=(__doc__ or "").split("\n\n")[0])
+    commands = parser.add_subparsers(dest="command_name", required=True, parser_class=_Parser)
+
+    def add(name: str, text: str, *, vendor: bool = True) -> argparse.ArgumentParser:
+        command = commands.add_parser(name, help=text, description=text)
+        command.add_argument("--config", required=True, help="absolute compute vendors file")
+        if vendor:
+            command.add_argument("--vendor", required=True)
+        return command
+
+    def add_launch(command: argparse.ArgumentParser) -> None:
+        command.add_argument("--image", required=True)
+        command.add_argument("--gpu-id", required=True)
+        command.add_argument("--count", type=int, default=1)
+        command.add_argument("--max-runtime-seconds", type=int, default=600)
+        command.add_argument("--disk-gb", type=int, default=20)
+
+    add("list", "Show installed adapters and what the file configures.", vendor=False)
+    add("check", "Check the vendor accepts the configured credential (one read).")
+    catalog = add("catalog", "List GPU offers (one read).")
+    catalog.add_argument("--tier", choices=get_args(GpuTier))
+    catalog.add_argument("--gpu-id")
+    catalog.add_argument("--count", type=int, default=1)
+    catalog.add_argument("--json", action="store_true", dest="as_json")
+    add_launch(add("quote", "Price one launch (reads only)."))
+    live = add("live-check", "Dry-run one launch; with --execute, rent, observe and remove it.")
+    add_launch(live)
+    live.add_argument("--command", type=_command, default=DEFAULT_COMMAND, help="JSON list")
+    live.add_argument("--max-cents", type=int, required=True)
+    live.add_argument("--receipts", required=True, help="absolute owner-only directory")
+    live.add_argument("--execute", action="store_true", help="really launch; costs money")
+    return parser
+
+
+def _print(value: Any) -> None:
+    print(json.dumps(value, sort_keys=True, indent=2))
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    opener: Callable[..., Any] = open_vendor,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        document = load_vendors_file(args.config)
+        if args.command_name == "list":
+            _print(describe_vendors(document))
+            return 0
+        entry = parse_vendors(document).entry(args.vendor)
+        adapter = opener(entry, clock=now)
+        timing = {"sleep": sleep, "clock": clock}
+        if args.command_name == "check":
+            read_with_retry(adapter.check_credential, **timing)
+            print(f"{args.vendor}: credential accepted")
+            return 0
+        if args.command_name == "catalog":
+            query = CatalogQuery(tier=args.tier, vendor_gpu_id=args.gpu_id, gpu_count=args.count)
+            offers = read_with_retry(lambda: adapter.catalog(query), **timing)
+            _show_offers(offers, args.as_json)
+            return 0
+        spec = _spec(args)
+        reference = f"cli-{now().strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(4)}"
+        binding = bind_launch(args.vendor, reference, 0, spec, now=now())
+        if args.command_name == "quote":
+            _print(read_with_retry(lambda: adapter.quote(spec, binding), **timing).to_json())
+            return 0
+        return _live_check(args, entry, adapter, spec, binding, now, sleep, clock)
+    except (ComputeVendorError, VendorUnavailable, ValueError) as error:
+        # Every message of these types is fixed text.
+        print(f"error: {error}", file=sys.stderr)
+        return EXIT_FAILED
+
+
+def _spec(args: argparse.Namespace) -> LaunchSpec:
+    return LaunchSpec(
+        image=args.image,
+        profile=ResourceProfile(
+            gpu_count=args.count, vendor_gpu_id=args.gpu_id, disk_gb=args.disk_gb
+        ),
+        max_runtime_seconds=args.max_runtime_seconds,
+        command=getattr(args, "command", ()),
+    )
+
+
+def _show_offers(offers: tuple[Any, ...], as_json: bool) -> None:
+    if as_json:
+        _print([offer.to_json() for offer in offers])
+        return
+    for offer in offers:
+        rate = "unknown" if offer.hourly_rate_usd is None else f"${offer.hourly_rate_usd}/h"
+        print(
+            f"{offer.vendor_gpu_id}  x{offer.gpu_count}  {offer.vram_gb} GB  {rate}  "
+            f"{offer.availability}  {offer.region or '-'}  {offer.host_trust}"
+        )
+    print(f"{len(offers)} offer(s)")
+
+
+@contextmanager
+def _signals() -> Iterator[Callable[[], None]]:
+    """Turn the usual stop signals into ``_Interrupted``. The yielded function ignores them from
+    then on, so that a second Ctrl-C cannot interrupt the cleanup."""
+
+    numbers = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+    def ignore() -> None:
+        for number in numbers:
+            signal.signal(number, signal.SIG_IGN)
+
+    def interrupt(signum, frame):
+        ignore()
+        raise _Interrupted
+
+    previous = {number: signal.signal(number, interrupt) for number in numbers}
+
+    try:
+        yield ignore
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def _live_check(
+    args: argparse.Namespace,
+    entry: Any,
+    adapter: Any,
+    spec: LaunchSpec,
+    binding: LaunchBinding,
+    now: Callable[[], datetime],
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> int:
+    sink = FileReceiptSink(args.receipts)
+    caps = SpendCaps(per_launch_cents=args.max_cents, remaining_budget_cents=args.max_cents)
+    timing: dict[str, Any] = {"now": now, "sleep": sleep, "clock": clock}
+    if not args.execute:
+        quote = launch_workload(
+            adapter, spec, binding, caps, entry.limits, sink, dry_run=True, **timing
+        )
+        _print({"dry_run": True, "quote": quote.to_json(), **_chain(sink, binding)})
+        return 0
+    external_id = state = None
+    failure = None
+    with _signals() as ignore_signals:
+        try:
+            try:
+                result = launch_workload(adapter, spec, binding, caps, entry.limits, sink, **timing)
+                external_id, state = result.external_id, result.observation.state
+                print(f"launched {external_id}", file=sys.stderr, flush=True)
+                started = clock()
+                while state in ACTIVE_STATES and state != "running":
+                    # Leaving the loop, at the deadline too, leads to the full cleanup below and
+                    # never to a mere stop, after which some vendors go on billing.
+                    if clock() - started > RUNNING_WAIT_SECONDS or deadline_passed(binding, now()):
+                        break
+                    sleep(POLL_SECONDS)
+                    state = observe_workload(adapter, binding, external_id, sink, **timing).state
+            except _Interrupted:
+                failure = "interrupted"
+            except Exception as error:  # noqa: BLE001 - reported after the cleanup
+                closed = isinstance(error, (ComputeVendorError, ValueError))
+                failure = str(error) if closed else type(error).__name__
+                external_id = external_id or getattr(error, "external_id", None)
+            finally:
+                ignore_signals()
+        finally:
+            # Its own block: a signal that lands just before they are ignored still gets here.
+            settled = _remove(adapter, binding, external_id, sink, timing)
+    _print(
+        {
+            "dry_run": False,
+            "external_id": external_id,
+            "last_state": state,
+            "failure": failure,
+            "settled": settled,
+            "finished_at": utc_text(now()),
+            **_chain(sink, binding),
+        }
+    )
+    if not settled:
+        print(
+            f"NOT SETTLED: remove workload {external_id or 'named ' + binding.workload_name} "
+            f"at {args.vendor} by hand; it may still cost money.",
+            file=sys.stderr,
+        )
+        return EXIT_UNSETTLED
+    return EXIT_FAILED if failure or state not in ("running", "exited") else 0
+
+
+def _remove(
+    adapter: Any, binding: LaunchBinding, external_id: str | None, sink: Any, timing: dict[str, Any]
+) -> bool:
+    """Remove by id, and if that is not possible or not confirmed, sweep by name once."""
+    if external_id is not None:
+        try:
+            if cleanup_workload(adapter, binding, external_id, sink, **timing).settled:
+                return True
+        except Exception as error:  # noqa: BLE001 - the sweep below is the second try
+            print(f"cleanup by id failed: {type(error).__name__}", file=sys.stderr)
+    try:
+        return cleanup_by_token(adapter, binding, sink, **timing).settled
+    except Exception as error:  # noqa: BLE001 - reported as not settled
+        print(f"cleanup by name failed: {type(error).__name__}", file=sys.stderr)
+        return False
+
+
+def _chain(sink: FileReceiptSink, binding: LaunchBinding) -> dict[str, Any]:
+    try:
+        digest = sink.last_digest(binding.token)
+    except (OSError, ValueError):
+        digest = None
+    return {
+        "attempt_ref": binding.attempt_ref,
+        "workload_name": binding.workload_name,
+        "receipt_chain_digest": digest,
+    }
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -148,7 +148,7 @@ def test_the_guardian_frame_limit_defers_a_lease(tmp_path):
     control = LedgerControl(3, limit=1)
     executor = _executor(tmp_path, control, GatedRunner(), 3)
     executor._guardian_limit_seen = 1
-    executor._guardian_sampled_at = control.now()
+    executor._guardian_limit_at = control.now()
     log = executor.run_once()
     assert len(_leases(control)) == 1
     assert ("route_deferred", "guardian_frame_limit:open=1,limit=1") in actions(log, "att_2")
@@ -160,7 +160,7 @@ def test_a_stale_guardian_reading_does_not_defer_a_lease(tmp_path):
     control = LedgerControl(2, limit=1)
     executor = _executor(tmp_path, control, GatedRunner(), 3)
     executor._guardian_limit_seen = 1
-    executor._guardian_sampled_at = control.now() - timedelta(seconds=61)
+    executor._guardian_limit_at = control.now() - timedelta(seconds=61)
     executor.run_once()
     assert len(_leases(control)) == 2 and control.deferrals == []
 

@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+from tessera_control import salad_http as wire
 from tessera_control.remote_execution_models import ExecutionSelection
 from tessera_control.salad_http import SaladHTTPTransport
 from tessera_control.salad_secrets import SecretBuffer
@@ -1282,7 +1283,8 @@ def _read_start(reads, *, ticks=10_000):
         (200, {"items": [gpu_class()]}),
         (200, {"available_gpu_high": 1}),
     ]
-    f = Factory(*preflight, *[(200, data) for data in reads], (202, b""))
+    replies = [data if isinstance(data, (tuple, Exception)) else (200, data) for data in reads]
+    f = Factory(*preflight, *replies, (202, b""))
     s = selection()
     clock = iter(range(ticks))
     slept: list[float] = []
@@ -1333,6 +1335,40 @@ def test_start_that_never_settles_is_refused_with_what_was_observed():
     ]
     assert not any(c[1].endswith("/start") for c in f.calls)  # never posted
     assert MARKER.decode() not in result.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "blip", [TimeoutError("read"), ConnectionResetError("reset"), (503, b"{}"), (429, b"{}")]
+)
+@pytest.mark.parametrize("at", [0, 1])
+def test_a_start_repeats_a_failed_read_before_its_one_post(blip, at):
+    reads = [_fresh(), group()]
+    reads.insert(at, blip)
+    result, f, slept = _read_start(reads)
+    assert (result.status, result.reason) == ("pending", "accepted_pending")
+    assert [c[0] for c in f.calls[4:]] == ["GET", "GET", "GET", "POST"]
+    assert sum(1 for c in f.calls if c[1].endswith("/start")) == 1
+
+
+def test_a_start_whose_reads_keep_failing_never_posts():
+    result, f, slept = _read_start([TimeoutError("read")] * 9)
+    assert (result.status, result.detail) == ("unknown", "timeout")
+    assert result.request_kind == "read_group"
+    # The retries are shared by the whole start, not per read.
+    assert [c[0] for c in f.calls[4:]] == ["GET"] * (1 + wire.START_READ_RETRIES)
+    assert len(slept) == wire.START_READ_RETRIES
+
+
+def test_a_start_never_repeats_a_definite_read_refusal():
+    result, f, slept = _read_start([(403, b"{}")] * 3)
+    assert result.status == "unknown" and result.http_status == 403
+    assert [c[0] for c in f.calls[4:]] == ["GET"] and slept == []
+
+
+def test_a_failed_start_post_is_never_repeated():
+    result, f, slept = _read_start([group(), TimeoutError("post")])
+    assert result.status == "unknown" and result.request_kind == "other"
+    assert [c[0] for c in f.calls[4:]] == ["GET", "POST"] and slept == []
 
 
 def test_a_live_instance_is_refused_at_once_without_waiting():

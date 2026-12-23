@@ -2122,9 +2122,14 @@ class CampaignRunner:
             raise _Waiting
         return settlement.cents, settlement.basis
 
-    def block_settlement_mismatch(self, attempt: Mapping[str, Any]) -> None:
+    def block_settlement_mismatch(
+        self,
+        attempt: Mapping[str, Any],
+        within: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> None:
         """A replayed settlement differs from the current one: the attempt is unknown, nothing
-        is settled and the campaign blocks, all in one transaction."""
+        is settled and the campaign blocks, all in one transaction. ``within`` adds a provider's
+        own row writes to that transaction."""
         detail = "recorded settlement differs from the current settlement"
         with self.store.runner_connection() as connection:
             self._hold_lease(connection)
@@ -2137,6 +2142,8 @@ class CampaignRunner:
                 failure_class="observed_unknown",
                 failure_detail=detail,
             )
+            if within is not None:
+                within(connection)
             campaign = dict(
                 connection.execute(
                     "SELECT * FROM campaigns WHERE id=?", (attempt["campaign_id"],)

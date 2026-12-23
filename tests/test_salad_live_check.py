@@ -447,16 +447,19 @@ def test_worker_cancel_is_scoped_to_the_routes_own_worker(tmp_path, monkeypatch)
         store.worker_cancel(other, h.route["id"], "k2", **kwargs)
     assert session.state(h.route["id"])["desired"] != "stop"
     # A stale revision or digest is a conflict, never a blind stop.
+    from tessera_control.remote_execution import RouteRevisionChanged
     from tessera_control.store import Conflict
 
-    with pytest.raises(Conflict):
+    # A moved revision is named as such, so the driver reads again and repeats its cancel.
+    with pytest.raises(RouteRevisionChanged):
         store.worker_cancel(
             session.server.worker, h.route["id"], "k3", **dict(kwargs, expected_revision=999)
         )
-    with pytest.raises(Conflict):
+    with pytest.raises(Conflict) as other_proposal:
         store.worker_cancel(
             session.server.worker, h.route["id"], "k4", **dict(kwargs, proposal_digest="0" * 64)
         )
+    assert not isinstance(other_proposal.value, RouteRevisionChanged)
     session.close()
     h.server.resolver.close()
 

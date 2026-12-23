@@ -587,3 +587,22 @@ def test_observe_budget_enforced_at_derived_bound_and_one_shot_effects_stay_sing
     for action in ("create", "start"):
         with pytest.raises(Conflict):
             dispatch(h, action)
+
+
+def test_the_one_stop_is_never_refused_for_a_spent_observation_budget(tmp_path):
+    from tessera_control.remote_execution import effect_budget, effects_spent
+
+    h = setup_route(tmp_path)
+    bound = effect_budget(h.route["proposal"]["selection"]["resources"]["max_seconds"])
+    dispatch(h, "create")
+    dispatch(h, "start")
+    for _ in range(bound - 2):
+        dispatch(h, "observe")
+    with pytest.raises(Conflict, match="observation budget exhausted"):
+        dispatch(h, "observe")
+    command(h, "cancel")
+    dispatch(h, "stop")
+    assert effects_spent(h.store.get(h.journey.actor, h.route["id"])) == bound + 1
+    for action in ("stop", "observe"):  # one stop, and no more observes after it
+        with pytest.raises(Conflict):
+            dispatch(h, action)

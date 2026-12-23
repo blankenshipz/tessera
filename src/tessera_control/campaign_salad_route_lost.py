@@ -303,21 +303,30 @@ def release_refused_unleased(
     driver: SaladStageDriver, ctx: Any, attempt: dict[str, Any], reason: str
 ) -> bool:
     """ADR 0212 addendum: the executor refused an ``awaiting_lease`` attempt (a closed code).
-    No worker ever took a lease and no operation exists, so the grant is given back at zero in
+    No worker took a lease and no operation exists, so the grant is given back at zero in
     one transaction (the shared reconcile accounting, ADR 0048; the same evidence as a paused
     or blocked campaign's release, ``releasable_unleased_grant``, which also re-reads inside
     this transaction that the Salad row is still ``awaiting_lease`` with no lease or
     operation) and the attempt ends ``failed_transient``
     / ``t1_salad_unclaimed`` with the refusal as its detail: the stage's own retry budget
-    decides, at once, never by waiting out the grant. False (nothing changed) when that
-    evidence no longer holds; the caller then waits for the next phase."""
-    from .campaign_slot_reclaim import record_slot_freed, releasable_unleased_grant
+    decides, at once, never by waiting out the grant. A lease that was taken but whose package
+    was never issued (the step breaker opened on ``package``) is given back the same way on
+    ``releasable_unpackaged_grant``: the reconciled grant refuses any later package. False
+    (nothing changed) when neither evidence holds; the caller then unwinds an issued package or
+    waits for the next phase."""
+    from .campaign_slot_reclaim import (
+        record_slot_freed,
+        releasable_unleased_grant,
+        releasable_unpackaged_grant,
+    )
     from .execution import reconcile_grant_row
 
     runner = driver.runner
     with runner.store.runner_connection() as connection:
         runner._hold_lease(connection)
-        grant = releasable_unleased_grant(connection, attempt["id"])
+        leases, grant = 0, releasable_unleased_grant(connection, attempt["id"])
+        if grant is None:
+            leases, grant = 1, releasable_unpackaged_grant(connection, attempt["id"])
         if grant is None:
             return False
         actor = runner._actor_principal(connection, ctx.campaign["id"])
@@ -336,6 +345,14 @@ def release_refused_unleased(
             failure_class="t1_salad_unclaimed",
             failure_detail=reason[:500],
         )
+        # The settle keeps this phase: an ended attempt is never listed to the executor again.
+        runner._touch(
+            connection,
+            "campaign_salad_attempts",
+            "attempt_id=? AND phase='awaiting_lease'",
+            (attempt["id"],),
+            phase="unclaimed",
+        )
         runner._settle(connection, attempt["id"], 0, "unclaimed_zero")
         released = connection.execute(
             "SELECT * FROM campaign_stage_attempts WHERE id=?", (attempt["id"],)
@@ -353,7 +370,7 @@ def release_refused_unleased(
                 "attempt": attempt["attempt"],
                 "attempt_id": attempt["id"],
                 "reason": reason[:80],
-                "lease_count": 0,
+                "lease_count": leases,
                 "operation_count": 0,
                 "settlement_cents": 0,
                 "provider_termination_inferred": False,

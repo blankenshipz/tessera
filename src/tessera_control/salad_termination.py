@@ -118,3 +118,41 @@ def provider_termination(route: dict[str, Any] | None) -> TerminationReading:
         new_allocation_unconfirmed=new_allocation,
         provider_reads=len(after),
     )
+
+
+def first_confirmed_stop(route: dict[str, Any] | None) -> str | None:
+    """When the provider first confirmed the route's exact group stopped after its first stop
+    effect, or None when the route holds no such read (the caller then decides).
+
+    The start of the uninterrupted confirmed stop the route still reports: any later read of a
+    live group starts it again, while a failed read (``unknown``) between two confirmations says
+    nothing and keeps it. An unchanged run of observes is stored as one receipt whose
+    ``observed_at`` moves with every poll (``remote_execution._collapse_unchanged_poll``); its
+    ``first_observed_at`` is the read that began the run, so that is the time used."""
+    if not route or not route.get("provider_id"):
+        return None
+    effects = route.get("effects") or []
+    stopped_at = next(
+        (_time(e.get("requested_at")) for e in effects if e.get("action") == "stop"), None
+    )
+    if stopped_at is None:
+        return None
+    requested = {e.get("id"): _time(e.get("requested_at")) for e in effects}
+    first = None
+    for receipt in route.get("receipts") or []:
+        if receipt.get("provenance") != "provider":
+            continue
+        effect_at = requested.get(receipt.get("effect_id"))
+        at = receipt.get("first_observed_at") or receipt.get("observed_at")
+        observed = _time(at)
+        if effect_at is None or observed is None or effect_at < stopped_at or observed < stopped_at:
+            continue
+        if (
+            receipt.get("state") == "stopped"
+            and receipt.get("termination_confirmed") is True
+            and receipt.get("provider_id") == route["provider_id"]
+        ):
+            first = first or at
+        elif receipt.get("state") not in {"stopped", "unknown", None}:
+            first = None
+    return first

@@ -271,6 +271,7 @@ def test_receipts_carry_closed_fields_only(world):
         "outcome",
         "code",
         "tries",
+        "answered",
         "not_before",
         "final",
         "settlement_cents",
@@ -356,3 +357,22 @@ def test_https_reader_release_maps_replies_and_never_raises():
     before = len(client.bodies)
     assert reader.release("not-hex", "close", "x")["outcome"] == "unavailable"
     assert len(client.bodies) == before
+
+
+def test_an_unreachable_guardian_never_abandons_a_frame(world):
+    """``unavailable`` is no answer: it backs off but never ends the asking, and it does not use
+    up the answers a guardian that comes back may still give."""
+    frame = add_attempt(world, 1, "settled", stamp(1))
+    guardian = Guardian({frame: "unavailable"})
+    for _ in range(sweep.MAX_TRIES + 4):
+        world.clock[0] += timedelta(seconds=sweep.BACKOFF_MAX_SECONDS)
+        sweep.release_settled_frames(world.runner, guardian)
+    found = receipts(world)
+    assert len(guardian.asked) == len(found) == sweep.MAX_TRIES + 4
+    assert not any(r["final"] for r in found) and {r["answered"] for r in found} == {0}
+    guardian.answers[frame] = "requested"
+    for _ in range(sweep.MAX_TRIES + 2):
+        world.clock[0] += timedelta(seconds=sweep.BACKOFF_MAX_SECONDS)
+        sweep.release_settled_frames(world.runner, guardian)
+    last = receipts(world)[-1]
+    assert last["final"] is True and last["answered"] == sweep.MAX_TRIES

@@ -92,6 +92,22 @@ def test_an_unavailable_guardian_is_retried_past_four_attempts_then_recorded():
     assert isinstance(receipt["create_preflight_busy_seconds"], int)
 
 
+def test_busy_and_failed_reads_are_bounded_apart():
+    from tessera_control.salad_server import ProviderReadUnavailable
+
+    def failed():
+        return ProviderReadUnavailable("Fresh provider preflight unavailable.")
+
+    # Three busy answers do not use up the retries of a failed read.
+    result, _ = _run(Script([*[GuardianUnavailable() for _ in range(3)], failed()]))
+    assert result == "created"
+    # A failed read between two busy spells starts the busy wait again; the reads stay bounded.
+    script = Script([e for _ in range(50) for e in (GuardianUnavailable(), failed())])
+    with pytest.raises(ProviderReadUnavailable):
+        _run(script)
+    assert script.calls == 2 * pc.CREATE_PREFLIGHT_ATTEMPTS
+
+
 @pytest.mark.parametrize("code", sorted(pc.BUSY_GUARDIAN_REFUSALS))
 def test_a_busy_refusal_records_its_own_code(code):
     script = _forever(lambda: GuardianRefused(code))
@@ -221,6 +237,8 @@ def _abandon_stub(prior):
     saved = {}
     stub = SimpleNamespace(
         unwind=lambda ctx, key, attempt: True,
+        # No pre-approval here (ctx is None), so no money-cap decline is pending (v0.149.0).
+        _pending_money_cap_declines=lambda ctx, key, attempt: [],
         runner=SimpleNamespace(
             _attempts=lambda ctx, key: prior + [{"id": 99}],
             _set_attempt=lambda attempt_id, **fields: saved.update(fields),
@@ -232,7 +250,9 @@ def _abandon_stub(prior):
 def _abandon(prior):
     stub, saved = _abandon_stub(prior)
     stage = {"stage_key": "g1"}
-    spec = SimpleNamespace(retry=SimpleNamespace(infra_retries=0))
+    # retry.wait_for_person_on_declined_review is the v0.149.0 optional field (default False).
+    retry = SimpleNamespace(infra_retries=0, wait_for_person_on_declined_review=False)
+    spec = SimpleNamespace(retry=retry)
     SaladStageDriver._abandon(
         stub, None, stage, spec, {"id": 99, "attempt": len(prior) + 1}, GUARDIAN_BUSY_BEFORE_CREATE
     )

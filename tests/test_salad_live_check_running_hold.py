@@ -386,6 +386,25 @@ def test_an_operator_cancel_or_revocation_still_cancels(error):
     assert "running_errors_held" not in receipt
 
 
+@pytest.mark.parametrize(
+    ("sentence", "token"),
+    [
+        ("Worker is not ready for new lease authority.", "worker_not_ready"),
+        ("Worker is disconnected and cannot receive lease authority.", "worker_disconnected"),
+    ],
+)
+def test_control_reading_this_worker_as_absent_never_cancels_a_running_route(sentence, token):
+    """A registry heartbeat behind a write lock, or a drain, is no decision about the route."""
+    session = RunningSession(
+        retain_after=12, beat_errors=[None, *[Conflict(sentence) for _ in range(6)]]
+    )
+    receipt = drive(session)
+    assert receipt["status"] == "passed", receipt
+    assert not cancelled_before_output(session)
+    assert receipt["running_errors_held"] >= 1
+    assert receipt["control_refusal"]["detail"] == token
+
+
 def test_a_guardian_stop_cause_lifts_the_hold():
     session = StatusReadSession(
         range(3, 10_000), raising(ValueError("x")), stop_cause="missed_poll"

@@ -319,6 +319,71 @@ def releasable_unleased_grant(
     ).fetchone()
 
 
+def releasable_unpackaged_grant(
+    connection: sqlite3.Connection, attempt_id: str
+) -> sqlite3.Row | None:
+    """The grant of an ``awaiting_lease`` Salad attempt whose one lease was taken but whose
+    package was never issued, else None (fail closed).
+
+    Lease, package, observation and dispatch all serialize through the store's write
+    transaction, and each needs the grant active, so a caller that reads this and reconciles
+    the grant in one transaction leaves nothing the lease could still start. The evidence is
+    that of ``ExecutionStore.reconcile_expired_undispatched_grant`` for a missing operation,
+    without its expiry wait: exactly one lease and one admitted attempt at the current epoch,
+    and no operation, package, observation, dispatch, artifact or route record."""
+    grant = connection.execute(
+        """SELECT g.* FROM campaign_stage_attempts a
+        JOIN campaign_salad_attempts sa ON sa.attempt_id=a.id
+        JOIN execution_grants g ON g.id=a.grant_id
+        JOIN execution_task_epochs t ON t.task_id=g.task_id AND t.epoch=g.epoch
+        WHERE a.id=? AND a.status IN ('granted','admitted') AND a.settled_cents IS NULL
+        AND a.operation_id IS NULL AND sa.phase='awaiting_lease' AND sa.lease_id IS NULL
+        AND sa.operation_id IS NULL AND g.status='active'
+        AND NOT EXISTS (SELECT 1 FROM external_operations o WHERE o.grant_id=g.id)
+        AND NOT EXISTS (SELECT 1 FROM execution_observations o WHERE o.grant_id=g.id)
+        AND NOT EXISTS (SELECT 1 FROM kubernetes_dispatches d WHERE d.grant_id=g.id)""",
+        (attempt_id,),
+    ).fetchone()
+    if grant is None:
+        return None
+    leases = connection.execute(
+        "SELECT * FROM execution_leases WHERE grant_id=?", (grant["id"],)
+    ).fetchall()
+    admitted = connection.execute(
+        "SELECT * FROM research_experiment_admitted_attempts WHERE grant_id=?", (grant["id"],)
+    ).fetchall()
+    if (
+        len(leases) != 1
+        or leases[0]["epoch"] != grant["epoch"]
+        or leases[0]["worker_principal_id"] != grant["worker_principal_id"]
+        or len(admitted) != 1
+        or admitted[0]["task_id"] != grant["task_id"]
+        or admitted[0]["plan_digest"] != grant["plan_digest"]
+        or admitted[0]["state"] != "admitted"
+        or any(admitted[0][name] is not None for name in ("operation_id", "package_digest"))
+        or admitted[0]["outcome"] is not None
+    ):
+        return None
+    lease_id = leases[0]["id"]
+    effects = connection.execute(
+        """SELECT EXISTS (SELECT 1 FROM execution_runtime_packages
+            WHERE json_extract(package_json,'$.grant_id')=:grant
+            OR json_extract(package_json,'$.lease_id')=:lease)
+        OR EXISTS (SELECT 1 FROM artifacts WHERE lease_id=:lease)
+        OR EXISTS (SELECT 1 FROM events
+            WHERE org_id=(SELECT org_id FROM tasks WHERE id=:task)
+            AND event_type IN ('execution.package_prepared','remote_execution.state')
+            AND (json_extract(payload_json,'$.grant_id')=:grant
+                OR json_extract(payload_json,'$.lease_id')=:lease OR task_id=:task))""",
+        {
+            "grant": grant["id"],
+            "lease": lease_id,
+            "task": grant["task_id"],
+        },
+    ).fetchone()[0]
+    return None if effects else grant
+
+
 def waiters_ahead(
     connection: sqlite3.Connection, project_id: str, attempt: Mapping[str, Any]
 ) -> int:

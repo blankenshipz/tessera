@@ -414,8 +414,11 @@ def test_finish_passed_receipt_transient_import_failure_defers_outcome_and_resum
     )
     h = Harness(tmp_path, control)
     actions = run_until_recorded(h, dict(RECEIPT))
-    names = [a["action"] for a in actions]
-    assert names.count("finish_deferred") == 1
+    # The import first, then the exit report it held back: each transient failure costs a pass.
+    assert [a["detail"] for a in actions if a["action"] == "finish_deferred"] == [
+        "import,exit_report",
+        "exit_report",
+    ]
     assert ("import_failed", "OperationalError") in [(a["action"], a["detail"]) for a in actions]
     assert actions[-1]["detail"] == "manifest"
     payload = next(c for c in control.calls if c[0] == "record_outcome")[2]
@@ -426,12 +429,19 @@ def test_finish_passed_receipt_transient_import_failure_defers_outcome_and_resum
 def test_finish_gives_up_after_the_bound_and_records_what_it_has(tmp_path, monkeypatch):
     from tessera_control import campaign_salad_executor as module
 
-    monkeypatch.setattr(module, "FINISH_MAX_DEFERRALS", 2)
+    # A passed run is bounded by time alone (a pass count would lose verified output in minutes
+    # at a short poll): the pass count is far below what it takes here.
+    monkeypatch.setattr(module, "FINISH_MAX_DEFERRALS", 1)
     control = FinishControl([TimeoutError("timed out")])
     h = Harness(tmp_path, control)
-    actions = run_until_recorded(h, dict(RECEIPT), passes=5)
+    started = h.executor.clock()
+    h.executor.clock = lambda: started
+    actions = run_until_recorded(h, dict(RECEIPT), passes=3)
     names = [a["action"] for a in actions]
-    assert names.count("finish_deferred") == 2
+    assert names.count("finish_deferred") == 4 and "record_outcome" not in h.names()
+    h.executor.clock = lambda: started + module.FINISH_RETRY_SECONDS
+    actions += h.executor.run_once()
+    names = [a["action"] for a in actions]
     assert "finish_retries_exhausted" in names
     assert h.names().count("record_outcome") == 1
 

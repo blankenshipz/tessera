@@ -60,6 +60,14 @@ POST_VERIFICATION_STEPS = frozenset(
         "record_lineage_edge",
     }
 )
+# Reduce-only steps bound to a revision that others move while the step waits (the executor's
+# effects and observes; a grant's own writers). A stale request is rebuilt at the current
+# revision in the next slot, never recorded as a permanent failure: a sticky one would leave the
+# route's ``desired`` at ``run`` and the container billing until its deadline.
+REVISION_REBUILD_STEPS = frozenset({"cancel_route", "revoke_grant"})
+# Consecutive Conflicts of such a step before it fails as any refused step does.
+STALE_REBUILD_LIMIT = 20
+STALE_PREFIX = "stale:"
 # Automatic held replays (the first refusal included) before the owner is asked.
 HELD_REPLAY_LIMIT = 5
 HELD_BACKOFF_SECONDS = 30.0
@@ -130,6 +138,18 @@ def held_count(error_class: str | None) -> int:
         return max(0, int(error_class[len(HELD_PREFIX) :].split(":", 1)[0]))
     except ValueError:
         return 0
+
+
+def stale_marker(count: int) -> str:
+    return f"{STALE_PREFIX}{count}"
+
+
+def stale_count(error_class: str | None) -> int:
+    """The Conflicts in a row a ``REVISION_REBUILD_STEPS`` slot has been rebuilt after."""
+    if not error_class or not error_class.startswith(STALE_PREFIX):
+        return 0
+    count = error_class[len(STALE_PREFIX) :]
+    return int(count) if count.isdecimal() else 0
 
 
 def held_class(error_class: str | None) -> str | None:

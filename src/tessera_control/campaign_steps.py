@@ -593,7 +593,11 @@ class StepExecutor:
                 intent, mismatch = None, True
         if mismatch:
             # ``hold`` reads in its own transactions, so it is asked outside this slot's one.
-            rebuild = step in bookkeeping.POST_VERIFICATION_STEPS and hold is not None and hold()
+            # A reduce-only revision step is always rebuilt: its target's revision moves on its
+            # own, and a stale request would otherwise strand a stop for good.
+            rebuild = step in bookkeeping.REVISION_REBUILD_STEPS or (
+                step in bookkeeping.POST_VERIFICATION_STEPS and hold is not None and hold()
+            )
             with self.store.runner_connection() as connection:
                 current, _carried = self._current_ordinal(
                     connection, campaign, approval, stage_key, attempt, step, base
@@ -611,11 +615,11 @@ class StepExecutor:
                         intent["error_class"] = pending["error_class"]
                         self._set_marker(connection, intent["id"], pending["error_class"])
                 elif rebuild:
-                    # A verified step whose slot has no pending intent left: a runner that lost
-                    # its lease completed (or abandoned) it after this run's ``completed()``
-                    # check. Failing here would fail a verified run, so the step defers and the
-                    # next pass finds the completed intent through ``completed()``.
-                    raise StepTransient(f"{step}: held intent settled concurrently")
+                    # A verified (or revision) step whose slot has no pending intent left: a runner
+                    # that lost its lease completed (or abandoned) it after this run's
+                    # ``completed()`` check. Failing here would fail a verified run, so the step
+                    # defers and the next pass finds the completed intent through ``completed()``.
+                    raise StepTransient(f"{step}: pending intent settled concurrently")
                 else:
                     # The recorded intent for this slot no longer matches the rebuilt request.
                     self._mark_failed(
@@ -660,6 +664,12 @@ class StepExecutor:
                 and hold()
                 and bookkeeping.is_holdable_refusal(step, error)
             )
+            stale = bookkeeping.stale_count(intent.get("error_class")) + 1
+            rebuildable = (
+                step in bookkeeping.REVISION_REBUILD_STEPS
+                and isinstance(error, Conflict)
+                and stale <= bookkeeping.STALE_REBUILD_LIMIT
+            )
             with self.store.runner_connection() as connection:
                 if isinstance(error, Forbidden):
                     if not approver_is_live(connection, approval):
@@ -677,7 +687,12 @@ class StepExecutor:
                         # intent stays pending and the attempt keeps its reservation and hold
                         # until a later pass may continue (ADR 0038 addendum, v0.104.0).
                         raise StepTransient(f"{step}: campaign not running") from None
-                if held and isinstance(error, Conflict) and not tries and not _rebuilt:
+                if rebuildable:
+                    # The refused call committed nothing (an intent completes in its effect's
+                    # transaction): the next pass asks again at the revision it then reads.
+                    self._set_marker(connection, intent["id"], bookkeeping.stale_marker(stale))
+                    self._abandon(connection, intent["id"])
+                elif held and isinstance(error, Conflict) and not tries and not _rebuilt:
                     # ADR 0237: a Conflict (most often a revision another writer moved) is
                     # rebuilt from fresh state and replayed once, at once, before it is held.
                     self._abandon(connection, intent["id"])
@@ -692,6 +707,10 @@ class StepExecutor:
                     self._fail_intent(
                         connection, campaign, intent["id"], type(error).__name__, step
                     )
+            if rebuildable:
+                raise StepTransient(
+                    f"{step}: refused at a stale revision", error_class=type(error).__name__
+                ) from None
             if held:
                 # ADR 0262: every held refusal names its closed code and redacted message.
                 reason = held_reasons.held_reason(error)
@@ -803,8 +822,8 @@ class StepExecutor:
         step: str,
         base: int,
     ) -> tuple[int, str | None]:
-        """The ordinal this approval's slot continues at, and a held marker to carry: past an
-        intent a rebuild abandoned (ADR 0237) the next stride; otherwise ``base``."""
+        """The ordinal this approval's slot continues at, and a held or stale marker to carry:
+        past an intent a rebuild abandoned (ADR 0237) the next stride; otherwise ``base``."""
         row = connection.execute(
             """SELECT ordinal, status, error_class FROM campaign_step_intents
             WHERE campaign_id=? AND approval_id=? AND stage_key IS ? AND attempt IS ? AND step=?
@@ -822,7 +841,8 @@ class StepExecutor:
         if row is None or row["status"] != "abandoned":
             return (base if row is None else int(row["ordinal"])), None
         marker = row["error_class"]
-        carried = marker if bookkeeping.held_count(marker) else None
+        counted = bookkeeping.held_count(marker) or bookkeeping.stale_count(marker)
+        carried = marker if counted else None
         return int(row["ordinal"]) + bookkeeping.REBUILD_STRIDE, carried
 
     @staticmethod

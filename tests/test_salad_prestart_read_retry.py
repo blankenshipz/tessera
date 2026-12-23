@@ -7,7 +7,7 @@ as "no instance yet", not as a failed read."""
 from test_salad_http import Factory, group, run
 from test_salad_live_check import LocalSession, drive_clocked
 
-from tessera_control.salad_server import ProviderReadUnavailable
+from tessera_control.salad_server import GuardianRefused, ProviderReadUnavailable
 
 
 class FlakyStartPreflight(LocalSession):
@@ -55,6 +55,33 @@ def test_deterministic_start_preflight_failure_is_not_retried():
     receipt = drive_clocked(session)
     assert receipt["status"] == "inconclusive"
     assert session.start_attempts == 1 and receipt["start_preflight_retries"] == 0
+
+
+class RefusedReady(FlakyStartPreflight):
+    """The guardian refuses ``ready`` before the start: nothing was sent."""
+
+    def dispatch(self, route, action):
+        if action == "start" and self.failures:
+            self.start_attempts += 1
+            self.failures -= 1
+            raise GuardianRefused(self.reason)
+        return super().dispatch(route, action)
+
+
+def test_a_transient_price_read_at_ready_is_retried_like_a_failed_read():
+    session = RefusedReady(2, reason="rate_unreadable")
+    receipt = drive_clocked(session)
+    assert receipt["status"] == "passed", receipt
+    assert session.start_attempts == 3 and session.actions.count("start") == 1
+    assert receipt["start_preflight_retries"] == 2
+
+
+def test_any_other_guardian_refusal_at_ready_stays_final():
+    for code in ("rate_unknown", "stop_only"):
+        session = RefusedReady(2, reason=code)
+        receipt = drive_clocked(session)
+        assert receipt["status"] == "inconclusive"
+        assert session.start_attempts == 1 and "start" not in session.actions
 
 
 def test_receipt_carries_the_guardian_prestart_read_retries_closed_summary():

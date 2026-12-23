@@ -267,10 +267,11 @@ def dispatch_create(dispatch, read_state, *, clock, sleep, deadline, receipt):
     ``deadline``); the last or a deterministic one propagates with the receipt reason
     ``create_not_attempted``. A busy guardian (``busy_guardian_code``) keeps being retried past
     that count, spaced by the last backoff, for ``GUARDIAN_BUSY_WAIT_SECONDS`` from its first
-    busy failure; giving up on it records its closed code and the seconds waited. Retries are
+    busy failure; giving up on it records its closed code and the seconds waited. The two bounds
+    are counted apart, and another kind of failure ends a busy spell. Retries are
     counted on the receipt only when one happened, so a receipt without one keeps its digest."""
     busy_since: float | None = None
-    attempt = 0
+    attempt = failed = 0  # every retry (its spacing); the failures that were not a busy guardian
     while True:
         try:
             return dispatch("create")
@@ -288,7 +289,9 @@ def dispatch_create(dispatch, read_state, *, clock, sleep, deadline, receipt):
             if busy is not None:
                 exhausted = now - busy_since >= GUARDIAN_BUSY_WAIT_SECONDS
             else:
-                exhausted = attempt >= CREATE_PREFLIGHT_ATTEMPTS - 1
+                busy_since = None
+                failed += 1
+                exhausted = failed >= CREATE_PREFLIGHT_ATTEMPTS
             if exhausted or not transient_precreate(error) or now >= deadline:
                 receipt["reason"] = CREATE_NOT_ATTEMPTED
                 code = busy or getattr(error, "code", None)

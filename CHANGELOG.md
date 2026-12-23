@@ -3,6 +3,13 @@
 Tessera remains a developer alpha. Git history records source changes; this page
 does not create release tags, a supported binary release or compatibility promises.
 
+## 0.155.0 (2026-12-22)
+
+- Upgrade notes: the control database stays at schema 103, so there is no migration. Rollback to v0.154.0 is code-only.
+- Compute vendor adapter layer: adds a vendor-neutral compute adapter contract with RunPod v2, Vast.ai, Modal, and Lambda Cloud adapters, conformance tests, spend caps, secret handling, and digest-chained receipts ([compute vendors](docs/compute-vendors.md)). Adapters remain isolated behind the adapter layer and are not yet wired into campaign execution.
+- Salad integration hardening: hardens the Salad executor, guardian, safety service, slot ledger, frame release, completion tail retries, lease-lapse handling, route-lost reconciliation, pre-start read retries, and termination paths with durable control and finish tests ([Salad safety service](docs/salad-safety-service.md)).
+- Off-platform and platform agent interoperability: defines and tests how off-platform agents collaborate with hosted platform agents through the control plane and MCP contracts, including sealed-partition refusal handling ([off-platform agent interop](docs/offplatform-agent-interop.md)).
+
 ## 0.154.0 (2026-12-22)
 
 - Upgrade notes: the control database moves from schema 102 to 103 (`tessera migrate` or `tessera deploy-upgrade`). The step rebuilds the holdout claims table and keeps every claim row. A claim may now be `voided` and may carry a release stamp (`released_at`, `released_attempt`) that is written once. A partial unique index allows one live claim per project, partition and claim scope, and voided claims do not count. The migration runs in one transaction, so a failure leaves the database at its old schema, and it marks the last backup stale. The other changes are additive: three new tables and one new column, which nothing uses yet. Nothing voids or releases a claim yet either.

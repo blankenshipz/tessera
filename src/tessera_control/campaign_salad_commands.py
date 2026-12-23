@@ -22,7 +22,11 @@ from pydantic import (
 )
 
 from .campaign_infra_retry import STOP_CAUSE_PATTERN
-from .campaign_salad_lease_lapse import EXECUTOR_DEFERRED_PREFIX
+from .campaign_salad_lease_lapse import (
+    EXECUTOR_DEFERRED_PREFIX,
+    LEASE_WINDOW_SHORT_DEFERRAL,
+    QUEUE_WAIT_DEFERRALS,
+)
 from .campaign_stage_failure_stop import HELD_CAMPAIGN_STATUS, attempt_held
 from .salad_no_manifest import NO_MANIFEST_EVENT_FIELD, outcome_reason
 from .store import Conflict, NotFound, StoreError, _connect, canonical_digest, utc_now
@@ -398,6 +402,19 @@ LIVE_CHECK_NO_RECEIPT = "live_check_no_receipt"
 # the guardian's terminal final for the route as the executor read it (read-only status).
 ROUTE_LOST_EVENT = "campaign.salad_route_lost_no_receipt"
 _TERMINAL_GUARDIAN = frozenset({"stopped", "reconciled"})
+
+
+def _stored_terminal_final(row: Any) -> str | None:
+    """The attempt's stored guardian final when it is terminal, else None (or unreadable)."""
+    try:
+        stored = json.loads(row["guardian_final_json"] or "null")
+    except ValueError:
+        return None
+    if type(stored) is not dict or stored.get("status") not in _TERMINAL_GUARDIAN:
+        return None
+    return row["guardian_final_json"]
+
+
 # The executor's typed refusal of an attempt it was handed but will not run (ADR 0212 addendum):
 # the waiting reason is ``EXECUTOR_REFUSED_PREFIX + code`` and the runner unwinds it at once.
 EXECUTOR_REFUSED_PREFIX = "executor_refused:"
@@ -563,6 +580,9 @@ class SaladWorkerCommands:
                 or operation["adapter_version"] != "kubernetes-job-v1"
             ):
                 raise Conflict("Operation does not match the attempt's grant, lease and package.")
+            # The wait for a lease is over: a deferral reported during it says nothing about a
+            # later lapse, so it must not be read as the reason of one.
+            waited = str(row["waiting_reason"] or "").startswith(EXECUTOR_DEFERRED_PREFIX)
             moved = _salad_move(
                 self,
                 connection,
@@ -570,6 +590,7 @@ class SaladWorkerCommands:
                 row,
                 {
                     "phase": "leased",
+                    **({"waiting_reason": None} if waited else {}),
                     "operation_id": body.operation_id,
                     "lease_id": body.lease_id,
                     "epoch": body.epoch,
@@ -720,11 +741,7 @@ class SaladWorkerCommands:
             if row["live_receipt_json"] is not None:
                 raise Conflict("Salad attempt already has a recorded outcome.")
             fields: dict[str, Any] = {}
-            try:
-                stored = json.loads(row["guardian_final_json"] or "null")
-            except ValueError:
-                stored = None
-            if type(stored) is not dict or stored.get("status") not in _TERMINAL_GUARDIAN:
+            if _stored_terminal_final(row) is None:
                 fields["guardian_final_json"] = _stored_final(body.guardian_final)
             else:
                 # Already terminal: keep it; only the executor's no-receipt word is recorded.
@@ -802,7 +819,11 @@ class SaladWorkerCommands:
         window, a full guardian). Only the attempt's own worker, and only before the route runs
         (``awaiting_lease`` through ``route_started``). The waiting reason becomes
         ``EXECUTOR_DEFERRED_PREFIX + reason`` when it changes, never over an executor refusal;
-        one event per (attempt, reason). Nothing is unwound: a requeue only quotes the reason."""
+        one event per (attempt, reason). Nothing is unwound: a requeue only quotes the reason.
+
+        ``lease_window_short`` never replaces a queue wait (``QUEUE_WAIT_DEFERRALS``): the
+        executor checks the lease first, so a wait that outlasted the lease reports the short
+        window last and never repeats why it waited. Its event is still recorded."""
         try:
             body = _SaladDeferral.model_validate(payload)
         except ValidationError as error:
@@ -825,6 +846,14 @@ class SaladWorkerCommands:
                 AND json_extract(payload_json, '$.reason') = ? LIMIT 1""",
                 (row["campaign_project_id"], DEFERRED_EVENT, row["attempt_id"], body.reason),
             ).fetchone()
+            if (
+                body.reason == LEASE_WINDOW_SHORT_DEFERRAL
+                and str(current or "").removeprefix(EXECUTOR_DEFERRED_PREFIX)
+                in QUEUE_WAIT_DEFERRALS
+            ):
+                if seen is not None:
+                    return 200, {"attempt_id": row["attempt_id"], "waiting_reason": current}
+                reason = current
             if seen is None:
                 return 200, _salad_move(
                     self,
@@ -893,6 +922,10 @@ class SaladWorkerCommands:
             guardian_final = (
                 None if body.guardian_final is None else _stored_final(body.guardian_final)
             )
+            if body.guardian_final is None or body.guardian_final.status not in _TERMINAL_GUARDIAN:
+                # A terminal final recorded earlier (a route-lost report) is never erased by an
+                # outcome that could not read one.
+                guardian_final = _stored_terminal_final(row) or guardian_final
             # The control plane computes the digest and infers no status from the receipt.
             return 200, _salad_move(
                 self,

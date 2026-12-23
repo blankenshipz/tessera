@@ -86,3 +86,15 @@ def test_an_in_flight_route_gives_a_fresh_sample_with_room(tmp_path):
     assert last["guardian_sampled_at"] == _stamp(500)
     runner.finish(executor, "route_1")
     executor.run_once()
+
+
+def test_a_fresh_limit_never_keeps_an_old_open_frame_count_alive(tmp_path):
+    control = GuardianControl(0, capacity=None)
+    executor = _executor(tmp_path, control, GatedRunner(), 2)
+    executor._guardian_seen, executor._guardian_sampled_at = (2, 2), control.now()
+    control.clock = GUARDIAN_SAMPLE_MAX_AGE_SECONDS + 1
+    executor._guardian_limit_seen, executor._guardian_limit_at = 2, control.now()
+    assert executor._fresh_guardian() == (None, 2)
+    report = executor.capacity_report()
+    assert report["guardian_open_frames"] is None and report["guardian_max_open_frames"] == 2
+    assert report["guardian_sampled_at"] == _stamp(GUARDIAN_SAMPLE_MAX_AGE_SECONDS + 1)

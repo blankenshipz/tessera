@@ -12,6 +12,7 @@ health file counts what it used to swallow. Fakes only (no subprocess, no networ
 from __future__ import annotations
 
 import json
+import sqlite3
 
 import pytest
 from salad_campaign_fixture import SaladWorld, salad_provider_reset, salad_stage  # noqa: F401
@@ -356,3 +357,43 @@ def test_main_gives_the_service_loop_and_executor_one_restartable_watchdog(monke
     assert isinstance(seen["watchdog"], ServiceWatchdog)
     assert built.watchdog is seen["watchdog"]
     assert seen["watchdog"].exit_code == 1
+
+
+def _locked():
+    error = sqlite3.OperationalError("database is locked")
+    error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    return error
+
+
+@pytest.mark.parametrize("error", [_locked(), TimeoutError("t"), ConnectionResetError("r")])
+def test_a_control_stall_never_trips_the_breaker(tmp_path, error):
+    control = RefusalControl()
+    control.items = [_lease_item()]
+    control.package_error = error
+    executor = _executor(tmp_path, control)
+    for _ in range(STEP_BREAKER_THRESHOLD + 2):
+        executor.run_once()
+    assert control.refusals == [] and executor.health()["longest_failure_streak"] == 0
+    assert executor.health()["item_errors_total"] == STEP_BREAKER_THRESHOLD + 2  # still counted
+
+
+def test_a_database_error_that_is_not_a_stall_still_trips_the_breaker(tmp_path):
+    control = RefusalControl()
+    control.items = [_lease_item()]
+    control.package_error = sqlite3.OperationalError("no such column: x")
+    executor = _executor(tmp_path, control)
+    for _ in range(STEP_BREAKER_THRESHOLD + 1):
+        executor.run_once()
+    assert control.refusals == [("att_1", "step_breaker_open", "package")]
+
+
+def test_an_attempt_with_an_open_breaker_holds_no_route_slot(tmp_path):
+    control = RefusalControl()
+    control.items = [_lease_item()]
+    control.package_error = RuntimeError("control down")
+    executor = _executor(tmp_path, control)
+    executor.run_once()
+    assert executor._occupied_slots() == {"att_1"}  # it took a lease and is still tried
+    for _ in range(STEP_BREAKER_THRESHOLD):
+        executor.run_once()
+    assert "att_1" in executor._leases and executor._occupied_slots() == set()

@@ -1,0 +1,78 @@
+"""The vendor layer is an island: nothing that runs today can reach it."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+from tessera_control import campaign_providers
+from tessera_control.compute_vendors import BUILTIN_VENDOR_MODULES
+from tessera_control.migrations import LATEST_SCHEMA_VERSION
+
+SOURCE = Path(campaign_providers.__file__).resolve().parent
+VENDOR_MODULES = sorted(SOURCE.glob("compute_vendor*.py"))
+# The control schema when the layer was added. Other work may raise it; the layer never does.
+SCHEMA_WITHOUT_VENDORS = 102
+
+
+def _imports(path: Path) -> set[tuple[str, str]]:
+    """Every ``(module, name)`` imported anywhere in the file, package prefix removed."""
+    found = set()
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.Import):
+            found |= {(alias.name.removeprefix("tessera_control."), "") for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            module = (node.module or "").removeprefix("tessera_control").lstrip(".")
+            found |= {(module or alias.name, alias.name) for alias in node.names}
+    return found
+
+
+def test_the_layer_adds_no_control_schema():
+    assert LATEST_SCHEMA_VERSION >= SCHEMA_WITHOUT_VENDORS
+    for path in VENDOR_MODULES:
+        modules = {module for module, _ in _imports(path)}
+        assert not {name for name in modules if "migrations" in name or "schema" in name}, path
+    migrations = (SOURCE / "migrations.py").read_text()
+    assert "compute_vendor" not in migrations
+
+
+def test_the_built_in_vendors():
+    assert set(BUILTIN_VENDOR_MODULES) == {"runpod", "vast", "modal", "lambda"}
+
+
+def test_no_campaign_provider_was_added():
+    assert campaign_providers.BUILTIN_MODULES == (
+        "tessera_control.campaign_provider_worker",
+        "tessera_control.campaign_provider_salad",
+    )
+    assert campaign_providers.KNOWN_KINDS == ("worker_grant", "salad_route")
+    assert not set(BUILTIN_VENDOR_MODULES) & set(campaign_providers.provider_ids())
+
+
+def test_nothing_outside_the_layer_imports_it():
+    assert len(VENDOR_MODULES) == 15
+    for root in SOURCE.parent.iterdir():
+        for path in root.rglob("*.py"):
+            if path in VENDOR_MODULES:
+                continue
+            modules = {module for module, _ in _imports(path)}
+            assert not any(name.startswith("compute_vendor") for name in modules), path
+
+
+def test_the_layer_takes_two_private_file_helpers_from_salad():
+    taken = {
+        (module, name)
+        for path in VENDOR_MODULES
+        for module, name in _imports(path)
+        if module.startswith("salad_")
+    }
+    assert taken == {("salad_live_check", "_private_bytes"), ("salad_workload_jwt", "strict_json")}
+
+
+def test_only_the_bridge_knows_the_campaign_types():
+    users = {
+        path.name
+        for path in VENDOR_MODULES
+        if any(module.startswith("campaign_") for module, _ in _imports(path))
+    }
+    assert users == {"compute_vendor_bridge.py"}

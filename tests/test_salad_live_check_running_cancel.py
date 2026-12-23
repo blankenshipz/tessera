@@ -403,6 +403,16 @@ def test_a_failed_cancel_is_not_reported_as_a_settled_stop():
     assert receipt["stop_confirmed"] is False
 
 
+def test_a_cancel_at_a_moved_revision_is_sent_again():
+    from tessera_control.remote_execution import RouteRevisionChanged
+
+    session = RunningSession(retain_after=1)
+    session.cancel_errors = [RouteRevisionChanged("Review the current exact remote proposal.")]
+    receipt = drive(session)
+    assert session.cancel_calls == 2 and receipt["cancel_recorded"] is True
+    assert receipt["status"] == "passed"
+
+
 def test_a_refused_cancel_is_not_retried_and_never_passes():
     # Even with the output retained and the guardian's stop confirmed, an unrecorded cancel
     # fails closed rather than reporting a settled stop.

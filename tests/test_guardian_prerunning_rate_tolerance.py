@@ -4,7 +4,9 @@ Before v0.150.5 a single transient published-rate read failure while a group was
 ``deploying`` (a several-minute image pull) fenced the frame with ``rate_unknown`` (e-03). The
 ADR 0204 tolerance now also covers a bound frame before first running, under exactly the same
 bound: the last GOOD rate observation must be within RATE_STALE_WINDOW_SECONDS, a tolerated read
-never moves ``rate_at``, and everything else still fails closed. Fakes only.
+never moves ``rate_at``, and everything else still fails closed. ``ready`` and an unbound
+heartbeat are not tolerated: a transient read failure refuses the call as ``rate_unreadable``
+and leaves the frame as it was, while a deterministic failure fences. Fakes only.
 """
 
 import pytest
@@ -51,6 +53,37 @@ def _beat(s, b, clock, seconds=5):
     except ValueError as error:
         return str(error)
     return None
+
+
+def _fence(s, b):
+    row = _row(s, b)
+    return {k: row[k] for k in ("budget_fenced", "recovery", "rate_unknown", "stop_cause")}
+
+
+UNFENCED = dict(budget_fenced=0, recovery=0, rate_unknown=0, stop_cause=None)
+
+
+def _assert_refused_without_a_fence(s, b, provider, operation):
+    """A transient failure refuses ``operation``, fences nothing and admits it once readable."""
+    request = dict(operation=operation, reservation=b["reservation"])
+    last_good = _row(s, b)["rate_at"]
+    with pytest.raises(ValueError, match="^rate_unreadable$"):
+        s.admin(request)
+    assert _fence(s, b) == UNFENCED
+    assert _row(s, b)["rate_at"] == last_good  # the refused read is never a rate observation
+    assert "stop" not in provider.calls
+    provider.rate_failures = 0
+    assert s.admin(request)["state"] == "ready"
+    assert _fence(s, b) == UNFENCED
+
+
+def _assert_deterministic_failure_fences(s, b, provider, operation):
+    s._shared_prices = {}  # the next call reads the price itself
+    provider.rate_age = 6  # a stale observation is not a transient read failure
+    with pytest.raises(ValueError, match="^rate_unknown$"):
+        s.admin(dict(operation=operation, reservation=b["reservation"]))
+    row = _row(s, b)
+    assert row["budget_fenced"] and row["rate_unknown"] and row["recovery"]
 
 
 def test_one_failed_rate_read_while_deploying_does_not_fence(deploying):
@@ -104,7 +137,8 @@ def test_no_tolerance_without_a_good_rate_ever_observed(deploying):
 
 
 def test_an_unbound_reservation_still_fails_closed(tmp_path):
-    """No recorded group: nothing to keep alive, the heartbeat refuses on the first failure."""
+    """No recorded group, so no tolerance: the heartbeat refuses on the first failure. A
+    transient one is ``rate_unreadable`` and fences nothing; a deterministic one fences."""
     tmp_path.chmod(0o700)
     clock = [100.0]
     provider = Provider()
@@ -114,26 +148,26 @@ def test_an_unbound_reservation_still_fails_closed(tmp_path):
         body = reservation(seconds=300)
         s.loop()
         s.admin(body)
+        clock[0] += 10
+        s.loop()  # a fresh loop pass, so only the price read can refuse the heartbeat
+        s._shared_prices = {}  # the heartbeat reads the price itself
         provider.rate_failures = OUTAGE
-        clock[0] += 10  # past the shared price read's reuse window
-        with pytest.raises(ValueError, match="rate_unknown"):
-            s.admin(dict(operation="heartbeat", reservation=body["reservation"]))
-        assert s._row(body["reservation"])["budget_fenced"]
+        _assert_refused_without_a_fence(s, body, provider, "heartbeat")
+        _assert_deterministic_failure_fences(s, body, provider, "heartbeat")
     finally:
         s.close()
 
 
 def test_ready_stays_strict_before_running(deploying):
     """S5: ``ready`` (the create/start admission) is never tolerated: a transient rate-read
-    failure inside the window still fences the deploying frame."""
+    failure inside the window refuses it as ``rate_unreadable`` without fencing the deploying
+    frame, and a deterministic failure still fences."""
     s, b, clock, provider = deploying
     provider.rate_failures = OUTAGE
     assert _beat(s, b, clock) is None  # a heartbeat inside the window is tolerated
     assert not _row(s, b)["budget_fenced"]
-    with pytest.raises(ValueError, match="rate_unknown"):
-        s.admin(dict(operation="ready", reservation=b["reservation"]))
-    row = _row(s, b)
-    assert row["budget_fenced"] and row["recovery"]
+    _assert_refused_without_a_fence(s, b, provider, "ready")
+    _assert_deterministic_failure_fences(s, b, provider, "ready")
 
 
 def test_a_budget_fenced_frame_fails_closed_before_running(deploying):

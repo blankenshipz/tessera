@@ -349,6 +349,24 @@ class ProviderObservation:
     change_basis: str | None = None
 
 
+# The two assignment fields that come from the composing service's configuration, not from the
+# approved run: a restart under another frame count or liveness setting changes them.
+_LIVENESS_FIELDS = frozenset({"heartbeat_seconds", "poll_seconds"})
+
+
+def _liveness_only_change(stored: str, encoded: str) -> bool:
+    """True when two serialized assignments differ in nothing but the liveness bounds. The stored
+    assignment (the bounds the operation was armed under) stays in force; an unreadable one, or
+    any other difference (group, image, deadline, custody binding), is never tolerated."""
+    try:
+        old, new = json.loads(stored), json.loads(encoded)
+        return old.keys() == new.keys() and all(
+            old[name] == new[name] for name in old if name not in _LIVENESS_FIELDS
+        )
+    except Exception:
+        return False
+
+
 class SaladGuardian:
     def __init__(
         self,
@@ -457,6 +475,7 @@ class SaladGuardian:
                 sequence INTEGER PRIMARY KEY, operation TEXT, at REAL, kind TEXT);
             CREATE TABLE IF NOT EXISTS prestart_machines (
                 operation TEXT, machine TEXT, at REAL, PRIMARY KEY (operation, machine));
+            CREATE INDEX IF NOT EXISTS events_by_operation ON events(operation, sequence);
         """)
         columns = {r[1] for r in self.db.execute("PRAGMA table_info(assignments)")}
         if "assigned_allocation" not in columns:
@@ -533,7 +552,7 @@ class SaladGuardian:
         lock, so no read of a prior owner can still record. Idempotent: an attempt that already
         has a result is skipped, so the first result recorded stays the only one.
 
-        The events table is never pruned and is keyed only by ``sequence``, so this is one
+        The events table is never pruned and has no index on ``kind``, so this is one
         pass over it (the markers ``EXCEPT`` the operations with a result) and one transaction
         for the inserts. A correlated subquery, or ``record_start_events`` per orphan, would
         scan the whole table once per claimed marker on every start."""
@@ -626,13 +645,11 @@ class SaladGuardian:
                 "armed_at) VALUES(?,?,?,?,?)",
                 (assignment.binding.operation, encoded, now, now, now),
             )
-            if (
-                self.db.execute(
-                    "SELECT assignment FROM assignments WHERE operation=?",
-                    (assignment.binding.operation,),
-                ).fetchone()[0]
-                != encoded
-            ):
+            (stored,) = self.db.execute(
+                "SELECT assignment FROM assignments WHERE operation=?",
+                (assignment.binding.operation,),
+            ).fetchone()
+            if stored != encoded and not _liveness_only_change(stored, encoded):
                 raise ValueError("assignment_mismatch")
             if stop_only:
                 changed = self.db.execute(

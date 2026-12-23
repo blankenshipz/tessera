@@ -529,11 +529,11 @@ class RemoteExecutionStore(CapabilityStore):
             op, _ = self._operation(db, live, state["proposal"])
             if live.get("kind") != "worker" or live["id"] != op["worker_principal_id"]:
                 raise Forbidden("Only the route's own dispatcher worker may cancel here.")
-            if (
-                state["revision"] != expected_revision
-                or state["proposal_digest"] != proposal_digest
-            ):
+            if state["proposal_digest"] != proposal_digest:
                 raise Conflict("Review the current exact remote proposal.")
+            if state["revision"] != expected_revision:
+                # Another writer moved the route: the caller re-reads it and asks again.
+                raise RouteRevisionChanged("Review the current exact remote proposal.")
             self._request_stop(
                 db,
                 live,
@@ -623,7 +623,8 @@ class RemoteExecutionStore(CapabilityStore):
                 raise Conflict(
                     "Kubernetes route uses the claimed dispatch outbox, not route effects."
                 )
-            if effects_spent(state) >= effect_budget(
+            # The one stop a route may send (below) is never refused for spent observations.
+            if action != "stop" and effects_spent(state) >= effect_budget(
                 state["proposal"]["selection"]["resources"]["max_seconds"]
             ):
                 raise Conflict(

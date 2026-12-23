@@ -1794,6 +1794,7 @@ PRESTART_PROVIDER_STATUSES = frozenset({"unknown", "pending", "deploying"})
 # skips one beat:
 #   * guardian_loop_unready: its loop pass was not fresh when the request was accepted.
 #   * workload_verifier_unready: the JWKS cache is stale; the loop refreshes it.
+#   * rate_unreadable: a transient price read before the group is bound; nothing was fenced.
 # "unavailable" (no answer: socket missing/unsafe, connect, timeout, cut-off reply) is
 # terminal: a dead guardian enforces nothing on silence, so the driver must stop.
 # Everything else is terminal and cancels at once, including stop_only,
@@ -1814,7 +1815,9 @@ GUARDIAN_SILENCE_SECONDS = 30
 KEEPALIVE_LOCK_WAIT_SECONDS = 2
 GUARDIAN_SILENCE_MARGIN_SECONDS = 5
 MAX_TRANSIENT_GUARDIAN_REFUSALS = 3
-TRANSIENT_GUARDIAN_CODES = frozenset({"guardian_loop_unready", "workload_verifier_unready"})
+TRANSIENT_GUARDIAN_CODES = frozenset(
+    {"guardian_loop_unready", "workload_verifier_unready", "rate_unreadable"}
+)
 # A read-only observe whose fresh provider read timed out changes nothing, and the
 # guardian keeps its own heartbeat and stop authority meanwhile, so it is skipped and
 # retried at the next interval, at most this many times in a row.
@@ -2177,7 +2180,13 @@ _CONFLICT_SENTENCE_TOKENS = {
     "Exact stopped-group readback required before start.": "stopped_readback_required",
     "Late/out-of-order receipt cannot overwrite current evidence.": "late_receipt",
     "Receipt timestamp outside the effect window.": "receipt_outside_effect_window",
+    "Worker is not ready for new lease authority.": "worker_not_ready",
+    "Worker is disconnected and cannot receive lease authority.": "worker_disconnected",
 }
+# Control's word on this worker's own liveness (a registry heartbeat behind a control write
+# lock, a worker being drained), not a decision about the route: held on a running route. The
+# refused keepalive still beats the registry, and the guardian keeps its own silence bound.
+HELD_CONFLICT_TOKENS = frozenset({"worker_not_ready", "worker_disconnected"})
 _CONFLICT_PREFIX_TOKENS = (("Workload route refused: ", "workload_route_refused"),)
 CONFLICT_DETAIL_TOKENS = frozenset(
     {CONFLICT_OTHER, *_CONFLICT_CLASS_TOKENS.values(), *_CONFLICT_SENTENCE_TOKENS.values()}
@@ -2231,8 +2240,9 @@ def _refusal(error):
 # deadline, a budget refusal, control's own recorded cancel (its grant no longer active or its
 # epoch fenced: ``control_check``), an explicit operator cancel or revocation (a verified
 # authority-gone refusal from a ready control, or a control Conflict other than a route-revision
-# race), the guardian's own decision (its recorded stop cause, or a terminal refusal code it
-# returned) or a verified execution_complete. Anything else raised inside the post-start loop
+# race or this worker's own liveness, HELD_CONFLICT_TOKENS), the guardian's own decision (its
+# recorded stop cause, or a terminal refusal code it returned) or a verified execution_complete.
+# Anything else raised inside the post-start loop
 # (a ValueError, a malformed or partial provider or guardian reply, a read timeout, a control
 # stall, an OperationalError, any new class) is recorded on the receipt (``running_errors_held`` and
 # ``last_held_error``, sanitized) and the pass is retried at the next interval; the guardian keeps
@@ -2556,19 +2566,22 @@ def _drive(
         transient failure (timeout, provider_unknown) is retried a few times within the
         run bound, keeping the guardian heartbeat alive between attempts. A deterministic
         failure (identity mismatch, group gone) is not retried; the last failure
-        propagates unchanged."""
+        propagates unchanged. So is the guardian's own transient price read
+        (``rate_unreadable`` at ``ready``), which fenced nothing."""
         from .salad_guardian import is_deterministic_read_failure
-        from .salad_server import ProviderReadUnavailable
+        from .salad_precreate import PROVIDER_READ_REFUSALS
+        from .salad_server import GuardianRefused, ProviderReadUnavailable
 
         for attempt in range(START_PREFLIGHT_ATTEMPTS):
             try:
                 return dispatch("start")
-            except ProviderReadUnavailable as error:
-                if (
-                    attempt == START_PREFLIGHT_ATTEMPTS - 1
-                    or is_deterministic_read_failure(error)
-                    or clock() >= deadline
-                ):
+            except (ProviderReadUnavailable, GuardianRefused) as error:
+                final = (
+                    error.code not in PROVIDER_READ_REFUSALS
+                    if isinstance(error, GuardianRefused)
+                    else is_deterministic_read_failure(error)
+                )
+                if attempt == START_PREFLIGHT_ATTEMPTS - 1 or final or clock() >= deadline:
                     raise
                 receipt["start_preflight_retries"] += 1
                 heartbeat()
@@ -2831,7 +2844,8 @@ def _drive(
     def terminal(error, refusal):
         """True when ``error`` is a genuine terminal cause even on a running route: a guardian
         refusal that is its own decision (budget included), or an explicit control decision
-        (a verified revocation from a ready control, a Conflict other than a revision race)."""
+        (a verified revocation from a ready control, a Conflict other than a revision race or
+        this worker's own liveness)."""
         if isinstance(error, ControlCancelRequested):
             return True  # control's own recorded decision (control_check), never a stall
         code = _guardian_code(error)
@@ -2840,7 +2854,10 @@ def _drive(
         if refusal is None:
             return False
         if refusal["kind"] == "conflict":
-            return conflict_reason(error) not in TRANSIENT_CONFLICT_REASONS
+            return (
+                conflict_reason(error) not in TRANSIENT_CONFLICT_REASONS
+                and refusal["detail"] not in HELD_CONFLICT_TOKENS
+            )
         ready = refusal["control_readiness"] in {None, "ready"}
         return refusal["verified_authority_gone"] and ready
 

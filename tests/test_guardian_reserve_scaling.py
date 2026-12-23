@@ -102,6 +102,10 @@ def test_open_billable_frames_matches_status_for_every_row_kind(tmp_path):
             )
         op5 = service._row(bodies[5]["reservation"])["operation"]
         op6 = service._row(bodies[6]["reservation"])["operation"]
+        # ADR 0333: recorded but not armed yet (bind_pending) is open, like rows 3 and 4
+        assert service._open_billable_frames(op6) == _old_count(service, op6) == 3
+        # only an armed assignment makes the guardian's answer the frame's verdict
+        service.guardian.arm(service._assignment(service._row(bodies[5]["reservation"])))
         forced = {}
 
         def status(operation):
@@ -183,5 +187,62 @@ def test_the_fence_still_refuses_one_open_frame_and_a_new_reserve(tmp_path):
         service.loop()
         with pytest.raises(ValueError, match="single_operation_orphan_exposure"):
             service.admin(reservation(now=clock[0], operation="c" * 32))
+    finally:
+        service.close()
+
+
+def test_event_reads_use_an_index(tmp_path):
+    """Both events tables are never pruned: a per-frame read must not scan the whole history."""
+    service, _clock, _provider = _service(tmp_path, total_cap_cents=CAP)
+    try:
+        for db, sql, index in (
+            (
+                service.guardian.db,
+                "SELECT 1 FROM events WHERE operation='a' AND kind='b' LIMIT 1",
+                "events_by_operation",
+            ),
+            (
+                service.db,
+                "SELECT at FROM events WHERE reservation='a' AND kind='b' "
+                "ORDER BY sequence DESC LIMIT 1",
+                "events_by_reservation",
+            ),
+        ):
+            plan = " ".join(row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql))
+            assert index in plan and "SCAN" not in plan and "TEMP B-TREE" not in plan
+    finally:
+        service.close()
+
+
+def test_first_pass_after_a_restart_asks_each_closed_frame_a_bounded_number_of_times(
+    tmp_path, monkeypatch
+):
+    """300 bound, stopped frames: a fresh process's first pass stays linear in them."""
+    service, clock, provider = _service(tmp_path, total_cap_cents=1_000_000)
+    count = 300
+    for index in range(count):
+        body = _reserve(service, clock, index + 1)
+        _close_as_absent(service, body)
+    with service.db:
+        service.db.execute("UPDATE reservations SET provider_id=?", (GROUP,))
+    for (name,) in service.db.execute("SELECT reservation FROM reservations").fetchall():
+        service.guardian.arm(service._assignment(service._row(name)))
+    with service.guardian.db:
+        service.guardian.db.execute("UPDATE assignments SET status='stopped', stopping=1")
+    service.close()
+    service = make_service(
+        tmp_path,
+        lambda: clock[0],
+        ec.generate_private_key(ec.SECP256R1()),
+        provider,
+        total_cap_cents=1_000_000,
+    )
+    try:
+        calls = []
+        real = service.guardian.status
+        monkeypatch.setattr(service.guardian, "status", lambda op: (calls.append(op), real(op))[1])
+        service.loop()
+        assert service.loop_at is not None
+        assert 0 < len(calls) <= 12 * count
     finally:
         service.close()

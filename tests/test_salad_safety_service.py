@@ -2775,7 +2775,7 @@ def test_lost_create_operator_path_needs_a_list_read_that_reached_the_project(tm
         # tests.
         cap = Decimal(b["proposal"]["selection"]["salad"]["execution"]["max_cost_cents"])
         assert s._committed(account=False) >= cap
-        assert [tuple(r) for r in s.db.execute("SELECT kind FROM events")] == [
+        assert [tuple(r) for r in s.db.execute("SELECT kind FROM events ORDER BY sequence")] == [
             ("project_group_list_full",),
             ("operator_lost_create_held_reconciled",),
         ]

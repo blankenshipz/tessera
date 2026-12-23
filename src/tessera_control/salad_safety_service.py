@@ -308,6 +308,8 @@ PROVIDER_READ_BUDGET_SECONDS = 4.5
 # read-only capacity answer) keeps failures for this long; the executor defers a launch on it.
 # ADR 0298: the reserve's refusal when its fresh rate read gave up on a transient failure.
 RATE_UNREADABLE = "rate_unreadable"
+# This service's own request budget refused a read before it was sent (``_limit_wait``).
+RATE_DEFERRED = "rate_deferred"
 PROVIDER_READ_HEALTH_WINDOW_SECONDS = 120
 # A refused workload call, and a failed provider read, record their closed code at most
 # this often per code (per reservation).
@@ -1557,9 +1559,12 @@ class SaladSafetyService(ContainerExitWatch):
                     # The guardian narrows these to the operations whose own rules still hold.
                     resume_operations=frozenset(op for op in candidates.values() if op is not None),
                 )
-            except BaseException:
-                # No guardian: nothing resumes, every frame is stop-only, as before.
-                self._restart_settle(outage, set())
+            except BaseException as error:
+                # No guardian: nothing resumes, every frame is stop-only, as before. A locked
+                # database is retried by ``open_with_retry``, which reads the candidates again:
+                # settling here would leave that attempt none.
+                if not is_db_busy(error):
+                    self._restart_settle(outage, set())
                 raise
             # A bound candidate resumes only if the guardian kept its assignment armed; an
             # unbound one (no create was ever admitted) has nothing for the guardian to keep.
@@ -1850,6 +1855,11 @@ class SaladSafetyService(ContainerExitWatch):
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY, "
             "reservation TEXT, operation TEXT, at REAL, kind TEXT, detail TEXT)"
+        )
+        # Never pruned, and read per reservation on every pass and status.
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS events_by_reservation "
+            "ON events(reservation, kind, sequence)"
         )
         # Refused reserves (the open-billable-frame fence), kept apart from ``events`` so a
         # refusal never reads as evidence about a reservation.
@@ -2201,7 +2211,7 @@ class SaladSafetyService(ContainerExitWatch):
         if local is not None:
             local.p1_refused_at = self.limiter_monotonic()
         limiter.note_deferred("P1")
-        raise ProviderUnknown("provider_unavailable", "rate_deferred")
+        raise ProviderUnknown("provider_unavailable", RATE_DEFERRED)
 
     def _note_custody(self, which):
         """Count one custody call (``cached``, ``fresh`` or ``fresh_final``); last 6 minutes."""
@@ -2415,7 +2425,10 @@ class SaladSafetyService(ContainerExitWatch):
                 try:
                     value = read()
                 except (ValueError, TimeoutError) as error:
-                    if health:
+                    # Nothing was sent, so it says nothing about the provider's reads, and the
+                    # wait for a slot was already spent: a transient failure, not tried again.
+                    deferred = getattr(error, "detail", None) == RATE_DEFERRED
+                    if health and not deferred:
                         self._note_provider_read(False)
                     transient = (
                         isinstance(error, TimeoutError) or str(error) == "provider_unknown"
@@ -2428,6 +2441,7 @@ class SaladSafetyService(ContainerExitWatch):
                     elapsed = self.retry_monotonic() - started
                     if (
                         not transient
+                        or deferred
                         or backoff is None
                         or attempt + 1 >= attempts
                         or PROVIDER_READ_BUDGET_SECONDS - elapsed < backoff + PROVIDER_READ_SECONDS
@@ -2853,7 +2867,7 @@ class SaladSafetyService(ContainerExitWatch):
             return False
         return 0 <= self.clock() - row["rate_at"] < RATE_STALE_WINDOW_SECONDS
 
-    def _budget(self, row, *, refresh, tolerate=False):
+    def _budget(self, row, *, refresh, tolerate=False, fence_transient=True):
         """Account, then (``refresh``) re-read the published rate and fence on a stale,
         unknown or changed rate or on planned exposure past the per-run cap.
 
@@ -2861,7 +2875,12 @@ class SaladSafetyService(ContainerExitWatch):
         a frame that is already stopping is neither refreshed nor fenced (accrual at the last
         rate continues), and a transient rate-read failure on a running frame keeps the last
         known rate within RATE_STALE_WINDOW_SECONDS of its observation (running or, ADR 0332,
-        not yet running)."""
+        not yet running).
+
+        ``fence_transient=False`` (an admission before anything can bill: ``bind``, ``ready``,
+        a heartbeat on an unbound frame): a transient rate-read failure refuses the call as
+        RATE_UNREADABLE and leaves the frame as it was, so the caller may ask again; nothing is
+        admitted on an unread rate. Every other failure, a changed rate and a cap breach fence."""
         self._account(row)
         row = self._row(row["reservation"])
         if tolerate and self._already_stopping(row):
@@ -2873,8 +2892,14 @@ class SaladSafetyService(ContainerExitWatch):
                 if refresh
                 else (Decimal(row["rate"]) if row["rate"] else None, row["rate_at"])
             )
+        except TimeoutError:
+            # The enclosing request's own alarm: a failed read is always a ValueError here, so
+            # this says nothing about the rate.
+            raise
         except Exception as error:
             if not (tolerate and self._stale_rate_tolerated(row, error)):
+                if not fence_transient and getattr(error, "transient_read", False) is True:
+                    raise ValueError(RATE_UNREADABLE) from None
                 self._exposure_fence(row)
                 raise ValueError("rate_unknown") from None
             price, at, stale = Decimal(row["rate"]), row["rate_at"], True
@@ -2908,6 +2933,23 @@ class SaladSafetyService(ContainerExitWatch):
                 row, cause="cost_cap" if required > row["cost_cap"] else "rate_unknown"
             )
             raise ValueError("exposure_fenced")
+
+    def _require_fresh_loop(self, accepted):
+        """Refuse unless the loop pass was fresh when the request was accepted; returns now."""
+        finished = self.clock()
+        if (
+            self.loop_at is None
+            or type(accepted) not in {int, float}
+            or not math.isfinite(accepted)
+            or accepted > finished
+            or not 0 <= accepted - self.loop_at <= ADMIN_LOOP_FRESH_SECONDS
+        ):
+            raise ValueError("guardian_loop_unready")
+        return finished
+
+    def _require_fresh_verifier(self):
+        if self.jwt.refreshed is None or not 0 <= self.clock() - self.jwt.refreshed <= 3600:
+            raise ValueError("workload_verifier_unready")
 
     def _open_billable_frames(self, operation, *, account=True):
         """Frames other than ``operation`` that may still bill: not yet ``stopped`` or
@@ -5275,6 +5317,14 @@ class SaladSafetyService(ContainerExitWatch):
             )
             serialized = p.model_dump_json()
             self._require_stop_coverage(body["deadline"])
+            if not self.db.execute(
+                "SELECT 1 FROM reservations WHERE reservation=?", (reservation,)
+            ).fetchone():
+                # A first reserve this service cannot admit yet leaves no frame behind (it would
+                # count as open and refuse every other route). A repeated one goes on to record
+                # its heartbeat and is refused below, as before.
+                self._require_fresh_loop(accepted)
+                self._require_fresh_verifier()
             try:
                 rate, rate_at = self._rate({"proposal": serialized})
             except ValueError as error:
@@ -5419,7 +5469,7 @@ class SaladSafetyService(ContainerExitWatch):
                 raise ValueError("budget_binding_expired")
             self._require_stop_coverage(row["deadline"])
         if action == "bind":
-            self._budget(row, refresh=True)
+            self._budget(row, refresh=True, fence_transient=False)
             # Caller-supplied allocation/group is not evidence. Independently
             # reconcile the exact approved selection through authenticated API.
             with self._calling("bind"):
@@ -5432,7 +5482,12 @@ class SaladSafetyService(ContainerExitWatch):
             if row["recovery"] or now >= self._stop_deadline(row):
                 raise ValueError("stop_only")
             # A bound route's heartbeat keeps the ADR 0204/0332 tolerance; ready stays strict.
-            self._budget(row, refresh=True, tolerate=action == "heartbeat")
+            self._budget(
+                row,
+                refresh=True,
+                tolerate=action == "heartbeat",
+                fence_transient=action == "heartbeat" and bool(row["provider_id"]),
+            )
             if action == "heartbeat":
                 with self.db:
                     self.db.execute(
@@ -5530,23 +5585,14 @@ class SaladSafetyService(ContainerExitWatch):
             return self._reconcile(row, body["attestation"])
         elif action not in {"reserve", "bind", "delete_settled_group"}:
             raise ValueError("unsupported_operation")
-        finished = self.clock()
-        if (
-            self.loop_at is None
-            or type(accepted) not in {int, float}
-            or not math.isfinite(accepted)
-            or accepted > finished
-            or not 0 <= accepted - self.loop_at <= ADMIN_LOOP_FRESH_SECONDS
-        ):
-            raise ValueError("guardian_loop_unready")
+        finished = self._require_fresh_loop(accepted)
         if finished - accepted > ADMIN_ACCEPT_WINDOW_SECONDS:
             # Normally unreachable: the request alarm fires first.
             raise ValueError("admin_deadline_exceeded")
         if action == "delete_settled_group":
             # A provider effect: only on a fresh loop (checked above), never on the verifier.
             return self._delete_settled_group(row)
-        if self.jwt.refreshed is None or not 0 <= self.clock() - self.jwt.refreshed <= 3600:
-            raise ValueError("workload_verifier_unready")
+        self._require_fresh_verifier()
         # Verify durable custody closure and readable manifest state, not config flags.
         if action in {"reserve", "ready", "bind", "heartbeat", "input_ticket"}:
             inventory = self.custody.db.execute(

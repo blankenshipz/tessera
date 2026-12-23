@@ -135,3 +135,10 @@ releases ended stages `not_started_exhausted` without a single provider call.
   `MAX_ATTEMPT_NUMBERS` and every count are unchanged: a queue-wait release still uses an
   attempt number, and five releases still end the stage `not_started_exhausted`. Failure
   classes, the money and the scientific, infrastructure and repeat bounds are unchanged.
+
+## Amendment 2026-12-22: which deferral a release reads
+
+- A short-window deferral (`lease_window_short`) never replaces a recorded queue wait: the window
+  is short because the attempt waited, so the release keeps its `(queue_wait)` cause.
+- A queue wait on the guardian's frame limit holds the stage's next attempt the same way as one on
+  the executor's own route limit, within the same `QUEUE_WAIT_HOLD_MAX_SECONDS`.

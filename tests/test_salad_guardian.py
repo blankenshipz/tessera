@@ -339,3 +339,52 @@ def test_stop_cause_is_recorded_once_and_survives_terminal(case):
     final = g.tick(a.binding.operation)
     assert final["status"] == "stopped" and final["reason"] == "exact_terminal_and_sealed"
     assert final["stop_cause"] == "control_disconnect"
+
+
+def test_rearm_tolerates_only_the_liveness_bounds(case):
+    """A restart under other liveness settings re-arms the same run: the stored assignment stays
+    in force. Anything that names the run (or its deadline) still raises."""
+    g, a, _, _, _, stops, _, _ = case
+    stored = g.db.execute("SELECT assignment FROM assignments").fetchone()[0]
+    g.arm(replace(a, heartbeat_seconds=90, poll_seconds=20))
+    g.arm(replace(a, heartbeat_seconds=90))
+    g.arm(replace(a, poll_seconds=20))
+    assert g.db.execute("SELECT assignment FROM assignments").fetchone()[0] == stored
+    assert g.status(a.binding.operation)["status"] == "armed" and stops == []
+    for change in (
+        dict(group_id="other"),
+        dict(deadline=201),
+        dict(image_digest="sha256:other"),
+        dict(running_seconds=5),
+        dict(binding=replace(a.binding, epoch=2)),
+        dict(heartbeat_seconds=90, group_id="other"),
+    ):
+        with pytest.raises(ValueError, match="assignment_mismatch"):
+            g.arm(replace(a, **change))
+    with g.db:
+        g.db.execute("UPDATE assignments SET assignment='not json'")
+    with pytest.raises(ValueError, match="assignment_mismatch"):
+        g.arm(a)
+
+
+def test_stop_only_rearm_with_other_liveness_bounds_still_stops(case):
+    g, a, _, _, _, _, _, _ = case
+    g.arm(replace(a, heartbeat_seconds=90), stop_only=True)
+    assert g.status(a.binding.operation)["reason"] == "stop_only_recovery"
+
+
+def test_events_index_is_added_to_an_existing_database(case):
+    g, a, _, _, _, _, kw, tmp = case
+    with g.db:
+        g.db.execute("DROP INDEX events_by_operation")
+    g.close()
+    again = SaladGuardian(tmp / "guardian.db", **kw)
+    try:
+        plan = again.db.execute(
+            "EXPLAIN QUERY PLAN SELECT kind FROM events WHERE operation=? AND substr(kind,1,2)=? "
+            "ORDER BY sequence LIMIT 1",
+            (a.binding.operation, "x"),
+        ).fetchall()
+        assert any("events_by_operation" in row[3] for row in plan)
+    finally:
+        again.close()

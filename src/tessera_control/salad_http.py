@@ -474,6 +474,9 @@ def _integer(value, *, maximum=2**31 - 1):
 # purpose: the executor's own heartbeat and the guardian's silence bound run through this call.
 START_SETTLE_SECONDS = 10.0
 START_SETTLE_POLL_SECONDS = 1.0
+# Failed reads (429, 5xx, timeout, reset, connect) one ``start`` may repeat before its POST, all
+# inside START_SETTLE_SECONDS: nothing was sent yet, so a read blip must not end the start.
+START_READ_RETRIES = 2
 _COUNT_KEYS = ("allocating_count", "creating_count", "running_count", "stopping_count")
 
 
@@ -1138,13 +1141,38 @@ class SaladHTTPTransport:
         if not group_settled(group):
             raise _Failure("admission_denied", _refusal_diagnostics(group))
 
-    def _settle(self, group, secret, provider_id):
+    def _start_reads(self, secret):
+        """``(read, deadline)`` for one start: ``read()`` is the exact group GET, repeated after
+        a retryable failure at most START_READ_RETRIES times over the whole start and never past
+        ``deadline`` (START_SETTLE_SECONDS from here, which also bounds ``_settle``). Any other
+        failure (identity, malformed, a 4xx) raises at once. Reads only."""
+        deadline = self._clock() + START_SETTLE_SECONDS
+        left = START_READ_RETRIES
+
+        def read():
+            nonlocal left
+            while True:
+                try:
+                    return self._request("GET", self._group, secret)[1]
+                except _Failure as error:
+                    pause = max(START_SETTLE_POLL_SECONDS, error.retry_after or 0)
+                    if (
+                        left <= 0
+                        or not retryable_read_failure(error)
+                        or self._clock() + pause >= deadline
+                    ):
+                        raise
+                    left -= 1
+                self._sleep(pause)
+
+        return read, deadline
+
+    def _settle(self, group, provider_id, read, deadline):
         """Re-read a not-yet-settled group a few times; return the last observation.
 
         Stops at the first settled read, at a live (allocating, creating or running) instance,
-        or after ``START_SETTLE_SECONDS``; the caller then refuses with what was observed.
+        or at ``deadline`` (``_start_reads``); the caller then refuses with what was observed.
         """
-        deadline = self._clock() + START_SETTLE_SECONDS
         counts = group["instance_status_counts"]
         while (
             not group_settled(group)
@@ -1153,8 +1181,7 @@ class SaladHTTPTransport:
             and self._clock() < deadline
         ):
             self._sleep(START_SETTLE_POLL_SECONDS)
-            _, data = self._request("GET", self._group, secret)
-            group = self._group_observation(data, provider_id)
+            group = self._group_observation(read(), provider_id)
             counts = group["instance_status_counts"]
         return group
 
@@ -1604,6 +1631,9 @@ class SaladHTTPTransport:
                     if _group_gone_body(data):
                         raise _Failure("group_gone")
                     raise _Failure("provider_unavailable", detail="non_2xx_4xx", http_status=404)
+            elif operation == "start":
+                read, settle_by = self._start_reads(secret)
+                data = read()
             else:
                 _, data = self._request("GET", self._group, secret)
             # Stop only the bound tenant/project/name/UUID even if mutable
@@ -1657,7 +1687,7 @@ class SaladHTTPTransport:
                 # moment. Reads only; the one start POST below is never repeated, and a group
                 # with a live instance is refused at once. Caller has consumed its claim;
                 # failure never resets or retries it.
-                group = self._settle(group, secret, provider_id)
+                group = self._settle(group, provider_id, read, settle_by)
                 self._require_stopped(group)
             path = self._group if operation == "delete" else f"{self._group}/{operation}"
             method = "DELETE" if operation == "delete" else "POST"

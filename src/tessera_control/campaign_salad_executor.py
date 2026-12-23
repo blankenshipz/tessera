@@ -33,6 +33,7 @@ import math
 import os
 import random
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -83,9 +84,9 @@ from .salad_no_manifest import (
 from .salad_output_upload import file_digest
 from .salad_precreate import launch_effects, sent_launch_effects
 from .salad_terminal_feed import TerminalFeed, default_feed_path, feed_entry
-from .salad_termination import provider_termination
+from .salad_termination import first_confirmed_stop, provider_termination
 from .salad_workload_contract import WorkloadContractV1
-from .store import canonical_digest
+from .store import _lock_wait_ran_out, canonical_digest
 from .worker_models import SALAD_ROUTE_WIDTH_MAX
 
 CONFIG_SCHEMA = "tessera.salad.campaign-executor.v1"
@@ -789,15 +790,26 @@ ROUTE_LOST_MAX_FAILURES = 5
 # The executor's step breaker (ADR 0212 addendum): an attempt whose pre-launch step (grant poll,
 # lease, package) fails this many passes in a row is no longer retried by this executor and is
 # reported to control as a typed refusal (``step_breaker_open``), so control unwinds and retries
-# it at once. The streak survives a restart (a private file in the work directory), so a crash
+# it at once. A control stall (``_transient_control_error``) says nothing about the attempt and
+# is never counted. The streak survives a restart (a private file in the work directory), so a crash
 # loop on one attempt still trips it.
 STEP_BREAKER_THRESHOLD = 5
 STEP_BREAKER_FILE = "executor-breaker.json"
 _PRE_LAUNCH_STEPS = frozenset({"grant_poll", "lease", "package"})
-# A passed receipt whose idempotent finish steps (import, upload, exit report, guardian final)
-# failed transiently is not recorded yet: the attempt stays ``executing`` and ``_resume`` retries
-# the steps from the receipt on disk, at most FINISH_MAX_DEFERRALS times and within
-# FINISH_RETRY_SECONDS of the first deferral (per process), then records with what it has.
+
+
+def _transient_control_error(error: BaseException) -> bool:
+    """A lock wait, timeout or lost connection to control: it fails every listed attempt alike."""
+    if isinstance(error, sqlite3.Error):
+        return _lock_wait_ran_out(error)
+    return isinstance(error, (TimeoutError, ConnectionError))
+
+
+# A receipt whose idempotent finish steps (import and upload of a passed run, exit report,
+# guardian final) failed transiently is not recorded yet: the attempt stays ``executing`` and
+# ``_resume`` retries the steps from the receipt on disk within FINISH_RETRY_SECONDS of the first
+# deferral (per process), then records with what it has. A receipt that did not pass has no
+# output to lose, so it also gives up after FINISH_MAX_DEFERRALS passes.
 FINISH_MARKER = "finish.json"
 FINISH_MAX_DEFERRALS = 30
 FINISH_RETRY_SECONDS = 1800.0
@@ -808,6 +820,11 @@ STOP_UNRESOLVED_REASONS = frozenset({"stop_unresolved", "custody_stop_or_reconne
 # ``provider_stop_confirmed`` true is held for the guardian's confirmed stop exactly like a
 # STOP_UNRESOLVED_REASONS receipt, so a final reason never hides an unconfirmed stop.
 STOP_PENDING_FINAL_REASONS = frozenset({"container_exited_nonzero"})
+# Guardian exchange failures that say nothing about the run, retried by the finish steps only:
+# a guardian answers its own request alarm, an internal error and a failed provider read all as
+# ``non_200``, and a guardian that restarts mid-handshake shows as ``tls``. Kept here: the
+# guardian client's own transient set (TRANSIENT_SERVICE_DETAILS) also decides for a live run.
+FINISH_RETRY_DETAILS = frozenset({"non_200", "tls", "other"})
 
 
 def _finish_transient(error: BaseException) -> bool:
@@ -820,6 +837,10 @@ def _finish_transient(error: BaseException) -> bool:
     if isinstance(error, (TimeoutError, ConnectionError, sqlite3.OperationalError)):
         return True
     try:
+        from .salad_safety_service import ServiceUnavailable
+
+        if isinstance(error, ServiceUnavailable) and error.detail in FINISH_RETRY_DETAILS:
+            return True
         return _tail_transient(error)
     except Exception:  # noqa: BLE001 - an unclassifiable error is not retried
         return False
@@ -1268,6 +1289,9 @@ class SaladCampaignExecutor:
         # Deferred finishes per attempt: (first deferral clock, deferrals); in memory only.
         self._finish_deferred: dict[str, tuple[float, int]] = {}
         self._final_retryable: dict[str, bool] = {}
+        # Attempts whose deferral bound ran out here: recorded with what they have, never
+        # deferred again (another finish step must not start a second bound).
+        self._finish_exhausted: set[str] = set()
         # Attempts whose finish already ran the full provider termination wait in this process:
         # a deferred finish re-reads the route on later passes instead of waiting again.
         self._termination_waited: set[str] = set()
@@ -1294,7 +1318,8 @@ class SaladCampaignExecutor:
         # reason). In memory only; the registry heartbeat carries the capacity figures.
         self._guardian_seen: tuple[int, int] | None = None
         self._guardian_limit_seen: int | None = None
-        self._guardian_sampled_at: datetime | None = None
+        self._guardian_sampled_at: datetime | None = None  # of ``_guardian_seen``
+        self._guardian_limit_at: datetime | None = None  # of ``_guardian_limit_seen``
         self._deferral_reported: set[tuple[str, str]] = set()
         # Attempts whose last control call was refused, by step: if control then stops listing
         # one, that is journaled once instead of the executor going quiet (v0.104.0).
@@ -1457,7 +1482,8 @@ class SaladCampaignExecutor:
                 self.counters["last_item_error_class"] = type(error).__name__
                 self._refused[attempt] = self._step
                 self._record_rejection(attempt, error)
-                self._count_failure(attempt, self._step)
+                if not _transient_control_error(error):
+                    self._count_failure(attempt, self._step)
 
     def _prune_ended(self, listed: set[str]) -> None:
         """Drop per-attempt finish state of attempts that have definitely ended: control no
@@ -1471,6 +1497,7 @@ class SaladCampaignExecutor:
         for attempt in set(self._final_retryable) - keep:
             del self._final_retryable[attempt]
         self._termination_waited &= keep
+        self._finish_exhausted &= keep
         # A no-receipt report is only ever re-sent for a listed ``executing`` attempt.
         self.no_receipt &= keep
         # The route's marker (or ``_no_receipt_resumed``) still holds a relisted attempt's signal.
@@ -1545,28 +1572,30 @@ class SaladCampaignExecutor:
         self._streaks[attempt_id] = streak
         self._save_streaks()
 
+    def _breaker_tripped(self, attempt: str) -> bool:
+        """True when a pre-launch step of ``attempt`` failed STEP_BREAKER_THRESHOLD passes in a
+        row: this executor does not try it again."""
+        streak = self._streaks.get(attempt)
+        return (
+            streak is not None
+            and streak["count"] >= STEP_BREAKER_THRESHOLD
+            and streak["step"] in _PRE_LAUNCH_STEPS
+        )
+
     def _breaker_open(self, item: dict[str, Any]) -> bool:
         """True when the attempt's pre-launch step failed STEP_BREAKER_THRESHOLD passes in a
         row: it is not tried again here, and control is told (``step_breaker_open``)."""
         attempt = item["attempt_id"]
-        streak = self._streaks.get(attempt)
-        if (
-            streak is None
-            or streak["count"] < STEP_BREAKER_THRESHOLD
-            or streak["step"] not in _PRE_LAUNCH_STEPS
-        ):
+        if not self._breaker_tripped(attempt):
             return False
+        streak = self._streaks[attempt]
         self._note("breaker_open", attempt, f"{streak['step']}:{streak['count']}")
         self._report_refusal(attempt, "step_breaker_open", streak["step"])
         return True
 
     def health(self) -> dict[str, Any]:
         """Counters for the service health file (``run_service``'s ``health_extra``)."""
-        open_steps = [
-            value
-            for value in self._streaks.values()
-            if value["count"] >= STEP_BREAKER_THRESHOLD and value["step"] in _PRE_LAUNCH_STEPS
-        ]
+        open_steps = [attempt for attempt in self._streaks if self._breaker_tripped(attempt)]
         return {
             **self.counters,
             "max_concurrent_paid_routes": self.config.max_concurrent_paid_routes,
@@ -1638,19 +1667,24 @@ class SaladCampaignExecutor:
         # The listed phase is stale from here: the attempt now holds a lease, so any keepalive
         # later in this pass (a serial child's, a finish's) must renew it.
         item["phase"] = "leased"
+        # Control cleared the deferral reason with the package: a later wait is reported anew.
+        self._deferral_reported = {key for key in self._deferral_reported if key[0] != attempt}
         self._note("packaged", attempt, package["operation_id"])
 
     def _occupied_slots(self, exclude: str | None = None) -> set[str]:
         """The attempts that hold a paid-route slot now: this pass's listed work items whose
         phase holds a lease and has not finished, a lease this process took for a still
-        ``awaiting_lease`` item (its package not recorded yet), and routes in flight or executing
-        elsewhere that the list does not show. Keyed by attempt id, so nothing counts twice."""
+        ``awaiting_lease`` item (its package not recorded yet; not one whose step breaker is
+        open, which this executor will never run), and routes in flight or executing elsewhere
+        that the list does not show. Keyed by attempt id, so nothing counts twice."""
         held = LEASE_HELD_PHASES | {"route_started", "executing"}
         slots: set[str] = set()
         for entry in self._pass_items:
             attempt = entry["attempt_id"]
             if entry["phase"] in held or (
-                entry["phase"] == "awaiting_lease" and attempt in self._leases
+                entry["phase"] == "awaiting_lease"
+                and attempt in self._leases
+                and not self._breaker_tripped(attempt)
             ):
                 slots.add(attempt)
         slots |= set(self._in_flight) | set(self._executing_elsewhere)
@@ -1682,15 +1716,19 @@ class SaladCampaignExecutor:
         return True
 
     def _fresh_guardian(self) -> tuple[tuple[int, int] | None, int | None]:
-        """The guardian figures (frames seen, limit seen) when the last sample is fresh, else
-        ``(None, None)``."""
-        at = self._guardian_sampled_at
-        if at is None:
-            return None, None
-        age = (self.wall_clock() - at).total_seconds()
-        if age > GUARDIAN_SAMPLE_MAX_AGE_SECONDS or age < -GUARDIAN_SAMPLE_MAX_AGE_SECONDS:
-            return None, None
-        return self._guardian_seen, self._guardian_limit_seen
+        """The guardian figures (frames seen, limit seen), each only while its own last read is
+        fresh, else None: a fresh limit never keeps an old open-frame count alive."""
+
+        def fresh(at: datetime | None) -> bool:
+            return (
+                at is not None
+                and abs((self.wall_clock() - at).total_seconds()) <= GUARDIAN_SAMPLE_MAX_AGE_SECONDS
+            )
+
+        return (
+            self._guardian_seen if fresh(self._guardian_sampled_at) else None,
+            self._guardian_limit_seen if fresh(self._guardian_limit_at) else None,
+        )
 
     def _resample_guardian(self) -> None:
         """Re-read the guardian's frame capacity through an in-flight route, when there is one.
@@ -1740,7 +1778,11 @@ class SaladCampaignExecutor:
         executing |= {e["attempt_id"] for e in self._pass_items if e["phase"] == "executing"}
         self._resample_guardian()
         seen, limit = self._fresh_guardian()
-        sampled = self._guardian_sampled_at if (seen is not None or limit is not None) else None
+        sampled = None
+        if seen is not None:
+            sampled = self._guardian_sampled_at
+        elif limit is not None:
+            sampled = self._guardian_limit_at
         return {
             "max_concurrent_paid_routes": self.config.max_concurrent_paid_routes,
             "in_flight": min(len(executing & slots), 64),
@@ -2329,8 +2371,9 @@ class SaladCampaignExecutor:
                 continue
             if type(value) is int and value >= 1:
                 self._pass_frame_limit = value
+                # Its own time: a limit read says nothing about how many frames are open now.
                 self._guardian_limit_seen = value
-                self._guardian_sampled_at = self.wall_clock()
+                self._guardian_limit_at = self.wall_clock()
                 break
         return self._pass_frame_limit
 
@@ -2791,8 +2834,8 @@ class SaladCampaignExecutor:
         attempt, route_id = item["attempt_id"], item["route_id"]
         if receipt.get("cancel_recorded") is False and self._cancel_unrecorded_held(item, receipt):
             return
-        # A passed receipt is never recorded behind a transient finish failure (H6, H11): the
-        # failed steps are retried from the receipt on disk (``_resume``), bounded.
+        # An outcome is never recorded behind a transient finish failure (H6, H11): the failed
+        # steps are retried from the receipt on disk (``_resume``), bounded.
         passed = receipt.get("status") == "passed"
         deferred: list[str] = []
         state = self.control.route(route_id)
@@ -2818,12 +2861,19 @@ class SaladCampaignExecutor:
             # that exit and has no tail yet, the outcome waits (bounded by ``_defer_finish``,
             # the hold stays held), then is recorded with what the guardian has.
             guardian_final = self._read_guardian_final(attempt, route_id)
-            if _container_log_pending(guardian_final) and self._defer_finish(
+            # A final that could not be read, or is not terminal yet, waits the same way: after
+            # the outcome nothing adds one, and control tells an infrastructure stop from the
+            # run's own failure by the recorded final alone. A route that never reached the
+            # provider has no stop to wait for.
+            waits = self._final_retryable.get(attempt, False) and bool(
+                provider_id or sent_launch_effects(state)
+            )
+            if (waits or _container_log_pending(guardian_final)) and self._defer_finish(
                 attempt, ["guardian_final"]
             ):
                 return
         marker_path = self._route_dir(route_id) / FINISH_MARKER
-        progress = (_read_private_json(marker_path) or {}) if passed else {}
+        progress = _read_private_json(marker_path) or {}
         manifest_id = (
             progress.get("manifest_id") if type(progress.get("manifest_id")) is str else None
         )
@@ -2846,33 +2896,42 @@ class SaladCampaignExecutor:
         ):
             try:
                 manifest_id = self._import_and_upload(item, state, lease, partial=partial)
-                if passed:
-                    progress["manifest_id"] = manifest_id
-                    self._save_progress(marker_path, progress)
+                progress["manifest_id"] = manifest_id
+                self._save_progress(marker_path, progress)
             except Exception as error:
                 self._note("import_failed", attempt, type(error).__name__)
                 if passed and _finish_transient(error):
                     deferred.append("import")
-        if (
-            lease is not None
-            and provider_id
-            and state.get("termination_confirmed") is True
-            and not state.get("reallocated")
-            and progress.get("exited_reported") is not True
-        ):
-            observed_at = _last_provider_observation(state)
-            if observed_at is not None:
-                try:
-                    self.control.report_exited(
-                        lease[0], lease[1], item["operation_id"], provider_id, observed_at
-                    )
-                    if passed:
-                        progress["exited_reported"] = True
-                        self._save_progress(marker_path, progress)
-                except Exception as error:
-                    self._note("observation_failed", attempt, type(error).__name__)
-                    if passed and _finish_transient(error):
-                        deferred.append("exit_report")
+
+        def report_exit() -> bool:
+            """Report the provider-confirmed exit once; False when a later pass may retry it."""
+            if (
+                lease is None
+                or not provider_id
+                or state.get("termination_confirmed") is not True
+                or state.get("reallocated")
+                or progress.get("exited_reported") is True
+            ):
+                return True
+            observed_at = _exit_observed_at(state)
+            if observed_at is None:
+                return True
+            try:
+                self.control.report_exited(
+                    lease[0], lease[1], item["operation_id"], provider_id, observed_at
+                )
+                progress["exited_reported"] = True
+                self._save_progress(marker_path, progress)
+            except Exception as error:
+                self._note("observation_failed", attempt, type(error).__name__)
+                return not _finish_transient(error)
+            return True
+
+        # Upload, then exit report: files registered long after a reported exit are late for
+        # good (OUTPUT_REGISTRATION_GRACE_SECONDS), so a deferred import holds the report back.
+        exit_held = "import" in deferred
+        if exit_held or not report_exit():
+            deferred.append("exit_report")
         reading = provider_termination(state)
         if lease is not None and provider_id and reading.confirmed and reading.observed_at:
             # ADR 0149: the provider's own read confirmed the reallocated group stopped. The
@@ -2895,8 +2954,11 @@ class SaladCampaignExecutor:
             # on a later pass rather than record a stale snapshot (H11). No guardian, or a status
             # that cannot be projected, is not retried.
             deferred.append("guardian_final")
-        if deferred and self._defer_finish(attempt, deferred):
+        if deferred and self._defer_finish(attempt, deferred, passed=passed):
             return
+        if exit_held:
+            # The import never succeeded inside the bound: the exit is still a fact.
+            report_exit()
         self.control.record_outcome(
             attempt,
             dict(
@@ -2909,6 +2971,7 @@ class SaladCampaignExecutor:
             ),
         )
         self._finish_deferred.pop(attempt, None)
+        self._finish_exhausted.discard(attempt)
         self._termination_waited.discard(attempt)
         self._final_retryable.pop(attempt, None)
         self._note("outcome_recorded", attempt, "manifest" if manifest_id else "no_manifest")
@@ -2955,15 +3018,21 @@ class SaladCampaignExecutor:
         except Exception:  # noqa: BLE001 - a lost marker only repeats an idempotent step
             pass
 
-    def _defer_finish(self, attempt: str, steps: list[str]) -> bool:
+    def _defer_finish(self, attempt: str, steps: list[str], *, passed: bool = False) -> bool:
         """True when the outcome waits for another pass (bounded); False once the bound ran out,
-        then the outcome is recorded with what the finish has, and that is noted."""
+        then the outcome is recorded with what the finish has, and that is noted.
+
+        A ``passed`` receipt (verified output in custody) is bounded by FINISH_RETRY_SECONDS
+        alone: a pass count would shrink that to minutes at a short poll."""
+        if attempt in self._finish_exhausted:
+            return False
         now = self.clock()
         first, count = self._finish_deferred.get(attempt, (now, 0))
         count += 1
         detail = ",".join(steps)
-        if count > FINISH_MAX_DEFERRALS or now - first >= FINISH_RETRY_SECONDS:
+        if (count > FINISH_MAX_DEFERRALS and not passed) or now - first >= FINISH_RETRY_SECONDS:
             self._finish_deferred.pop(attempt, None)
+            self._finish_exhausted.add(attempt)
             self._note("finish_retries_exhausted", attempt, detail)
             return False
         self._finish_deferred[attempt] = (first, count)
@@ -2979,8 +3048,11 @@ class SaladCampaignExecutor:
 
         Bounded like a deferred finish; never for a stop the receipt or control already
         confirmed, nor for a route with no create effect (there is no group to wait for).
-        A final reason in STOP_PENDING_FINAL_REASONS (ADR 0266) is held the same way: the reason
-        says why the run ended, the two confirmation flags say whether its stop was confirmed."""
+        A final reason in STOP_PENDING_FINAL_REASONS (ADR 0266), and the driver's own cancel of a
+        running route (RUNNING_CANCEL_PREFIX), are held the same way: the reason says why the
+        run ended, the two confirmation flags say whether its stop was confirmed."""
+        from .salad_live_check import RUNNING_CANCEL_PREFIX
+
         attempt = item["attempt_id"]
         # ADR 0270: a stop tail the child left at its short bound (the guardian had stopped the
         # exact group, control had not confirmed it) is held whatever its final reason.
@@ -2988,6 +3060,7 @@ class SaladCampaignExecutor:
         if (
             (
                 receipt.get("reason") not in STOP_UNRESOLVED_REASONS | STOP_PENDING_FINAL_REASONS
+                and not str(receipt.get("reason")).startswith(RUNNING_CANCEL_PREFIX)
                 and not bounded
             )
             or receipt.get("stop_confirmed") is True
@@ -3053,7 +3126,8 @@ class SaladCampaignExecutor:
         return state
 
     def _read_guardian_final(self, attempt: str, route_id: str) -> dict[str, Any] | None:
-        """The guardian's final status, re-read while it is missing or not yet ``stopped``.
+        """The guardian's final status, re-read while it is missing or not yet terminal
+        (``stopped`` or ``reconciled``).
 
         None (the runner then waits for a human charge) is logged with the error class, so
         a miswired status client is visible rather than silently disabling the bound."""
@@ -3067,7 +3141,8 @@ class SaladCampaignExecutor:
             except Exception as error:
                 final, reason, raised = None, type(error).__name__, True
                 failed = _finish_transient(error)
-            if final is not None and final.get("status") == "stopped":
+            if final is not None and final.get("status") in {"stopped", "reconciled"}:
+                self._final_retryable[attempt] = False
                 return final
             if final is None and not raised:
                 # No guardian is configured (or nothing projectable): re-reading cannot help.
@@ -3129,7 +3204,13 @@ def _interrupted_after_custody(receipt: Mapping[str, Any]) -> bool:
     )
 
 
-def _last_provider_observation(state: dict[str, Any]) -> str | None:
+def _exit_observed_at(state: dict[str, Any]) -> str | None:
+    """When the provider saw the group exit: its first confirmed stop after the stop effect, not
+    the last read of the stop tail (minutes later, and past the lease expiry the completion
+    fence froze). With no stop effect on the route, the last provider read."""
+    first = first_confirmed_stop(state)
+    if first is not None:
+        return first
     provider = [r for r in state.get("receipts", []) if r.get("provenance") == "provider"]
     return provider[-1].get("observed_at") if provider else None
 
@@ -3584,8 +3665,15 @@ class StoreControl:
         if detail:
             payload["detail"] = dict(detail)
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+        # Recording the package clears the reason, so the same wait after it is a new report,
+        # never a replay of the one made while the attempt awaited its lease.
+        rows = self._read(
+            "SELECT phase FROM campaign_salad_attempts WHERE attempt_id = ?", (attempt_id,)
+        )
+        leased = bool(rows) and rows[0]["phase"] != "awaiting_lease"
+        kind = "deferral-leased-" if leased else "deferral-"
         self.campaigns.record_salad_deferral(
-            self.worker, attempt_id, _key("deferral-" + digest, attempt_id), payload
+            self.worker, attempt_id, _key(kind + digest, attempt_id), payload
         )
 
     def record_custody_evidence(self, attempt_id, route_id):

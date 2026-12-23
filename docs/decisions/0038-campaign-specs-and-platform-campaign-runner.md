@@ -595,4 +595,6 @@ finished while its campaign was blocked is recorded and settled the ordinary way
 burned by the earlier behaviour are not un-failed by this change; a sticky failed intent of an
 attempt number still replays (`campaign_steps._slot`), so those need a sanctioned new attempt.
 Any other `Conflict` from a delegated step (for example a stale `expected_revision` race) is still a
-sticky failure; that is a separate, deferred change.
+sticky failure, except for the two reduce-only revision steps `cancel_route` and `revoke_grant`: a
+stale one is abandoned (it committed nothing) and rebuilt at the current revision in the next
+`REBUILD_STRIDE` slot, at most 20 refusals in a row, so a route that moved is still stopped.

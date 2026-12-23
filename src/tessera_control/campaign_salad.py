@@ -892,6 +892,13 @@ PROVIDER_MOVED_CLASSES = (
 
 # The verify step's word for a route whose own provider receipts never confirmed termination.
 ROUTE_UNCONFIRMED = "route termination is not confirmed by provider receipts"
+# Settled attempts a later charge is absorbed into. An unclaimed attempt keeps its phase when it
+# settles at zero, and real money recorded against it must still be counted.
+_LATE_CHARGE_ROWS = "sa.phase IN ('settled','unclaimed') AND a.settled_cents IS NOT NULL"
+# The provider confirmed the stop, but the worker's exit report never reached control (a lock, a
+# lost connection): re-read on every pass, because that report may still arrive.
+EXIT_UNOBSERVED = "no confirmed exited worker observation"
+EXIT_OBSERVED_RESUMED_EVENT = "campaign.salad_exit_observed_resumed"
 # ADR 0212: why a re-read attempt is still held (closed code), recorded once per change of code;
 # an unexpected error of that re-read, recorded once per error class; control's refresh of the
 # guardian final it re-reads; and the least time between two such guardian reads per attempt.
@@ -1907,13 +1914,17 @@ class SaladStageDriver:
             # ADR 0212 addendum: the executor reported it will not run this attempt (a closed
             # code) before any route started: unwound at once on control's own no-claim proof
             # and retried within the stage's budget, never by waiting out the grant. With no
-            # lease taken, the grant is given back at zero; with one, the packaged unwind.
+            # lease taken, or a lease whose package was never issued, the grant is given back at
+            # zero; once an operation exists, the packaged unwind.
             if phase != "awaiting_lease":
                 return self._abandon(ctx, stage, spec_stage, attempt, refused)
             from . import campaign_salad_route_lost as route_lost
 
             if route_lost.release_refused_unleased(self, ctx, attempt, refused):
                 return True
+            if self.runner._observe(attempt)["operation_id"] is not None:
+                # Packaged, but the package was never recorded on the Salad row.
+                return self._abandon(ctx, stage, spec_stage, attempt, refused)
         if phase == "awaiting_lease":
             if expired:
                 return self.runner._do_observe(ctx, stage, spec_stage, attempt)
@@ -3126,7 +3137,16 @@ class SaladStageDriver:
                 failure_class="observed_unknown",
                 failure_detail=detail[:500],
             )
-        self._move(attempt["id"], phase="unknown", waiting_reason=detail[:300])
+            # One transaction with the status: a pass that dies between the two would leave an
+            # ``unknown`` attempt whose phase no re-read selects.
+            self.runner._touch(
+                connection,
+                "campaign_salad_attempts",
+                "attempt_id=?",
+                (attempt["id"],),
+                phase="unknown",
+                waiting_reason=detail[:300],
+            )
 
     # verification ---------------------------------------------------------------------
 
@@ -3169,10 +3189,33 @@ class SaladStageDriver:
         if verdict == "unknown":
             self._unknown(attempt, detail)
             return True
+        self._move(attempt["id"], salad_evidence_digest=evidence)
+        fields = self._verdict_fields(row, verdict, detail, evidence)
+        if attempt["status"] != "unknown":
+            self.runner._set_attempt(attempt["id"], **fields)
+            return True
+        # The sanctioned late import (v0.104.0): the attempt was unknown only because the
+        # executor was silent. The unchanged verification passed or failed on provider-confirmed
+        # termination, so it leaves unknown and its stage resumes, in one transaction; the
+        # ordinary collect, resolve and charge path settles it (never unclaimed-zero).
+        with self.runner.store.runner_connection() as connection:
+            self._leave_unknown(
+                connection,
+                ctx,
+                attempt,
+                fields,
+                "campaign.salad_late_import_verified",
+                {"verdict": verdict, "salad_evidence_digest": evidence},
+            )
+        return True
+
+    def _verdict_fields(
+        self, row: dict[str, Any], verdict: str, detail: str, evidence: str | None
+    ) -> dict[str, Any]:
+        """The attempt fields a decided (``ok`` or ``failed``) verdict writes."""
         manifest = self.runner._one(
             "SELECT id, manifest_digest FROM artifact_manifests WHERE id=?", (row["manifest_id"],)
         )
-        self._move(attempt["id"], salad_evidence_digest=evidence)
         fields: dict[str, Any] = {
             "status": "exited",
             "operation_id": row["operation_id"],
@@ -3185,41 +3228,86 @@ class SaladStageDriver:
         }
         if verdict != "ok":
             fields["failure_detail"] = detail[:500]
-        if attempt["status"] != "unknown":
-            self.runner._set_attempt(attempt["id"], **fields)
-            return True
-        # The sanctioned late import (v0.104.0): the attempt was unknown only because the
-        # executor was silent. The unchanged verification passed or failed on provider-confirmed
-        # termination, so it leaves unknown and its stage resumes, in one transaction; the
-        # ordinary collect, resolve and charge path settles it (never unclaimed-zero).
-        if verdict == "ok":
-            fields.update(failure_class=None, failure_detail=None)
-        else:
-            fields["failure_class"] = None
+        return fields
+
+    def _leave_unknown(
+        self,
+        connection: sqlite3.Connection,
+        ctx: _Ctx,
+        attempt: dict[str, Any],
+        fields: dict[str, Any],
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """Inside the caller's transaction: an ``unknown`` attempt takes its decided verdict,
+        its held stage runs again and one event records it."""
+        fields = {**fields, "failure_class": None}
+        fields.setdefault("failure_detail", None)
+        self.runner._touch(
+            connection, "campaign_stage_attempts", "id=?", (attempt["id"],), **fields
+        )
+        self.runner._touch(
+            connection,
+            "campaign_stages",
+            "campaign_id=? AND stage_key=? AND status='blocked_unknown'",
+            (ctx.campaign["id"], attempt["stage_key"]),
+            status="running",
+        )
+        self.runner.store.record_runner_event(
+            connection,
+            ctx.campaign,
+            event_type,
+            {
+                "stage_key": attempt["stage_key"],
+                "attempt": attempt["attempt"],
+                "attempt_id": attempt["id"],
+                **payload,
+            },
+        )
+
+    def _resume_exit_observed(
+        self, ctx: _Ctx, attempt: dict[str, Any], row: dict[str, Any]
+    ) -> None:
+        """An attempt held only because no confirmed worker exit was reported: the unchanged
+        ``verify_outcome`` decides again. A decided verdict moves it exactly as the late import
+        does (the ordinary collect, charge and settle path goes on), in one transaction;
+        anything else holds unchanged."""
+        if self.verify_outcome(ctx, attempt, row)[0] == "unknown":
+            return
+        # The class of a failed run rests on the guardian's terminal final (ADR 0284).
+        row, refresh_code = self._refresh_guardian_final(ctx, attempt, row)
+        self._final_classify_wait(ctx, attempt, row, refresh_code)
+        verdict, detail, evidence = self.verify_outcome(ctx, attempt, row)
+        if verdict == "unknown":
+            return
+        fields = self._verdict_fields(row, verdict, detail, evidence)
         with self.runner.store.runner_connection() as connection:
-            self.runner._touch(
-                connection, "campaign_stage_attempts", "id=?", (attempt["id"],), **fields
-            )
+            self.runner._hold_lease(connection)
+            held = connection.execute(
+                """SELECT 1 FROM campaign_salad_attempts sa JOIN campaign_stage_attempts a
+                ON a.id = sa.attempt_id WHERE sa.attempt_id=? AND sa.phase='unknown'
+                AND sa.waiting_reason=? AND a.status='unknown' AND a.settled_cents IS NULL""",
+                (attempt["id"], EXIT_UNOBSERVED),
+            ).fetchone()
+            if held is None:
+                return
             self.runner._touch(
                 connection,
-                "campaign_stages",
-                "campaign_id=? AND stage_key=? AND status='blocked_unknown'",
-                (ctx.campaign["id"], attempt["stage_key"]),
-                status="running",
+                "campaign_salad_attempts",
+                "attempt_id=?",
+                (attempt["id"],),
+                phase="outcome_recorded",
+                waiting_reason=None,
+                salad_evidence_digest=evidence,
             )
-            self.runner.store.record_runner_event(
+            self._leave_unknown(
                 connection,
-                ctx.campaign,
-                "campaign.salad_late_import_verified",
-                {
-                    "stage_key": attempt["stage_key"],
-                    "attempt": attempt["attempt"],
-                    "attempt_id": attempt["id"],
-                    "verdict": verdict,
-                    "salad_evidence_digest": evidence,
-                },
+                ctx,
+                attempt,
+                fields,
+                EXIT_OBSERVED_RESUMED_EVENT,
+                {"verdict": verdict, "salad_evidence_digest": evidence},
             )
-        return True
 
     def _final_classify_wait(
         self,
@@ -3289,6 +3377,8 @@ class SaladStageDriver:
           re-read once per pass: when the guardian's recorded final now shows the provider-
           confirmed close of an uncertain allocation with no output (ADR 0212), it resolves
           as retryable infrastructure and its stage resumes (``_resume_reconciled_no_output``).
+        * An attempt already ``unknown`` only because no worker exit was reported is verified
+          again once per pass; it resumes when that report arrived (``_resume_exit_observed``).
 
         A reconciled grant or a settled attempt is never touched."""
         rows = self.runner._rows(
@@ -3298,9 +3388,15 @@ class SaladStageDriver:
             WHERE a.campaign_id=? AND a.settled_cents IS NULL
             AND g.status IN ('active','cancel_requested')
             AND ((sa.phase='outcome_recorded' AND a.status IN ('running','unknown'))
-              OR (sa.phase='unknown' AND sa.waiting_reason IN (?,?,?) AND a.status='unknown'))
+              OR (sa.phase='unknown' AND sa.waiting_reason IN (?,?,?,?) AND a.status='unknown'))
             ORDER BY a.stage_key, a.attempt""",
-            (ctx.campaign["id"], SILENT_EXECUTOR, ROUTE_UNCONFIRMED, CHARGE_OVERDUE),
+            (
+                ctx.campaign["id"],
+                SILENT_EXECUTOR,
+                ROUTE_UNCONFIRMED,
+                CHARGE_OVERDUE,
+                EXIT_UNOBSERVED,
+            ),
         )
         for attempt in rows:
             key = attempt["stage_key"]
@@ -3318,6 +3414,8 @@ class SaladStageDriver:
                     self._resume_guarded(ctx, attempt, row)
                 elif row["phase"] == "unknown" and row["waiting_reason"] == CHARGE_OVERDUE:
                     self._resume_charge_overdue(ctx, attempt, row)
+                elif row["phase"] == "unknown" and row["waiting_reason"] == EXIT_UNOBSERVED:
+                    self._resume_exit_observed(ctx, attempt, row)
                 else:
                     from . import campaign_salad_route_lost as route_lost
 
@@ -3734,7 +3832,7 @@ class SaladStageDriver:
             or reconciliation["observed_state"] != "exited"
             or not reconciliation["termination_confirmed"]
         ):
-            return "unknown", "no confirmed exited worker observation", None
+            return "unknown", EXIT_UNOBSERVED, None
         receipt = json.loads(row["live_receipt_json"])
         manifest = (
             None
@@ -3827,7 +3925,7 @@ class SaladStageDriver:
             or reconciliation["observed_state"] != "exited"
             or not reconciliation["termination_confirmed"]
         ):
-            return "unknown", "no confirmed exited worker observation", None
+            return "unknown", EXIT_UNOBSERVED, None
         provider = [r for r in state["receipts"] if r.get("provenance") == "provider"]
         receipt = json.loads(row["live_receipt_json"]) if row["live_receipt_json"] else {}
         detail = "allocation changed; termination confirmed by provider read"
@@ -4166,8 +4264,17 @@ class SaladStageDriver:
             if amount != settlement:
                 # A replayed step answers with what it recorded earlier; no basis can honestly
                 # describe that amount now, so settle nothing and block (the runner's policy).
-                self._move(attempt["id"], phase="unknown", waiting_reason="settlement_mismatch")
-                runner.block_settlement_mismatch(attempt)
+                runner.block_settlement_mismatch(
+                    attempt,
+                    lambda connection: runner._touch(
+                        connection,
+                        "campaign_salad_attempts",
+                        "attempt_id=?",
+                        (attempt["id"],),
+                        phase="unknown",
+                        waiting_reason="settlement_mismatch",
+                    ),
+                )
                 return True
             with runner.store.runner_connection() as connection:
                 runner._settle(connection, attempt["id"], amount, basis)
@@ -4903,7 +5010,7 @@ class SaladStageDriver:
             JOIN campaigns c ON c.id = a.campaign_id
             JOIN campaign_stages st ON st.campaign_id = a.campaign_id
               AND st.stage_key = a.stage_key
-            WHERE c.status IN ({marks}) AND sa.phase='settled' AND (
+            WHERE c.status IN ({marks}) AND {_LATE_CHARGE_ROWS} AND (
               SELECT COUNT(*) FROM experiment_budget_entries e
               WHERE e.experiment_id = st.experiment_id
               AND e.admitted_attempt_id = a.admitted_attempt_id AND e.category='compute') > 0
@@ -4942,7 +5049,7 @@ class SaladStageDriver:
               AS released
             FROM campaign_salad_attempts sa
             JOIN campaign_stage_attempts a ON a.id = sa.attempt_id
-            WHERE a.campaign_id=? AND sa.phase='settled'
+            WHERE a.campaign_id=? AND {_LATE_CHARGE_ROWS}
             ORDER BY sa.attempt_id""",
             (campaign_id,),
         )

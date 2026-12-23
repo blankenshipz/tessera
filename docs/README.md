@@ -91,6 +91,8 @@ references, not claims of a supported production deployment.
 - [Licence labels](license-labels.md): which providers may receive labelled inputs.
 - [Input delivery](input-delivery.md): how a worker receives its authorized inputs.
 - [Sandbox egress](sandbox-egress.md): network access of a stage.
+- [Compute vendors](compute-vendors.md): the vendor adapter contract for rented GPU
+  capacity (RunPod, Vast.ai), spend caps and receipts; not yet reachable from a campaign.
 - [Image build stages](image-build.md): the builder image recipe, operator setup and lineage into later stages.
 - [Stage entrypoint tests](stage-entrypoint-tests.md): test an entrypoint before a paid run.
 - [Stage watcher](stage-watcher.md): the execution-plane agent that observes one attempt and reports.
@@ -118,8 +120,9 @@ references, not claims of a supported production deployment.
 - **Model reasoning:** [reasoning runtime](remote-reasoning-runtime.md),
   [first-call readiness](first-call-readiness.md), [first-call operations](reasoning-first-call-ops.md)
   and the [model spend budget](model-spend.md).
-- **Other agent systems:** [A2A peer](a2a-peer.md) and its
-  [public output transport](a2a-generated-output.md).
+- **Other agent systems:** [A2A peer](a2a-peer.md), its
+  [public output transport](a2a-generated-output.md) and
+  [off-platform agents working with hosted agents](offplatform-agent-interop.md).
 - **Identity and preparation:** [runtime setup](runtime-setup.md) (identity, policy, financial
   references and revocation) and [bounded autonomy](bounded-autonomy.md) (preparation plans; no model).
 

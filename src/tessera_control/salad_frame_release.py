@@ -18,9 +18,12 @@ asked again:
 - a final refusal (the guardian answered with a closed code that no retry can change, such as
   ``close_frame_not_applicable`` or ``reservation_missing``): ``final`` true, never asked again.
 - anything else (``requested``, ``unavailable``, another refusal): retried after an exponential
-  backoff (``not_before``); after ``MAX_TRIES`` asks the receipt is ``final`` and the sweep stops.
+  backoff (``not_before``); after ``MAX_TRIES`` answers (``answered``) the receipt is ``final`` and
+  the sweep stops. ``unavailable`` is no answer: it backs off but never ends the asking, so a
+  guardian outage never abandons a frame.
 
-So every attempt is receipted at most ``MAX_TRIES`` times. Due attempts are asked newest first,
+So every attempt is receipted at most ``MAX_TRIES`` times by a guardian that answers, and at most
+once per ``BACKOFF_MAX_SECONDS`` by one that stays unreachable. Due attempts are asked newest first,
 at most ``limit`` per sweep and within ``budget_seconds`` of guardian-call time, so attempts the
 guardian keeps refusing can never hold the sweep's slots ahead of a newly settled attempt.
 
@@ -150,6 +153,8 @@ def _pending(runner: Any, limit: int, now: datetime) -> list[dict[str, Any]]:
             receipt = latest.get(row["attempt_id"])
             if _due(receipt, now):
                 row["tries"] = int((receipt or {}).get("tries") or (1 if receipt else 0))
+                # A receipt from before ``answered`` counts every ask, as it did then.
+                row["answered"] = int((receipt or {}).get("answered", row["tries"]))
                 due.append(row)
                 if len(due) >= limit:
                     return due
@@ -228,21 +233,24 @@ def release_settled_frames(
     return written
 
 
-def _schedule(tries: int, result: dict[str, Any], now: datetime) -> tuple[bool, str | None]:
-    """(final, not_before) for an ask that has now been made ``tries`` times."""
+def _schedule(
+    tries: int, answered: int, result: dict[str, Any], now: datetime
+) -> tuple[bool, str | None]:
+    """(final, not_before) for an ask made ``tries`` times and answered ``answered`` times."""
     if result["outcome"] in DONE_OUTCOMES:
         return False, None
     if result["outcome"] == "refused" and result.get("code") in FINAL_REFUSALS:
         return True, None
-    if tries >= MAX_TRIES:
+    if result["outcome"] != "unavailable" and answered >= MAX_TRIES:
         return True, None
-    delay = min(BACKOFF_BASE_SECONDS * 2 ** (tries - 1), BACKOFF_MAX_SECONDS)
+    delay = min(BACKOFF_BASE_SECONDS * 2 ** min(tries - 1, MAX_TRIES), BACKOFF_MAX_SECONDS)
     return False, (now + timedelta(seconds=delay)).isoformat()
 
 
 def _payload(row, reservation, unclaimed, result, now) -> dict[str, Any]:
     tries = row["tries"] + 1
-    final, not_before = _schedule(tries, result, now)
+    answered = row["answered"] + (result["outcome"] != "unavailable")
+    final, not_before = _schedule(tries, answered, result, now)
     return {
         "attempt_id": row["attempt_id"],
         "frame_id": reservation,
@@ -252,6 +260,7 @@ def _payload(row, reservation, unclaimed, result, now) -> dict[str, Any]:
         "outcome": result["outcome"],
         "code": result["code"],
         "tries": tries,
+        "answered": answered,
         "not_before": not_before,
         "final": final,
         "settlement_cents": int(row["settled_cents"] or 0),

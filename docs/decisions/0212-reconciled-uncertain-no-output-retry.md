@@ -209,3 +209,12 @@ twice, and blocked. One handler caught every per-attempt error with no bound, an
   `different_profile` refusal would unwind the other executor's attempt. That deployment is not
   supported.
 
+## Amendment 2026-12-22: refusals, stalls and the breaker
+
+- **A lease without a package (rule 11).** A refused attempt whose grant holds at most one lease
+  and no operation package is given back at zero: nothing was packaged, so nothing could run. An
+  attempt whose operation exists but was never recorded is abandoned instead of left waiting.
+- **Control stalls (rule 12).** A database lock wait, a timeout or a dropped connection to control
+  is noted but not counted by the breaker. It says nothing about the attempt.
+- **An open breaker holds no slot (rule 12).** While an attempt's breaker is open it does not take
+  the executor's admission slot, so other attempts continue.

@@ -792,6 +792,13 @@ receipt and waits the outage out. Every other rate read failure at the reserve (
 refusal, a stale or mismatched observation, any unmarked error) still answers `rate_unknown`,
 which control classifies at once as an ordinary never-sent create.
 
+`bind`, `ready` and a heartbeat on a frame with no group yet answer `rate_unreadable` for the same
+transient failures and leave the frame as it was: nothing is admitted and nothing is fenced, so the
+trusted server asks again. A deterministic failure, a changed price or a cap breach still fences. A
+read the guardian's own request limiter refused before sending is a transient failure of this kind;
+it is not retried and does not move `provider_reads`. A first `reserve` refused as
+`guardian_loop_unready` or `workload_verifier_unready` leaves no reservation behind.
+
 ## Read budget, late-group watch clock and settled-group delete
 
 From [ADR 0228](decisions/0228-guardian-read-budget-settled-cleanup.md):

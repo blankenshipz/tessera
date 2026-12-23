@@ -224,7 +224,8 @@ def stall_credit(
     check agrees; it must be at most ``min(HARD_CREDIT_CAP_SECONDS, stalled since issue)``, and
     the new hard expiry ``min(grant expiry, worker credential expiry, old hard + shortfall)`` must
     cover all of it, else nothing is written and the attempt requeues as before. Anything
-    unreadable or refused is False (fail closed)."""
+    unreadable or refused is False (fail closed); a runner that lost its own lease raises."""
+    from .campaign_runner import _LeaseLost
     from .campaign_salad_executor import EXECUTOR_WINDOW_MARGIN_SECONDS
 
     try:
@@ -232,6 +233,8 @@ def stall_credit(
             return _credit(
                 driver, connection, ctx, attempt, row, need, now, EXECUTOR_WINDOW_MARGIN_SECONDS
             )
+    except _LeaseLost:
+        raise
     except Exception:  # noqa: BLE001 - any failure leaves the lease as it was: requeue
         return False
 
@@ -246,6 +249,7 @@ def _credit(
     now: datetime,
     margin: int,
 ) -> bool:
+    driver.runner._hold_lease(connection)
     salad = connection.execute(
         """SELECT phase, lease_id, epoch, route_id, provider_id, live_receipt_json
         FROM campaign_salad_attempts WHERE attempt_id=?""",
@@ -506,6 +510,8 @@ QUEUE_WAIT_DEFERRALS = frozenset(
         "provider_unreadable",
     }
 )
+# The executor's token for a lease that waited too long (``_lease_covers_window``).
+LEASE_WINDOW_SHORT_DEFERRAL = "lease_window_short"
 # The unambiguous token this module writes into the detail of a queue-wait release.
 QUEUE_WAIT_TOKEN = "(queue_wait)"
 # The longest the next placement is held after a queue-wait release while the executor still
@@ -533,8 +539,10 @@ def queue_wait_hold(
 ) -> dict[str, Any] | None:
     """The executor's capacity report when the stage's next placement should wait: the latest
     attempt is a queue-wait release, at most ``QUEUE_WAIT_HOLD_MAX_SECONDS`` ago, and its
-    worker's latest capacity report is readable, fresh and still full. Else None (place now, as
-    before). Placing into a full executor would only spend another attempt number on a wait."""
+    worker's latest capacity report is readable, fresh and still full, by the executor's own
+    width or by the guardian's open frames it sampled (an old sample says nothing). Else None
+    (place now, as before). Placing into a full executor or guardian would only spend another
+    attempt number on a wait."""
     from . import campaign_salad_slots as slots
 
     if not is_queue_wait(latest) or latest["grant_id"] is None:
@@ -562,14 +570,29 @@ def queue_wait_hold(
             slots.CAPACITY_STALE_SECONDS
         ):
             return None
+        guardian_full = (
+            report["guardian_state"] == "present"
+            and report["guardian_sampled_at"] is not None
+            and (now - report["guardian_sampled_at"]).total_seconds()
+            <= slots.CAPACITY_STALE_SECONDS
+            and report["guardian_open_frames"] >= report["guardian_max_open_frames"]
+        )
     except (TypeError, ValueError, KeyError):
         return None
-    if report["in_flight"] + report["leased_pending"] < report["max"]:
+    if report["in_flight"] + report["leased_pending"] < report["max"] and not guardian_full:
         return None
     return {
         "in_flight": report["in_flight"],
         "leased_pending": report["leased_pending"],
         "max_concurrent_paid_routes": report["max"],
+        **(
+            {
+                "guardian_open_frames": report["guardian_open_frames"],
+                "guardian_max_open_frames": report["guardian_max_open_frames"],
+            }
+            if guardian_full
+            else {}
+        ),
     }
 
 
@@ -596,6 +619,22 @@ def requeue(
         },
     )
     if not driver.unwind(ctx, key, attempt):
+        return True
+    settled = driver.runner._attempt(attempt["id"])
+    if settled["settled_cents"] is None:
+        return True  # blocked by the unwind (a settlement mismatch): its own state stands
+    if settled["settlement_basis"] != "unclaimed_zero" or settled["settled_cents"] != 0:
+        # A person reconciled the grant, or a provider effect was charged: not a release at 0,
+        # so never free and never "not started". The stage's own retry bound decides.
+        driver.runner._set_attempt(
+            attempt["id"],
+            status="failed_transient",
+            failure_class="t1_salad_unclaimed",
+            failure_detail=(
+                f"{reason}: worker authority lapsed before the route started; settled at "
+                f"{settled['settled_cents']} cents ({settled['settlement_basis']})"
+            )[:500],
+        )
         return True
     if reason in (lease_cap.LEASE_CAPPED_BY_EXPIRY, lease_cap.LEASE_BOUND_BY_GRANT_TTL):
         # No fresh lease could cover the run: not requeued (that would loop), not a scientific
@@ -706,6 +745,7 @@ __all__ = [
     "LEASE_LAPSED_BEFORE_ROUTE",
     "LEASE_STALL_CREDITED_EVENT",
     "LEASE_WINDOW_SHORT_BEFORE_ROUTE",
+    "LEASE_WINDOW_SHORT_DEFERRAL",
     "QUEUE_WAIT_DEFERRALS",
     "QUEUE_WAIT_TOKEN",
     "REQUEUE_EVENT",

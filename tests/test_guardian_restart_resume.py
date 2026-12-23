@@ -580,3 +580,34 @@ def test_startup_refuses_a_non_socket_as_a_config_refusal(home, monkeypatch, cap
     assert guardian.main(["--run", "--config", config]) == CONFIG_REFUSED
     assert '"detail": "not_a_socket"' in capsys.readouterr().err
     assert path.read_text() == "x"
+
+
+def test_a_restart_with_other_liveness_bounds_resumes_the_run(world):
+    """The bounds come from the service's configuration (a frame count or liveness change), not
+    from the run: the resumed frame re-arms under its stored bounds."""
+    stored = world.service.guardian.db.execute("SELECT assignment FROM assignments").fetchone()[0]
+    world.restart(5, restart_resume_seconds=BOUND, max_open_billable_frames=2)
+    world.service.loop()
+    row = world.row()
+    assert row["recovery"] == 0 and row["stop_cause"] is None
+    assert world.status()["status"] == "armed"
+    assert not world.service.db.execute(
+        "SELECT 1 FROM events WHERE kind='loop_frame_failed'"
+    ).fetchall()
+    assert (
+        world.service.guardian.db.execute("SELECT assignment FROM assignments").fetchone()[0]
+        == stored
+    )
+    world.step()
+    assert world.finish()["status"] == "stopped"
+
+
+def test_a_stop_only_frame_keeps_being_accounted_after_a_liveness_change(world):
+    world.restart(BOUND + 5, restart_resume_seconds=BOUND, max_open_billable_frames=2)
+    world.provider.state = "stopped"
+    world.service.loop()
+    world.step(beat=False)
+    assert not world.service.db.execute(
+        "SELECT 1 FROM events WHERE kind='loop_frame_failed'"
+    ).fetchall()
+    assert world.status()["status"] == "stopped"
