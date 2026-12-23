@@ -2,12 +2,12 @@
 
 The steps a deploy took by hand, in order, each recorded in one receipt:
 
-1. *preflight*: the deploy check over the plan's areas. Anything that fails and is not fixed by
-   this command (a pending migration, a removed config key) blocks the upgrade before a service
-   is touched.
+1. *preflight*: the deploy check over the plan's areas, and room for the backups on the backup
+   filesystem (``disk_guard``). Anything that fails and is not fixed by this command (a pending
+   migration, a removed config key) blocks the upgrade before a service is touched.
 2. *stop*: the services that name a ``stop_argv``, last to first.
 3. *backup*: a capped, SQLite-consistent backup of the state directory into the plan's backup
-   directory (a new directory per run).
+   directory (a new directory per run), checked against its digest and synced to disk.
 4. *config fixes*: the removed keys dropped and each executor's ``source_revision`` re-pinned to
    the installed source with the plan's ``source_revision`` commit, each with the deploy-check
    receipt.
@@ -42,9 +42,16 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import deploy_check, deploy_check_cli, deploy_services, deploy_state, recovery
+from . import (
+    deploy_check,
+    deploy_check_cli,
+    deploy_services,
+    deploy_state,
+    disk_guard,
+    recovery,
+)
 from . import deploy_config as config_fixes
-from .backup_staging import fsync_file, staged_backup
+from .backup_staging import _fsync_directory, fsync_file, staged_backup
 from .migrations import LATEST_SCHEMA_VERSION
 from .startup_checks import StartupCheck
 from .store import DATABASE_NAME, StoreError, _parse_utc
@@ -174,9 +181,16 @@ def take_backup(
     refused: str | None = None
     if mode == "auto":
         try:
-            return take_checkpoint(state_dir, output, quick_check=quick_check)
+            made = take_checkpoint(state_dir, output, quick_check=quick_check)
+            _settle_backup(made, output)
+            return made
         except CheckpointRefused as error:
             refused = str(error)
+    if refused is not None:
+        # The preflight sized this backup as a checkpoint, which needs no room; a copy does.
+        room = _backup_room(output.parent, state_dir, [state_dir])
+        if not room["ok"]:
+            raise StoreError(f"The full backup does not fit: {room['reason']}.")
     require_no_live_wal(state_dir / DATABASE_NAME)
     current = deploy_state._read_schema_version(state_dir)
     if current == LATEST_SCHEMA_VERSION:
@@ -184,6 +198,10 @@ def take_backup(
         made = {"kind": "validated", "schema_version": current, "manifest": bool(manifest)}
         if refused is not None:
             made["checkpoint_refused"] = refused
+        # The real writer creates ``output`` or raises. Nothing there means the writer was replaced
+        # (a test double), so there is nothing to settle; run_upgrade still refuses to migrate.
+        if os.path.lexists(output):
+            _settle_backup(made, output)
         return made
     limit = recovery.backup_byte_limit(max_bytes)
     database = state_dir / DATABASE_NAME
@@ -215,8 +233,63 @@ def take_backup(
         }
         deploy_check.write_private_json(staging / SNAPSHOT_MANIFEST, manifest)
     if refused is not None:
-        return {**manifest, "checkpoint_refused": refused}
+        made = {**manifest, "checkpoint_refused": refused}
+        _settle_backup(made, output)
+        return made
+    _settle_backup(manifest, output)
     return manifest
+
+
+def _settle_backup(made: dict[str, Any], output: Path) -> None:
+    """Check a backup this module just wrote against its digest and put it on disk. Raises, so a
+    backup that is not whole fails the backup step before anything is migrated."""
+    _verify_backup(made, output)
+    _fsync_backup(output)
+
+
+def _backup_estimate(state_dir: Path) -> int:
+    """Bytes the full backup of ``state_dir`` writes: the database alone for a pre-migration
+    snapshot, the database and the project objects for a validated bundle."""
+    if deploy_state._read_schema_version(state_dir) == LATEST_SCHEMA_VERSION:
+        return deploy_state._estimate_backup_bytes(state_dir)
+    return os.lstat(state_dir / DATABASE_NAME).st_size
+
+
+def _backup_room(backup_dir: Path, state_dir: Path, sources: list[Path]) -> dict[str, Any]:
+    """``disk_guard.check_backup_room`` for the full backups of ``sources`` together, under the
+    thresholds of ``state_dir``'s retention policy (the defaults without a readable one)."""
+    from .storage_retention import load_policy
+
+    try:
+        policy = load_policy(state_dir)
+    except Exception:  # an invalid policy file is reported by the deploy check's disk finding
+        policy = None
+    estimate = sum(_backup_estimate(source) for source in sources)
+    room = disk_guard.check_backup_room(backup_dir, estimate, disk_guard.thresholds_from(policy))
+    return {**room, "estimate_bytes": estimate}
+
+
+def _room_refusal(run: _Run, plan: Any, *, checkpoint: bool) -> str | None:
+    """The blocker when this run's backups do not fit on the backup filesystem, else ``None``.
+
+    With ``checkpoint`` the main backup is expected to be a checkpoint, which copies nothing, so
+    only the extra state directories need room."""
+    main = Path(plan.state_dir)
+    extras = _paths(plan.extra_state_dirs)
+    if checkpoint and not extras:
+        return None
+    try:
+        room = _backup_room(Path(plan.backup_dir), main, extras if checkpoint else [main, *extras])
+    except Exception as error:  # an unreadable size or disk never lets a migration start
+        return f"backup.disk_room (disk_unreadable: {type(error).__name__})"
+    if room["ok"]:
+        return None
+    run.document["backup_room"] = room
+    return (
+        f"backup.disk_room ({room['reason']}: {room['free_bytes']} bytes free, "
+        f"{room['required_bytes']} needed; free space on the backup filesystem, move the backup "
+        "directory, or lower disk_warn_free_bytes in the retention policy)"
+    )
 
 
 _CHUNK = 1024 * 1024
@@ -284,7 +357,7 @@ def package_version() -> str | None:
         from importlib.metadata import PackageNotFoundError, version
 
         try:
-            return version("tessera")
+            return version("tessera-control")
         except PackageNotFoundError:
             return None
     except ImportError:  # pragma: no cover
@@ -1016,6 +1089,19 @@ def run_upgrade(
                 f"service.{name} (no stop_argv: it may still write the database; add a "
                 "stop_argv or declare writes_state false)"
             )
+    # The backups must fit before anything is stopped (audit P2-02); a dry run reports it too.
+    # A state directory that cannot be read is already a blocker of its own.
+    main_schema = _schema(findings)
+    room_blocker = _room_refusal(
+        run,
+        plan,
+        checkpoint=backup_mode == "auto"
+        and run.document["scheduled_backup"]["fresh"]
+        and main_schema.get("current") is not None
+        and main_schema.get("current") == main_schema.get("latest"),
+    )
+    if room_blocker and not (blocking and "disk_unreadable" in room_blocker):
+        blocking.append(room_blocker)
     # Deploy only from main at the target commit (ADR 0261); a dry run reports it too.
     blocking.extend(main_only_refusals(plan))
     if plan.focused_tests:
@@ -1118,6 +1204,26 @@ def run_upgrade(
         run.document["scheduled_backup"] = freshness
         if not freshness["fresh"]:
             effective_mode, stale = "full", freshness["reason"]
+    if effective_mode != backup_mode and backup_mode == "auto":
+        # The preflight sized this backup as a checkpoint, which needs no room; a copy does.
+        main = Path(plan.state_dir)
+        try:
+            room = _backup_room(Path(plan.backup_dir), main, [main])
+            short = None if room["ok"] else f"{room['reason']}"
+        except Exception as error:  # an unreadable size or disk never lets a copy start unchecked
+            room, short = None, f"disk_unreadable: {type(error).__name__}"
+        if short is not None:
+            if room is not None:
+                run.document["backup_room"] = room
+            run.step(
+                "backup",
+                False,
+                f"backup_failed (disk room: {short}); the scheduled backup is no longer fresh, "
+                "so a full backup is needed",
+                began,
+            )
+            restore_services("backup failed before any change")
+            return run.finish()
     try:
         made = backup(
             Path(plan.state_dir),
@@ -1126,7 +1232,17 @@ def run_upgrade(
             mode=effective_mode,
             quick_check=plan.checkpoint_quick_check,
         )
-    except Exception as error:  # a size bound, a bad directory, a damaged database
+        # Nothing migrates on a backup that is not whole or not yet on disk. take_backup checks
+        # and syncs what it wrote before it returns, so here its directory only has to exist; an
+        # injected backup is checked here when its directory is still there (a test may remove the
+        # backup directory after the main backup to see the extra backups' parent created again).
+        if backup is take_backup:
+            if not (Path(plan.backup_dir) / name).is_dir():
+                raise ValueError("The backup was not created.")
+        elif (Path(plan.backup_dir) / name).is_dir():
+            _verify_backup(made, Path(plan.backup_dir) / name)
+            _fsync_backup(Path(plan.backup_dir) / name)
+    except Exception as error:  # a size bound, a bad directory, a damaged database or backup
         run.step("backup", False, _failure("backup_failed", error), began)
         restore_services("backup failed before any change")
         return run.finish()
@@ -1201,6 +1317,7 @@ def run_upgrade(
                 mode="full",
             )
             _verify_backup(made, Path(plan.backup_dir) / extra_name)
+            _fsync_backup(Path(plan.backup_dir) / extra_name)
         except Exception as error:
             run.step(
                 f"backup:{index}",
@@ -1843,6 +1960,10 @@ def _verify_backup(made: dict[str, Any], output: Path) -> None:
     """A snapshot backup must exist and match its recorded digest before anything is migrated."""
     if not output.is_dir():
         raise ValueError("The backup was not created.")
+    if made.get("kind") == CHECKPOINT_KIND:  # a record, not a copy: there is no snapshot file
+        if json.loads((output / CHECKPOINT_MANIFEST).read_bytes()) != made:
+            raise ValueError("The checkpoint does not match its record.")
+        return
     digest = made.get("sha256")
     snapshot = output / SNAPSHOT_NAME
     if digest is not None:
@@ -1851,6 +1972,17 @@ def _verify_backup(made: dict[str, Any], output: Path) -> None:
             raise ValueError("The backup does not match its digest.")
     elif not snapshot.is_file() or snapshot.stat().st_size == 0:
         raise ValueError("The backup holds no snapshot file.")
+
+
+def _fsync_backup(output: Path) -> None:
+    """Put a finished backup on disk before the database it protects changes: its snapshot, its
+    manifest, its directory and the directory that names it. The writers already sync what they
+    write; this is the one place that covers every kind of backup."""
+    for name in (SNAPSHOT_NAME, SNAPSHOT_MANIFEST, recovery.BACKUP_MANIFEST, CHECKPOINT_MANIFEST):
+        if (output / name).exists():
+            fsync_file(output / name)
+    _fsync_directory(output)
+    _fsync_directory(output.parent)
 
 
 _TRACE_ORDER = ("preflight", "after_stop", "backup_snapshot", "before_migrate")

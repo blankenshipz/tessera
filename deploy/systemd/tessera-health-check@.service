@@ -1,6 +1,13 @@
-# Oneshot health probe, instance = service name (development-poll or salad-executor).
+# Oneshot health probe; the instance is the service name (control, salad-guardian, ...) or, for an
+# executor/guardian pair, salad-executor-PAIR or salad-guardian-PAIR.
 # It only reports: a failed run is visible in `systemctl --failed`. It never
 # restarts anything, because a long step legitimately delays the health file.
+# What is probed, and how old a health file may be, is a per-unit default in tessera-health-check
+# (3600 seconds; guardian and approver 120). Override it for one unit in the optional file
+# /etc/tessera/health-check/NAME.env, for example TESSERA_HEALTH_MAX_AGE_SECONDS=7200.
+# The script is standard library only and runs on the system Python, so it does not depend on
+# where Tessera's virtual environment is. A host without the user "tessera" needs that user or a
+# drop-in with another one (docs/operations/health-and-alerts.md).
 [Unit]
 Description=Tessera health probe for %i
 
@@ -8,7 +15,9 @@ Description=Tessera health probe for %i
 Type=oneshot
 User=tessera
 Group=tessera
-ExecStart=/opt/tessera/.venv/bin/python /opt/tessera/deploy/systemd/tessera-health-check /var/lib/tessera/health/%i.json 3600
+EnvironmentFile=-/etc/tessera/health-check/%i.env
+ExecStart=/usr/bin/python3 -I /opt/tessera/deploy/systemd/tessera-health-check --unit %i
+TimeoutStartSec=60
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict

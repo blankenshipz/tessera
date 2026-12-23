@@ -40,6 +40,11 @@ def add_parser(subcommands: argparse._SubParsersAction) -> None:
     )
     command.add_argument("--providers-file", type=Path, help="absolute operator providers file")
     command.add_argument(
+        "--trust-file",
+        type=Path,
+        help="absolute provider trust file to validate (providers.trust); needs --providers-file",
+    )
+    command.add_argument(
         "--serve-args",
         help=(
             "the exact arguments the control unit passes to tessera serve, as one shell-quoted "
@@ -104,12 +109,13 @@ def gather(
     smoke: bool,
     guardian_status_file: Path | None = None,
     startup_checks: Sequence[StartupCheck] = (),
+    trust_file: Path | None = None,
 ) -> list[Finding]:
     """Every check for the areas given, in a stable order (shared with ``deploy-upgrade``).
 
     ``startup_checks`` run each service's own ``--check-config`` under this release (ADR 0214);
     with a state directory, the stored non-terminal campaigns and attempts are re-read with this
-    release's parsers (read-only)."""
+    release's parsers (read-only). ``trust_file`` is checked with the providers file."""
     from . import (
         deploy_config,
         deploy_smoke,
@@ -137,7 +143,9 @@ def gather(
     for index, path in enumerate([*executor_configs, *live_configs], start=1):
         findings.extend(deploy_config.check_config(path, label=str(index)))
     if providers_file is not None:
-        findings.extend(deploy_state.check_providers(providers_file, None, guardian_status_file))
+        findings.extend(
+            deploy_state.check_providers(providers_file, trust_file, guardian_status_file)
+        )
     for path in executor_configs:
         findings.extend(deploy_state.check_executor_profiles(path))
     findings.append(deploy_smoke.run_smoke() if smoke else deploy_smoke.smoke_skipped())
@@ -169,6 +177,7 @@ def _gather(arguments: argparse.Namespace) -> list[Finding]:
         smoke=arguments.smoke,
         guardian_status_file=arguments.guardian_status_file,
         startup_checks=startup_checks_from(arguments),
+        trust_file=arguments.trust_file,
     )
 
 
@@ -237,6 +246,11 @@ def run(arguments: argparse.Namespace) -> int:
         # Everything that can refuse is checked before any fix changes anything.
         if arguments.report_file is not None:
             deploy_check.require_report_path(arguments.report_file)
+        if arguments.trust_file is not None:
+            if arguments.providers_file is None:
+                raise ValueError("--trust-file needs --providers-file.")
+            if not arguments.trust_file.is_absolute():
+                raise ValueError("--trust-file must be an absolute path.")
         startup_checks_from(arguments)  # a malformed argument string refuses before any fix
         if arguments.apply:
             if arguments.receipt_dir is None:

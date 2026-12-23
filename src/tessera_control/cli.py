@@ -445,6 +445,9 @@ def _add_campaign_commands(subcommands: argparse._SubParsersAction) -> None:
     from .campaign_rehearse import add_rehearse_parser
 
     add_rehearse_parser(actions)
+    from .campaign_ops_cli import add_campaign_ops_parsers
+
+    add_campaign_ops_parsers(actions, common)
 
 
 def _add_standing_commands(actions, common) -> None:
@@ -640,13 +643,17 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
         print(json.dumps({"preapprovals": found}, indent=2, sort_keys=True))
         return 0
 
+    from .campaign_ops_cli import CAMPAIGN_OPS, READ_ONLY_CAMPAIGN_OPS, campaign_ops_call
     from .owner_identity import IdentityError, resolve_identity
 
     # Only decision requests carry (and validate) the identity; a read grants nothing, so a bad
     # label in the environment must not block `get`, `list`, `report`, `receipt` or standing reads.
-    read_only = arguments.campaign_action in _READ_ONLY_CAMPAIGN_ACTIONS or (
-        arguments.campaign_action == "standing"
-        and arguments.standing_action in _READ_ONLY_STANDING_ACTIONS
+    read_only = (
+        arguments.campaign_action in _READ_ONLY_CAMPAIGN_ACTIONS | READ_ONLY_CAMPAIGN_OPS
+        or (
+            arguments.campaign_action == "standing"
+            and arguments.standing_action in _READ_ONLY_STANDING_ACTIONS
+        )
     )
     try:
         identity = (
@@ -750,6 +757,8 @@ def run_campaign(arguments: argparse.Namespace, transport_factory=None) -> int:
         campaign = quote(getattr(arguments, "campaign_id", "") or "", safe="")
         if action == "standing":
             call = _standing_call(arguments, project, key)
+        elif action in CAMPAIGN_OPS:
+            call = campaign_ops_call(arguments, transport, key)
         elif action == "submit":
             try:
                 spec = json.loads(arguments.spec.read_text(encoding="utf-8"))
@@ -904,6 +913,12 @@ def parser() -> argparse.ArgumentParser:
     from .research_owner_cli import add_research_owner_commands
 
     add_research_owner_commands(subcommands)
+    from .approval_delegations_cli import add_delegations_commands
+
+    add_delegations_commands(subcommands)
+    from .owner_ops_cli import add_owner_commands
+
+    add_owner_commands(subcommands)
     from .trading_plugins import add_trading_cli
 
     add_trading_cli(subcommands)
@@ -2058,6 +2073,14 @@ def main(argv: list[str] | None = None) -> int:
         from .research_owner_cli import run_research_owner
 
         return run_research_owner(arguments)
+    if arguments.command == "delegations":
+        from .approval_delegations_cli import run_delegations
+
+        return run_delegations(arguments)
+    if arguments.command == "owner":
+        from .owner_ops_cli import run_owner
+
+        return run_owner(arguments)
     if arguments.command == "authority":
         from .authority_cli import run_authority
 

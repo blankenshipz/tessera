@@ -6,6 +6,10 @@ the next day by default), whatever the download time, so a later vendor revision
 re-stamped revision in place. A bar downloaded before that time is not stored (an overlapping
 later run stores it). Adjusted values are rewritten by every later action, so they are known
 only at download.
+
+A bar that fails its checks halts the ingest. With the operator policy
+``bad_rows="skip_and_flag"`` it is left out instead, with one ``tiingo.eod.rejected`` marker row
+known at download; the other bars and tickers are stored.
 """
 
 from __future__ import annotations
@@ -26,12 +30,16 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from tessera_control.connector_kit import (
+    BAD_ROWS,
+    BadRows,
     Connector,
     ConnectorError,
     ConnectorLimits,
     FetchContext,
     Observation,
     RawPayload,
+    rejected_row,
+    row_digest,
 )
 from tessera_control.dated_rows import MAX_VALUE_TEXT
 
@@ -46,7 +54,9 @@ from ._http import (
 from ._time import EOD_AVAILABILITY, eod_known_at, ingest_window
 from .news import Ticker
 
-__all__ = ["EodPolicy", "TiingoEodConnector", "TiingoEodRequest"]
+__all__ = ["REJECTED_BAR", "EodPolicy", "TiingoEodConnector", "TiingoEodRequest"]
+
+REJECTED_BAR = "tiingo.eod.rejected"  # the field of a marker row
 
 GROUPS = ("raw", "actions", "adjusted")
 GROUP_FIELDS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -98,10 +108,12 @@ class EodPolicy:
         "next_day_0600_et"
     )
     unfinished_bars: Literal["drop", "refuse"] = "drop"
+    bad_rows: BadRows = "halt"
 
     def __post_init__(self) -> None:
         check_choice("eod_availability", self.eod_availability, EOD_AVAILABILITY)
         check_choice("unfinished_bars", self.unfinished_bars, ("drop", "refuse"))
+        check_choice("bad_rows", self.bad_rows, BAD_ROWS)
 
 
 class TiingoEodConnector(Connector):
@@ -224,15 +236,16 @@ class TiingoEodConnector(Connector):
         previous: str | None = None
         out: list[Observation] = []
         for bar in bars:
-            if not isinstance(bar, dict):
-                raise ConnectorError(f"a Tiingo bar for {symbol} is not an object")
-            day = _bar_day(bar.get("date"), symbol)
-            if previous is not None and day <= previous:
-                raise ConnectorError(f"Tiingo bars for {symbol} are not in ascending date order")
+            try:
+                day = _checked_day(bar, symbol, previous, start, end, adjusted="adjusted" in groups)
+            except ConnectorError as failure:
+                if self.policy.bad_rows == "halt" or failure.row_code is None:
+                    raise
+                marker = self._rejected(entity, bar, failure, retrieved_at)
+                if marker is not None:
+                    out.append(marker)
+                continue
             previous = day
-            if not (start <= day <= end):
-                raise ConnectorError(f"a Tiingo bar for {symbol} lies outside the window")
-            _check_bar(bar, symbol, adjusted="adjusted" in groups)
             timing = eod_known_at(day, retrieved_at, self.policy.eod_availability)
             if timing is None:
                 if self.policy.unfinished_bars == "refuse":
@@ -262,18 +275,60 @@ class TiingoEodConnector(Connector):
                     )
         return out
 
+    def _rejected(self, entity, bar, failure, retrieved_at) -> Observation | None:
+        """The marker for a bar left out, on its own day when it names one, else on the
+        download day. None for a bar that is not finished yet: it is dropped either way."""
+        try:
+            day = _bar_day(bar.get("date"), "") if isinstance(bar, dict) else None
+        except ConnectorError:
+            day = None
+        if day is not None and self.policy.unfinished_bars == "drop":
+            try:
+                if eod_known_at(day, retrieved_at, self.policy.eod_availability) is None:
+                    return None
+            except ConnectorError:  # a day out of range is no reason to keep quiet
+                pass
+        return rejected_row(
+            failure,
+            bar,
+            entity=entity,
+            field=REJECTED_BAR,
+            event_time=f"{day or retrieved_at[:10]}T00:00:00Z",
+            dimension=f"1d:{row_digest(bar)[:16]}",
+            known_at=retrieved_at,
+        )
+
+
+def _checked_day(
+    bar: Any, symbol: str, previous: str | None, start: str, end: str, *, adjusted: bool
+) -> str:
+    """The day of a bar that passes every check."""
+    if not isinstance(bar, dict):
+        raise _bad("not_an_object", f"a Tiingo bar for {symbol} is not an object")
+    day = _bar_day(bar.get("date"), symbol)
+    if previous is not None and day <= previous:
+        raise _bad("not_ascending", f"Tiingo bars for {symbol} are not in ascending date order")
+    if not (start <= day <= end):
+        raise _bad("outside_window", f"a Tiingo bar for {symbol} lies outside the window")
+    _check_bar(bar, symbol, adjusted=adjusted)
+    return day
+
+
+def _bad(code: str, message: str) -> ConnectorError:
+    return ConnectorError(message, row_code=code)
+
 
 def _bar_day(text: Any, symbol: str) -> str:
     match = _BAR_DATE.match(text) if isinstance(text, str) else None
     if not match:
-        raise ConnectorError(f"a Tiingo bar for {symbol} has a bad date")
+        raise _bad("bad_date", f"a Tiingo bar for {symbol} has a bad date")
     day, clock, fraction = match.group(1), match.group(2), match.group(3)
     if clock is not None and (clock != "00:00:00" or (fraction and set(fraction[1:]) != {"0"})):
-        raise ConnectorError(f"a Tiingo bar for {symbol} is not dated at midnight")
+        raise _bad("not_midnight", f"a Tiingo bar for {symbol} is not dated at midnight")
     try:
         date.fromisoformat(day)
     except ValueError:
-        raise ConnectorError(f"a Tiingo bar for {symbol} has an impossible date") from None
+        raise _bad("impossible_date", f"a Tiingo bar for {symbol} has an impossible date") from None
     return day
 
 
@@ -281,8 +336,13 @@ def _number(bar: Mapping[str, Any], name: str, symbol: str) -> float | None:
     value = bar.get(name)
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
-        raise ConnectorError(f"a Tiingo bar for {symbol} has a non-numeric {name}")
+    try:
+        usable = not isinstance(value, bool) and isinstance(value, int | float)
+        usable = usable and math.isfinite(value)
+    except OverflowError:  # an integer beyond any float
+        usable = False
+    if not usable:
+        raise _bad("non_numeric", f"a Tiingo bar for {symbol} has a non-numeric {name}")
     return float(value)
 
 
@@ -296,25 +356,35 @@ def _check_bar(bar: Mapping[str, Any], symbol: str, *, adjusted: bool) -> None:
         prices = {n: _number(bar, key(n), symbol) for n in ("open", "high", "low", "close")}
         for name, value in prices.items():
             if value is not None and value <= 0:
-                raise ConnectorError(f"a Tiingo bar for {symbol} has a non-positive {key(name)}")
+                raise _bad(
+                    "non_positive_price",
+                    f"a Tiingo bar for {symbol} has a non-positive {key(name)}",
+                )
         low, high = prices["low"], prices["high"]
         if low is not None and high is not None and low > high:
-            raise ConnectorError(f"a Tiingo bar for {symbol} has its low above its high")
+            raise _bad("low_above_high", f"a Tiingo bar for {symbol} has its low above its high")
         for name in ("open", "close"):
             value = prices[name]
             if value is None:
                 continue
             if (low is not None and value < low) or (high is not None and value > high):
-                raise ConnectorError(f"a Tiingo bar for {symbol} has {key(name)} outside low-high")
+                raise _bad(
+                    "outside_low_high",
+                    f"a Tiingo bar for {symbol} has {key(name)} outside low-high",
+                )
         volume = _number(bar, key("volume"), symbol)
         if volume is not None and volume < 0:
-            raise ConnectorError(f"a Tiingo bar for {symbol} has a negative {key('volume')}")
+            raise _bad(
+                "negative_volume", f"a Tiingo bar for {symbol} has a negative {key('volume')}"
+            )
     split = _number(bar, "splitFactor", symbol)
     if split is not None and split <= 0:
-        raise ConnectorError(f"a Tiingo bar for {symbol} has a non-positive splitFactor")
+        raise _bad(
+            "non_positive_split", f"a Tiingo bar for {symbol} has a non-positive splitFactor"
+        )
     dividend = _number(bar, "divCash", symbol)
     if dividend is not None and dividend < 0:
-        raise ConnectorError(f"a Tiingo bar for {symbol} has a negative divCash")
+        raise _bad("negative_dividend", f"a Tiingo bar for {symbol} has a negative divCash")
 
 
 def _meta(symbol: str, document: Any, retrieved_at: str) -> Iterable[Observation]:

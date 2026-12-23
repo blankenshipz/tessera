@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Bounded restart of a service whose health probe keeps failing. Optional, off by default.
+
+Usage: tessera-probe-restart failed|passed|clear NAME      (NAME as in tessera-NAME.service)
+
+failed  count one failed probe; after N in a row, `systemctl try-restart` the service. That
+        restarts a running service only: one that was stopped, never admitted or given up on by
+        systemd is left alone.
+passed  reset the count (not the restarts already used).
+clear   an operator's reset after the bound was reached.
+
+After the allowed number of restarts within the window it latches: no more restarts until
+`clear`. It also restarts nothing when its own record cannot be read or written. The Salad
+guardian and executor are always refused: a money-safety restart is a human decision.
+
+Settings (/etc/tessera/probe-restart.env): TESSERA_PROBE_FAILURES (N, default 3),
+TESSERA_PROBE_MAX_RESTARTS (default 3), TESSERA_PROBE_WINDOW_SECONDS (default 86400).
+
+Exit codes: 0 done, 1 the restart failed, 2 usage or bad setting, 3 service refused,
+4 latched or record unusable. Standard library only.
+"""
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+STATE_DIR = "/var/lib/tessera-probe-restart"
+# Checked first, whatever the list below says; covers pairs (salad-guardian@x, salad-guardian-x).
+NEVER = ("salad-guardian", "salad-executor")
+# reasoning is absent: it is a manually started one-shot model run.
+ALLOWED = frozenset(
+    {
+        "control",
+        "development-poll",
+        "agents",
+        "approver",
+        "a2a-peer",
+        "research-review-runner",
+        "submit-runner",
+        "stuck-loop",
+    }
+)
+LIMITS = {
+    "TESSERA_PROBE_FAILURES": (3, 1, 100),
+    "TESSERA_PROBE_MAX_RESTARTS": (3, 1, 10),
+    "TESSERA_PROBE_WINDOW_SECONDS": (86400, 3600, 604800),
+}
+
+
+def refused(name):
+    lowered = name.lower()
+    return any(word in lowered for word in NEVER) or name not in ALLOWED
+
+
+def setting(env, key):
+    default, low, high = LIMITS[key]
+    raw = env.get(key, "")
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        raise ValueError(key) from None
+    if not low <= value <= high:
+        raise ValueError(key)
+    return value
+
+
+def load(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            doc = json.loads(handle.read(65536))
+    except FileNotFoundError:
+        return {"failures": 0, "restarts": [], "latched": False}
+    if (
+        not isinstance(doc, dict)
+        or type(doc.get("failures")) is not int
+        or type(doc.get("latched")) is not bool
+        or not isinstance(doc.get("restarts"), list)
+        or not all(type(at) in (int, float) for at in doc["restarts"])
+    ):
+        raise ValueError("unexpected record")
+    return doc
+
+
+def save(path, doc):
+    fd, name = tempfile.mkstemp(prefix=".record-", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(doc, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+    except BaseException:
+        os.unlink(name)
+        raise
+
+
+def restart(unit):
+    try:
+        done = subprocess.run(["systemctl", "try-restart", "--", unit], timeout=150, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def step(verb, name, env, state_dir, now, run):
+    """(exit code, message) for one call. The restart is recorded before it is made."""
+    bound = setting(env, "TESSERA_PROBE_FAILURES")
+    allowed = setting(env, "TESSERA_PROBE_MAX_RESTARTS")
+    window = setting(env, "TESSERA_PROBE_WINDOW_SECONDS")
+    path = os.path.join(state_dir, f"{name}.json")
+    if verb == "clear":
+        save(path, {"failures": 0, "restarts": [], "latched": False})
+        return 0, "cleared"
+    doc = load(path)
+    if verb == "passed":
+        if doc["failures"]:
+            save(path, {**doc, "failures": 0})
+        return 0, "failure count is 0"
+    doc["failures"] += 1
+    if doc["latched"]:
+        save(path, doc)
+        return 4, "restart bound reached earlier; not restarting until an operator runs clear"
+    if doc["failures"] < bound:
+        save(path, doc)
+        return 0, f"{doc['failures']} of {bound} failed probes in a row"
+    # A time in the future (a clock that stepped back) still counts against the bound.
+    doc["restarts"] = [at for at in doc["restarts"] if at > now - window]
+    if len(doc["restarts"]) >= allowed:
+        doc["latched"] = True
+        save(path, doc)
+        return 4, f"{allowed} restarts used; not restarting until an operator runs clear"
+    doc["restarts"].append(now)
+    doc["failures"] = 0
+    save(path, doc)
+    used = f"restart {len(doc['restarts'])} of {allowed}"
+    return (0, f"{used} requested") if run(f"tessera-{name}.service") else (1, f"{used} failed")
+
+
+def main(argv, env=os.environ, state_dir=STATE_DIR, now=time.time, run=restart):
+    if len(argv) != 3 or argv[1] not in ("failed", "passed", "clear"):
+        print(__doc__, file=sys.stderr)
+        return 2
+    verb, name = argv[1:]
+    if refused(name):
+        print(f"refused: {name!r} is never restarted automatically", file=sys.stderr)
+        return 3
+    try:
+        with open(os.path.join(state_dir, f"{name}.lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            code, text = step(verb, name, env, state_dir, now(), run)
+    except (OSError, ValueError, RecursionError) as error:
+        known = isinstance(error, ValueError) and str(error) in LIMITS
+        text = f"bad setting {error}" if known else f"record unusable ({type(error).__name__})"
+        print(f"{name}: {text}; nothing restarted", file=sys.stderr)
+        return 2 if known else 4
+    print(f"{name}: {text}")
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

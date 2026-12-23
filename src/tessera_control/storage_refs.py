@@ -435,6 +435,8 @@ class VerifyReport:
         }
 
 
+#: Added to a ``head`` pass's update: leave a reference a hashed read already verified alone.
+_NOT_HASHED = " AND verify_level != 'sha256'"
 _LOCK_STRENGTH = {"none": 0, "governance": 1, "compliance": 2}
 
 
@@ -461,6 +463,44 @@ def live_references(connection: sqlite3.Connection) -> list[StorageRef]:
     return [StorageRef.from_row(row) for row in rows]
 
 
+def check_reference(
+    ref: StorageRef, backends: ReferenceBackends, level: str
+) -> dict[str, Any] | None:
+    """One reference against its backend (network only, no database): the finding, or None
+    when the checks of ``level`` passed."""
+    return _check_with_digest(ref, backends, level)[0]
+
+
+def _check_with_digest(
+    ref: StorageRef, backends: ReferenceBackends, level: str
+) -> tuple[dict[str, Any] | None, bool]:
+    """``check_reference`` as ``(finding, confirmed)``. ``confirmed`` says the HEAD returned
+    a sha256 and it is the reference's (a HEAD without one proves only existence, size and
+    lock)."""
+    try:
+        backend = backends.for_ref(ref)
+        head = backend.head_ref(ref)
+    except (StoreError, ProjectArtifactStorageError):
+        return _finding(ref, "unavailable", "head"), False
+    if head is None:
+        return _finding(ref, "missing", "head"), False
+    if head.size != ref.size:
+        return _finding(ref, "size_mismatch", "head"), False
+    if head.sha256 is not None and head.sha256 != ref.sha256:
+        return _finding(ref, "sha256_mismatch", "head"), False
+    held = _LOCK_STRENGTH.get(head.lock_mode or "none", 0)
+    if ref.lock_mode != "none" and held < _LOCK_STRENGTH[ref.lock_mode]:
+        return _finding(ref, "lock_downgrade", "head"), False
+    if level == "sha256":
+        try:
+            good = backend.verify_ref(ref)
+        except (StoreError, ProjectArtifactStorageError):
+            return _finding(ref, "unavailable", "sha256"), False
+        if not good:
+            return _finding(ref, "sha256_mismatch", "sha256"), False
+    return None, head.sha256 is not None
+
+
 def verify_remote_references(
     connection: sqlite3.Connection,
     backends: ReferenceBackends,
@@ -473,6 +513,12 @@ def verify_remote_references(
     hashed read; also does the head checks). Records the level reached on success in one
     short transaction after all network I/O. Never raises for a finding; see the report.
 
+    A ``head`` pass keeps a reference already at ``sha256`` at that level, with the time of
+    its hashed read, only when the HEAD returned the matching sha256 (``verified_at`` always
+    dates the check its level names). A HEAD that returns no sha256 cannot vouch for the
+    content, so the level becomes ``head``. Any other reference that passes becomes ``head``;
+    a sha256 that does not match is a finding, and a finding changes no row.
+
     ``release_held`` (only with ``sha256``, and only when **every** checked reference passed)
     clears ``held`` on the references this run verified: the post-restore gate. A partial
     pass releases nothing, so ``require_references_restorable`` still lists what failed."""
@@ -482,40 +528,17 @@ def verify_remote_references(
         raise ValueError("release_held needs a sha256 verify")
     report = VerifyReport(level)
     passed: list[str] = []
+    keep_sha256: set[str] = set()
     for ref in refs if refs is not None else live_references(connection):
         report.checked += 1
-        try:
-            backend = backends.for_ref(ref)
-            head = backend.head_ref(ref)
-        except (StoreError, ProjectArtifactStorageError):
-            report.findings.append(_finding(ref, "unavailable", "head"))
+        finding, content_confirmed = _check_with_digest(ref, backends, level)
+        if finding is not None:
+            report.findings.append(finding)
             continue
-        if head is None:
-            report.findings.append(_finding(ref, "missing", "head"))
-            continue
-        if head.size != ref.size:
-            report.findings.append(_finding(ref, "size_mismatch", "head"))
-            continue
-        if head.sha256 is not None and head.sha256 != ref.sha256:
-            report.findings.append(_finding(ref, "sha256_mismatch", "head"))
-            continue
-        if (
-            ref.lock_mode != "none"
-            and _LOCK_STRENGTH.get(head.lock_mode or "none", 0) < (_LOCK_STRENGTH[ref.lock_mode])
-        ):
-            report.findings.append(_finding(ref, "lock_downgrade", "head"))
-            continue
-        if level == "sha256":
-            try:
-                good = backend.verify_ref(ref)
-            except (StoreError, ProjectArtifactStorageError):
-                report.findings.append(_finding(ref, "unavailable", "sha256"))
-                continue
-            if not good:
-                report.findings.append(_finding(ref, "sha256_mismatch", "sha256"))
-                continue
         report.verified += 1
         passed.append(ref.ref_id)
+        if level == "head" and content_confirmed:
+            keep_sha256.add(ref.ref_id)
     report.passed = passed
     release = release_held and report.ok
     if passed:
@@ -524,17 +547,21 @@ def verify_remote_references(
         if owned:
             connection.execute("BEGIN IMMEDIATE")
         try:
-            for start in range(0, len(passed), 500):
-                chunk = passed[start : start + 500]
-                marks = ",".join("?" for _ in chunk)
-                held = ", held=0" if release else ""
-                cursor = connection.execute(
-                    f"UPDATE storage_object_refs SET verify_level=?, verified_at=?{held} "
-                    f"WHERE ref_id IN ({marks})",
-                    (level, now, *chunk),
-                )
-                if release:
-                    report.released += cursor.rowcount
+            held = ", held=0" if release else ""
+            for ids, guard in (
+                ([ref_id for ref_id in passed if ref_id not in keep_sha256], ""),
+                ([ref_id for ref_id in passed if ref_id in keep_sha256], _NOT_HASHED),
+            ):
+                for start in range(0, len(ids), 500):
+                    chunk = ids[start : start + 500]
+                    marks = ",".join("?" for _ in chunk)
+                    cursor = connection.execute(
+                        f"UPDATE storage_object_refs SET verify_level=?, verified_at=?{held} "
+                        f"WHERE ref_id IN ({marks}){guard}",
+                        (level, now, *chunk),
+                    )
+                    if release:
+                        report.released += cursor.rowcount
             if owned:
                 connection.execute("COMMIT")
         except BaseException:

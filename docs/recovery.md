@@ -1,5 +1,20 @@
 # Local control-state backup and held recovery
 
+## Which procedure do I need?
+
+| Situation | Use | What it covers |
+|---|---|---|
+| Keep or inspect a copy of the control database and its project objects | `tessera backup`, `tessera restore` ([below](#control-plane-backup-and-restore)), or [scheduled backups](#scheduled-backups-retention-and-disk-guard) | The control database and local project objects. A restore is a held copy for inspection, not a running service |
+| A deploy went wrong and the previous release must run again | `tessera deploy-rollback` with the deploy's receipt ([deploy upgrade](deploy-upgrade.md)) | The pre-migration snapshot and the config copies of that deploy. After a deploy that only took a checkpoint the database needs no restore: start the previous release |
+| The backup disk is filling up, or old backups must go | [Retention](#retention-of-backups-and-unreferenced-artifacts) and the [disk-pressure prune](#disk-pressure-prune-on-every-tick) | Old backups above the restorable floor. It never restores anything |
+| Dated rows, raw downloads or cuts must survive losing the disk | [`research_data_backup backup` and `restore-check`](#research-data-backup-and-restore-check) | The research `data_root`. No control backup holds it |
+| Guardian, agent, approver or A2A state must survive losing the disk | [`sidecar_state_backup backup` and `verify`](#sidecar-state-backup) | The SQLite and JSON Lines files you list. No control backup holds them |
+
+A full recovery plan needs the control backup, the research data backup and the sidecar backup.
+They are taken separately, so they are not one instant.
+
+## Control-plane backup and restore
+
 Tessera supports consistent local SQLite control-state backups. This recovery
 slice preserves history for inspection; it does not provide operational failover.
 
@@ -37,9 +52,15 @@ keys before publishing the manifest. The total bundle limit is 1 GiB by default;
 an operator raises it for one command with `--max-backup-bytes N` (at most 64 GiB) on
 `tessera backup`, and a restore needs a bound that covers the backup. The default is
 never raised implicitly, and a refusal names the setting. The deadline is 30 seconds per
-started GiB of the bound. These, the 1,024-object limit and the 16 MiB per-object limit
-are cooperative limits; an in-progress kernel I/O operation cannot be preempted. Failed
-attempts leave their private incomplete output directory for diagnosis.
+started GiB of the bound. These, the 4,096-object limit and the 16 MiB per-object limit
+are cooperative limits; an in-progress kernel I/O operation cannot be preempted. A failed
+attempt leaves nothing under the output name: the bundle is written to a hidden sibling
+directory and renamed once it is complete.
+
+Objects kept by a remote storage provider are recorded by reference, not copied. Such a
+format-v3 bundle declares, per provider kind, how many references the snapshot holds, their
+total size and a digest of them. Retention lists, verifies, keeps and prunes formats 1, 2 and 3
+alike, without contacting the provider.
 
 Restore only into an absent destination:
 
@@ -410,6 +431,12 @@ objects and is unmodified for 24 hours (older releases left these when a deploy 
 and staging directories quiet for as long. A plan that deletes only those needs no other backup
 to remain. A directory with any other file in it is kept.
 
+A deploy that changes no schema leaves a checkpoint instead of a copy
+(`backup-<stamp>/checkpoint-manifest.json`). It restores nothing, so it is listed with kind
+`checkpoint` and never counts as a backup. The scheduled backup pass keeps the newest five and
+removes older ones with their `-configs` directory, whenever that pass may prune backups. The
+receipt then has `checkpoints_pruned`. `tessera retention apply` does not remove checkpoints.
+
 ### Scheduled backups, retention and disk guard
 
 The online backup never opens the live database outside SQLite (ADR 0314): closing any other
@@ -721,3 +748,75 @@ refusal or failure, one `cleared` receipt is written. Health shows
 the same summary under `disk_pressure`. Once `auto_apply` is true (`covered_by_auto_apply`) or
 the step is off, the summary shows `enabled: false` and an earlier refusal receipt no longer
 raises an alert.
+
+## Research data backup and restore check
+
+The research `data_root` (`research-data.json`) is in no control backup. Copy it with:
+
+```sh
+uv run --locked python -m tessera_control.research_data_backup backup \
+  --data-root /srv/tessera-data --out /safe/place/research/data-20261222 \
+  --control-db .tessera/tessera.sqlite3
+uv run --locked python -m tessera_control.research_data_backup restore-check \
+  /safe/place/research/data-20261222
+```
+
+`--out` names a new directory outside the data root. Keep it out of the control `backup_root` too:
+retention would report it as a directory it does not track. `--control-db` only records the control
+schema version beside the data; without it, this release's version is recorded.
+
+The command is safe while `tessera serve` runs. It holds each connector's writer lock while it
+copies that log and its ingest journal, so an ingest waits for that copy. Logs, custody and cuts are
+copied. Files under `segments/`, when present, are hard-linked on the same filesystem: they then
+share their disk blocks with the original, so also copy the backup to another disk. Files it does
+not recognise are listed in `not_copied`.
+
+`restore-check` prints JSON and exits 1 on any failure. It re-hashes every file, verifies each log's
+whole hash chain, compares its head and entry count with `data-backup-manifest.json`, and requires
+the head to appear in the connector's ingest journal. A log with rows and no journal fails.
+
+To restore, stop `tessera serve`, run `restore-check`, copy `logs/`, `custody/`, `cuts/` and any
+`segments/` into a new empty `data_root`, and point `research-data.json` at it. Then run
+`tessera data verify CONNECTOR` for each connector.
+
+## Sidecar state backup
+
+These files live outside the control database and are in no control backup: the guardian's
+`guardian.db`, `service.db` and `custody.db`, an agent's `reasoning.sqlite3`, the approver's
+`decisions.jsonl` and an A2A `peer.sqlite3`. List the ones you have:
+
+```sh
+uv run --locked python -m tessera_control.sidecar_state_backup backup \
+  --out /safe/place/sidecars/state-20261222 \
+  --source guardian=/srv/guardian/guardian.db --source custody=/srv/guardian/custody.db \
+  --source decisions=/srv/approver/decisions.jsonl \
+  --optional-source peer=/srv/a2a/peer.sqlite3
+uv run --locked python -m tessera_control.sidecar_state_backup verify \
+  /safe/place/sidecars/state-20261222
+```
+
+`--sources-file FILE` takes a JSON list of `{"path", "name", "kind", "required"}` instead. Databases
+are copied with SQLite's online backup, so their services can keep running. Each file is consistent,
+but the files are not all from one instant. A missing `--source` or a failed copy is recorded in
+`sidecar-backup-manifest.json` and makes the command exit 1; the other files are still kept. The
+copies can hold private state: keep the directory private.
+
+To restore one, stop the service that owns it, move the old file and its `-wal` and `-shm` aside,
+and copy the backup file into place under the original name. A restored guardian or approver does
+not know what happened after the backup: reconcile with the provider before you let it act.
+
+## Report both on the scheduled backup receipt
+
+Neither command runs on a schedule by itself; use cron or a systemd timer. To see on each scheduled
+backup receipt whether they are recent, write `backup-monitors.json` in the state directory:
+
+```json
+{"research_data": {"path": "/safe/place/research", "max_age_hours": 48},
+ "sidecar_state": {"path": "/safe/place/sidecars", "max_age_hours": 48}}
+```
+
+`path` is absolute: one backup, or a directory of them (the newest counts). Leave out what you do
+not use. The receipt then has `research_data` and `sidecar_state`, each with `state`,
+`manifest_sha256` and `age_seconds`. `state` is `ok`, `stale` or `absent`, and for sidecars also
+`incomplete` when a listed file was not copied. This only reads the manifest, so run
+`restore-check` and `verify` yourself. It never fails or delays the control backup.

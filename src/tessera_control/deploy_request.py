@@ -14,7 +14,9 @@ Invariants (each one is a test):
   is ``busy`` and changes nothing.
 * At most once: the request is marked ``firing`` (and the mark is on disk) before the upgrade
   starts. A ``firing`` request found by a later tick was interrupted; it becomes ``failed``
-  (``fire_interrupted``) and is never fired again.
+  (``fire_interrupted``) and is never fired again. The same holds for a ``pending`` request
+  that already has a ``fire`` receipt: the receipt is written before the mark, so a crash
+  between the two leaves it, and whether an upgrade started cannot be told from the record.
 * Only the requested release: at fire time the plan file must still have the digest it had
   when the request was made, its ``source_revision`` must equal the release, and the head of
   the named main ref in the plan's ``repo_root`` must still be the release. A main that moved
@@ -26,6 +28,9 @@ Invariants (each one is a test):
   refuses; an unreadable state database or main head is a blocker, never a pass.
 * Receipts: every request, wait (when the blocker set changes), fire, result, refusal and
   cancellation writes an owner-only receipt, each chained to the previous one by digest.
+  A receipt is written before its record is saved, so a crash can leave receipts the record
+  does not count. They are adopted before anything else happens to the request (``_reconcile``),
+  so a sequence number is never used twice; ones that do not continue the chain end it.
 
 The records live in ``<state-dir>/deploy-requests``, which the control plane reads (never
 writes) for ``GET /admin/deploy-requests``. Records hold no secret; the plan and gate evidence
@@ -72,6 +77,7 @@ _SHA256 = re.compile(r"^[a-f0-9]{64}$")
 _REQUESTER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:+-]{0,63}$")
 _REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 _REQUEST_ID = re.compile(r"^dr-[a-f0-9]{32}$")
+_RECEIPT_NAME = re.compile(r"^(dr-[a-f0-9]{32})-([0-9]{5,9})-([a-z_]+)-([a-f0-9]{12})\.json$")
 
 # Campaign stage attempt statuses in which compute may still be running or its state is not
 # yet known (a remote route, a worker run, an unresolved outcome). A deploy waits while any
@@ -126,7 +132,13 @@ def _ensure_dirs(state_dir: Path) -> Path:
     for path in (directory, directory / RECEIPTS_DIRNAME):
         if path.is_symlink():
             raise RequestRefused("The deploy request directory must not be a symlink.")
-        path.mkdir(mode=0o700, exist_ok=True)
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            if not path.is_dir():
+                raise
+        else:
+            deploy_check.fsync_directory(path.parent)
     return directory
 
 
@@ -226,6 +238,91 @@ def _receipt(
     record["last_receipt_sha256"] = digest
     record["receipts"] = sequence
     return document
+
+
+def _orphan_receipt(path: Path, sequence: int, record: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The receipt at ``path`` when it is intact and the next link of the record's chain."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as handle:
+            if not _is_regular(os.fstat(descriptor).st_mode):
+                return None
+            raw = handle.read(MAX_RECORD_BYTES + 1)
+        document = json.loads(raw) if len(raw) <= MAX_RECORD_BYTES else None
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    body = {key: value for key, value in document.items() if key != "receipt_sha256"}
+    digest = deploy_check.sha256_hex(json.dumps(body, sort_keys=True).encode())
+    intact = (
+        document.get("receipt_sha256") == digest
+        and path.name
+        == f"{record['request_id']}-{sequence:05d}-{body.get('event')}-{digest[:12]}.json"
+        and body.get("schema") == RECEIPT_SCHEMA
+        and body.get("request_id") == record["request_id"]
+        and body.get("release") == record["release"]
+        and body.get("status") in STATUSES
+    )
+    follows = (
+        body.get("seq") == sequence == int(record.get("receipts", 0)) + 1
+        and body.get("previous_receipt_sha256") == record.get("last_receipt_sha256")
+        and record["status"] in OPEN
+    )
+    return document if intact and follows else None
+
+
+def _replay(record: dict[str, Any], receipt: Mapping[str, Any]) -> None:
+    """Bring the record to the state it had in memory when ``receipt`` was written."""
+    status = receipt["status"]
+    record["receipts"] = receipt["seq"]
+    record["last_receipt_sha256"] = receipt["receipt_sha256"]
+    record["status"] = status
+    if receipt["event"] == "waiting":
+        record["blockers"] = receipt.get("blockers") or []
+    elif status == "firing":
+        record.update(reason=None, blockers=[])
+    elif status not in OPEN:
+        record["reason"] = receipt.get("reason") or status
+        if "error" in receipt:
+            record["fire"] = {"result": "error", "error": receipt["error"]}
+        elif "result" in receipt:
+            keys = ("result", "failed_step", "source_revision")
+            digests = ("deploy_receipt_file", "deploy_receipt_sha256")
+            record["fire"] = {key: receipt.get(key) for key in (*keys, *digests)}
+
+
+def _reconcile(directory: Path, record: dict[str, Any], now: datetime) -> bool:
+    """Adopt the receipts a crash left ahead of an open record; True when the record changed.
+
+    Each intact orphan that continues the chain is replayed in order, so the next receipt
+    follows the last one on disk. A ``fire`` receipt makes a pending request ``firing``, which
+    a tick ends and never fires. Orphans that are damaged, forked or leave a gap cannot be
+    continued: the request is ended (fail closed), above every sequence number in use."""
+    found = []
+    receipts = directory / RECEIPTS_DIRNAME
+    for entry in os.listdir(receipts):  # unlike glob, raises when the directory cannot be read
+        name = _RECEIPT_NAME.match(entry)
+        if name is not None and name[1] == record["request_id"]:
+            found.append((int(name[2]), name[3], receipts / entry))
+    orphans = sorted(item for item in found if item[0] > int(record.get("receipts", 0)))
+    fire_seen = any(event == "fire" for _, event, _ in found)
+    if not orphans and not (fire_seen and record["status"] == "pending"):
+        return False
+    for sequence, _, path in orphans:
+        receipt = _orphan_receipt(path, sequence, record)
+        if receipt is None:
+            record["receipts"] = orphans[-1][0]
+            if record["status"] in OPEN:
+                reason = "fire_interrupted" if fire_seen else "receipt_chain_broken"
+                _end(directory, record, "failed", reason, now, "fire_failed")
+                return True
+            break
+        _replay(record, receipt)
+    if fire_seen and record["status"] == "pending":
+        record.update(status="firing", reason=None, blockers=[])
+    _save(directory, record, now)
+    return True
 
 
 # -- probes -----------------------------------------------------------------------------------
@@ -377,6 +474,9 @@ def create(
         for record in _records(directory):
             if record["status"] not in OPEN:
                 continue
+            _reconcile(directory, record, now)
+            if record["status"] not in OPEN:
+                continue
             if (
                 record["status"] == "pending"
                 and record["release"] == release
@@ -433,6 +533,9 @@ def cancel(
         record = _load_record(_record_path(directory, request_id))
         if record is None:
             raise RequestRefused("Unknown deploy request id.")
+        if record["status"] in OPEN and _reconcile(directory, record, now):
+            if record["status"] == "cancelled":  # an earlier cancel that a crash cut short
+                return record
         if record["status"] != "pending":
             raise RequestRefused(f"The request is {record['status']}; only a pending one cancels.")
         record.update(status="cancelled", reason="cancelled")
@@ -524,8 +627,8 @@ def tick(
     """Evaluate the open request once; fire the upgrade when nothing blocks it.
 
     Returns ``{"outcome": ...}``: ``idle`` (no open request), ``busy`` (another evaluation
-    holds the lock), ``waiting`` (with the blockers), ``fired``, ``failed``, ``refused`` or
-    ``expired``."""
+    holds the lock), ``waiting`` (with the blockers), ``fired``, ``failed``, ``refused``,
+    ``expired`` or ``cancelled`` (a crash cut the cancel short; this tick completed it)."""
     now = now or _now()
     try:
         with _locked(state_dir) as directory:
@@ -543,6 +646,13 @@ def _tick_locked(state_dir, directory, now, probes, preflight, head_of, upgrade)
     # create() admits one open request at a time; if more exist (edited by hand), the oldest
     # is evaluated and the rest wait their turn.
     record = sorted(open_records, key=lambda item: (item["created_at"], item["request_id"]))[0]
+    if _reconcile(directory, record, now) and record["status"] not in OPEN:
+        # The request had already ended, or its receipts cannot be continued.
+        return {
+            "outcome": record["status"],
+            "request_id": record["request_id"],
+            "reason": record["reason"],
+        }
     if record["status"] == "firing":
         # The mark was written before the upgrade began and the lock is held for the whole
         # fire, so a firing record seen here belongs to a run that died. Never fire again.

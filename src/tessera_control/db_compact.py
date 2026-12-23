@@ -25,6 +25,9 @@ file, not a control event: the database it would be recorded in is the one being
 writing it fails after the swap, the compaction still stands and the result says so
 (``receipt_written: false``). ``--dry-run`` creates, locks for writing and changes nothing: it
 probes the maintenance lock instead of taking it and reads the database read-only.
+
+A run that was killed outright leaves files behind; the next run removes the ones it can prove
+are its own before its checks, and a dry run lists them (``db_compact_recovery``).
 """
 
 from __future__ import annotations
@@ -41,7 +44,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import maintenance_lock, recovery
+from . import db_compact_recovery, maintenance_lock, recovery
+from .db_compact_recovery import PREVIOUS_PREFIX, SIDECARS, TEMP_PREFIX
 from .migrations import LATEST_SCHEMA_VERSION
 from .store import DATABASE_NAME, StoreError, _lstat_is_symlink, require_sqlite_runtime
 
@@ -49,9 +53,6 @@ DEFAULT_MIN_FREE_BYTES = 8 << 30  # free space the state filesystem must keep, a
 BACKUP_FREE_FLOOR_BYTES = 1 << 30  # free space left on the backup filesystem after the copy
 RECEIPT_DIR = "db-compact"
 BACKUP_PREFIX = "pre-compact-"
-TEMP_PREFIX = f".{DATABASE_NAME}.compact-"
-PREVIOUS_PREFIX = f".{DATABASE_NAME}.precompact-"
-SIDECARS = ("-wal", "-shm", "-journal")
 
 
 def _with_headroom(size: int) -> int:
@@ -169,8 +170,29 @@ def _differences(expected: dict[str, Any], actual: dict[str, Any]) -> list[str]:
     return found
 
 
-def _check_state(state_dir: Path, *, readonly: bool = False) -> tuple[Path, os.stat_result]:
-    """The refusals of ``tessera migrate`` plus a held restore and an unreadable database."""
+def _unreadable(state_dir: Path) -> StoreError:
+    message = "Control-plane database is unreadable."
+    kept = _previous_databases(state_dir)
+    if kept:
+        message += f" The database from before an interrupted compaction is kept as {kept}."
+    return StoreError(message)
+
+
+def _previous_databases(state_dir: Path) -> str:
+    return ", ".join(
+        item.path.name
+        for item in db_compact_recovery.find_leftovers(state_dir)
+        if item.kind == db_compact_recovery.PREVIOUS_DATABASE
+    )
+
+
+def _check_state(
+    state_dir: Path, *, readonly: bool = False, allow_leftover_links: bool = False
+) -> tuple[Path, os.stat_result]:
+    """The refusals of ``tessera migrate`` plus a held restore and an unreadable database.
+
+    ``allow_leftover_links`` accepts extra links that an interrupted compaction fully explains
+    (the caller removes or reports them); any other extra link is still refused."""
     if _lstat_is_symlink(state_dir) or not state_dir.is_dir():
         raise StoreError("State directory is not a safe directory.")
     if (state_dir / ".authority-moved").exists() or _lstat_is_symlink(
@@ -184,7 +206,9 @@ def _check_state(state_dir: Path, *, readonly: bool = False) -> tuple[Path, os.s
         raise StoreError("Control-plane database is not a regular file.") from error
     if not stat.S_ISREG(info.st_mode):
         raise StoreError("Control-plane database is not a regular file.")
-    if info.st_nlink != 1:
+    if info.st_nlink != 1 and not (
+        allow_leftover_links and db_compact_recovery.links_explained(state_dir)
+    ):
         raise StoreError("Control-plane database must have exactly one link.")
     try:
         connection = _open(database, readonly=readonly)
@@ -203,9 +227,9 @@ def _check_state(state_dir: Path, *, readonly: bool = False) -> tuple[Path, os.s
             raise StoreError(
                 "The control database is in use by another process; stop all services first."
             ) from error
-        raise StoreError("Control-plane database is unreadable.") from error
+        raise _unreadable(state_dir) from error
     except sqlite3.Error as error:
-        raise StoreError("Control-plane database is unreadable.") from error
+        raise _unreadable(state_dir) from error
     if schema is None or schema[0] > LATEST_SCHEMA_VERSION:
         raise StoreError("Control-plane database schema version is unsupported.")
     if schema[0] < LATEST_SCHEMA_VERSION:
@@ -215,6 +239,43 @@ def _check_state(state_dir: Path, *, readonly: bool = False) -> tuple[Path, os.s
     if recovery_state[0] == "held_restore":
         raise StoreError("A held restore is an audit copy and is never compacted.")
     return database, info
+
+
+def _verify_live(state_dir: Path, database: Path) -> None:
+    """Prove the live database whole before the previous one is removed."""
+    problem: Exception | None = None
+    try:
+        connection = _open(database)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            sound = (
+                connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+                and connection.execute("PRAGMA foreign_key_check").fetchone() is None
+            )
+        finally:
+            connection.close()
+    except sqlite3.Error as error:
+        if "locked" in str(error) or "busy" in str(error):
+            raise StoreError(
+                "The control database is in use by another process; stop all services first."
+            ) from error
+        sound, problem = False, error
+    if not sound:
+        raise StoreError(
+            "The control database failed its integrity check after an interrupted compaction. "
+            "Nothing was removed; the database from before that compaction is kept as "
+            f"{_previous_databases(state_dir)}."
+        ) from problem
+
+
+def _clear_leftovers(state_dir: Path) -> list[dict[str, Any]]:
+    """Remove what a killed run left behind; the exclusive maintenance lock is held."""
+    if not db_compact_recovery.find_leftovers(state_dir):
+        return []
+    database, _info = _check_state(state_dir, allow_leftover_links=True)
+    return db_compact_recovery.remove_leftovers(
+        state_dir, verify_live=lambda: _verify_live(state_dir, database)
+    )
 
 
 def _backup_root(state_dir: Path, backup_root: Path | None) -> tuple[Path, bool]:
@@ -441,14 +502,15 @@ def compact_state(
     min_free = DEFAULT_MIN_FREE_BYTES if min_free_bytes is None else min_free_bytes
     if type(min_free) is not int or min_free < 0:
         raise StoreError("--min-free-bytes must be a nonnegative integer.")
-    _check_state(state_dir, readonly=dry_run)
+    _check_state(state_dir, readonly=dry_run, allow_leftover_links=True)
     root, registered = _backup_root(state_dir, backup_root)
     if dry_run:
         # Write-free: probe the maintenance lock instead of taking it (taking it creates the
         # lock file), and read the database without creating, locking for write or changing
         # anything.
         maintenance_lock.probe_exclusive(state_dir)
-        database, _info = _check_state(state_dir, readonly=True)
+        database, _info = _check_state(state_dir, readonly=True, allow_leftover_links=True)
+        leftovers = db_compact_recovery.find_leftovers(state_dir)
         journal = _probe_readonly(database)
         measured = _measure(database, readonly=True)
         space = _space(state_dir, root, measured, min_free)
@@ -465,15 +527,18 @@ def compact_state(
             "estimated_bytes_reclaimed": max(0, measured["db_size"] - estimated),
             "tables": measured["fingerprint"]["tables"],
             "backup_registered_with_retention": registered,
+            "leftovers": [item.report() for item in leftovers],
             **space,
         }
     with maintenance_lock.exclusive(state_dir):
+        removed = _clear_leftovers(state_dir)
         database, _info = _check_state(state_dir)
         journal = _probe(database, checkpoint=True)
         measured = _measure(database)
         space = _space(state_dir, root, measured, min_free)
         receipt = _compact(state_dir, database, root, registered, journal, measured, moment)
     receipt.update(space)
+    receipt["leftovers_removed"] = removed
     receipt["started_at"] = moment.isoformat()
     finished = datetime.now(UTC)
     receipt["finished_at"] = finished.isoformat()

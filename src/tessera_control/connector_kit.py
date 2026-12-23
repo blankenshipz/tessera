@@ -12,6 +12,7 @@ adapter, owns the point-in-time rules:
    connector must give each observation the source's authoritative publication time.
    ``validate_ingest`` stops after step 3's checks and the plan, and never writes a row;
    ``replay_ingest`` starts from custody instead of ``fetch``, and never contacts the vendor.
+   ``reconcile`` then lets a connector match the batch with what the log already holds.
 4. The whole batch is validated, then appended atomically to a ``DatedRowLog``. Any
    normalize or validation error halts the ingest: no row is written (raw custody is kept,
    so the failure can be inspected). A halted day is "no data", never a partial day. The
@@ -31,6 +32,8 @@ a caller asks; no connector ships enabled.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import fcntl
 import hashlib
 import importlib.metadata
@@ -38,12 +41,13 @@ import json
 import logging
 import os
 import re
+import stat
 import tempfile
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cached_property
 from pathlib import Path
@@ -54,13 +58,19 @@ from .connector_http import (  # noqa: F401
     PROCESS_LIMITER,
     RETRY_AFTER_CAP_SECONDS,
     RETRYABLE_STATUS,
+    CappedResponse,
     HostRateLimiter,
+    ResponseTooLarge,
     RetryPolicy,
+    iter_capped,
     limiter_for,
     parse_retry_after,
+    read_capped,
+    send_capped,
     send_with_retry,
 )
 from .dated_rows import (
+    MAX_ATTRIBUTE_TEXT,
     SOURCE_TIME_ATTRIBUTE,
     AppendResult,
     AppendRollbackFailed,
@@ -93,12 +103,64 @@ _SECRET_HINT = re.compile(r"(key|token|secret|password|credential)", re.IGNORECA
 KnownAtBasis = Literal["retrieved", "source"]
 
 
+# What an operator may choose for one invalid vendor row: stop the ingest with no rows (the
+# default), or leave the row out and write a ``*.rejected`` marker row in its place.
+BAD_ROWS = ("halt", "skip_and_flag")
+BadRows = Literal["halt", "skip_and_flag"]
+
+
 class ConnectorError(RuntimeError):
-    """A connector could not fetch or normalize; the ingest halts with no rows."""
+    """A connector could not fetch or normalize; the ingest halts with no rows.
+
+    ``row_code`` marks an error confined to one vendor row: a short reason code. Only such an
+    error may be turned into a marker row under ``bad_rows="skip_and_flag"``."""
+
+    def __init__(self, *args: Any, row_code: str | None = None):
+        super().__init__(*args)
+        self.row_code = row_code
 
 
 def utc_now() -> str:
     return format_utc(datetime.now(UTC))
+
+
+def write_durably(path: Path, content: bytes) -> None:
+    """Replace ``path`` with ``content`` atomically, and so that it survives a power loss.
+
+    A temporary file of its own name in the same directory is written, fsynced and renamed,
+    then the directory is fsynced (and the parents of any directory made here). Concurrent
+    writers never share a temporary file; a failure leaves ``path`` as it was."""
+    missing = [d for d in (path.parent, *path.parent.parents) if not d.exists()]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name[:80]}.", suffix=".partial", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            # mkstemp makes the file private; let those read it whom its directory lets in.
+            # Never group- or world-writable. (Reading the umask would change it briefly for
+            # every thread, so it is not consulted.)
+            os.fchmod(handle.fileno(), stat.S_IMODE(path.parent.stat().st_mode) & 0o644)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(name)
+        raise
+    for directory in (path.parent, *(d.parent for d in missing)):
+        fsync_directory(directory)
+
+
+def fsync_directory(directory: Path) -> None:
+    """Fsync a directory; a filesystem that cannot do that for directories is accepted."""
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    except OSError as failure:
+        if failure.errno not in (errno.EINVAL, errno.EBADF, errno.ENOTSUP):
+            raise
+    finally:
+        os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -131,6 +193,41 @@ class Observation:
     source_known_at: str | None = None
     retracted: bool = False
     attributes: tuple[tuple[str, str], ...] = ()
+
+
+def rejected_row(
+    error: ConnectorError,
+    row: Any,
+    *,
+    entity: str,
+    field: str,
+    event_time: str,
+    dimension: str,
+    known_at: str,
+    attributes: Iterable[tuple[str, str]] = (),
+) -> Observation:
+    """The marker row for one vendor row left out under ``bad_rows="skip_and_flag"``.
+
+    Its value is the error's ``row_code``. ``reason`` is the error text and ``row_sha256`` the
+    digest of the vendor row (``row_digest``), which raw custody still holds unchanged."""
+    named = dict(attributes)
+    named["reason"] = str(error)[:MAX_ATTRIBUTE_TEXT]
+    named["row_sha256"] = row_digest(row)
+    return Observation(
+        entity=entity,
+        field=field,
+        event_time=event_time,
+        value=error.row_code,
+        dimension=dimension,
+        source_known_at=known_at,
+        attributes=tuple(sorted(named.items())),
+    )
+
+
+def row_digest(row: Any) -> str:
+    """sha256 of one parsed vendor row as canonical JSON."""
+    text = json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -240,6 +337,20 @@ class Connector(ABC):
     def normalize(self, payload: RawPayload) -> Iterable[Observation]:
         """Parse one payload into observations. Raise on anything unexpected."""
 
+    def reconcile(
+        self,
+        observations: list[NewObservation],
+        log: DatedRowLog,
+        payloads: Sequence[Mapping[str, Any]],
+    ) -> list[NewObservation]:
+        """The batch to plan, given what ``log`` already holds (the default changes nothing).
+
+        For a source whose key can move, or that removes values without saying so: ``normalize``
+        sees one payload and never the log. Runs under the writer lock, must not write, and must
+        answer the same for a dry run and a replay. ``payloads`` are the report's entries
+        (``reference``, ``retrieved_at``, ``sha256``, ``size``)."""
+        return observations
+
     def provenance(self) -> ConnectorProvenance:
         return provenance_of(self)
 
@@ -286,16 +397,20 @@ class RawCustody:
         self.root = Path(root)
 
     def keep(self, payload: RawPayload, connector_id: str) -> str:
+        """Store one payload under its sha256, durably, before its index entry names it.
+
+        A blob whose bytes do not hash to its name (a power loss can leave an empty one) is
+        replaced from this payload, which does."""
         digest = payload.sha256
         blob = self.root / "raw" / digest[:2] / digest
-        blob.parent.mkdir(parents=True, exist_ok=True)
-        if blob.exists():
-            if hashlib.sha256(blob.read_bytes()).hexdigest() != digest:
-                raise ConnectorError(f"raw payload {digest} in custody is corrupt")
-        else:
-            temporary = blob.with_suffix(".partial")
-            temporary.write_bytes(payload.content)
-            os.replace(temporary, blob)
+        try:
+            held = hashlib.sha256(blob.read_bytes()).hexdigest()
+        except FileNotFoundError:
+            held = None
+        if held != digest:
+            if held is not None:
+                _logger.warning("raw custody: a damaged blob was replaced from a new download")
+            write_durably(blob, payload.content)
         self._journal(
             RAW_INDEX,
             {
@@ -353,6 +468,8 @@ class RawCustody:
         # Under its own lock, so cutting back a failed append can never cut another writer's.
         with (self.root / name).open("ab+") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            if not os.fstat(handle.fileno()).st_size:  # new: its directory entry must last too
+                fsync_directory(self.root)
             tail = b""
             if handle.seek(0, os.SEEK_END):
                 handle.seek(-1, os.SEEK_END)
@@ -367,15 +484,41 @@ class RawCustody:
             append_or_rollback(handle.fileno(), (line + "\n").encode("utf-8"))
 
     def _read_journal(self, name: str) -> list[dict[str, Any]]:
+        entries, torn = self._scan_journal(name)
+        if torn is not None:
+            _logger.warning("%s: a damaged last line (%d bytes) was skipped", name, len(torn))
+        return entries
+
+    def damaged_tails(self) -> list[dict[str, Any]]:
+        """The journals with an unfinished last line, which every reader leaves out.
+
+        A crash part way through an append leaves one, and the next append cuts it off. Empty
+        when both journals are whole."""
+        found = []
+        for name in (INGEST_JOURNAL, RAW_INDEX):
+            _, torn = self._scan_journal(name)
+            if torn is not None:
+                digest = hashlib.sha256(torn).hexdigest()
+                found.append({"journal": name, "tail_bytes": len(torn), "tail_sha256": digest})
+        return found
+
+    def _scan_journal(self, name: str) -> tuple[list[dict[str, Any]], bytes | None]:
+        """Every entry, and the last line when it is damaged and unterminated. Any other damage
+        raises ``ValueError``: that is not what a crash leaves, so no reader may pass over it."""
         path = self.root / name
         if not path.exists():
-            return []
-        content = path.read_bytes()
-        complete, _, tail = content.rpartition(b"\n")
-        lines = complete.splitlines()
-        if tail and _is_json(tail):  # otherwise a torn last line, which records nothing
-            lines.append(tail)
-        return [json.loads(line) for line in lines]
+            return [], None
+        *lines, tail = path.read_bytes().split(b"\n")
+        entries = []
+        for number, line in enumerate(lines, start=1):
+            entry = _json_object(line)
+            if entry is None:
+                raise ValueError(f"{name} line {number} is not a journal entry")
+            entries.append(entry)
+        if tail and (entry := _json_object(tail)) is not None:
+            entries.append(entry)  # complete, only its newline is missing
+            tail = b""
+        return entries, tail or None
 
 
 REPAIR_EVENTS = ("torn_tail_repaired", "partial_batch_rolled_back")
@@ -510,11 +653,13 @@ def ingest(
     responses_before = connector.vendor_responses
     try:
         if stored is None:
-            payloads = _download(connector, request, report, start, context, custody, hidden)
+            payloads: Iterable[RawPayload] = _download(
+                connector, request, report, start, context, custody, hidden
+            )
         else:
             report.replayed_from = stored.ingest_id
-            payloads = list(stored.payloads)
-            report.payloads = [_payload_entry(payload) for payload in payloads]
+            payloads = stored.payloads
+            report.payloads = [_payload_entry(payload) for payload in stored.payloads]
         report.download_complete = True
         observations = _normalized(connector, payloads, provenance, hidden)
         report.observations = len(observations)
@@ -522,6 +667,8 @@ def ingest(
         with log.locked():
             for repair in recover_log(log, custody):
                 report.incidents.append(repair["event"])
+            observations = connector.reconcile(observations, log, report.payloads)
+            report.observations = len(observations)
             recorded_at = clock()
             result = log.plan(
                 observations,
@@ -709,20 +856,29 @@ def _download(
     context: FetchContext,
     custody: RawCustody | None,
     hidden: tuple[str, ...],
-) -> list[RawPayload]:
+) -> Iterable[RawPayload]:
     """Fetch and check every payload, and keep it when there is a custody.
 
-    One at a time: what was downloaded before a later failure is already in custody."""
+    One at a time: what was downloaded before a later failure is already in custody, and only
+    one payload's bytes are in memory. The result reads them back from custody, hash-checked,
+    as it is iterated (once). Without a custody the payloads themselves are all there is."""
     payloads: list[RawPayload] = []
     for payload in connector.fetch(request, context):
         _check_payload(payload, start, context.clock)
         if any(value in payload.reference for value in hidden):
             raise ConnectorError("a payload reference must never carry a secret")
+        entry = _payload_entry(payload)
         if custody is not None:
             custody.keep(payload, report.connector.connector_id)
+            payload = replace(payload, content=b"")
         payloads.append(payload)
-        report.payloads.append(_payload_entry(payload))
-    return payloads
+        report.payloads.append(entry)
+    if custody is None:
+        return payloads
+    return (
+        replace(payload, content=custody.read(entry["sha256"]))
+        for payload, entry in zip(payloads, report.payloads, strict=True)
+    )
 
 
 def _payload_entry(payload: RawPayload) -> dict[str, Any]:
@@ -818,6 +974,8 @@ def validate_ingest(
         report.observations = len(observations)
         with tempfile.TemporaryDirectory(prefix="tessera-validate-") as empty:
             target = log if log is not None else DatedRowLog(Path(empty) / "rows.jsonl")
+            observations = connector.reconcile(observations, target, report.payloads)
+            report.observations = len(observations)
             result = target.plan(observations, recorded_at=clock(), late_arrival=late_arrival)
             if full_file:
                 _diff(report, target, observations, result, provenance.connector_id)

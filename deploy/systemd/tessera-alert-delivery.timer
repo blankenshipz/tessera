@@ -1,0 +1,13 @@
+# Not enabled by default and not in tessera.target. Runs never overlap: systemd does not start a
+# oneshot that is still running, and the program holds its own lock against a manual run.
+[Unit]
+Description=Tessera: deliver health alerts every 5 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+Unit=tessera-alert-delivery.service
+
+[Install]
+WantedBy=timers.target

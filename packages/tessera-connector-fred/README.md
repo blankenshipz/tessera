@@ -22,6 +22,8 @@ so an as-of cut shows the value that was published at that time, not today's rev
   series id and the API key.
 * A vintage dated at the real-time origin (`1776-07-04`) or after the download date is
   implausible and halts the ingest; nothing from it is written.
+* A page whose `count` is missing or is not a whole number of at least zero halts the ingest:
+  without it a first page could pass for the whole series.
 * A request is tried three times on a transport error or HTTP 429, 500, 502, 503 or 504, with
   backoff and a numeric `Retry-After` up to 60 s.
 * The FRED API key is a secret named `api_key`. The operator maps it in

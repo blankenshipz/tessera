@@ -32,6 +32,7 @@ from .campaign_receipt_reader import (
 from .store import NotFound, StoreError, _connect
 
 FAILURE_ORIGINS = ("infrastructure", "workload", "spec", "platform_bookkeeping", "unknown")
+RECEIPT_UNREADABLE = "receipt_unreadable"
 MAX_WAVE_PAGE = 64
 MAX_STAGE_METRICS = 32
 MAX_OUTPUT_NAMES = 16
@@ -194,7 +195,9 @@ def _campaign_origin(
 def campaign_digest(connection: sqlite3.Connection, campaign: Mapping[str, Any]) -> dict[str, Any]:
     """The digest of one campaign row the caller was already allowed to read.
 
-    Raises ``ReceiptDigestMismatch`` when the stored receipt fails verification."""
+    Raises ``ReceiptDigestMismatch`` when the stored receipt fails verification. A verified
+    receipt the reader cannot describe is reported in ``receipt_error`` (present only then); the
+    stages are then the recorded ones and ``source`` is ``recorded_state``."""
     row = dict(campaign)
     campaign_id, status = row["id"], row["status"]
     spec = json.loads(row["spec_json"])
@@ -206,7 +209,7 @@ def campaign_digest(connection: sqlite3.Connection, campaign: Mapping[str, Any])
             (campaign_id,),
         )
     ]
-    stages, receipt_raw, receipt_digest = None, None, None
+    stages, receipt_raw, receipt_digest, receipt_error = None, None, None, None
     verified = (
         load_verified_receipt(connection, campaign_id) if status in TERMINAL_CAMPAIGN else None
     )
@@ -216,7 +219,15 @@ def campaign_digest(connection: sqlite3.Connection, campaign: Mapping[str, Any])
             stages = [_receipt_stage(stage) for stage in receipt.stages()]
             receipt_raw, receipt_digest = receipt.raw, verified.digest
         except ReceiptContractError:
-            stages = None  # a shape the reader does not describe: read the recorded rows
+            # A shape the reader does not describe: read the recorded rows, and say so. Without
+            # this the answer would look like that of a campaign that has no receipt yet.
+            stages = None
+            receipt_error = {
+                "code": RECEIPT_UNREADABLE,
+                "message": "The campaign has a verified receipt that this release cannot read; "
+                "the stages come from the recorded rows.",
+                "receipt_digest": verified.digest,
+            }
     source = "receipt" if stages is not None else "recorded_state"
     if stages is None:
         stages = _recorded_stages(connection, campaign_id, attempts)
@@ -239,6 +250,7 @@ def campaign_digest(connection: sqlite3.Connection, campaign: Mapping[str, Any])
         "budget_cap_cents": row["budget_cap_cents"],
         "source": source,
         "receipt_digest": receipt_digest,
+        **({} if receipt_error is None else {"receipt_error": receipt_error}),
         "stages": stages,
     }
 

@@ -1,0 +1,9 @@
+# Optional and NOT installed by default: a bounded restart after repeated failed probes.
+# Copy it, for ONE service at a time, to
+#   /etc/systemd/system/tessera-health-check@NAME.service.d/self-heal.conf
+# Never install it for the whole template or for the Salad guardian or executor: a money-safety
+# restart is a human decision, and tessera-probe-restart refuses those names in any case.
+# OnSuccess= needs systemd 249 or newer; it is what makes the count "failures in a row".
+[Unit]
+OnFailure=tessera-probe-failed@%i.service
+OnSuccess=tessera-probe-passed@%i.service

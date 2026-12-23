@@ -46,15 +46,22 @@ Settings (an unknown key is refused):
 News policy: `timestamp_errors` (`fallback` \| `halt`), `tagging_basis` (`strict` \|
 `trust_vendor`), `tagging_fresh_seconds` (86400), `known_at_lag_seconds` (0, at most 86400),
 `page_limit` (1000), `chunk_days` (1, at most 7), `max_pages_per_chunk` (50),
-`confirm_short_pages` (`true`).
+`confirm_short_pages` (`true`), `bad_rows` (`halt` \| `skip_and_flag`).
 EOD policy: `eod_availability` (`next_day_0600_et` \| `same_day_2000_et` \|
-`same_day_1730_et`) and `unfinished_bars` (`drop` \| `refuse`). The safe default is the first
+`same_day_1730_et`), `unfinished_bars` (`drop` \| `refuse`) and `bad_rows` (`halt` \|
+`skip_and_flag`). The safe default is the first
 value in each list. Every setting except the token is in `public_config`, so it changes the
 connector's `config_digest` and shows in every cut manifest.
 
 Changing `eod_availability`, `known_at_lag_seconds`, `tagging_basis` or
 `tagging_fresh_seconds` on an existing log changes `known_at` between runs, so a later revision
 could be dated wrongly: start a new log instead.
+
+`bad_rows=skip_and_flag` leaves out one bad article or bar instead of halting the run, and writes a
+marker row in its place: field `tiingo.news.rejected` or `tiingo.eod.rejected`, the reason code as
+its value, and `reason` and `row_sha256` attributes. The marker is known at download. Raw custody
+keeps the vendor row. A payload that is broken as a whole still halts, and so does a malformed
+timestamp under `timestamp_errors=halt`.
 
 Neither connector ever returns a complete vendor file: do not ingest with `full_file=True`
 (every key outside the window would be reported as missing).
@@ -73,10 +80,17 @@ is verified live). A page longer than `limit`, or more than `max_pages_per_chunk
 the ingest: nothing is silently truncated. The connector is stateless; re-run with a window
 that overlaps the previous one by a day.
 
-Rows per article (entity `tiingo.news:<id>`, event time `crawlDate`, else `publishedDate`):
+Rows per article (entity `tiingo.news:<id>`, event time the earlier of `publishedDate` and
+`crawlDate`, and once stored never moved by a later crawl):
 `news.title`, `news.digest` (sha256 of the vendor object, so any vendor edit is a new release),
 `news.description` (optional), `news.tickers`, `news.tags`, and one `news.mention` row on
 `tiingo:<TICKER>` per tagged symbol. `tiingo:<TICKER>` is a vendor symbol, not a security.
+
+When a later download shows an article without its description, tickers, tags or a mention it had,
+those rows are retracted, known at that download (`basis=removed_on_refresh`). An article that is
+missing from a download is left alone. This is connector version 2. Version 1 used `crawlDate` as
+the event time, so a re-crawled article counted twice; the first version 2 run that sees such an
+article keeps its earliest time and retracts the others.
 
 `known_at` (anti-lookahead):
 
@@ -98,6 +112,10 @@ that cannot be represented (for example in year 9999) is malformed. With
 `timestamp_errors=fallback` a malformed timestamp is treated as missing (which only moves
 `known_at` later); `halt` stops the ingest. A source that moves `publishedDate` when it edits a
 story within a day of the crawl still moves `known_at`; the `news.digest` row records the edit.
+
+A title of `null` is stored as an empty title with `title_missing=true`. A ticker or tag list too
+long for one row value is cut between names, with `truncated=true`, `total` and `full_sha256`; the
+mention rows are never cut.
 
 Article text never halts the ingest. `news.title` and `news.description` keep newlines and
 tabs; `\r\n` and `\r` become `\n`, and any other control character becomes a space, with
@@ -180,10 +198,11 @@ the policy time of their own day, but the values are the vendor's current ones.
 
 Every bar is checked (date at midnight, ascending, inside the window; prices finite and
 positive; `low <= open, close <= high`; `volume >= 0`; `splitFactor > 0`; `divCash >= 0`; the
-`adj*` values only when `adjusted` is requested). Any failure halts the ingest with no rows. An
+`adj*` values only when `adjusted` is requested). Any failure halts the ingest with no rows, unless
+`bad_rows=skip_and_flag`. An
 error object instead of a list halts too. Fetching is all or nothing: one failing ticker (for
 example HTTP 404 for an unknown symbol) halts a multi-ticker run, and the other tickers'
-responses are not kept either; retry without that ticker.
+rows are not stored; what was already downloaded stays in raw custody. Retry without that ticker.
 
 ## Usage limits
 
@@ -193,7 +212,9 @@ retried once only when a numeric `Retry-After` of at most 60 s is given, and tha
 the `max_retries` allowance with 5xx retries. `max_requests_per_run` bounds each ingest,
 retries included. Before the first request the connector refuses a run whose minimum request
 count (EOD: tickers, doubled with `include_meta`; news: ticker batches times window chunks)
-exceeds the budget, or whose payload reference would pass the kit's 2048-character limit, so no
+exceeds the budget. For news the budget must also cover one confirmation per chunk (unless
+`confirm_short_pages=false`) and retries for one request in ten, so with the defaults 40 requests
+cover 15 chunks: raise `max_requests_per_run` for more. It also refuses a run whose payload reference would pass the kit's 2048-character limit, so no
 request is spent on a run that must halt. The connector cannot count across runs.
 
 ## Licence notes

@@ -23,7 +23,13 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
-from tessera_control.connector_kit import MAX_REFERENCE_TEXT, ConnectorError
+from tessera_control.connector_kit import (
+    MAX_REFERENCE_TEXT,
+    CappedResponse,
+    ConnectorError,
+    ResponseTooLarge,
+    send_capped,
+)
 from tessera_control.licensed_labels import is_licensed_label
 
 DEFAULT_BASE_URL = "https://api.tiingo.com"
@@ -34,6 +40,7 @@ MAX_RETRY_AFTER_SECONDS = 60.0
 MAX_BACKOFF_SECONDS = 60.0
 DEFAULT_MAX_REQUESTS_PER_RUN = 40  # fits the Starter plan's 50 requests per hour
 MAX_REQUESTS_PER_RUN_CAP = 5000
+RETRY_HEADROOM_SHARE = 10  # preflight assumes one request in this many needs every retry
 DEFAULT_MAX_BYTES = 64 * 1024 * 1024
 DEFAULT_LICENCE_LABEL = "tiingo-internal-use"
 _RETRY_STATUS = frozenset({500, 502, 503, 504})
@@ -197,13 +204,23 @@ class TiingoHttp:
     def requests_made(self) -> int:
         return self._requests
 
-    def preflight(self, minimum_requests: int, references: Iterable[str]) -> None:
+    def retry_headroom(self, requests: int) -> int:
+        """Requests to reserve for retries: as if one request in ten used every retry."""
+        return requests * self.config.max_retries // RETRY_HEADROOM_SHARE
+
+    def preflight(
+        self, minimum_requests: int, references: Iterable[str], *, expected: int | None = None
+    ) -> None:
         """Refuse before the first request when the run cannot fit its budget or a reference
-        would exceed the kit's limit (so no request is spent on a run that must halt)."""
-        if minimum_requests > self.config.max_requests_per_run:
+        would exceed the kit's limit (so no request is spent on a run that must halt).
+
+        ``expected`` is what to budget for when that is more than the bare minimum."""
+        budgeted = minimum_requests if expected is None else max(expected, minimum_requests)
+        if budgeted > self.config.max_requests_per_run:
+            detail = "" if budgeted == minimum_requests else f" and should budget {budgeted}"
             raise ConnectorError(
                 f"Tiingo request budget for this run is too small: the request needs at least "
-                f"{minimum_requests} requests, max_requests_per_run is "
+                f"{minimum_requests} requests{detail}, max_requests_per_run is "
                 f"{self.config.max_requests_per_run}; narrow the request"
             )
         if any(len(reference) > MAX_REFERENCE_TEXT for reference in references):
@@ -257,8 +274,11 @@ class TiingoHttp:
             self._spend()
             self._space()
             try:
-                response = client.get(
+                response = send_capped(
+                    client,
+                    "GET",
                     url,
+                    max_bytes=self.config.max_bytes,
                     params=dict(params),
                     headers=self._headers(),
                     timeout=self.config.timeout_seconds,
@@ -266,7 +286,6 @@ class TiingoHttp:
                 )
                 self.responses += 1
                 status = response.status_code
-                content = response.content if status == 200 else b""
             except httpx.InvalidURL:
                 raise ConnectorError("a Tiingo request is not a valid URL") from None
             except httpx.HTTPError as failure:
@@ -293,7 +312,7 @@ class TiingoHttp:
                     "Tiingo usage limit reached (HTTP 429): the hourly, daily or monthly "
                     "allowance is spent"
                 )
-            return self._accept(status, path, content)
+            return self._accept(response, path)
 
     # -- internals -----------------------------------------------------------------------
 
@@ -323,7 +342,8 @@ class TiingoHttp:
         base = max(float(self.config.min_interval_seconds), 1.0)
         self._sleep(min(base * 2**attempt, MAX_BACKOFF_SECONDS))
 
-    def _accept(self, status: int, path: str, content: bytes) -> bytes:
+    def _accept(self, response: CappedResponse, path: str) -> bytes:
+        status = response.status_code
         if status in (401, 403):
             raise ConnectorError(
                 f"Tiingo refused the token (HTTP {status}): check the operator's api_key and plan"
@@ -334,14 +354,18 @@ class TiingoHttp:
             raise ConnectorError("Tiingo redirected the request; refusing to follow")
         if status != 200:
             raise ConnectorError(f"Tiingo returned HTTP {status}")
-        if len(content) > self.config.max_bytes:
-            raise ConnectorError(f"Tiingo response is larger than {self.config.max_bytes} bytes")
+        try:
+            content = response.content
+        except ResponseTooLarge:
+            raise ConnectorError(
+                f"Tiingo response is larger than {self.config.max_bytes} bytes"
+            ) from None
         if self._api_key.encode() in content:
             raise ConnectorError("Tiingo response echoed the API token; refusing to keep it")
         return content
 
 
-def _retry_after(response: httpx.Response) -> float | None:
+def _retry_after(response: CappedResponse) -> float | None:
     """A numeric ``Retry-After`` of at most 60 s, else None (an HTTP date is not honoured)."""
     text = (response.headers.get("Retry-After") or "").strip()
     if not _RETRY_AFTER.match(text):

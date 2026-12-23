@@ -18,7 +18,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from . import control_stall
+from . import control_stall, db_compact_recovery
 from .backup_staging import staged_backup
 from .migrations import LATEST_SCHEMA_VERSION
 from .storage_refs import (
@@ -760,6 +760,8 @@ def _backup_state(state_dir: Path, output: Path, *, in_place: bool = False) -> d
     require_sqlite_runtime()
     if state_dir.is_symlink() or not state_dir.is_dir():
         raise StoreError("Source state directory is unsafe.")
+    # A compaction killed just before its swap leaves a second link, refused below.
+    db_compact_recovery.release_live_links(state_dir)
     # lstat only: a descriptor on the live file would cancel this process's SQLite locks.
     _require_regular(state_dir / DATABASE_NAME, _limit())
     if (
@@ -1145,6 +1147,9 @@ def _restore_state(backup: Path, state_dir: Path) -> tuple[Path, Path]:
         connection.close()
     with staged.open("rb") as file:
         os.fsync(file.fileno())
+    # The last deadline check: from here on the restore is published, and a late error would
+    # report a complete restore as failed (and a retry refuses the existing directory).
+    _deadline(start)
     _write_exclusive(state_dir / OWNER_HEADER_NAME, f"Authorization: Bearer {token}\n".encode())
     database = state_dir / DATABASE_NAME
     try:
@@ -1156,7 +1161,6 @@ def _restore_state(backup: Path, state_dir: Path) -> tuple[Path, Path]:
     _write_exclusive(state_dir / RESTORE_MARKER, b"held restore complete\n")
     _fsync_directory(state_dir)
     _fsync_directory(state_dir.parent)
-    _deadline(start)
     return database, state_dir / OWNER_HEADER_NAME
 
 

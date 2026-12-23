@@ -659,7 +659,9 @@ def _health_entry(health: Any) -> dict[str, Any] | None:
         return None
     alerts = [a for a in health.get("alerts") or [] if isinstance(a, dict)]
     words = [
-        f"{str(a.get('code', '')).replace('_', ' ')} ({a.get('severity', 'warning')})"
+        str(a.get("code", "")).replace("_", " ")
+        + (f" for {a['subject']}" if isinstance(a.get("subject"), str) and a["subject"] else "")
+        + f" ({a.get('severity', 'warning')})"
         for a in alerts
     ]
     status = health.get("status")
@@ -685,7 +687,26 @@ def _health_entry(health: Any) -> dict[str, Any] | None:
             )
         else:
             line += " restart control (tessera serve) to apply it, or undo the change"
-    return {"status": status, "alerts": alerts, "line": line}
+    entry = {"status": status, "alerts": alerts, "line": line}
+    services = _services_entry(health.get("service_liveness"))
+    return entry if services is None else {**entry, "services": services}
+
+
+def _services_entry(liveness: Any) -> dict[str, Any] | None:
+    """Each agent service's liveness status, or ``None`` when control reports none. No ages, so
+    ``--watch`` prints on a change only."""
+    services = liveness.get("services") if isinstance(liveness, dict) else None
+    if not isinstance(services, dict):
+        return None
+    statuses = {
+        str(name): str(report.get("status", "unknown"))
+        for name, report in services.items()
+        if isinstance(report, dict)
+    }
+    if not statuses:
+        return None
+    words = ", ".join(f"{n} {s.replace('_', ' ')}" for n, s in statuses.items())
+    return {"statuses": statuses, "line": "Agent services: " + words}
 
 
 _LIST_GAP_WORDS = {
@@ -854,6 +875,8 @@ def render_text(view: dict[str, Any]) -> str:
     lines.extend("- " + s["line"] for s in stuck)
     if view.get("health"):
         lines.append(view["health"]["line"])
+        if view["health"].get("services"):
+            lines.append(view["health"]["services"]["line"])
     if view.get("settlement"):
         lines.append(view["settlement"]["line"])
     for notice in view.get("notices") or []:

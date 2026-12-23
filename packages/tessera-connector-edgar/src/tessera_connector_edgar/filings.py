@@ -17,10 +17,15 @@ existing log to another policy does not restamp them, so start a fresh log for i
 Older submission pages are never dropped silently: a CIK that lists more older pages than
 ``max_older_pages`` halts the read, and the main file's payload records how many older pages
 were listed and read (an ``edgar.filing_pages`` row known at download).
+
+Nothing is shortened or dropped silently either. A primary document name that cannot be a path
+in an Archives URL is replaced by its sha256 (``primary_document_sha256``) and
+``primary_document_dropped``; any attribute cut to a length limit has ``<name>_truncated``.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -71,9 +76,13 @@ MAX_OLDER_PAGES_LIMIT = 200  # the most a request may ask for
 MAX_FORMS = 100
 ACCESSION_PATTERN = re.compile(r"^[0-9]{10}-[0-9]{2}-[0-9]{6}$")
 PAGE_PATTERN = re.compile(r"^CIK[0-9]{10}-submissions-[0-9]{3}\.json$")
-# One path segment of at most 255 characters: this name goes into an Archives URL. ``\Z``, not
-# ``$``, which would accept a trailing newline. A name that does not match is read as "".
-DOCUMENT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,249}\.(htm|html|txt)\Z")
+# A relative path of at most 256 characters and any extension ("xslF345X05/primary_doc.xml"):
+# this name goes into an Archives URL, so no segment may be empty, "." or "..". ``\Z``, not
+# ``$``, which would accept a trailing newline.
+DOCUMENT_PATTERN = re.compile(r"^(?!(?:.*/)?\.{0,2}(?:/|\Z))[A-Za-z0-9][A-Za-z0-9._/-]{0,255}\Z")
+# The narrower names a reader that downloads the document as a web page can use: one segment.
+WEB_DOCUMENT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,249}\.(htm|html|txt)\Z")
+MAX_CELL_CHARS = 64  # an optional date or timestamp cell
 DATE_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _FORM = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ./-]{0,31}$")  # no comma: the list separator
 
@@ -105,7 +114,11 @@ def iter_filings(
     """Rows of the column-oriented filings tables; ``keep(form, items)`` filters them.
 
     A row ``keep`` drops is not validated further; a kept row with a bad accession or
-    filing date halts the read."""
+    filing date halts the read. ``primary_document`` is "" when there is none or its name does
+    not match ``DOCUMENT_PATTERN``; ``document_sha256`` then tells the two apart. ``document``
+    is the same name for a reader that fetches it as a web page: "" for any name that is not a
+    single ``.htm``, ``.html`` or ``.txt`` segment. ``truncated`` names the optional cells that
+    were cut."""
     for table in tables:
         if not table:
             continue
@@ -127,21 +140,45 @@ def iter_filings(
             if not ACCESSION_PATTERN.match(accession) or not DATE_PATTERN.match(filed):
                 raise ConnectorError("a submissions filing has a bad accession or date")
             document = str((table.get("primaryDocument") or [""] * size)[i] or "")
+            kept = DOCUMENT_PATTERN.match(document) is not None
+            acceptance, acceptance_cut = _cell(table, "acceptanceDateTime", i, size)
+            report_date, report_date_cut = _cell(table, "reportDate", i, size)
+            cut = (("acceptance", acceptance_cut), ("report_date", report_date_cut))
             yield {
-                "acceptance": _cell(table, "acceptanceDateTime", i, size),
+                "acceptance": acceptance,
                 "accession": accession,
-                "document": document if DOCUMENT_PATTERN.match(document) else "",
+                "document": document if WEB_DOCUMENT_PATTERN.match(document) else "",
+                "document_sha256": _sha256(document) if document and not kept else "",
                 "filed": filed,
                 "form": form,
                 "items": items,
-                "report_date": _cell(table, "reportDate", i, size),
+                "primary_document": document if kept else "",
+                "report_date": report_date,
+                "truncated": tuple(name for name, was_cut in cut if was_cut),
             }
 
 
-def _cell(table: Mapping[str, Any], column: str, i: int, size: int) -> str:
-    """An optional text cell as written ("" when absent or not text)."""
+def _cell(table: Mapping[str, Any], column: str, i: int, size: int) -> tuple[str, bool]:
+    """An optional text cell as written ("" when absent or not text), and whether it was cut."""
     value = (table.get(column) or [""] * size)[i]
-    return value.strip()[:64] if isinstance(value, str) else ""
+    text = value.strip() if isinstance(value, str) else ""
+    return text[:MAX_CELL_CHARS], len(text) > MAX_CELL_CHARS
+
+
+def _sha256(text: str) -> str:
+    # JSON can carry a lone surrogate, which plain UTF-8 refuses.
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _attributes(values: Mapping[str, str]) -> tuple[tuple[str, str], ...]:
+    """Row attributes without the empty ones; one cut to the limit has ``<name>_truncated``."""
+    out = {}
+    for name, text in values.items():
+        if text:
+            out[name] = text[:MAX_ATTRIBUTE_TEXT]
+        if len(text) > MAX_ATTRIBUTE_TEXT:
+            out[f"{name}_truncated"] = "true"
+    return tuple(sorted(out.items()))
 
 
 class SubmissionsReader:
@@ -221,7 +258,9 @@ class EdgarSubmissionsConnector(EdgarCompanyFactsConnector):
     connector_id = "edgar.submissions"
     # 2: acceptance/report-date attributes, ``known_at_policy``, ``edgar.filing_pages`` rows,
     # and a halt (never a silent cut) when a CIK lists more older pages than requested.
-    connector_version = "2"
+    # 3: every primary document name is kept (any extension, with its path) or marked dropped,
+    # and every shortened attribute is marked.
+    connector_version = "3"
     licence_label = "us-gov-public"
     known_at_basis = "source"
     request_model = EdgarSubmissionsRequest
@@ -351,10 +390,16 @@ class EdgarSubmissionsConnector(EdgarCompanyFactsConnector):
                 "acceptance_datetime": filing["acceptance"],
                 "cite": f"sec:{filing['accession']}:{filing['form']}",
                 "items": ",".join(filing["items"]),
-                "primary_document": filing["document"],
+                "primary_document": filing["primary_document"],
                 "report_date": filing["report_date"],
                 "source": "sec.edgar",
             }
+            if filing["document_sha256"]:
+                attributes["primary_document_dropped"] = "true"
+                attributes["primary_document_sha256"] = filing["document_sha256"]
+            for cell in filing["truncated"]:
+                name = "acceptance_datetime" if cell == "acceptance" else cell
+                attributes[f"{name}_truncated"] = "true"
             yield Observation(
                 f"sec-cik:{cik}",
                 "edgar.filing",
@@ -368,7 +413,5 @@ class EdgarSubmissionsConnector(EdgarCompanyFactsConnector):
                     policy=self.known_at_policy,
                     acceptance_lag_seconds=self.acceptance_lag_seconds,
                 ),
-                attributes=tuple(
-                    sorted((k, v[:MAX_ATTRIBUTE_TEXT]) for k, v in attributes.items() if v)
-                ),
+                attributes=_attributes(attributes),
             )

@@ -1012,6 +1012,69 @@ dry run) and `POST /projects/{id}/campaign-waves` (`tessera_submit_campaign_wave
 - A hosted agent run may call the dry run but not the wave submit: its host charges compute caps on
   `tessera_submit_campaign` only.
 
+## Command line: results, waves and steering
+
+These `tessera campaign` verbs call the existing campaign routes. Every one needs
+`--owner-header FILE`; `--control-url` defaults to `http://127.0.0.1:8765`.
+
+| Verb | Options | What it does |
+|---|---|---|
+| `results` | `--campaign-id` | the results digest of one campaign |
+| `logs` | `--campaign-id` | stage and attempt status, exit codes and failure text |
+| `wave-results` | `--project-id`, `--wave-label`, `[--offset]`, `[--limit]` (1 to 64, default 64) | the results digest of every campaign sharing a label |
+| `wave-expand` | `--project-id`, then `--request FILE` or the fields below | dry run of a wave; stores and submits nothing |
+| `compare` | `--campaign-id`, `--baseline`, `--intervention` (repeatable), and the options below | recorded metric deltas between stages |
+| `pause` | `--campaign-id`, `--reason`, `[--expected-revision]` | stops new stage starts; running attempts are not touched |
+| `resume` | `--campaign-id`, `--reason`, `[--expected-revision]` | lets a paused campaign start stages again |
+| `rerun` | `--campaign-id`, `[--mode failed_stages\|identical]`, `[--stage-key]` (repeatable), `[--budget-cap-cents]`, `[--reason]` | submits a new campaign that re-runs a finished one; it grants nothing and still needs approval |
+| `gate-decision` | `--campaign-id`, `--expected-revision`, `--decision go\|no_go`, `--note` | records a human gate decision on a finished campaign |
+
+```sh
+tessera campaign results --owner-header FILE --campaign-id C
+tessera campaign wave-expand --owner-header FILE --project-id P --template template.json \
+  --arms arms.json --seed 0 --seed 1 --wave-label rate-sweep-1 --mode campaigns
+tessera campaign compare --owner-header FILE --campaign-id C --baseline base \
+  --intervention high --metric loss --evaluation-input test-set
+tessera campaign pause --owner-header FILE --campaign-id C --reason "checking the first results"
+```
+
+- **`wave-expand`** takes the whole request from `--request` (`-` reads stdin), or its fields from
+  `--template`, `--arms` and `--predecessors` (JSON files), `--wave-label`, `--seed` (repeatable),
+  `--mode campaigns|stages`, `--wave-budget-ceiling` (cents) and `--include-specs`. A field given as
+  an option replaces the same field of `--request`. An answer with problems still exits 0: read
+  `valid` in it.
+- **`compare`** needs `--metric` and `--evaluation-input`, or the selection mode: `--select-by`,
+  `--select-direction max|min`, `--validation-metric`, `--test-metric`, `--validation-input` and
+  `--test-input`. All but the two `--select-*` options are repeatable. The rules are those of
+  [Comparing arms](#receipt).
+- **`pause` and `resume`** read the campaign's current revision just before the change when
+  `--expected-revision` is omitted.
+- **`gate-decision`** always sends an automation label (`--automation-label`, else the default). With
+  the root owner credential, its `go` is therefore recorded but does not unlock anything unless the
+  operator allows that; use a person's session (see
+  [Gates](#gates-unlock-and-the-program-budget-adr-0045)).
+
+`pause`, `resume`, `rerun` and `gate-decision` accept `--idempotency-key`. Without it they use a fresh
+key and print it on stderr; reuse a key only to retry the identical request. All the verbs print
+JSON and exit 0 for a 2xx answer, 1 for a refusal or a transport failure, and 2 for bad arguments.
+
+**Owner operations.** `tessera owner` does the same for owner decisions and reads outside campaigns.
+The control service decides from the credential who may do what.
+
+| Group | Verbs |
+|---|---|
+| `licence-policy` | `approve`, `reject` |
+| `ledger` | `create-program`, `enroll`, `decide`, `spend`, `exclude`, `refusals`, `repair`, `ack` |
+| `submission-approval` | `create` (see [Approved submissions](#approved-submissions-for-the-agent-loop)) |
+| `model-spend` | `show`, `set` |
+| `agent-loop` | `kill`, `clear` |
+| `reasoning-admissions` | `list`, `show` |
+| `audit` | none; `[--after]`, `[--limit]` |
+
+Every `ledger` verb, `refusals` included, needs a person's session in `--owner-header`; the root
+owner credential is refused with 403. `tessera owner GROUP VERB --help` lists the options.
+Delegations have [their own commands](delegated-approver.md#manage-delegations-from-the-command-line).
+
 ## Fetching released outputs (ADR 0301)
 
 `tessera campaign fetch-outputs --campaign-id ID --out DIR [--stage KEY] --owner-header FILE`

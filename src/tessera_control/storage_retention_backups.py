@@ -94,6 +94,13 @@ bundle on disk verifies, the plan deletes nothing else, nothing is live, and app
 all of it. The one difference: like any disk-pressure deletion it may give partial relief
 (``room_partial``), so it goes whenever real free space is below ``disk_free_min_bytes``, even
 if freeing it does not reach that threshold.
+
+Checkpoints: a deploy that changes no schema leaves ``backup-<stamp>/checkpoint-manifest.json``
+(ADR 0297), a record of the database's shape and not a copy of it. It is listed with kind
+``checkpoint``, never as a backup: it fills no floor, counts toward no minimum and is never
+verified as restorable. The newest ``checkpoint_keep`` stay; ``prune_checkpoints`` removes older
+ones with their config copies. The scheduled backup pass calls it, under the same permission as
+its backup prune. A plan only reports checkpoints (always ``keep``).
 """
 
 from __future__ import annotations
@@ -144,6 +151,13 @@ SNAPSHOT_NAME = "snapshot.sqlite3"
 # snapshot.sqlite3 plus this manifest, restored by putting the database back, not by `restore`.
 SNAPSHOT_MANIFEST_NAME = "snapshot-manifest.json"
 SNAPSHOT_KIND = "pre-migration-snapshot"
+# The deploy-upgrade command's schema-unchanged checkpoint: a record, never a copy (ADR 0297).
+CHECKPOINT_MANIFEST_NAME = "checkpoint-manifest.json"
+CHECKPOINT_MANIFEST_KIND = "schema-unchanged-checkpoint"
+CHECKPOINT_KIND = "checkpoint"  # the listed candidate's kind; never "backup"
+KEEP_CHECKPOINTS = 5  # newest kept, unless the policy has a ``backup_keep_checkpoints``
+CHECKPOINT_KEPT = "keep_checkpoints"
+CHECKPOINT_BEYOND = "beyond_keep_checkpoints"
 COMPANION_SUFFIX = "-configs"  # config copies the deploy-upgrade command keeps beside a backup
 _SNAPSHOT_STAMP = re.compile(r"^backup-(\d{8}T\d{6}Z)$")
 _MAX_MANIFEST_BYTES = 1 << 20
@@ -414,16 +428,8 @@ def _verify_restorable(directory: Path, manifest: dict[str, Any]) -> None:
         _verify_snapshot(directory, manifest)
         return
     format_version = manifest.get("format_version")
-    if format_version not in (
-        recovery.LEGACY_BACKUP_FORMAT_VERSION,
-        recovery.BACKUP_FORMAT_VERSION,
-    ):
-        shown = format_version if type(format_version) is int else type(format_version).__name__
-        raise BackupRetentionError(
-            f"schema mismatch (not corruption): backup format {shown}, this release reads "
-            f"{recovery.LEGACY_BACKUP_FORMAT_VERSION} and {recovery.BACKUP_FORMAT_VERSION}",
-            SCHEMA,
-        )
+    if format_version not in readable_formats():
+        raise _unknown_format(format_version)
     if set(manifest) != _manifest_keys(format_version):
         raise BackupRetentionError(
             "schema mismatch (not corruption): manifest fields differ from this release's "
@@ -464,10 +470,33 @@ _LEGACY_MANIFEST_KEYS = frozenset(
 )
 
 
+def readable_formats() -> tuple[int, ...]:
+    """Every ``tessera backup`` format this release restores (recovery's ``_read_manifest``)."""
+    from tessera_control import recovery
+
+    return (
+        recovery.LEGACY_BACKUP_FORMAT_VERSION,
+        recovery.BACKUP_FORMAT_VERSION,
+        recovery.BACKUP_REFS_FORMAT_VERSION,
+    )
+
+
+def _unknown_format(format_version: Any) -> BackupRetentionError:
+    shown = format_version if type(format_version) is int else type(format_version).__name__
+    *first, last = readable_formats()
+    return BackupRetentionError(
+        f"schema mismatch (not corruption): backup format {shown}, this release reads "
+        f"{', '.join(map(str, first))} and {last}",
+        SCHEMA,
+    )
+
+
 def _manifest_keys(format_version: int) -> frozenset[str]:
     """The manifest keys restore requires for this format (recovery's ``_read_manifest``)."""
     from tessera_control import recovery
 
+    if format_version == recovery.BACKUP_REFS_FORMAT_VERSION:
+        return _LEGACY_MANIFEST_KEYS | {"objects", "legacy_artifact_ids", "remote_refs"}
     if format_version == recovery.BACKUP_FORMAT_VERSION:
         return _LEGACY_MANIFEST_KEYS | {"objects", "legacy_artifact_ids"}
     return _LEGACY_MANIFEST_KEYS
@@ -494,12 +523,8 @@ def _verify_by_mode(directory: Path, manifest: dict[str, Any], mode: str) -> Non
 def _cache_tag(mode: str) -> str:
     """What a remembered verification stands for: its kind, and this release's schema and
     backup format versions. Another release (a migration) or kind never reads the entry."""
-    from tessera_control import recovery
-
-    return (
-        f"{mode}:schema={LATEST_SCHEMA_VERSION}:formats="
-        f"{recovery.LEGACY_BACKUP_FORMAT_VERSION},{recovery.BACKUP_FORMAT_VERSION}"
-    )
+    formats = ",".join(map(str, readable_formats()))
+    return f"{mode}:schema={LATEST_SCHEMA_VERSION}:formats={formats}"
 
 
 def _verify_fresh(directory: Path, manifest: dict[str, Any], mode: str = STRICT) -> None:
@@ -619,6 +644,126 @@ def _companion(root: Path, name: str) -> Path | None:
     return path
 
 
+def _checkpoint(root: Path, name: str) -> Candidate:
+    """One checkpoint directory as a ``checkpoint`` candidate (decision "keep"): exactly the
+    manifest ``deploy_upgrade.take_checkpoint`` writes, and nothing else. Its digest is the
+    manifest file's. Raises ``FileNotFoundError`` when it has no such manifest."""
+    directory = root / name
+    path = directory / CHECKPOINT_MANIFEST_NAME
+    encoded = _read_regular(path, _MAX_MANIFEST_BYTES)
+    if len(encoded) > _MAX_MANIFEST_BYTES:
+        raise BackupRetentionError("manifest too large")
+    raw = json.loads(encoded)
+    if (
+        not isinstance(raw, dict)
+        or raw.get("kind") != CHECKPOINT_MANIFEST_KIND
+        or type(raw.get("schema_version")) is not int
+    ):
+        raise BackupRetentionError("checkpoint manifest is not a deploy checkpoint")
+    with os.scandir(directory) as entries:
+        if {entry.name for entry in entries} != {CHECKPOINT_MANIFEST_NAME}:
+            raise BackupRetentionError("checkpoint directory holds unexpected files")
+    match = _SNAPSHOT_STAMP.fullmatch(name)
+    if match:
+        created = datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+    else:
+        created = datetime.fromtimestamp(path.lstat().st_mtime, UTC)
+    size = _tree_bytes(directory)
+    companion = _companion(root, name)
+    if companion is not None:
+        size += _tree_bytes(companion)
+    digest = hashlib.sha256(encoded).hexdigest()
+    return Candidate(
+        kind=CHECKPOINT_KIND,  # type: ignore[arg-type]
+        ref=digest[:32],
+        path=name,
+        size_bytes=size,
+        sha256=digest,
+        created_at=created.isoformat().replace("+00:00", "Z"),
+        decision="keep",
+    )
+
+
+def checkpoint_keep(policy: Any) -> int:
+    """How many of the newest checkpoints stay (never fewer than one)."""
+    value = getattr(policy, "backup_keep_checkpoints", None)
+    return max(value, 1) if type(value) is int else KEEP_CHECKPOINTS
+
+
+def select_checkpoints(entries: list[Candidate], keep: int) -> list[Candidate]:
+    """The checkpoints among ``entries``, newest first: the newest ``keep`` kept, the rest
+    selected. Only a deploy's own ``backup-<stamp>`` name counts or is ever selected; one a
+    person renamed is kept."""
+    ordered = sorted(
+        (c for c in entries if c.kind == CHECKPOINT_KIND),
+        key=lambda c: (_parse_time(c.created_at), c.path),
+        reverse=True,
+    )
+    out: list[Candidate] = []
+    kept = 0
+    for entry in ordered:
+        if not _SNAPSHOT_STAMP.fullmatch(entry.path):
+            out.append(replace(entry, decision="keep", reasons=["renamed"]))
+        elif kept < keep:
+            kept += 1
+            out.append(replace(entry, decision="keep", reasons=[CHECKPOINT_KEPT]))
+        else:
+            out.append(replace(entry, decision="delete", reasons=[CHECKPOINT_BEYOND]))
+    return out
+
+
+def delete_checkpoint(root: Path, candidate: Candidate) -> dict[str, Any]:
+    """Remove one selected checkpoint and its config copies. Raises and deletes nothing unless
+    it is a plain direct child, unchanged since it was listed, and whatever is beside it under
+    the companion name is only config copies."""
+    name = candidate.path
+    if candidate.kind != CHECKPOINT_KIND or candidate.decision != "delete":
+        raise BackupRetentionError("not a checkpoint selected for deletion")
+    if not _SNAPSHOT_STAMP.fullmatch(name):
+        raise BackupRetentionError("not a deploy checkpoint name")
+    directory = root / name
+    if not _plain_dir(directory) or directory.resolve().parent != root.resolve():
+        raise BackupRetentionError("checkpoint is not a plain direct child of the backup root")
+    try:
+        found = _checkpoint(root, name)
+    except (OSError, ValueError) as error:
+        raise BackupRetentionError(f"checkpoint is unreadable: {_why(error)}") from error
+    if found.sha256 != candidate.sha256:
+        raise BackupRetentionError("checkpoint changed since it was listed")
+    companion = _companion(root, name)
+    if companion is None and os.path.lexists(root / (name + COMPANION_SUFFIX)):
+        raise BackupRetentionError("the config copies beside the checkpoint hold other files")
+    # Config copies first: if this stops half way the checkpoint is still listed, so the next
+    # pass finishes, and no config copies are left without an owner.
+    if companion is not None:
+        shutil.rmtree(companion)
+    shutil.rmtree(directory)  # does not follow symlinks
+    return {"path": name, "size_bytes": found.size_bytes, "sha256": found.sha256}
+
+
+def prune_checkpoints(root: Path, policy: Any, *, apply: bool) -> dict[str, Any] | None:
+    """Remove the checkpoints beyond the newest ``checkpoint_keep``; ``None`` when there is none
+    to remove. ``apply=False`` only counts them. The caller holds the retention pass lock and
+    has decided that the policy lets it prune. One refusal never stops the rest."""
+    entries, _ = list_backups(root, verify=False)
+    keep = checkpoint_keep(policy)
+    doomed = [c for c in select_checkpoints(entries, keep) if c.decision == "delete"]
+    if not doomed:
+        return None
+    result: dict[str, Any] = {"keep": keep, "deleted": [], "failed": [], "bytes_freed": 0}
+    if not apply:
+        return {**result, "would_delete": len(doomed)}
+    for candidate in doomed:
+        try:
+            removed = delete_checkpoint(root, candidate)
+        except (OSError, BackupRetentionError) as error:
+            result["failed"].append({"path": candidate.path, "reason": _why(error)})
+            continue
+        result["deleted"].append(removed)
+        result["bytes_freed"] += removed["size_bytes"]
+    return result
+
+
 def _tree_bytes(directory: Path) -> int:
     total = 0
     stack = [directory]
@@ -649,7 +794,8 @@ def list_backups(
     With ``verify`` (the default) every bundle is checked with restore's own validation,
     reading all its bytes unless ``cache`` remembers it unchanged; without it only the manifest
     is read (cheap, for ``plan_backups``, which verifies just the bundles whose verdict
-    matters). A child with no manifest also carries its ``size_bytes``."""
+    matters). A child with no manifest also carries its ``size_bytes``. A deploy's checkpoint is
+    listed with kind ``checkpoint``, so anything that counts backups must look at ``kind``."""
     candidates: list[Candidate] = []
     skipped: list[dict[str, Any]] = []
     try:
@@ -682,7 +828,18 @@ def list_backups(
         try:
             manifest = _manifest(child)
         except FileNotFoundError:
-            skipped.append({"path": name, "reason": "no manifest", **_size_note(child)})
+            try:
+                candidates.append(_checkpoint(root, name))
+            except FileNotFoundError:
+                skipped.append({"path": name, "reason": "no manifest", **_size_note(child)})
+            except (OSError, ValueError, BackupRetentionError) as error:
+                skipped.append(
+                    {
+                        "path": name,
+                        "reason": f"manifest unreadable: {_why(error)}",
+                        **_size_note(child),
+                    }
+                )
             continue
         except (OSError, ValueError, BackupRetentionError) as error:
             skipped.append({"path": name, "reason": f"manifest unreadable: {_why(error)}"})
@@ -1035,7 +1192,13 @@ def plan_backups(
     conditions, against ``free_bytes`` and with partial relief allowed (``room_partial``). It
     changes nothing outside the transition.
     """
-    cheap, skipped = list_backups(root, verify=verify_all_bundles, cache=cache)
+    listed, skipped = list_backups(root, verify=verify_all_bundles, cache=cache)
+    cheap = [c for c in listed if c.kind == "backup"]
+    # Reported, never planned for deletion here: an apply has no step for a checkpoint, and the
+    # scheduled pass removes the ones beyond the newest (``prune_checkpoints``).
+    checkpoints = [
+        replace(c, decision="keep") for c in select_checkpoints(listed, checkpoint_keep(policy))
+    ]
     ordered = sorted(cheap, key=lambda c: (_parse_time(c.created_at), c.ref), reverse=True)
     floor = max(policy.backup_keep_last or 0, MIN_KEEP)
     # by directory name: copies of one bundle share a backup id
@@ -1194,7 +1357,7 @@ def plan_backups(
                 if c.decision == "delete" and c.path in older_ok
                 else c
                 for c in result
-            ], skipped
+            ] + checkpoints, skipped
         for entry in unverified:
             if not check(entry):
                 pool = [c for c in pool if c.path != entry.path]
@@ -1534,7 +1697,8 @@ def nothing_removable(
     to ``plan_backups``) and a current-schema bundle in that floor, every pre-migration snapshot
     is offered for release: which one verifies is not known here, so this errs toward building
     the verified plan."""
-    entries, _ = list_backups(root, verify=False)
+    listed, _ = list_backups(root, verify=False)
+    entries = [c for c in listed if c.kind == "backup"]
     protected: set[str] = set()
     ordered_all = sorted(entries, key=lambda c: (_parse_time(c.created_at), c.ref), reverse=True)
     current, older, info = _transition_view(root, ordered_all)
@@ -1886,7 +2050,9 @@ def verify_all(root: Path, cache: VerifyCache | None = None) -> dict[str, Any]:
     With ``cache``, a bundle that verified within the cache's age and has not changed since is
     counted without being hashed again. An unreadable backup root is reported as ``error`` (the
     sweep then fails), never as "nothing is wrong"."""
-    entries, skipped = list_backups(root, verify=True, cache=cache)
+    listed, skipped = list_backups(root, verify=True, cache=cache)
+    entries = [c for c in listed if c.kind == "backup"]  # a checkpoint restores nothing
+    checkpoints = len(listed) - len(entries)
     result: dict[str, Any] = {
         "restorable": len(entries),
         "unrestorable": [
@@ -1900,6 +2066,8 @@ def verify_all(root: Path, cache: VerifyCache | None = None) -> dict[str, Any]:
         "schema_mismatch": [s for s in skipped if "schema mismatch" in s["reason"]],
         "skipped": len(skipped),
     }
+    if checkpoints:
+        result["checkpoints"] = checkpoints
     unreadable = [s for s in skipped if s["path"] == "."]
     if unreadable:
         result["error"] = unreadable[0]["reason"]

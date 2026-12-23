@@ -9,7 +9,19 @@ Header auth and presigned (query) auth are both supported. Operations: object PU
 ``If-None-Match: *`` / ``If-Match``), GET (with ``Range``), HEAD, DELETE; multipart create,
 part, complete and abort; ListObjectsV2 with opaque continuation tokens; HeadBucket. With
 ``r2_mode`` the bucket lock / policy-status probes and lock headers answer 501, as R2's
-unimplemented list says. Every error ``<Message>`` embeds ``LEAK_CANARY``, the endpoint and
+unimplemented list says.
+
+Provider behaviours a test can switch on (attributes, all off by default):
+
+* ``lock_refusal_code``: every object DELETE is refused with this ``<Code>`` (409 for R2's
+  ``ObjectLockedByBucketPolicy``, else 403) and the object stays;
+* ``versioned``: a DELETE answers ``x-amz-delete-marker: true`` and hides the object; its bytes
+  move to ``noncurrent``;
+* ``max_put_bytes`` (one PUT or part) and ``max_object_bytes`` (a completed object): larger is
+  400 ``EntityTooLarge``;
+* ``throttle_next``: this many authenticated requests are answered 429 ``TooManyRequests``.
+
+Every error ``<Message>`` embeds ``LEAK_CANARY``, the endpoint and
 the key id so tests can prove no client diagnostic repeats provider text.
 """
 
@@ -56,6 +68,7 @@ _DEFAULT_CODES = {
     403: "AccessDenied",
     404: "NoSuchKey",
     412: "PreconditionFailed",
+    429: "TooManyRequests",
     500: "InternalError",
     501: "NotImplemented",
     503: "ServiceUnavailable",
@@ -180,7 +193,13 @@ class S3StandIn:
         self.clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
         self.page_size = page_size
         self.endpoint = ""
+        self.lock_refusal_code: str | None = None
+        self.versioned = False
+        self.max_put_bytes: int | None = None
+        self.max_object_bytes: int | None = None
+        self.throttle_next = 0
         self.objects: dict[str, StoredObject] = {}
+        self.noncurrent: dict[str, list[StoredObject]] = {}  # hidden behind a delete marker
         self.uploads: dict[str, dict] = {}
         self.requests: list[Seen] = []
         self._signatures: list[str] = []
@@ -286,6 +305,32 @@ class S3StandIn:
     def xml(body: str) -> _Reply:
         text = '<?xml version="1.0" encoding="UTF-8"?>' + body.replace("<NS>", f' xmlns="{S3_NS}"')
         return _Reply(200, {"Content-Type": "application/xml"}, text.encode())
+
+    def take_throttle(self) -> bool:
+        with self._lock:
+            if self.throttle_next <= 0:
+                return False
+            self.throttle_next -= 1
+            return True
+
+    def _too_large(self, resource: str) -> _Reply:
+        return self.error(400, "EntityTooLarge", "the object is too large", resource)
+
+    def _delete(self, key: str, resource: str) -> _Reply:
+        with self._lock:
+            if self.lock_refusal_code is not None and key in self.objects:
+                status = 409 if self.lock_refusal_code == "ObjectLockedByBucketPolicy" else 403
+                return self.error(
+                    status, self.lock_refusal_code, "a retention rule protects it", resource
+                )
+            stored = self.objects.pop(key, None)
+            if not self.versioned:
+                return _Reply(204)
+            if stored is not None:
+                self.noncurrent.setdefault(key, []).append(stored)
+        return _Reply(
+            204, {"x-amz-delete-marker": "true", "x-amz-version-id": secrets.token_hex(8)}
+        )
 
     def take_fault(self, op: str) -> Fault | None:
         with self._lock:
@@ -500,9 +545,7 @@ class S3StandIn:
         if method == "PUT":
             return self._put(key, all_headers, lock_headers, headers, body, resource)
         if method == "DELETE":
-            with self._lock:
-                self.objects.pop(key, None)
-            return _Reply(204)
+            return self._delete(key, resource)
         return self.error(501, "NotImplemented", "this operation is not implemented", resource)
 
     @staticmethod
@@ -516,6 +559,8 @@ class S3StandIn:
         return given.strip() == "*" or given.strip().strip('"') == etag.strip('"')
 
     def _put(self, key, all_headers, lock_headers, headers, body, resource) -> _Reply:  # noqa: ANN001
+        if self.max_put_bytes is not None and len(body) > self.max_put_bytes:
+            return self._too_large(resource)
         etag = '"' + hashlib.md5(body).hexdigest() + '"'  # noqa: S324 - S3 ETag shape
         with self._lock:
             current = self.objects.get(key)
@@ -584,6 +629,8 @@ class S3StandIn:
         number = params["partNumber"]
         if not number.isdigit() or not 1 <= int(number) <= 10000:
             return self.error(400, "InvalidArgument", "the part number is invalid", resource)
+        if self.max_put_bytes is not None and len(body) > self.max_put_bytes:
+            return self._too_large(resource)
         etag = '"' + hashlib.md5(body).hexdigest() + '"'  # noqa: S324 - S3 ETag shape
         with self._lock:
             upload = self.uploads.get(params["uploadId"])
@@ -625,6 +672,9 @@ class S3StandIn:
                     return self.error(400, "EntityTooSmall", "a part is too small", resource)
                 chunks.append(part[1])
                 digests.append(hashlib.md5(part[1]).digest())  # noqa: S324 - S3 ETag shape
+            total = sum(len(chunk) for chunk in chunks)
+            if self.max_object_bytes is not None and total > self.max_object_bytes:
+                return self._too_large(resource)
             joined = hashlib.md5(b"".join(digests)).hexdigest()  # noqa: S324
             etag = f'"{joined}-{len(listed)}"'
             self.objects[key] = StoredObject(
@@ -795,6 +845,11 @@ class _Handler(BaseHTTPRequestHandler):
             )
         except _AuthError as refused:
             self._send(method, owner.error(refused.status, refused.code, refused.text, resource))
+            return
+        if owner.take_throttle():
+            reply = owner.error(429, "TooManyRequests", "slow down", resource)
+            reply.headers["Retry-After"] = "1"
+            self._send(method, reply)
             return
         fault = owner.take_fault(op_name(method, pairs))
         if fault is not None and fault.delay:

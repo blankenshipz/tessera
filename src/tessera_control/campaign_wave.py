@@ -39,6 +39,7 @@ from pydantic import (
     StrictInt,
     StrictStr,
     ValidationError,
+    field_validator,
 )
 
 from .campaign_models import (
@@ -61,6 +62,13 @@ MAX_ARM_PARAMS = 64
 # The whole expansion, every variant together, as ``_rendered_size`` counts it. Four times what
 # 64 campaigns of 64 KiB each need; one spec is still held to its own 1 MiB when it is parsed.
 MAX_WAVE_RENDERED_CHARS = 16 * 1024 * 1024
+# How deeply a template may nest objects and lists. A spec needs fewer than ten levels; the
+# functions that walk a template recurse once per level, so the bound keeps them off the stack.
+MAX_TEMPLATE_DEPTH = 64
+# A body nested deeper than this is refused while it is parsed: the submit route serialises the
+# request for its digest before ``expand_wave`` sees it, and that fails at about 255 levels.
+MAX_PARSED_TEMPLATE_DEPTH = 200
+MAX_SHOWN_NAME = 100
 _VALUE_COST = 8  # what each JSON value counts besides its text, so empty containers are not free
 _RESERVED = ("arm", "seed", "wave_label")
 # Every arm must supply every other placeholder, so a template with more names is never valid.
@@ -130,6 +138,13 @@ class ExpandWave(BaseModel):
     )
     predecessors: dict[Key, Identifier] = Field(default_factory=dict, max_length=16)
 
+    @field_validator("template")
+    @classmethod
+    def _parsed_depth(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if _deeper_than(value, MAX_PARSED_TEMPLATE_DEPTH):
+            raise ValueError(f"the template nests deeper than {MAX_TEMPLATE_DEPTH} levels")
+        return value
+
 
 class ExpandWaveRequest(ExpandWave):
     include_specs: bool = Field(
@@ -164,6 +179,27 @@ class WaveItem:
 
 def _problem(code: str, message: str, **where: Any) -> dict[str, Any]:
     return {"code": code, "message": message, **where}
+
+
+def _shown(name: str) -> str:
+    """A submitted name as a message repeats it: cut, because it can be of any length."""
+    return name if len(name) <= MAX_SHOWN_NAME else name[:MAX_SHOWN_NAME] + "..."
+
+
+def _deeper_than(node: dict[str, Any], limit: int) -> bool:
+    """Whether objects and lists nest more than ``limit`` levels. Walks level by level, not by
+    recursion: a template may nest as deeply as its sender likes."""
+    level: list[Any] = [node]
+    for _ in range(limit):
+        level = [
+            item
+            for parent in level
+            for item in (parent.values() if isinstance(parent, dict) else parent)
+            if isinstance(item, (list, dict))
+        ]
+        if not level:
+            return False
+    return True
 
 
 def _text(value: str | bool | int | float) -> str:
@@ -304,14 +340,18 @@ def _request_problems(body: ExpandWave) -> list[dict[str, Any]]:
                 found.append(
                     _problem(
                         "parameter_invalid",
-                        f"Parameter {name!r} must be a plain name other than arm, seed and "
+                        f"Parameter {_shown(name)!r} must be a plain name other than arm, seed and "
                         "wave_label.",
                         **where,
                     )
                 )
             elif isinstance(value, float) and not math.isfinite(value):
                 found.append(
-                    _problem("parameter_invalid", f"Parameter {name!r} must be finite.", **where)
+                    _problem(
+                        "parameter_invalid",
+                        f"Parameter {_shown(name)!r} must be finite.",
+                        **where,
+                    )
                 )
     return found
 
@@ -320,6 +360,14 @@ def _template_problems(body: ExpandWave) -> list[dict[str, Any]]:
     """Problems of the template against the arms and seeds: a placeholder nothing fills, a
     parameter nothing uses, or an axis that would give identical runs."""
     template = body.template
+    if _deeper_than(template, MAX_TEMPLATE_DEPTH):  # first: every check below recurses
+        return [
+            _problem(
+                "template_too_deep",
+                f"The template nests objects and lists deeper than {MAX_TEMPLATE_DEPTH} levels.",
+                path="template",
+            )
+        ]
     stages = template.get("stages")
     if not isinstance(stages, list) or not all(isinstance(s, dict) for s in stages) or not stages:
         return [

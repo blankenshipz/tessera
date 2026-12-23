@@ -266,6 +266,11 @@ def require_sqlite_runtime() -> None:
 
 
 def _create_schema(connection: sqlite3.Connection) -> None:
+    """Create every table of a fresh database, without recording a schema version.
+
+    The helpers below commit as they go, so a first start can stop half way. The version row is
+    what marks a database as current, so ``initialize_state`` writes it last, in the same
+    transaction as the owner (``_record_schema_version``)."""
     connection.executescript(
         """
         CREATE TABLE schema_meta (
@@ -370,11 +375,6 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             PRIMARY KEY (principal_id, org_id, idempotency_key, method, path)
         );
         """
-    )
-    # executescript, not execute: the callers open their own transaction after this function.
-    connection.executescript(
-        "INSERT INTO schema_meta (singleton, schema_version) "
-        f"VALUES (1, {LATEST_SCHEMA_VERSION:d});"
     )
     # Imported only after Store itself is initialized to avoid schema helpers'
     # operation-layer imports forming a module cycle during startup.
@@ -584,6 +584,14 @@ def _create_schema(connection: sqlite3.Connection) -> None:
     create_schema_103_tables(connection)
 
 
+def _record_schema_version(connection: sqlite3.Connection) -> None:
+    """Mark a fresh database as current. Only once everything else in it is written."""
+    connection.execute(
+        "INSERT INTO schema_meta (singleton, schema_version) VALUES (1, ?)",
+        (LATEST_SCHEMA_VERSION,),
+    )
+
+
 def command_write_detail(
     started: float,
     locked: float | None,
@@ -638,7 +646,9 @@ def validate_database(database_path: Path) -> None:
     finally:
         connection.close()
     if row is None:
-        raise ValueError("Control-plane database schema version is unsupported.")
+        raise ValueError(
+            "Control-plane database has no schema version: its initialization did not finish."
+        )
     if row["schema_version"] < SCHEMA_VERSION:
         raise ValueError("Control-plane database requires an explicit `tessera migrate`.")
     if row["schema_version"] > SCHEMA_VERSION:
@@ -714,6 +724,7 @@ def initialize_state(state_dir: Path) -> tuple[Path, Path]:
                 VALUES (?, ?, 'local_owner', 'control', NULL, NULL, NULL, NULL, ?, ?)""",
                 (credential_id, principal_id, now, principal_id),
             )
+            _record_schema_version(connection)
             connection.execute("COMMIT")
         except Exception:
             if connection.in_transaction:

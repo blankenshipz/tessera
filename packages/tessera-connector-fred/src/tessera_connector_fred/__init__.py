@@ -40,14 +40,17 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from tessera_control.connector_kit import (
     VENDOR_RETRY,
+    CappedResponse,
     Connector,
     ConnectorError,
     ConnectorLimits,
     FetchContext,
     Observation,
     RawPayload,
+    ResponseTooLarge,
     limiter_for,
     redacted_http_logs,
+    send_capped,
     send_with_retry,
 )
 from tessera_control.dated_rows import MAX_KEY_TEXT, format_utc, parse_utc
@@ -227,9 +230,10 @@ class FredAlfredConnector(Connector):
                 media_type="application/json",
             )
             document = _document(content)
-            count, rows = document.get("count"), len(document["observations"])
+            count = _count(document, f"observations for {series}")
+            rows = len(document["observations"])
             offset += rows
-            if not isinstance(count, int) or rows == 0 or offset >= count:
+            if rows == 0 or offset >= count:
                 return
         raise ConnectorError(f"FRED series {series} has more than {MAX_PAGES_PER_SERIES} pages")
 
@@ -257,8 +261,8 @@ class FredAlfredConnector(Connector):
             ):
                 raise ConnectorError(f"FRED vintage dates for {series} are malformed")
             dates.extend(page)
-            count = document.get("count")
-            if not isinstance(count, int) or not page or len(dates) >= count:
+            count = _count(document, f"vintage dates for {series}")
+            if not page or len(dates) >= count:
                 return dates
         raise ConnectorError(
             f"FRED series {series} has more than {MAX_VINTAGE_PAGES * VINTAGE_DATES_LIMIT} "
@@ -268,11 +272,14 @@ class FredAlfredConnector(Connector):
     def _count_response(self) -> None:
         self.vendor_responses += 1
 
-    def _send(self, client: httpx.Client, url: str, query: Mapping[str, str]) -> httpx.Response:
+    def _send(self, client: httpx.Client, url: str, query: Mapping[str, str]) -> CappedResponse:
         # httpx logs each request URL, and the URL carries the key: redact it there.
         with redacted_http_logs((self._api_key,)):
-            return client.get(
+            return send_capped(
+                client,
+                "GET",
                 url,
+                max_bytes=self.max_bytes,
                 params={**query, "api_key": self._api_key},
                 headers={"Accept": "application/json"},
                 timeout=self.timeout_seconds,
@@ -322,9 +329,10 @@ class FredAlfredConnector(Connector):
             )
         if response.status_code != 200:
             raise ConnectorError(f"FRED returned HTTP {response.status_code}")
-        content = response.content
-        if len(content) > self.max_bytes:
-            raise ConnectorError(f"FRED response is larger than {self.max_bytes} bytes")
+        try:
+            content = response.content
+        except ResponseTooLarge:
+            raise ConnectorError(f"FRED response is larger than {self.max_bytes} bytes") from None
         if self._api_key.encode() in content:
             raise ConnectorError("FRED response echoed the API key; refusing to keep it")
         return content
@@ -355,6 +363,18 @@ def _document(content: bytes) -> dict[str, Any]:
     if not isinstance(document, dict) or not isinstance(document.get("observations"), list):
         raise ConnectorError("FRED payload has no observations list")
     return document
+
+
+def _count(document: Mapping[str, Any], what: str) -> int:
+    """How many items FRED says there are. Without it a first page could pass for all of them,
+    so a missing or malformed count halts instead of ending the paging."""
+    count = document.get("count")
+    if type(count) is not int or count < 0:  # a bool is not a count
+        raise ConnectorError(
+            f"FRED {what} have a missing or invalid count; refusing to guess whether more "
+            "pages follow"
+        )
+    return count
 
 
 def _series_of(reference: str) -> str:

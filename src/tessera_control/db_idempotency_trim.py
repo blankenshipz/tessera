@@ -352,8 +352,6 @@ def _rewrite(
     bounded transactions. A receipt is written whatever happens from here on; on failure the
     uncommitted batch rolls back, committed batches stand (each row is a valid stub on its
     own, and a re-run skips them), and the error is raised after the receipt."""
-    from .storage_retention import _write_receipt
-
     run_id = uuid.uuid4().hex
     receipt: dict[str, Any] = {
         "run_id": run_id,
@@ -411,5 +409,23 @@ def _rewrite(
         receipt["after"] = _freelist(db)
         receipt["finished_at"] = datetime.now(UTC).isoformat()
         name = f"{moment.strftime('%Y%m%dT%H%M%S%f')}Z-{run_id}.json"
-        _write_receipt(state_dir / RECEIPT_DIR, name, receipt)
+        _write_trim_receipt(state_dir / RECEIPT_DIR, name, receipt)
     return receipt
+
+
+def _write_trim_receipt(directory: Path, name: str, receipt: dict[str, Any]) -> None:
+    """Rows may already be committed: a failed receipt write is reported, never raised (it
+    would also replace the trim's own error)."""
+    from .storage_retention import _write_receipt
+
+    receipt["receipt_written"] = True
+    try:
+        _write_receipt(directory, name, receipt)
+    except OSError as error:
+        receipt["receipt_written"] = False
+        # The class name only: an OSError message carries local paths.
+        receipt["receipt_error"] = type(error).__name__
+        try:
+            (directory / f".{name}.tmp").unlink()
+        except OSError:
+            pass

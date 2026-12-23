@@ -81,6 +81,19 @@ def _seed(
     ``stored`` overrides the bytes kept in ``artifacts.content`` (a corrupt local copy)."""
     connection = _raw(state)
     try:
+        # The stage's default input is snapshot ``snapshot_1``. Since the cut-manifest reader
+        # (schema 103) a snapshot input with no stored inventory reads as unknown lineage and
+        # holds the output local, so store an empty, readable inventory for it.
+        if (
+            connection.execute("SELECT 1 FROM source_snapshots WHERE id='snapshot_1'").fetchone()
+            is None
+        ):
+            principal = connection.execute("SELECT id FROM principals LIMIT 1").fetchone()[0]
+            connection.execute(
+                "INSERT INTO source_snapshots (id, project_id, digest, manifest_json, created_at, "
+                "actor_principal_id) VALUES ('snapshot_1', ?, ?, ?, ?, ?)",
+                (project, "b" * 64, json.dumps({"entries": []}), NOW, principal),
+            )
         if connection.execute("SELECT 1 FROM campaigns WHERE id=?", (campaign,)).fetchone() is None:
             connection.execute(
                 "INSERT INTO campaigns (id, org_id, project_id, spec_json, spec_digest, status, "

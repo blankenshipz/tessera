@@ -42,15 +42,18 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from tessera_control.connector_kit import (
     RETRY_AFTER_CAP_SECONDS,
+    CappedResponse,
     Connector,
     ConnectorError,
     ConnectorLimits,
     FetchContext,
     Observation,
     RawPayload,
+    ResponseTooLarge,
     RetryPolicy,
     limiter_for,
     redacted_http_logs,
+    send_capped,
     send_with_retry,
 )
 
@@ -341,11 +344,18 @@ class HistoricalDataHttpConnector(Connector):
         if not (sent.startswith(self._sent_prefix) and sent.endswith(self._sent_suffix)):
             log_secrets = (*log_secrets, sent)  # a path changed the link's form: hide it all
 
-        def send() -> httpx.Response:
+        def send() -> CappedResponse:
             # A redirect is never followed: it could carry the secret to another host.
             # httpx logs the request URL (the link) at INFO: redact it there.
             with redacted_http_logs(log_secrets):
-                return client.get(url, headers=headers, follow_redirects=False)
+                return send_capped(
+                    client,
+                    "GET",
+                    url,
+                    max_bytes=self.max_bytes,
+                    headers=headers,
+                    follow_redirects=False,
+                )
 
         try:
             response = send_with_retry(
@@ -368,9 +378,12 @@ class HistoricalDataHttpConnector(Connector):
             )
         if status != 200:
             raise ConnectorError(f"historicaldata.net {path}: HTTP {status}")
-        content = response.content
-        if len(content) > self.max_bytes:
-            raise ConnectorError(f"historicaldata.net {path}: over {self.max_bytes} bytes")
+        try:
+            content = response.content
+        except ResponseTooLarge:
+            raise ConnectorError(
+                f"historicaldata.net {path}: over {self.max_bytes} bytes"
+            ) from None
         if any(secret.encode() in content for secret in self._hidden):
             raise ConnectorError(f"historicaldata.net {path}: echoed a secret; refusing it")
         return content

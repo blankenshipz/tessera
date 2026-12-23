@@ -117,6 +117,32 @@ def classify_backend_error(why: str, status: int | None = None) -> str:
     return "client"
 
 
+#: ``<Code>`` values by which a provider says that an object lock refused a delete:
+#: ``ObjectLockedByBucketPolicy`` (HTTP 409) is Cloudflare R2's bucket lock. A bare
+#: ``AccessDenied`` is not here: it also means a token without the delete permission.
+LOCK_REFUSAL_CODES = frozenset({"ObjectLocked", "ObjectLockedByBucketPolicy"})
+_LOCK_REFUSAL_STATUSES = frozenset({403, 409})
+
+
+def is_lock_refusal(status: int, body: bytes) -> bool:
+    """True when a failed delete is an object-lock refusal: the ``<Code>`` of the S3 error
+    document, and only it, is in ``LOCK_REFUSAL_CODES``. A message, resource or key that
+    merely contains such a word never counts. The body is parsed under the rules of
+    ``s3_errors`` (bounded, strict UTF-8, no DTD)."""
+    if status not in _LOCK_REFUSAL_STATUSES or not body or len(body) > MAX_ERROR_BODY:
+        return False
+    if not xml_body_is_safe(body):
+        return False
+    try:
+        root = ElementTree.fromstring(body)  # noqa: S314 - bounded, UTF-8, no DTD (checked)
+    except ElementTree.ParseError:
+        return False
+    if root.tag.rsplit("}", 1)[-1] != "Error":
+        return False
+    codes = [child.text or "" for child in root if child.tag.rsplit("}", 1)[-1] == "Code"]
+    return bool(codes) and codes[0].strip() in LOCK_REFUSAL_CODES
+
+
 class S3BackendError(ProjectArtifactStorageError):
     """A backend operation failed. Fixed text only (kind, profile, op, opaque key, why).
 
@@ -177,6 +203,15 @@ class S3ObjectInfo:
     etag: str | None
     lock_mode: str | None = None
     retain_until: str | None = None
+
+
+@dataclass(frozen=True)
+class S3DeleteInfo:
+    """What a DELETE reported. ``delete_marker``: the bucket is versioned, so the object is
+    hidden behind a marker and its bytes are still stored (and billed)."""
+
+    existed: bool
+    delete_marker: bool = False
 
 
 class PresignedUrl:
@@ -480,15 +515,20 @@ class S3CompatibleClient:
 
     def delete(self, key: str) -> bool:
         """True when deleted, False when already absent. A lock refusal is ``LockRefused``."""
+        return self.delete_info(key).existed
+
+    def delete_info(self, key: str) -> S3DeleteInfo:
+        """``delete``, also saying whether the bucket only wrote a delete marker."""
         response = self._send("delete", "DELETE", key)
         if response.status_code in (200, 204):
-            return True
+            marker = response.headers.get("x-amz-delete-marker", "").strip().lower() == "true"
+            return S3DeleteInfo(True, marker)
         if response.status_code == 404:
-            return False
-        if response.status_code == 403 and b"ObjectLocked" in response.content:
+            return S3DeleteInfo(False)
+        if is_lock_refusal(response.status_code, self._error_body(response)):
             raise self._error("delete", key, "object lock still holds", LockRefused)
         self._fail("delete", key, response)
-        return False  # unreachable
+        raise AssertionError("unreachable")  # _fail always raises
 
     # -- multipart ---------------------------------------------------------------------------
 
@@ -1138,6 +1178,7 @@ class S3CompatibleBackend:
 __all__ = [
     "BACKEND_KIND",
     "ERROR_KINDS",
+    "LOCK_REFUSAL_CODES",
     "LOOPBACK_HOST",
     "PRESIGN_REF_METHODS",
     "loopback_host_ok",
@@ -1145,10 +1186,12 @@ __all__ = [
     "PresignedUrl",
     "RETRYABLE_KINDS",
     "classify_backend_error",
+    "is_lock_refusal",
     "S3BackendError",
     "S3CompatibleBackend",
     "S3CompatibleClient",
     "S3Credentials",
+    "S3DeleteInfo",
     "S3ObjectInfo",
     "UploadProgress",
     "opaque_key",

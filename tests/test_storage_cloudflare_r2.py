@@ -404,7 +404,14 @@ def test_ingest_and_cut_replicate_to_r2_and_read_back_through_the_cache(fake, tm
     done2 = _decide(client, f"/data/ingests/{row2['id']}/run", row2, owner, "r2").json()
     assert done2["status"] == "succeeded", done2
     remote = fake.objects["garage/v1/logs/local.files/rows.jsonl"][0]
-    assert remote.startswith(log_bytes) and len(remote) > len(log_bytes)
+    assert remote == log_bytes  # the first segment is write-once
+    local = (data / "logs/local.files/rows.jsonl").read_bytes()
+    assert local.startswith(log_bytes) and len(local) > len(log_bytes)
+    segments = [
+        k for k in fake.keys() if k.startswith("garage/v1/logs/local.files/rows.jsonl.segments/")
+    ]
+    assert len(segments) == 1
+    assert remote + fake.objects[segments[0]][0] == local
 
     everything = json.dumps([listed, done, executed, exported, done2])
     _no_secret(everything)

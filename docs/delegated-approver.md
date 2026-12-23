@@ -51,8 +51,45 @@ with v0.153.0: see "The delegated approver" in
 5. Create the `tessera-approver` system user. As that user, run the service's `check`, then
    `once --dry-run`, before you enable it.
 
+## Manage delegations from the command line
+
+`tessera delegations` signs, reads and revokes delegations over the control API.
+
+| Command | Arguments | What it does |
+|---|---|---|
+| `create` | `--project-id`, `--terms FILE`, `--expires-at` | signs a delegation |
+| `list` | `--project-id`, `[--status active\|revoked]`, `[--offset]`, `[--limit]` | a project's delegations |
+| `show` | `DELEGATION_ID` | one delegation, its terms and what it has committed |
+| `revoke` | `DELEGATION_ID`, `--expected-revision` | ends a delegation |
+| `pending` | `DELEGATION_ID`, `[--offset]`, `[--limit]` | campaigns waiting for a first approval, as the approver sees them |
+| `unattended-authority` | `--project-id` | what the project's agents may do without a person |
+
+Every command needs `--owner-header FILE`; `--control-url` defaults to `http://127.0.0.1:8765`.
+`--limit` is 1 to 200 (default 50).
+
+```sh
+tessera delegations create --owner-header FILE --project-id P --terms terms.json \
+  --expires-at 2027-01-15T00:00:00+00:00
+tessera delegations show --owner-header FILE DELEGATION_ID
+tessera delegations revoke --owner-header FILE DELEGATION_ID --expected-revision N
+```
+
+`--terms` is a JSON object, or `-` for stdin. `budget_ceiling_cents`, `per_run_cap_cents` and
+`allowed_providers` are required; the optional rules are described in
+[delegated decisions](campaigns.md#delegated-decisions-adr-0122). `--expires-at` is an ISO-8601 time
+with an offset, at most 30 days ahead. Take the revision for `revoke` from `show`.
+
+`create` and `revoke` are a person's decisions: the control service refuses an agent or worker
+credential. They also accept `--idempotency-key`, `--automation-label` and `--delegation-ref`. Without
+a key they use a fresh one and print it on stderr; reuse it only to retry the identical request. The
+label and the reference grant nothing.
+
+Output is JSON. The exit code is 0 for a 2xx answer, 1 for a refusal or a transport failure, and 2 for
+bad arguments.
+
 ## See what may run unattended
 
+`tessera delegations unattended-authority --project-id P --owner-header FILE`, or
 `GET /projects/{id}/unattended-authority` (scope `campaign:read`) returns the active delegations
 and what is left of them, the approver's health, recent delegated approvals, and what still needs
 a person. Agent and approver states there are what their hosts last reported.

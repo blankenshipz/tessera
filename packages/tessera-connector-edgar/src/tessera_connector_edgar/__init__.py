@@ -24,13 +24,16 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from tessera_control.connector_kit import (
     VENDOR_RETRY,
+    CappedResponse,
     Connector,
     ConnectorError,
     ConnectorLimits,
     FetchContext,
     Observation,
     RawPayload,
+    ResponseTooLarge,
     limiter_for,
+    send_capped,
     send_with_retry,
 )
 from tessera_control.dated_rows import MAX_KEY_TEXT, format_utc, parse_utc
@@ -58,6 +61,10 @@ _TAXONOMY = re.compile(r"\A[A-Za-z0-9_.-]{1,128}\Z")
 _CONCEPT = re.compile(rf"\A[A-Za-z0-9_.-]{{1,{MAX_CONCEPT_CHARS}}}\Z")
 # The dated-row character rule: no control characters ("USD/shares" is a normal unit).
 _UNIT = re.compile(r"\A[^\x00-\x1f\x7f]+\Z")
+# A period end this long after its filing date is implausible (a mistyped year). Filings do
+# name ends slightly ahead, such as the current fiscal year's, so up to a year passes.
+MAX_END_AFTER_FILED_DAYS = 366
+_FACTS_REFERENCE = re.compile(r"/companyfacts/CIK([0-9]{10})\.json\Z")
 NEW_YORK = ZoneInfo("America/New_York")
 KNOWN_AT_POLICIES = ("filing_day_end", "acceptance")
 DEFAULT_KNOWN_AT_POLICY = "filing_day_end"
@@ -245,7 +252,7 @@ class EdgarCompanyFactsConnector(Connector):
     def _accept(self, url: str) -> str:
         return "application/json"
 
-    def _request(self, client: httpx.Client, url: str) -> httpx.Response:
+    def _request(self, client: httpx.Client, url: str) -> CappedResponse:
         try:
             return send_with_retry(
                 lambda: self._send(client, url),
@@ -262,15 +269,22 @@ class EdgarCompanyFactsConnector(Connector):
     def _count_response(self) -> None:
         self.vendor_responses += 1
 
-    def _send(self, client: httpx.Client, url: str) -> httpx.Response:
+    def _send(self, client: httpx.Client, url: str) -> CappedResponse:
         headers = {
             "User-Agent": self.user_agent,
             "Accept": self._accept(url),
             "Accept-Encoding": "gzip, deflate",
         }
-        return client.get(url, headers=headers, timeout=self.timeout_seconds)
+        return send_capped(
+            client,
+            "GET",
+            url,
+            max_bytes=self.max_bytes,
+            headers=headers,
+            timeout=self.timeout_seconds,
+        )
 
-    def _content(self, response: httpx.Response, url: str) -> bytes:
+    def _content(self, response: CappedResponse, url: str) -> bytes:
         if response.status_code in (403, 429):
             raise ConnectorError(
                 f"EDGAR refused the request ({response.status_code}); check the User-Agent "
@@ -278,21 +292,26 @@ class EdgarCompanyFactsConnector(Connector):
             )
         if response.status_code != 200:
             raise ConnectorError(f"EDGAR returned HTTP {response.status_code} for {url}")
-        content = response.content
-        if len(content) > self.max_bytes:
-            raise ConnectorError(f"EDGAR response is larger than {self.max_bytes} bytes")
-        return content
+        try:
+            return response.content
+        except ResponseTooLarge:
+            raise ConnectorError(f"EDGAR response is larger than {self.max_bytes} bytes") from None
 
     # -- normalize ---------------------------------------------------------------------
 
     def normalize(self, payload: RawPayload) -> Iterable[Observation]:
+        match = _FACTS_REFERENCE.search(payload.reference)
+        if match is None:
+            raise ConnectorError("unexpected EDGAR company facts payload reference")
         try:
             document = json.loads(payload.content)
         except ValueError:
             raise ConnectorError("EDGAR company facts payload is not JSON") from None
         if not isinstance(document, dict) or not isinstance(document.get("facts"), dict):
             raise ConnectorError("EDGAR company facts payload has no facts object")
-        entity = f"sec-cik:{_cik(document.get('cik')):010d}"
+        if _cik(document.get("cik")) != int(match.group(1)):
+            raise ConnectorError("the company facts file is for another CIK")
+        entity = f"sec-cik:{match.group(1)}"
         for taxonomy, concepts in sorted(document["facts"].items()):
             if not _TAXONOMY.match(str(taxonomy)) or not isinstance(concepts, dict):
                 raise ConnectorError("unexpected taxonomy in EDGAR company facts")
@@ -328,21 +347,25 @@ def _observation(entity: str, field: str, fact: Any, retrieved_at: str) -> Obser
         raise ConnectorError(f"a fact for {field} has a non-scalar value")
     # ``frame`` is deliberately not kept: SEC gives a frame to the one fact per period that
     # was filed last, so on an early row it would carry knowledge from a later filing.
-    attributes = tuple(
-        sorted(
-            (name, str(fact[name]))
-            for name in ("accn", "form", "fy", "fp")
-            if fact.get(name) is not None
-        )
-    )
+    attributes = {
+        name: str(fact[name]) for name in ("accn", "form", "fy", "fp") if fact.get(name) is not None
+    }
+    filed = str(fact.get("filed") or "")
+    known_at = filing_known_at(filed, retrieved_at)
+    try:
+        lead = date.fromisoformat(str(end)) - date.fromisoformat(filed)
+    except ValueError:
+        raise ConnectorError(f"a fact for {field} has a bad period") from None
+    if lead.days > MAX_END_AFTER_FILED_DAYS:
+        attributes["end_after_filed_implausible"] = "true"  # kept as filed, and flagged
     return Observation(
         entity=entity,
         field=field,
         event_time=f"{end}T00:00:00Z",
         dimension="" if start is None else f"start={start}",
         value=value,
-        source_known_at=filing_known_at(str(fact.get("filed") or ""), retrieved_at),
-        attributes=attributes,
+        source_known_at=known_at,
+        attributes=tuple(sorted(attributes.items())),
     )
 
 

@@ -9,6 +9,11 @@ retention floor. Every pass that does something leaves one receipt; the pass nev
 
 Receipts are ``<stamp>Z-<run id>.backup.json`` in the storage retention receipt directory, the
 newest ``SCHEDULE_KEEP`` kept. A pass that is merely not due, or disabled, leaves none.
+
+The control backup holds neither the research data root nor the sidecar state files. When the
+operator lists where their own backups go in ``backup-monitors.json`` (``MONITORS_FILE``) in the
+state directory, each receipt also says whether those are recent (``research_data``,
+``sidecar_state``). That only reports: it takes no backup and never changes the pass's outcome.
 """
 
 from __future__ import annotations
@@ -32,6 +37,8 @@ from . import (
     disk_guard,
     maintenance_lock,
     recovery,
+    research_data_backup,
+    sidecar_state_backup,
     sqlite_diagnostics,
     storage_retention,
     storage_retention_pacing,
@@ -45,6 +52,7 @@ from .storage_retention_backups import (
     is_current_bundle,
     list_backups,
     newest_verified_current,
+    prune_checkpoints,
     series_of,
     snapshot_kept,
     snapshot_released,
@@ -99,6 +107,14 @@ _BUSY_REASONS = frozenset({"maintenance_busy", "pass_busy"})
 _DEFER_LOCK = threading.Lock()
 # A backup over its size or count bound fails the same way again: never retried (ADR 0311).
 _SIZE_LIMIT_PREFIX = "Backup exceeds"
+# Optional, operator-written: {"research_data": {"path": ..., "max_age_hours": 48}, ...}. ``path``
+# is one backup directory or a directory of them (the newest counts).
+MONITORS_FILE = "backup-monitors.json"
+MONITOR_MAX_AGE_HOURS = 48
+_MONITORS = {
+    "research_data": research_data_backup.status,
+    "sidecar_state": sidecar_state_backup.status,
+}
 _DETAIL_ROWS = 20
 _DETAIL_TEXT = 200
 
@@ -152,6 +168,44 @@ class Deps:
     # Whether campaign work is live; None reads the control database (v0.149.0). A timer pass
     # defers while it is, for at most ``scheduled_backup_defer_live_hours``.
     live: Callable[[], bool] | None = None
+
+
+def _monitor(name: str, entry: Any, now: datetime) -> dict[str, Any]:
+    """One receipt section; anything that goes wrong is ``absent`` with an ``error``."""
+    absent = {"state": "absent", "manifest_sha256": None, "age_seconds": None}
+    try:
+        path = entry.get("path") if isinstance(entry, dict) else None
+        hours = entry.get("max_age_hours", MONITOR_MAX_AGE_HOURS) if path else None
+        if (
+            not isinstance(path, str)
+            or not os.path.isabs(path)
+            or isinstance(hours, bool)
+            or not isinstance(hours, int | float)
+            or not hours > 0
+        ):
+            return {**absent, "error": "config_invalid"}
+        return _MONITORS[name](Path(path), max_age_seconds=hours * 3600, now=now)
+    except Exception as error:  # noqa: BLE001 - reporting never fails the control backup
+        return {**absent, "error": type(error).__name__}
+
+
+def backup_monitors(state_dir: Path, now: datetime) -> dict[str, dict[str, Any]]:
+    """The receipt sections for the backups ``MONITORS_FILE`` lists: empty without that file, and
+    only the listed ones with it. An unreadable file reports both as ``config_invalid``, since
+    either may have been meant. Never raises and never names a path."""
+    try:
+        raw = (Path(state_dir) / MONITORS_FILE).read_bytes()
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        raw = b""
+    try:
+        config = json.loads(raw)
+    except (ValueError, RecursionError):
+        config = None
+    if not isinstance(config, dict):
+        return {name: _monitor(name, None, now) for name in _MONITORS}
+    return {name: _monitor(name, config[name], now) for name in _MONITORS if name in config}
 
 
 def _parse(value: Any) -> datetime | None:
@@ -326,6 +380,10 @@ class _Pass:
         ):
             if wanted and code not in alerts:
                 alerts.append(code)
+        try:
+            self.receipt.update(backup_monitors(self.state_dir, self.now))
+        except Exception as error:  # noqa: BLE001 - reporting never fails the control backup
+            log.error("backup monitors not read: %s", type(error).__name__)
         try:
             self.save()
             if self.persist:
@@ -989,6 +1047,18 @@ def _drop_incomplete(
     return len(relief.removed), relief.bytes_freed
 
 
+def _prune_checkpoints(run: _Pass, root: Path, policy: RetentionPolicy, *, apply: bool) -> None:
+    """Remove deploy checkpoints beyond the newest few. They hold no backup, so no restorable
+    floor applies. On the receipt only when there was one to remove. Never raises."""
+    try:
+        pruned = prune_checkpoints(root, policy, apply=apply)
+    except Exception as error:  # noqa: BLE001 - a leftover record must not end the pass
+        log.error("deploy checkpoints not pruned: %s", type(error).__name__)
+        return
+    if pruned is not None:
+        run.receipt["checkpoints_pruned"] = pruned
+
+
 def _pre_prune(
     state_dir: Path,
     policy: RetentionPolicy,
@@ -1246,6 +1316,8 @@ def _locked_pass(
         wrote = status == "complete" and (run.receipt["backup"] or {}).get("verified") is True
         if (run.receipt["room_prune"] is None or wrote) and prune_enabled(policy):
             run.receipt["retention"] = _prune(state_dir, policy, run, apply=apply)
+        if prune_enabled(policy):
+            _prune_checkpoints(run, root, policy, apply=apply)
         run.save()
         if apply and getattr(policy, "backup_quarantine_delete_after_days", None) is not None:
             try:
@@ -1311,12 +1383,14 @@ __all__ = [
     "DEFER_ALERT_AFTER",
     "DEFER_WINDOW",
     "Deps",
+    "MONITORS_FILE",
     "REASON_DEFERRED",
     "REASON_RECENT",
     "REASON_ROOM_DEFERRED_LIVE",
     "RETRY_AFTER",
     "SCHEDULE_KEEP",
     "SCHEDULE_SUFFIX",
+    "backup_monitors",
     "due",
     "last_attempt",
     "latest_receipts",

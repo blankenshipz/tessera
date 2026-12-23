@@ -13,6 +13,8 @@ from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from . import deploy_venv_identity
+
 Runner = Callable[[list[str], int], tuple[int, str]]
 
 HEALTH_SCHEMA = "tessera.service-health.v1"
@@ -251,7 +253,12 @@ def wait_healthy(
         sleep(POLL_INTERVAL_SECONDS)
 
 
-_VERSION_CODE = "import importlib.metadata as m;print(m.version('tessera'))"
+# ``python -c`` puts the working directory first on the path; it is dropped so that metadata lying
+# there cannot answer for the venv.
+_VERSION_CODE = (
+    "import sys;sys.path=[p for p in sys.path if p];"
+    "import importlib.metadata as m;print(m.version('tessera-control'))"
+)
 
 
 def venv_python(venv: str) -> str:
@@ -266,6 +273,13 @@ def _error_class(code: int, output: str) -> str:
     return "pip_failed"
 
 
+def _install(
+    runner: Runner, python: str, source: str, timeout: int, *options: str
+) -> tuple[int, str]:
+    argv = [python, "-m", "pip", "install", "--no-input", "--disable-pip-version-check"]
+    return _run(runner, [*argv, *options, source], timeout)
+
+
 def install_service_venvs(
     services: Sequence[Any],
     source: str,
@@ -277,22 +291,49 @@ def install_service_venvs(
 ) -> list[VenvResult]:
     """Reinstall the release into each distinct service venv; stop at the first failure.
 
-    Success needs a clean pip exit and the venv's own interpreter to report the installed
-    version (which must equal ``expected_version`` when that is known)."""
+    Success needs a clean pip exit, the venv's own interpreter to report the installed
+    version (which must equal ``expected_version`` when that is known) and the installed files
+    to match ``source`` (``deploy_venv_identity``). pip skips a wheel whose version is already
+    installed, whatever it contains, so a wheel that does not match is installed once more with
+    ``--force-reinstall`` (without dependencies: the first install resolved them).
+
+    A checkout is installed from one temporary copy without its stale ``build/`` output, and
+    compared with the checkout itself. When it cannot be copied nothing is installed and the
+    first venv fails with ``source_copy_failed``."""
     owners: dict[str, list[str]] = {}
     for service in services:
         venv = getattr(service, "venv", None)
         if venv:
             owners.setdefault(venv, []).append(service.name)
+    if not owners:
+        return []
+    started = clock()
+    try:
+        with deploy_venv_identity.clean_source(source) as build_source:
+            return _install_each(
+                owners, source, build_source, runner, timeout, expected_version, clock
+            )
+    except deploy_venv_identity.SourceCopyError:
+        venv, names = next(iter(owners.items()))
+        error = deploy_venv_identity.SOURCE_COPY_FAILED
+        return [VenvResult(venv, tuple(names), False, None, error, round(clock() - started, 3))]
+
+
+def _install_each(
+    owners: dict[str, list[str]],
+    source: str,
+    build_source: str,
+    runner: Runner,
+    timeout: int,
+    expected_version: str | None,
+    clock: Callable[[], float],
+) -> list[VenvResult]:
+    """Install ``build_source`` into each venv and compare the result with ``source``."""
     results: list[VenvResult] = []
     for venv, names in owners.items():
         started = clock()
         python = venv_python(venv)
-        code, out = _run(
-            runner,
-            [python, "-m", "pip", "install", "--no-input", "--disable-pip-version-check", source],
-            timeout,
-        )
+        code, out = _install(runner, python, build_source, timeout)
         version: str | None = None
         error: str | None = None if code == 0 else _error_class(code, out)
         if error is None:
@@ -302,6 +343,17 @@ def install_service_venvs(
                 error = "version_unreadable"
             elif expected_version is not None and version != expected_version:
                 error = "version_mismatch"
+            else:
+                error = deploy_venv_identity.content_error(venv, source)
+                if error == deploy_venv_identity.CONTENT_MISMATCH and os.path.isfile(source):
+                    code, out = _install(
+                        runner, python, build_source, timeout, "--force-reinstall", "--no-deps"
+                    )
+                    error = (
+                        deploy_venv_identity.content_error(venv, source)
+                        if code == 0
+                        else _error_class(code, out)
+                    )
         results.append(
             VenvResult(
                 venv, tuple(names), error is None, version, error, round(clock() - started, 3)

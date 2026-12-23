@@ -15,6 +15,8 @@ The path never holds a SQLite write transaction during network I/O:
    5xx, classified once by the backend) leaves a multipart upload ``open`` for ``resume``; an
    open upload that goes stale is settled (``completed`` if a HEAD proves size and sha256,
    else ``expired``; left open while the backend cannot answer) by ``settle_stale_uploads``.
+   A publish with ``resume_after`` continues an open upload of the same object once nothing
+   was recorded on it for that long (a lease: each recorded part renews it).
    Any other failure is checked with one HEAD: an object the provider did write (a lost
    reply) is finished ``ok``; otherwise it is deleted if present and both rows say ``aborted``.
 
@@ -25,6 +27,12 @@ upload says ``aborted``. No other path writes that pair, and it needs no new sta
 ``publishing`` reference already counts as a licensed copy, is never served or listed as live,
 and is not an orphan to reconcile. ``delete``, ``settle_stale_uploads`` and a publish of the
 same object each resolve it.
+
+**Two senders.** After a takeover (``resume_after``) the first sender may still be running. A
+failed sender therefore claims the upload before it deletes anything: in one transaction, only
+while the reference is ``publishing`` and the upload not ``completed``, the upload becomes
+``aborted``. A completed publish is never undone, and a claimed one is never activated by the
+sender that lost it (``storage_upload_closed``).
 
 The admission gate runs for every placement. The default gate admits unlicensed placements
 and refuses every licensed one; the licensed-input gate (``licensed_admission``) checks the
@@ -54,6 +62,7 @@ from .storage_refs import (
     UNCONFIRMED_ABORTS_FROM,
     StorageRef,
     StorageRefError,
+    check_reference,
     namespaces,
     new_ref_id,
     opaque_key,
@@ -74,6 +83,30 @@ Admission = Callable[[dict[str, Any], sqlite3.Connection], dict[str, Any]]
 DEFAULT_STALE_UPLOAD_SECONDS = 6 * 3600
 
 
+class PublishInProgress(StorageRefError):
+    """``storage_publish_in_progress``. ``reserved_at`` is when the publish that is in the way
+    reserved its reference, so a caller can tell a running upload from one
+    that never ends."""
+
+    def __init__(self, text: str, reserved_at: str | None = None):
+        super().__init__("storage_publish_in_progress", text)
+        self.reserved_at = reserved_at
+
+
+#: Reference columns that make up an admission request (``tenant_id`` is the row's ``org_id``).
+_REQUEST_COLUMNS = (
+    "data_class",
+    "licence_label",
+    "lock_mode",
+    "logical_name",
+    "logical_scope",
+    "profile_id",
+    "project_id",
+    "retention_class",
+    "sha256",
+    "size",
+)
+
 #: No HEAD was answered: the object may or may not exist (``None`` means a clean 404).
 _UNKNOWN: Any = object()
 
@@ -87,6 +120,11 @@ def _never_written(error: ProjectArtifactStorageError) -> bool:
         return True
     refused = kind == "client" and getattr(error, "status", None) is not None
     return op == "put" and (kind == "integrity" or refused)
+
+
+def _continuable(upload: sqlite3.Row, backend: Any) -> bool:
+    """An open upload has a multipart upload whose parts still fit the profile's part size."""
+    return upload["multipart_upload_id"] is not None and upload["part_size"] == backend.part_size
 
 
 def _confirms(head: Any, ref: StorageRef) -> bool:
@@ -216,12 +254,18 @@ class StoragePublisher:
         licence_label: str | None = None,
         profile_id: str | None = None,
         artifact_id: str | None = None,
+        resume_after: float | None = None,
     ) -> StorageRef:
         """Place one object. Idempotent: the same object (scope, name, offset, sha256, size,
         profile) already live returns its existing reference and sends nothing; one still
         publishing refuses ``storage_publish_in_progress`` unless it is stale, when it is
         settled first. The admission gate runs for every placement in the reservation's
-        transaction (see ``Admission``)."""
+        transaction (see ``Admission``).
+
+        ``resume_after`` (seconds, off by default): an open upload of the same object on which
+        nothing was recorded for that long is taken over instead of refused. Its multipart
+        upload is continued from the recorded parts, after the admission gate ran again; one
+        with nothing to continue is settled and sent anew."""
         if retention_class not in RETENTION_CLASSES:
             raise StorageRefError("storage_class_unknown", f"unknown class {retention_class}")
         if object_role not in OBJECT_ROLES or data_class not in DATA_CLASSES:
@@ -252,28 +296,38 @@ class StoragePublisher:
             "tenant_id": self.tenant_id,
         }
         identity = (project_id, logical_scope, logical_name, segment_offset, sha256, size)
+        reserved_at = None
         for _attempt in range(2):
             outcome = self._admit_and_reserve(
-                request, identity, backend, profile.lock.mode, artifact_id, object_role
+                request,
+                identity,
+                backend,
+                profile.lock.mode,
+                artifact_id,
+                object_role,
+                resume_after,
             )
             if isinstance(outcome, StorageRef):
                 return outcome  # already placed: nothing is sent
+            if outcome[0] == "resume":
+                return self.resume(outcome[1], source)
             if outcome[0] == "stale":
+                reserved_at = self._upload(outcome[1])["created_at"]
                 if self._settle(outcome[1], adopt=True) == "uncertain":
                     # Never send a second copy beside one that may already be there.
-                    raise StorageRefError(
-                        "storage_publish_in_progress",
+                    raise PublishInProgress(
                         "an earlier upload of the same object may still be on the backend, "
                         "which could not confirm or remove it",
+                        reserved_at,
                     )
                 continue
             ref, upload_id = outcome
             return self._stream(ref, upload_id, backend, source, resume=None)
-        raise StorageRefError(
-            "storage_publish_in_progress", "the same object is still being published"
-        )
+        raise PublishInProgress("the same object is still being published", reserved_at)
 
-    def _admit_and_reserve(self, request, identity, backend, lock_mode, artifact_id, role):
+    def _admit_and_reserve(
+        self, request, identity, backend, lock_mode, artifact_id, role, resume_after=None
+    ):
         """One ``BEGIN IMMEDIATE`` transaction on one connection: the idempotency check, the
         admission gate (policy, copy count) and the reservation rows. Two concurrent
         publishes serialize here, so both can never pass a copy limit."""
@@ -284,7 +338,8 @@ class StoragePublisher:
             try:
                 existing = connection.execute(
                     """SELECT r.*, u.upload_id, u.state AS upload_state,
-                    u.updated_at AS upload_updated
+                    u.updated_at AS upload_updated, u.created_at AS upload_created,
+                    u.multipart_upload_id, u.part_size
                     FROM storage_object_refs r LEFT JOIN storage_uploads u
                     ON u.ref_id = r.ref_id
                     WHERE r.org_id=? AND r.project_id=? AND r.logical_scope=? AND r.logical_name=?
@@ -305,15 +360,33 @@ class StoragePublisher:
                     connection.execute("COMMIT")
                     return StorageRef.from_row(existing)
                 if existing is not None:
-                    connection.execute("COMMIT")
-                    if existing["upload_state"] == "aborted" or (
-                        existing["upload_state"] == "open"
-                        and self._is_stale(existing["upload_updated"])
+                    is_open = existing["upload_state"] == "open"
+                    takeover = (
+                        is_open
+                        and resume_after is not None
+                        and self._idle_for(existing["upload_updated"], resume_after)
+                    )
+                    if (
+                        existing["upload_state"] == "aborted"
+                        or (is_open and self._is_stale(existing["upload_updated"]))
+                        or (takeover and not _continuable(existing, backend))
                     ):
+                        connection.execute("COMMIT")
                         return ("stale", existing["upload_id"])
-                    raise StorageRefError(
-                        "storage_publish_in_progress",
+                    if takeover:
+                        # More bytes leave the box, so the gate decides again. The new
+                        # updated_at is the lease: no second publish takes over meanwhile.
+                        self.admission(dict(request), connection)
+                        connection.execute(
+                            "UPDATE storage_uploads SET updated_at=? WHERE upload_id=?",
+                            (utc_now(), existing["upload_id"]),
+                        )
+                        connection.execute("COMMIT")
+                        return ("resume", existing["upload_id"])
+                    connection.execute("COMMIT")
+                    raise PublishInProgress(
                         f"{existing['ref_id']} is still being published",
+                        existing["upload_created"] or existing["created_at"],
                     )
                 decision = self.admission(dict(request), connection)
                 cap = decision.get("retain_until_cap")
@@ -379,7 +452,10 @@ class StoragePublisher:
                 raise StorageRefError(
                     "storage_publish_unconfirmed", f"{ref.object_key} missing or mismatched"
                 )
-            self._finish(ref.ref_id, upload_id, ok=True)
+            if not self._finish(ref.ref_id, upload_id, ok=True):
+                raise StorageRefError(
+                    "storage_upload_closed", f"{upload_id} was ended while it was being sent"
+                )
         return self.get(ref.ref_id)
 
     def _written_anyway(self, ref: StorageRef, upload_id: str, backend, error) -> bool:
@@ -396,8 +472,7 @@ class StoragePublisher:
         head = self._look(backend, ref)
         # An integrity failure means the source is not the declared object, whatever is there.
         if getattr(error, "kind", None) != "integrity" and _confirms(head, ref):
-            self._finish(ref.ref_id, upload_id, ok=True)
-            return True
+            return self._finish(ref.ref_id, upload_id, ok=True)
         if not resumable:
             self._abort(ref, upload_id, backend, head)
         return False
@@ -426,14 +501,33 @@ class StoragePublisher:
 
     def _abort(
         self, ref: StorageRef, upload_id: str, backend, head: Any, *, state: str = "aborted"
-    ) -> bool:
-        """Close a failed publish: ``aborted`` once nothing is left on the backend, else an
-        unconfirmed abort (see the module docstring), which keeps the reference tracked."""
+    ) -> bool | None:
+        """Close a failed publish: ``aborted`` once nothing is left on the backend (True), else
+        an unconfirmed abort (False; see the module docstring), which keeps the reference
+        tracked. None: another sender completed or closed it meanwhile, so nothing was
+        deleted or changed."""
+        if not self._claim_abort(ref.ref_id, upload_id):
+            return None
         if self._removed(backend, ref, head):
             self._finish(ref.ref_id, upload_id, ok=False, upload_state=state)
             return True
-        self._update_upload(upload_id, state="aborted")
         return False
+
+    def _claim_abort(self, ref_id: str, upload_id: str) -> bool:
+        """Before any delete: mark the upload ``aborted`` if its publish has not ended, in one
+        statement. From then on only ``_settle(adopt=True)`` may still activate it."""
+        connection = self._connect()
+        try:
+            with write_transaction(connection):
+                cursor = connection.execute(
+                    """UPDATE storage_uploads SET state='aborted', updated_at=?
+                    WHERE upload_id=? AND state != 'completed' AND EXISTS (
+                        SELECT 1 FROM storage_object_refs WHERE ref_id=? AND state='publishing')""",
+                    (utc_now(), upload_id, ref_id),
+                )
+        finally:
+            connection.close()
+        return cursor.rowcount > 0
 
     def _upload(self, upload_id: str) -> sqlite3.Row:
         connection = self._connect()
@@ -560,11 +654,15 @@ class StoragePublisher:
 
     # -- uncertain uploads -------------------------------------------------------------------
 
-    def _is_stale(self, updated_at: str | None, now: datetime | None = None) -> bool:
+    @staticmethod
+    def _idle_for(updated_at: str | None, seconds: float, now: datetime | None = None) -> bool:
         if updated_at is None:
             return True
         now = now or datetime.now(UTC)
-        return (now - parse_utc(updated_at)).total_seconds() >= self.stale_upload_seconds
+        return (now - parse_utc(updated_at)).total_seconds() >= seconds
+
+    def _is_stale(self, updated_at: str | None, now: datetime | None = None) -> bool:
+        return self._idle_for(updated_at, self.stale_upload_seconds, now)
 
     def unconfirmed_aborts(self) -> list[dict[str, Any]]:
         """Upload records of failed publishes whose object may still be on the backend."""
@@ -578,10 +676,16 @@ class StoragePublisher:
         return [dict(row) for row in rows]
 
     def settle_stale_uploads(
-        self, *, now: datetime | None = None, profile_id: str | None = None
+        self,
+        *,
+        now: datetime | None = None,
+        profile_id: str | None = None,
+        org_id: str | None = None,
+        retention_class: str | None = None,
     ) -> list[dict[str, str]]:
         """Resolve every ``open`` upload older than ``stale_upload_seconds`` (an uncertain
-        state: its process is gone) and every unconfirmed abort, of one profile or of all.
+        state: its process is gone) and every unconfirmed abort, of all or only of one
+        profile, organization and retention class.
 
         For a stale upload, a HEAD that proves the object complete (size and sha256) activates
         the reference; otherwise what is there is removed and the upload is ``expired``. An
@@ -592,7 +696,12 @@ class StoragePublisher:
         return [
             {"upload_id": row["upload_id"], "outcome": self._settle(row)}
             for row in [*due, *self.unconfirmed_aborts()]
-            if profile_id is None or row["profile_id"] == profile_id
+            if profile_id in (None, row["profile_id"])
+            and org_id in (None, row["org_id"])
+            and (
+                retention_class is None
+                or self.get(row["ref_id"]).retention_class == retention_class
+            )
         ]
 
     def _settle(self, upload: dict[str, Any] | str, *, adopt: bool = False) -> str:
@@ -608,8 +717,8 @@ class StoragePublisher:
         if head is _UNKNOWN:
             return "uncertain"  # an outage proves nothing: the rows stay as they are
         if (adopt or row["state"] == "open") and _confirms(head, ref):
-            self._finish(ref.ref_id, row["upload_id"], ok=True)
-            return "completed"
+            done = self._finish(ref.ref_id, row["upload_id"], ok=True, adopt=adopt)
+            return "completed" if done else "uncertain"  # lost to a concurrent abort
         if row["multipart_upload_id"]:
             try:
                 backend.abort_upload(ref, row["multipart_upload_id"])
@@ -617,6 +726,8 @@ class StoragePublisher:
                 pass  # the backend's own multipart expiry removes it; the row is closed here
         state = "expired" if row["state"] == "open" else "aborted"
         removed = self._abort(ref, row["upload_id"], backend, head, state=state)
+        if removed is None:
+            return "closed"  # another sender completed or closed it since the rows were read
         return state if removed else "uncertain"
 
     def _update_upload(self, upload_id: str, **values: Any) -> None:
@@ -651,13 +762,32 @@ class StoragePublisher:
             connection.close()
 
     def _finish(
-        self, ref_id: str, upload_id: str, *, ok: bool, upload_state: str | None = None
-    ) -> None:
+        self,
+        ref_id: str,
+        upload_id: str,
+        *,
+        ok: bool,
+        upload_state: str | None = None,
+        adopt: bool = False,
+    ) -> bool:
+        """End a publish in one transaction. A completed upload stays completed. ``ok``
+        activates the reference only while its upload is ``open`` (or, with ``adopt``, an
+        unconfirmed abort). Returns whether the publish is now in the asked-for state."""
         now = utc_now()
         connection = self._connect()
         try:
             with write_transaction(connection):
+                row = connection.execute(
+                    """SELECT u.state AS upload_state, r.state AS ref_state FROM storage_uploads u
+                    JOIN storage_object_refs r ON r.ref_id = u.ref_id WHERE u.upload_id=?""",
+                    (upload_id,),
+                ).fetchone()
+                if row["upload_state"] == "completed":
+                    return ok
                 if ok:
+                    endable = ("open", "aborted") if adopt else ("open",)
+                    if row["ref_state"] != "publishing" or row["upload_state"] not in endable:
+                        return False
                     connection.execute(
                         """UPDATE storage_object_refs SET state='active', verify_level='head',
                         verified_at=?, published_at=? WHERE ref_id=? AND state='publishing'""",
@@ -675,12 +805,14 @@ class StoragePublisher:
                 )
         finally:
             connection.close()
+        return True
 
     # -- read --------------------------------------------------------------------------------
 
     def read_to(self, ref: StorageRef, sink: BinaryIO) -> int:
         """A hashed, streamed read (the only way a reference is served). Fails closed on a
-        mismatch, marks the reference ``degraded``; on success records ``sha256``."""
+        mismatch and marks an ``active`` reference ``degraded`` (a tombstone or a pending
+        delete stays what it is); on success records ``sha256``."""
         if ref.state not in LIVE_REF_STATES:
             raise StorageRefError("storage_ref_not_live", f"{ref.ref_id} is {ref.state}")
         backend = self.registry.for_ref(ref)
@@ -688,7 +820,7 @@ class StoragePublisher:
             count = backend.read_ref_to(ref, sink)
         except ProjectArtifactStorageError as error:
             if getattr(error, "kind", None) == "integrity":
-                self._mark(ref.ref_id, state="degraded")
+                self._mark(ref.ref_id, only_from=("active",), state="degraded")
             raise
         self._mark(ref.ref_id, verify_level="sha256", verified_at=utc_now())
         return count
@@ -701,17 +833,59 @@ class StoragePublisher:
             )
         return self.registry.for_ref(ref).range_ref(ref, start, length)
 
-    def _mark(self, ref_id: str, **values: Any) -> None:
+    def _mark(self, ref_id: str, *, only_from: tuple[str, ...] = (), **values: Any) -> bool:
+        """Update one reference; with ``only_from``, only while its state is one of those (in
+        the same statement, so a concurrent change of state is never overwritten). Returns
+        whether it was updated."""
         sets = ", ".join(f"{name}=?" for name in values)
+        guard = f" AND state IN ({','.join('?' for _ in only_from)})" if only_from else ""
         connection = self._connect()
         try:
             with write_transaction(connection):
-                connection.execute(
-                    f"UPDATE storage_object_refs SET {sets} WHERE ref_id=?",
-                    (*values.values(), ref_id),
+                cursor = connection.execute(
+                    f"UPDATE storage_object_refs SET {sets} WHERE ref_id=?{guard}",
+                    (*values.values(), ref_id, *only_from),
                 )
         finally:
             connection.close()
+        return cursor.rowcount > 0
+
+    def reverify(self, ref_id: str) -> str:
+        """Check a ``degraded`` reference again and make it ``active`` when its object proves
+        good: HEAD (existence, size, recorded sha256, lock) and a full hashed read. Returns
+        ``restored`` or what is wrong (``missing``, ``size_mismatch``, ``sha256_mismatch``,
+        ``lock_downgrade``, ``unavailable``); then the reference stays ``degraded``.
+
+        Degraded copies do not count against a licence's copy limit, so restoring one is a
+        placement: the admission gate runs in the transaction that restores it, and a refusal
+        is raised and changes nothing."""
+        ref = self.get(ref_id)
+        if ref.state != "degraded":
+            raise StorageRefError("storage_ref_not_degraded", f"{ref_id} is {ref.state}")
+        finding = check_reference(ref, self.registry, "sha256")
+        if finding is not None:
+            return finding["finding"]
+        connection = self._connect()
+        try:
+            with write_transaction(connection):
+                row = connection.execute(
+                    "SELECT * FROM storage_object_refs WHERE ref_id=? AND state='degraded'",
+                    (ref_id,),
+                ).fetchone()
+                if row is None:
+                    raise StorageRefError(
+                        "storage_ref_not_degraded", f"{ref_id} changed while it was read"
+                    )
+                request = {name: row[name] for name in _REQUEST_COLUMNS}
+                self.admission({**request, "tenant_id": row["org_id"]}, connection)
+                connection.execute(
+                    "UPDATE storage_object_refs SET state='active', verify_level='sha256', "
+                    "verified_at=? WHERE ref_id=?",
+                    (utc_now(), ref_id),
+                )
+        finally:
+            connection.close()
+        return "restored"
 
     # -- delete ------------------------------------------------------------------------------
 
@@ -741,7 +915,7 @@ class StoragePublisher:
         return outcome
 
     def tombstone(self, ref_id: str) -> None:
-        ref = self.get(ref_id)
-        if ref.state != "active":
-            raise StorageRefError("storage_ref_not_live", f"{ref_id} is {ref.state}")
-        self._mark(ref_id, state="tombstoned")
+        """Mark an ``active`` or ``degraded`` reference for deletion. A damaged copy must be
+        removable too; ``delete`` then removes its object."""
+        if not self._mark(ref_id, only_from=("active", "degraded"), state="tombstoned"):
+            raise StorageRefError("storage_ref_not_live", f"{ref_id} is {self.get(ref_id).state}")

@@ -120,8 +120,21 @@ def render_text(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def fsync_directory(directory: Path) -> None:
+    """Make the directory's entries (a create or rename in it) survive a power loss."""
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def write_private_json(path: Path, document: Mapping[str, Any], *, mode: int = 0o600) -> None:
-    """Atomically write ``document`` to ``path`` as an owner-only (default 0600) file."""
+    """Atomically and durably write ``document`` to ``path`` as an owner-only (default 0600) file.
+
+    The directory is synced after the rename, so a returned write survives a power loss. When
+    only that last sync fails the new file is in place but its durability is unknown; the
+    ``OSError`` is raised so that a caller never acts on a write that may be undone."""
     data = (json.dumps(document, sort_keys=True, indent=2) + "\n").encode()
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".deploy-check-")
     try:
@@ -137,6 +150,7 @@ def write_private_json(path: Path, document: Mapping[str, Any], *, mode: int = 0
         except FileNotFoundError:
             pass
         raise
+    fsync_directory(path.parent)
 
 
 def require_writable_directory(directory: Path, what: str) -> Path:

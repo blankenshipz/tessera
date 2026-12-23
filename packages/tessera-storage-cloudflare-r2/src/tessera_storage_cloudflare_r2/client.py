@@ -1,4 +1,7 @@
-"""A minimal S3 client for Cloudflare R2: head, get, conditional put. Nothing else.
+"""A minimal S3 client for Cloudflare R2: head, get, conditional put, list and delete.
+
+``delete`` here is the bare primitive. ``R2DatedDataStorage.delete`` is the one to call: it
+removes only what a replica audit listed (``audit.py``).
 
 Requests go to ``https://<account_id>[.<jurisdiction>].r2.cloudflarestorage.com/<bucket>/<key>``
 (path style; jurisdictions ``default``, ``eu``, ``fedramp``, ``us``), signed with SigV4 (region
@@ -19,7 +22,8 @@ import hashlib
 import random
 import re
 import time
-from collections.abc import Callable, Mapping
+import xml.etree.ElementTree as ElementTree
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -27,10 +31,10 @@ from urllib.parse import quote
 
 import httpx
 
-from tessera_control.s3_errors import install_httpx_log_filter, status_why
+from tessera_control.s3_errors import install_httpx_log_filter, status_why, xml_body_is_safe
 from tessera_control.storage_providers import StorageUnavailable
 
-from .sigv4 import EMPTY_SHA256, amz_date, sign
+from .sigv4 import EMPTY_SHA256, amz_date, canonical_query, sign
 
 SHA_META = "x-amz-meta-tessera-sha256"
 REGION = "auto"
@@ -47,6 +51,8 @@ DEFAULT_ATTEMPTS = 3
 RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 RETRY_BASE_DELAY = 0.5  # seconds; doubles per retry, then half of it is jitter
 MAX_RETRY_DELAY = 20.0  # seconds; also caps a Retry-After
+MAX_LISTING_REPLY = 8 * 1024 * 1024  # bytes; one page holds at most 1,000 keys
+_NS = "{http://s3.amazonaws.com/doc/2006-03-01/}"
 # Matched with ``fullmatch`` (``$`` would accept a trailing newline); port bounded 1..65535.
 _OVERRIDE = re.compile(r"http://(127\.0\.0\.1|localhost):([0-9]{1,5})")
 
@@ -67,6 +73,10 @@ class R2StorageError(StorageUnavailable):
         super().__init__(f"cloudflare.r2 {op} {key!r}: {why}")
         self.retryable = retryable
         self.op, self.key, self.why, self.s3_code = op, key, why, s3_code
+
+
+class R2Conflict(R2StorageError):  # noqa: N818 - names the condition
+    """A conditional write lost: the object is not the one the caller last read."""
 
 
 @dataclass(frozen=True)
@@ -193,6 +203,7 @@ class R2Client:
         *,
         content: bytes = b"",
         headers: Mapping[str, str] | None = None,
+        query: Mapping[str, str] | None = None,
         attempts: int | None = None,
         timeout: float | None = None,
     ) -> tuple[httpx.Response, bool]:
@@ -207,7 +218,13 @@ class R2Client:
             wanted = 0.0
             try:
                 response = self._send_once(
-                    op, method, key, content=content, headers=headers, timeout=timeout
+                    op,
+                    method,
+                    key,
+                    content=content,
+                    headers=headers,
+                    query=query,
+                    timeout=timeout,
                 )
             except R2StorageError as error:
                 if last or not error.retryable:
@@ -228,14 +245,17 @@ class R2Client:
         *,
         content: bytes,
         headers: Mapping[str, str] | None,
+        query: Mapping[str, str] | None,
         timeout: float,
     ) -> httpx.Response:
-        path = f"/{self.bucket}/{key}"
+        """One signed request. A listing goes to the bucket; its ``key`` is only the prefix an
+        error names."""
+        path = f"/{self.bucket}" if op == "list" else f"/{self.bucket}/{key}"
         payload_sha = hashlib.sha256(content).hexdigest() if content else EMPTY_SHA256
         signed = sign(
             method=method,
             path=path,
-            query=None,
+            query=query,
             headers={"host": self.host, **(headers or {})},
             payload_sha256=payload_sha,
             access_key_id=self._credentials.access_key_id,
@@ -245,6 +265,8 @@ class R2Client:
             timestamp=self._clock(),
         )
         url = f"{self.scheme}://{self.host}{quote(path, safe='/-_.~')}"
+        if query:
+            url += "?" + canonical_query(query)
         try:
             return self._http.request(
                 method, url, content=content or None, headers=signed, timeout=timeout
@@ -290,19 +312,34 @@ class R2Client:
     def get(self, key: str, *, expected_sha256: str | None = None) -> bytes:
         """The object's bytes, only if they hash to its recorded sha256 (and to
         ``expected_sha256`` when given). Fails closed on a missing or wrong digest."""
-        response, _ = self._send("get", "GET", key)
-        if response.status_code == 404:
+        found = self.read(key, expected_sha256=expected_sha256)
+        if found is None:
             raise self._error("get", key, "object not found")
+        return found[0]
+
+    def read(
+        self,
+        key: str,
+        *,
+        expected_sha256: str | None = None,
+        attempts: int | None = None,
+        timeout: float | None = None,
+    ) -> tuple[bytes, ObjectInfo] | None:
+        """``get`` with the ETag and size of the same reply, or None when there is no object."""
+        response, _ = self._send("get", "GET", key, attempts=attempts, timeout=timeout)
+        if response.status_code == 404:
+            return None
         if response.status_code != 200:
             self._fail("get", key, response)
         content = response.content
-        recorded = self._info(response).sha256
+        info = self._info(response)
+        recorded = info.sha256
         actual = hashlib.sha256(content).hexdigest()
         if recorded is None:
             raise self._error("get", key, "object has no recorded sha256")
         if actual != recorded or (expected_sha256 is not None and actual != expected_sha256):
             raise self._error("get", key, "sha256 mismatch")
-        return content
+        return content, info
 
     def put(
         self,
@@ -332,7 +369,70 @@ class R2Client:
         if response.status_code == 412 and create_only:
             return None
         if response.status_code == 412:
-            raise self._error("put", key, "the remote object changed underneath (412)")
+            raise R2Conflict("put", key, "the remote object changed underneath (412)")
         if response.status_code not in (200, 201):
             self._fail("put", key, response)
         return response.headers.get("etag")
+
+    def list_objects(self, prefix: str = "") -> Iterator[tuple[str, int]]:
+        """Every ``(key, size)`` under ``prefix`` (ListObjectsV2, paged). No object is read."""
+        token: str | None = None
+        seen: set[str] = set()
+        while True:
+            query = {"list-type": "2", "prefix": prefix}
+            if token:
+                query["continuation-token"] = token
+            response, _ = self._send("list", "GET", prefix, query=query)
+            if response.status_code != 200:
+                self._fail("list", prefix, response)
+            page, token = self._listing(prefix, response.content)
+            yield from page
+            if token is None:
+                return
+            if token in seen:  # following it would list the same pages forever
+                raise self._error("list", prefix, "malformed listing: repeated continuation token")
+            seen.add(token)
+
+    def _listing(self, prefix: str, body: bytes) -> tuple[list[tuple[str, int]], str | None]:
+        """One page of a listing, and the token of the next page (None: this is the last)."""
+        root = None
+        if len(body) <= MAX_LISTING_REPLY and xml_body_is_safe(body):
+            try:
+                root = ElementTree.fromstring(body)  # noqa: S314 - bounded, UTF-8, no DTD
+            except ElementTree.ParseError:
+                pass
+        if root is None or root.tag.removeprefix(_NS) != "ListBucketResult":
+            raise self._error("list", prefix, "malformed listing")
+
+        def text(element: ElementTree.Element, name: str) -> str:
+            found = element.find(_NS + name)
+            found = element.find(name) if found is None else found
+            return "" if found is None else found.text or ""
+
+        page = []
+        for item in (*root.findall(_NS + "Contents"), *root.findall("Contents")):
+            key, size = text(item, "Key"), text(item, "Size")
+            if not key.startswith(prefix) or not key or not (size.isascii() and size.isdigit()):
+                raise self._error("list", prefix, "malformed listing")
+            page.append((key, int(size)))
+        if text(root, "IsTruncated").lower() != "true":
+            return page, None
+        token = text(root, "NextContinuationToken")
+        if not token:
+            raise self._error("list", prefix, "malformed listing: truncated without a token")
+        return page, token
+
+    def delete(self, key: str) -> bool:
+        """Delete one object. False when the store says it was already absent (S3 itself
+        answers 204 either way, which is True)."""
+        if not key:
+            raise ValueError("delete needs an object key")
+        response, _ = self._send("delete", "DELETE", key)
+        if response.status_code == 404:
+            return False
+        if response.status_code not in (200, 204):
+            self._fail("delete", key, response)
+        return True
+
+    # Last in the class: the name would hide the builtin from the annotations above.
+    list = list_objects

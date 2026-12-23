@@ -633,6 +633,12 @@ def test_malformed_timestamps_fall_back_or_halt_by_policy(tmp_path):
     ):
         root = tmp_path / f"broken-{len(list(tmp_path.glob('broken-*')))}"
         report, log, _ = _ingest_news(_news(Feed([broken]))[0], root)
+        if message == "title is not text":
+            # A null title is stored as an empty title flagged title_missing.
+            assert report.status == "appended", report
+            title = _row(log, "tiingo.news:1", "news.title")[0]
+            assert title.value == "" and dict(title.attributes)["title_missing"] == "true"
+            continue
         assert report.status == "halted" and message in report.error, message
         assert list(log.rows()) == []
     report, _, _ = _ingest_news(

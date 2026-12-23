@@ -5,7 +5,9 @@ and exits; a systemd timer (``deploy/systemd/tessera-stage-output-placement.time
 example, never enabled by default) starts the next one. Per run:
 
 1. **Configured?** Without an ``artifact_large`` placement the run answers
-   ``configured: false`` with exit code 0: no request, no secret read, no file written.
+   ``configured: false`` with exit code 0: no request, no secret read, no file written. A real
+   bucket without a recorded passing preflight ends the run as ``stopped``,
+   ``preflight_required``, before any request.
 2. **Alone?** It holds the maintenance lock shared (an offline compaction must not meet it)
    and a non-blocking run lock. Either one busy is ``skipped``, exit code 0. A restored
    (``held_restore``) state directory is skipped too: a held copy must not write to the
@@ -25,9 +27,13 @@ example, never enabled by default) starts the next one. Per run:
    never reads as complete. It holds counts, cursors and closed codes: never an endpoint,
    bucket, object key, credential, URL, or a campaign, stage or file name.
 
-Exit code 1 for a failing outcome (``report_failed``), a stopped run (transport, server or
+Exit code 1 for a failing outcome (``outcomes_failed``), a stopped run (transport, server or
 busy database) or an unusable configuration or database. ``starved`` marks a run that hit the
-scan cap and attempted nothing: the cursor still moved, so the next run looks further.
+scan cap and attempted nothing: the cursor still moved, so the next run looks further. With
+``skip_terminal_held`` (what the command uses) outputs held for good by recorded licence labels
+are not scanned but counted (``held_excluded``), so what starved the run needs attention:
+status ``failed``, reason ``starved``, exit code 1. Without it a stretch of held outputs alone
+can starve a run, and ``starved`` stays informational.
 """
 
 from __future__ import annotations
@@ -49,7 +55,8 @@ from typing import Any
 from . import maintenance_lock
 from .project_artifacts import ProjectArtifactStorageError
 from .s3_compatible import RETRYABLE_KINDS
-from .stage_output_storage import MAX_LIMIT, SCAN_FACTOR, report_failed
+from .stage_output_storage import CURSOR as _CURSOR
+from .stage_output_storage import MAX_LIMIT, SCAN_FACTOR, outcomes_failed
 from .storage_backends import (
     STAGE_OUTPUT_CLASS,
     BackendRegistry,
@@ -75,7 +82,6 @@ STATUSES = ("running", "complete", "failed", "stopped", "skipped", "unconfigured
 _NOT_ATTEMPTED = frozenset(
     {"held_local", "local_missing", "local_corrupt", "placed_licensed_violation"}
 )
-_CURSOR = re.compile(r"^[0-9TZ:.+-]{1,64}\|[A-Za-z0-9_.:-]{1,200}$")
 _CODE = re.compile(r"^[A-Za-z0-9_]{1,80}$")
 
 
@@ -221,6 +227,10 @@ class _Run:
             attempted == 0 and report["scanned"] >= SCAN_FACTOR * limit
         )
         receipt["violations_truncated"] |= bool(report.get("violations_truncated"))
+        if "held_excluded" in report:
+            receipt["held_excluded"] = report["held_excluded"]
+        for item in report.get("settled", ()):
+            _count(receipt.setdefault("settled", {}), item["outcome"])
 
 
 def _count(target: dict[str, int], name: str) -> None:
@@ -235,6 +245,7 @@ def _batches(
     limit: int,
     max_batches: int,
     clock: Callable[[], float],
+    starved_fails: bool,
 ) -> dict[str, Any]:
     receipt = run.receipt
     cursor, stopped_at, stops = _read_cursor(path)
@@ -246,7 +257,7 @@ def _batches(
     for _ in range(max_batches):
         report = job.run_batch(limit=limit, cursor=cursor)
         run.add(report, limit)
-        failed = failed or report_failed(report) or receipt["violations_truncated"]
+        failed = failed or outcomes_failed(report) or receipt["violations_truncated"]
         stopped = report["stopped"]
         # A stopped batch without a cursor of its own starts over where it began.
         cursor = report["next_cursor"] or (cursor if stopped else None)
@@ -282,6 +293,8 @@ def _batches(
         return run.finish("stopped", str(stopped["error_kind"]), 1)
     if failed:
         return run.finish("failed", "failing_outcomes", 1)
+    if starved_fails and receipt["starved"]:
+        return run.finish("failed", "starved", 1)
     return run.finish("complete", None, 0)
 
 
@@ -293,8 +306,11 @@ def placement_run(
     max_batches: int = DEFAULT_MAX_BATCHES,
     registry: BackendRegistry | None = None,
     clock: Callable[[], float] = time.monotonic,
+    skip_terminal_held: bool = False,
+    require_preflight: bool | None = None,
 ) -> dict[str, Any]:
     """Run once (see the module docstring) and return the receipt; ``exit_code`` is in it.
+    ``skip_terminal_held`` and ``require_preflight`` are those of ``place_stage_outputs``.
     Raises only ``ValueError``, for a bound out of range."""
     if type(limit) is not int or not 1 <= limit <= MAX_LIMIT:
         raise ValueError(f"limit must be 1 to {MAX_LIMIT}")
@@ -314,7 +330,11 @@ def placement_run(
             if _held_restore(state):
                 return run.finish("skipped", "held_restore", 0)
             job = StageOutputPlacementJob(
-                state, org_id=org_id, registry=registry or BackendRegistry(state, config)
+                state,
+                org_id=org_id,
+                registry=registry or BackendRegistry(state, config),
+                skip_terminal_held=skip_terminal_held,
+                require_preflight=require_preflight,
             )
             return _batches(
                 run,
@@ -323,6 +343,7 @@ def placement_run(
                 limit=limit,
                 max_batches=max_batches,
                 clock=clock,
+                starved_fails=skip_terminal_held,
             )
     except maintenance_lock.MaintenanceBusy:
         return run.finish("skipped", "maintenance_busy", 0)

@@ -1,6 +1,7 @@
 """Read-only summary of the storage retention policy and its recent receipts.
 
-Returns a small closed dict: no paths, no refs, no secrets. Malformed receipts are skipped and
+Returns a small closed dict: no refs, no secrets and no paths (the one name shown is the largest
+skipped entry's directory name inside the backup root). Malformed receipts are skipped and
 counted, never raised, so a damaged file cannot hide the rest of the status.
 """
 
@@ -120,6 +121,19 @@ def _watermark(receipt: dict[str, Any]) -> int | None:
     return None
 
 
+def _quarantine_bytes(policy: RetentionPolicy | None) -> int | None:
+    """Bytes now in the quarantine under the backup root: 0 when there is none (or no backup
+    root), ``None`` when it cannot be read."""
+    if policy is None or policy.backup_root is None:
+        return 0
+    try:
+        from .storage_retention_abandoned import quarantine_bytes
+
+        return quarantine_bytes(Path(policy.backup_root))
+    except Exception:  # noqa: BLE001 - a status read never raises
+        return None
+
+
 def schedule_status(state_dir: Path, *, now: datetime | None = None) -> dict[str, Any]:
     """Closed summary of the scheduled-backup receipts (newest first); never raises."""
     moment = (now or datetime.now(UTC)).astimezone(UTC)
@@ -201,6 +215,7 @@ def schedule_status(state_dir: Path, *, now: datetime | None = None) -> dict[str
         "live_watermark": live if isinstance(live, int) and not isinstance(live, bool) else None,
         "newest_backup_event_watermark": _watermark(newest) if newest else None,
         "quarantined_count_7d": quarantined,
+        "quarantine_bytes": _quarantine_bytes(policy),
         "deferred": deferred,
         "unreadable_receipts": unreadable,
     }
@@ -220,9 +235,27 @@ def _pressure_receipt(path: Path) -> dict[str, Any] | None:
     return receipt
 
 
+def _largest_skipped(receipt: dict[str, Any]) -> dict[str, Any] | None:
+    """The biggest directory a refused prune found that no rule tracks, else ``None``.
+    ``size_bytes`` is ``None`` when the receipt does not say."""
+    skipped = receipt.get("skipped")
+    rows = [r for r in skipped if isinstance(r, dict)] if isinstance(skipped, list) else []
+    if not rows:
+        return None
+    row = max(rows, key=lambda item: _int(item.get("size_bytes")))
+    size = row.get("size_bytes")
+    return {
+        "path": _text(row.get("path"), 200),
+        "reason": _text(row.get("reason"), 200),
+        "size_bytes": _int(size) if size is not None else None,
+    }
+
+
 def pressure_status(state_dir: Path) -> dict[str, Any]:
     """Closed summary of the newest disk-pressure prune receipt (ADR 0289); never raises.
 
+    ``largest_skipped`` (``path``, ``reason``, ``size_bytes``) and ``untracked_bytes`` are present
+    only when that receipt has them: a refused prune's does. Read them with ``.get()``.
     ``status`` is ``none`` when no tick ever found the backup filesystem under pressure."""
     enabled = False
     try:
@@ -261,7 +294,14 @@ def pressure_status(state_dir: Path) -> dict[str, Any]:
             "unreadable_receipts": unreadable,
         }
     deleted = newest.get("deleted")
+    detail: dict[str, Any] = {}
+    largest = _largest_skipped(newest)
+    if largest is not None:
+        detail["largest_skipped"] = largest
+    if "untracked_bytes" in newest:
+        detail["untracked_bytes"] = _int(newest["untracked_bytes"])
     return {
+        **detail,
         "enabled": enabled,
         "status": _text(newest["status"], 20),
         "reason": _text(newest.get("reason"), 120),

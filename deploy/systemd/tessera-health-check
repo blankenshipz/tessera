@@ -1,38 +1,190 @@
 #!/usr/bin/env python3
-"""Check a tessera.service-health.v1 file; exit 0 healthy, 1 stale/bad, 2 usage.
+"""Probe one Tessera service; exit 0 healthy, 1 unhealthy, 2 usage or bad setting.
 
 Usage: tessera-health-check HEALTH_FILE MAX_AGE_SECONDS
+       tessera-health-check --unit NAME      (NAME as in tessera-NAME.service; a Salad pair
+                                              is salad-guardian-PAIR or salad-guardian@PAIR)
 
-MAX_AGE_SECONDS must exceed the longest single step plus one poll interval: the
-service writes the file between steps, never during one (the Salad executor's
-route window is a long step). Standard library only; reads no secrets.
+With --unit the source and the age come from the per-unit defaults below. Each can be set in
+the environment (the probe unit reads /etc/tessera/health-check/NAME.env):
+
+  TESSERA_HEALTH_SOURCE           file, http or unit
+  TESSERA_HEALTH_MAX_AGE_SECONDS  file: oldest accepted health file, above 0 and at most 86400
+  TESSERA_HEALTH_FILE             file: absolute path of the health file
+  TESSERA_HEALTH_URL              http: URL on this host that answers 200 when ready
+
+Sources, from strongest to weakest evidence:
+  file  the service's own health file (tessera.service-health.v1, or the approver's health.json)
+  http  the service answered its readiness route
+  unit  systemd says the process is up; this does NOT show that its loop makes progress
+
+The age must exceed the longest single step plus one poll interval: a service writes the file
+between steps, never during one (the Salad executor's route window is a long step). Standard
+library only; reads no secrets and never restarts anything.
 """
+import ipaddress
 import json
+import os
+import re
+import stat
+import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
+
+DEFAULT_MAX_AGE = 3600.0
+MAX_AGE_LIMIT = 86400.0
+MAX_BYTES = 64 * 1024
+# The guardian stops paid groups and writes its file at least every few seconds.
+MAX_AGES = {"salad-guardian": 120.0, "approver": 120.0}
+# These services write no health file today, so systemd's view is all there is to probe.
+SOURCES = {
+    "control": "http",
+    "agents": "unit",
+    "reasoning": "unit",
+    "a2a-peer": "unit",
+    "research-review-runner": "unit",
+    "submit-runner": "unit",
+    "stuck-loop": "unit",
+}
+FILES = {"approver": "/var/lib/tessera-approver/health.json"}
+CONTROL_URL = "http://localhost:8765/health/ready"
+# A finished run is the normal end of this service.
+ONE_SHOT = {"reasoning"}
+PAIR = re.compile(r"(salad-guardian|salad-executor)[-@](.+)")
 
 
-def main(argv):
-    if len(argv) != 3:
-        print(__doc__, file=sys.stderr)
-        return 2
+def split_name(unit):
+    """(service, pair or None); a pair is written salad-guardian-PAIR or salad-guardian@PAIR."""
+    found = PAIR.fullmatch(unit)
+    base, pair = found.groups() if found else (unit, None)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", base) or (
+        pair is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+", pair)
+    ):
+        raise ValueError("bad unit name")
+    return base, pair
+
+
+def parse_age(text, limit=MAX_AGE_LIMIT):
+    age = float(text)
+    if not 0 < age <= limit:  # also refuses NaN
+        raise ValueError("age out of range")
+    return age
+
+
+def read_file(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise OSError("not a regular file")
+        data = handle.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise ValueError("oversized")
+    return json.loads(data)
+
+
+def probe_file(path, max_age):
     try:
-        max_age = float(argv[2])
-        with open(argv[1], encoding="utf-8") as handle:
-            doc = json.load(handle)
-        age = time.time() - float(doc["last_loop_at"])
+        doc = read_file(path)
+        approver = "schema" not in doc and doc.get("kind") == "delegated_approver"
+        age = time.time() - float(doc["tick_at" if approver else "last_loop_at"])
         state = doc.get("state")
-        schema = doc.get("schema")
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        print(f"unhealthy: unreadable health file ({type(error).__name__})")
-        return 1
-    if schema != "tessera.service-health.v1" or state != "running" or not -max_age <= age <= max_age:
-        reason = doc.get("degraded_reason")
+        known = approver or doc.get("schema") == "tessera.service-health.v1"
+    except Exception as error:  # a file that cannot be judged is never healthy
+        return False, f"unreadable health file ({type(error).__name__})"
+    if not known or state != ("ok" if approver else "running") or not -max_age <= age <= max_age:
+        reason = doc.get("code" if approver else "degraded_reason")
         detail = f" reason={reason}" if isinstance(reason, str) and reason.isprintable() else ""
-        print(f"unhealthy: state={state}{detail} age_seconds={age:.0f}")
-        return 1
-    print(f"healthy: age_seconds={age:.0f} loops={doc.get('loops')}")
-    return 0
+        return False, f"state={state!r}{detail} age_seconds={age:.0f} max_age_seconds={max_age:.0f}"
+    return True, f"age_seconds={age:.0f} loops={doc.get('loops')}"
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def check_url(url):
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    local = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    if parts.scheme != "http" or not local or parts.username or parts.password:
+        raise ValueError("not a plain http URL on this host")
+    return url
+
+
+def probe_http(url):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+    try:
+        with opener.open(url, timeout=10) as response:
+            status = response.status
+    except Exception as error:  # the class name only
+        status = getattr(error, "code", None)
+        if status is None:
+            return False, f"no answer ({type(error).__name__})"
+    return status == 200, f"http_status={status}"
+
+
+def probe_unit(unit):
+    argv = ["systemctl", "show", "--property=LoadState,ActiveState,SubState,Result"]
+    try:
+        done = subprocess.run(
+            [*argv, "--", f"tessera-{unit}.service"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return False, f"systemd could not be asked ({type(error).__name__})"
+    lines = done.stdout.decode("utf-8", "replace").splitlines()
+    found = dict(line.split("=", 1) for line in lines if "=" in line)
+    active, result = found.get("ActiveState"), found.get("Result")
+    healthy = active == "active" or (
+        unit in ONE_SHOT and active == "inactive" and result == "success"
+    )
+    healthy = healthy and found.get("LoadState") == "loaded"
+    return healthy, (
+        f"process only: active_state={active} sub_state={found.get('SubState')} result={result}"
+    )
+
+
+def probe(unit, env):
+    """(healthy, detail) for one unit; ValueError when a setting is refused."""
+    base, pair = split_name(unit)
+    source = env.get("TESSERA_HEALTH_SOURCE") or SOURCES.get(base, "file")
+    if source == "file":
+        name = base if pair is None else f"{base}-{pair}"  # the pair's file has a dash
+        path = env.get("TESSERA_HEALTH_FILE") or FILES.get(
+            base, f"/var/lib/tessera/health/{name}.json"
+        )
+        if not os.path.isabs(path):
+            raise ValueError("health file path is not absolute")
+        age = env.get("TESSERA_HEALTH_MAX_AGE_SECONDS")
+        return probe_file(path, parse_age(age) if age else MAX_AGES.get(base, DEFAULT_MAX_AGE))
+    if source == "http":
+        url = env.get("TESSERA_HEALTH_URL") or (CONTROL_URL if base == "control" else "")
+        return probe_http(check_url(url))
+    if source == "unit":
+        return probe_unit(base if pair is None else f"{base}@{pair}")  # its unit is a template
+    raise ValueError("unknown source")
+
+
+def main(argv, env=os.environ):
+    try:
+        if len(argv) == 3 and argv[1] == "--unit":
+            healthy, detail = probe(argv[2], env)
+        elif len(argv) == 3 and not argv[1].startswith("--"):
+            healthy, detail = probe_file(argv[1], parse_age(argv[2], sys.float_info.max))
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
+    except ValueError as error:
+        print(f"refused: {error}", file=sys.stderr)
+        return 2
+    print(f"{'healthy' if healthy else 'unhealthy'}: {detail}")
+    return 0 if healthy else 1
 
 
 if __name__ == "__main__":

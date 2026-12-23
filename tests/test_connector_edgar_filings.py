@@ -386,7 +386,7 @@ def test_acceptance_and_report_date_are_kept_without_changing_the_default_known_
     config = connector.public_config()
     assert config["known_at_policy"] == "filing_day_end"
     assert config["acceptance_lag_seconds"] == 60
-    assert EdgarSubmissionsConnector.connector_version == "2"
+    assert EdgarSubmissionsConnector.connector_version == "3"
 
 
 def test_an_acceptance_after_the_filing_day_moves_the_default_bound_later():
@@ -523,26 +523,30 @@ LONGEST_DOCUMENT = "a" * 250 + ".html"  # 255 characters: one path segment
 
 
 @pytest.mark.parametrize(
-    ("document", "kept"),
+    ("document", "kept", "primary_kept"),
     [
-        (LONGEST_DOCUMENT, True),
-        ("a" + LONGEST_DOCUMENT, False),  # 256
-        ("../x.htm", False),
-        ("a/b.htm", False),
-        ("xslF345X05/primary_doc.xml", False),
-        (".hidden.htm", False),
-        ("x.htm\n", False),
-        ("x.pdf", False),
+        (LONGEST_DOCUMENT, True, True),
+        ("a" + LONGEST_DOCUMENT, False, True),  # 256: too long for a web page, kept as primary
+        ("aa" + LONGEST_DOCUMENT, False, False),  # 257
+        ("../x.htm", False, False),
+        ("a/b.htm", False, True),
+        ("xslF345X05/primary_doc.xml", False, True),
+        (".hidden.htm", False, False),
+        ("x.htm\n", False, False),
+        ("x.pdf", False, True),
     ],
 )
-def test_a_document_name_is_kept_whole_or_read_as_empty(document, kept):
+def test_a_document_name_is_kept_whole_or_read_as_empty(document, kept, primary_kept):
     table = _table([("0000000100-24-000001", "2024-05-02", "8-K", "2.02", document)])
     (filing,) = iter_filings([table])
     assert filing["document"] == (document if kept else "")
     connector, _server = _connector({})
     (row,) = [o for o in connector.normalize(_page_payload(table)) if o.field == "edgar.filing"]
     # never truncated, and the filing's row is emitted either way
-    assert dict(row.attributes).get("primary_document") == (document if kept else None)
+    attributes = dict(row.attributes)
+    assert attributes.get("primary_document") == (document if primary_kept else None)
+    if document and not primary_kept:
+        assert attributes["primary_document_dropped"] == "true"
 
 
 def test_the_public_names_stay_backward_compatible():

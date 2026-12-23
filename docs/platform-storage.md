@@ -137,8 +137,10 @@ tessera storage verify-refs --state-dir STATE [--level head|sha256] [--release-h
 tessera storage reconcile   --state-dir STATE --profile ID   # dry run
 tessera storage place-stage-outputs --state-dir STATE [--dry-run] [--limit N] [--cursor C]
 tessera storage placement-run --state-dir STATE [--limit N] [--max-batches N]   # for a timer
-tessera storage stage-outputs --state-dir STATE              # read-only status per output
+tessera storage stage-outputs --state-dir STATE [--cursor C]   # read-only status per output
 tessera storage preflight   --state-dir STATE --profile ID [--presign]   # network probe
+tessera storage reverify-degraded --state-dir STATE [--profile ID]   # restore good degraded references
+tessera storage replica-audit --state-dir STATE [--max-heads N]   # read-only audit of a provider's replica
 tessera storage reconcile   --state-dir STATE --profile ID --settle-uncertain   # clean up failed publishes
 tessera deploy-check        --state-dir STATE                # also validates the profiles file
 ```
@@ -155,6 +157,48 @@ mismatch, orphans) and lists unconfirmed aborts. It changes nothing unless
 live. Nothing is scheduled by default; stage-output placement is the one storage job with a
 timer example.
 
+A `head` pass of `verify-refs` keeps a reference that is already at `sha256` at that level,
+with the time of its hashed read, only when the provider returns the matching sha256. When the
+provider returns no sha256, the pass cannot vouch for the content and the level becomes `head`.
+An `unverified` reference that passes becomes `head`. A sha256 that does not match is a finding.
+
+`stage-outputs` prints at most 1000 outputs. When more follow, `truncated` is `true` and
+`next_cursor` is the `--cursor` of the next page.
+
+### Degraded references
+
+A hashed read that does not match marks an `active` reference `degraded`; it is then not
+served. It never replaces a tombstone or a pending delete. There are two ways out:
+
+- `tessera storage reverify-degraded` checks each one again (HEAD, then a full hashed read)
+  and makes the good ones `active`. The admission gate runs again first, so a copy that is
+  licensed now, or over its copy limit, stays `degraded`. A refusal is reported as that
+  reference's outcome and the rest are still checked. Exit 1 while any stays degraded.
+- A `degraded` reference can be tombstoned and deleted like an `active` one.
+
+A delete refused by an object lock becomes `delete_deferred`. Only the error codes
+`ObjectLocked` and `ObjectLockedByBucketPolicy` (Cloudflare R2) mean a lock. A plain
+`AccessDenied` is an error: it can also mean that the token may not delete.
+
+### Replica audit
+
+`tessera storage replica-audit` checks the remote copies that the storage provider in
+`research-data.json` made (for example `cloudflare.r2`). It lists them once and sends one HEAD
+per object, at most `--max-heads` (default 10000). It downloads, writes and deletes nothing.
+Findings are counted per connector or cut:
+
+| Finding | Meaning |
+| --- | --- |
+| `licensed_replica` | the connector's label is licensed now, or it cannot be classified; its copies should not be off the box |
+| `cut_unclassified` | the cut has no local manifest that names its sources |
+| `content_mismatch` | the object differs from its digest name or from the local file (a log or journal may be a prefix of it) |
+| `sha256_unrecorded`, `missing`, `unknown_key` | no recorded sha256, gone since the listing, or not in the provider's layout |
+
+Exit 1 on any finding, or when `--max-heads` left objects unchecked. A provider that cannot
+list its objects is refused with `replica_audit_unsupported` and exit 1. The `cloudflare.r2`
+plugin has no listing yet, so it is refused today; `platform.artifacts` is covered by
+`reconcile` and `verify-refs`. Without `research-data.json` it prints `configured: false`.
+
 ## Scheduled stage-output placement
 
 `tessera storage placement-run` copies succeeded stage outputs to the `artifact_large` profile
@@ -162,6 +206,10 @@ in one bounded run. It adds to `place-stage-outputs`:
 
 - **Unconfigured is a no-op.** Without an `artifact_large` placement it prints
   `configured: false` and exits 0. It makes no request, reads no secret and writes no file.
+- **A preflight first.** A real bucket needs a recorded passing preflight for its current
+  settings (see [Checking a real bucket](#checking-a-real-bucket)). Without one the run is
+  `stopped` with `preflight_required`, before any request. This also applies to
+  `place-stage-outputs`, and to a bucket that already holds placed outputs.
 - **Bounded.** At most `--max-batches` (default 20) batches of `--limit` (default 50) attempts,
   and no new batch after 30 minutes.
 - **It continues.** The cursor is saved after every batch in `<state>/storage-placement/`, one
@@ -172,8 +220,14 @@ in one bounded run. It adds to `place-stage-outputs`:
   resumed at the output that stopped it. When the same output stops three runs in a row, the
   third one moves the cursor past it and records `skipped_after_stops: 1`; it still exits 1. The
   next run continues with the outputs behind it, and the skipped output is tried again after the
-  index wraps. A busy database (`busy`) or a provider that does not confirm size and sha256
-  (`unconfirmed`) is not about one output: those stops do not count and never skip anything.
+  index wraps. A busy database (`busy`), a missing preflight or a provider that does not confirm
+  size and sha256 (`unconfirmed`) is not about one output: those stops do not count and never
+  skip anything.
+- **Interrupted uploads continue.** An open upload without progress for 15 minutes is continued
+  from its recorded parts. Each batch first settles this profile's stage-output uploads that are
+  stale (six hours) or were aborted without confirmation; the receipt counts them in `settled`.
+- **Held outputs are not scanned.** Outputs whose recorded labels are licensed can never become
+  placeable, because labels are add-only. They are only counted (`held_excluded`).
 - **One at a time.** A second run, or a run during offline maintenance, is `skipped`
   (`run_busy`, `maintenance_busy`) and exits 0. A restored state directory is skipped too
   (`held_restore`): a held copy must not write to the live instance's bucket.
@@ -188,19 +242,29 @@ in one bounded run. It adds to `place-stage-outputs`:
 | --- | --- | --- |
 | `complete` | 0 | no failing outcome |
 | `skipped` | 0 | `run_busy`, `maintenance_busy` or `held_restore` |
-| `failed` | 1 | a failing outcome (`failing_outcomes`), or the configuration, database, state directory or receipt was unusable |
-| `stopped` | 1 | a transport or server error, an unconfirmed publish or a busy database ended the run; the next one starts at the same output, or behind it when `skipped_after_stops` is 1 |
+| `failed` | 1 | a failing outcome (`failing_outcomes`), a starved run (`starved`), or the configuration, database, state directory or receipt was unusable |
+| `stopped` | 1 | a transport or server error, an unconfirmed publish, a busy database or a missing preflight ended the run; the next one starts at the same output, or behind it when `skipped_after_stops` is 1 |
 
 `complete` does not mean that everything was placed: a run that continues behind a skipped
-output does not see that output. Check `counts`: `in_progress` is an upload
-an earlier run left open (it is settled after about six hours), and `refused` and `held_local`
-outputs stay local. `starved: true` means that the run hit the scan cap and attempted nothing,
-for example behind a long stretch of licensed outputs; the cursor still moved, so the next run
-looks further.
+output does not see that output. Check `counts`: `in_progress` is an upload that another run may
+still be sending, and `refused` and `held_local` outputs stay local. `in_progress_aged` is an
+upload still unfinished six hours after it was reserved; it fails the run. `starved: true` means
+that the run hit the scan cap (20 rows per attempt allowed), attempted nothing and left rows
+unscanned, for example
+behind a long stretch of missing outputs or outputs without a label row. The cursor still moved,
+so the next run looks further.
 
-**Known limit: large outputs are not placed.** An output uploaded in chunks keeps its bytes in
-the chunk store, not in `artifacts.content`. Placement reads only the latter, so it reports such
-an output as `local_corrupt` although nothing is damaged, and every run that meets one exits 1.
+`place-stage-outputs` saves no cursor: without `--cursor` every run starts at the oldest output.
+Only outputs that recorded labels hold for good are left out of its scan. Others that cannot be
+placed, such as outputs held by lineage or by a missing label row, or `local_missing` ones, are
+scanned again each time. Enough of them at the front of the index (20 times `--limit`) starve
+every repeated run. Continue with `--cursor` and the reported `next_cursor`, or use
+`placement-run`.
+
+**Large outputs.** An output uploaded in chunks keeps its bytes in the chunk store and an empty
+`artifacts.content`. Its chunks and its whole digest are checked before anything is sent, then
+it is streamed one chunk at a time, checked again, as a multipart upload. A damaged, missing or
+misplaced chunk is `local_corrupt`.
 
 The example units are `tessera-stage-output-placement.service` and `.timer` in
 `deploy/systemd/` in the source tree: hourly, not enabled by default, not part of
@@ -211,8 +275,8 @@ The example units are `tessera-stage-output-placement.service` and `.timer` in
 placed reference makes every new backup format 3. A retention release that cannot read that
 format does not count those backups as restorable. The same applies to placing by hand.
 
-Placement does not free disk: `artifacts.content` keeps every byte. Eviction is a design only
-([ADR 0351](decisions/0351-local-byte-eviction-and-one-storage-path.md)).
+Placement does not free disk: `artifacts.content` and the chunk store keep every byte. Eviction
+is a design only ([ADR 0351](decisions/0351-local-byte-eviction-and-one-storage-path.md)).
 
 ## After a restore
 
@@ -227,8 +291,9 @@ alert stays. The alert reads the database only, and a database without the table
 ## Checking a real bucket
 
 `tessera storage preflight` is the only command that probes a bucket on purpose. It is never
-run by `deploy-check`, a timer, the default tests or CI. Run it once before the first
-placement, and again after changing a bucket, token or endpoint:
+run by `deploy-check`, a timer, the default tests or CI. Stage-output placement needs a passing
+run on record, so run it before the first placement, and again after changing a bucket, token
+or endpoint:
 
 1. Get the owner's approval for the account, the bucket and its cost. Use a private bucket and a
    token limited to that bucket with object read, write and delete.
@@ -236,12 +301,24 @@ placement, and again after changing a bucket, token or endpoint:
    `tessera storage backends` and `tessera deploy-check`.
 3. Run `tessera storage preflight --state-dir STATE --profile ID`. Add `--presign` only to test
    presigned URLs too.
-4. Exit 0 and `"ok": true` mean that every step passed. Otherwise `failed_step` and its `code`
-   name the first failure. Check that `canary_removed` is `true`. If it is `false`, delete
-   what is left under `<prefix>/v1/_preflight/` in that bucket by hand.
+4. Exit 0, `"ok": true` and `"recorded": true` mean that every step passed. Otherwise
+   `failed_step` and its `code` name the first failure. Check that `canary_removed` is `true`.
+   If it is `false`, delete what is left under `<prefix>/v1/_preflight/` in that bucket by hand.
 
-The probe is bounded: one synthetic 1 KiB random object, no research data, no retries and at
-most 12 requests for an R2 profile (two more on other providers). It attempts to delete the
+The record is `<state>/storage-preflight/<hash>.json` (0600). It holds the profile id, the time,
+the steps and a digest of the profile's settings, so any change to the profile needs a new run.
+A failed run removes it. It cannot see a new secret stored under the same credential name: run
+the preflight again after rotating a token. The dated-data classes of `platform.artifacts` do
+not check the record yet.
+
+The steps are a small object (create-only write, HEAD, hashed read, ranged read, listing,
+refused overwrite, delete) and a two-part multipart upload (HEAD, hashed read, delete). On a
+versioned bucket the report says `versions_retained: true`: the deletes only wrote markers and
+the canaries' bytes stay until a lifecycle rule removes them.
+
+The probe is bounded: a 1 KiB and a 5 MiB + 1 KiB synthetic random object, no research data, no
+retries and at most 22 requests for an R2 profile (two more on other providers), plus one or two
+to clean up after a failure. It attempts to delete each
 canary whatever step failed. The report names no host, bucket, key, credential or URL. On R2,
 `public` is `null`: the S3 API cannot show that the bucket is private, so check public access
 in the provider's console. No run against a real bucket is recorded in this repository yet.

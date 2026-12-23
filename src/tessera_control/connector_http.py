@@ -9,6 +9,8 @@ a request may go out and whether it goes out again:
 * ``send_with_retry`` repeats a request after a transport error or a retryable status, at most
   ``RetryPolicy.max_retries`` times and within ``max_total_wait_seconds`` of waiting.
 * ``parse_retry_after`` reads both forms of the header: seconds and an HTTP date.
+* ``send_capped`` sends one request and reads its body in chunks under a running byte cap, so
+  an oversized response is dropped part way and never held whole.
 
 Nothing here logs or builds a message, so a URL or header that carries a secret cannot leak
 from it. The last ``httpx`` error is re-raised as it is; it can carry the URL, so an adapter
@@ -22,10 +24,11 @@ import random
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from typing import Any, TypeVar
 
 import httpx
 
@@ -145,8 +148,85 @@ class RetryPolicy:
         return min(max(backoff, retry_after or 0.0), self.max_delay_seconds)
 
 
+class ResponseTooLarge(RuntimeError):  # noqa: N818 - names the condition
+    """A response body passed its byte cap. Fixed text: no URL and no content."""
+
+    def __init__(self, max_bytes: int):
+        super().__init__(f"the response is larger than {max_bytes} bytes")
+        self.max_bytes = max_bytes
+
+
+def _declared_over(response: httpx.Response, max_bytes: int) -> bool:
+    text = (response.headers.get("Content-Length") or "").strip()
+    if not (text.isascii() and text.isdigit()):
+        return False  # absent or unreadable: the running count decides
+    text = text.lstrip("0")
+    return len(text) > 18 or int(text or "0") > max_bytes
+
+
+def iter_capped(response: httpx.Response, max_bytes: int) -> Iterator[bytes]:
+    """The decoded body of a streamed ``response`` in chunks, at most ``max_bytes`` in total.
+
+    Raises ``ResponseTooLarge`` before the first read when ``Content-Length`` already says so,
+    otherwise as soon as the running count passes the cap; that chunk is not yielded. The count
+    is of decoded bytes, so a compressed body cannot expand past the cap unnoticed."""
+    if _declared_over(response, max_bytes):
+        raise ResponseTooLarge(max_bytes)
+    total = 0
+    for chunk in response.iter_bytes():
+        total += len(chunk)
+        if total > max_bytes:
+            raise ResponseTooLarge(max_bytes)
+        yield chunk
+
+
+def read_capped(response: httpx.Response, max_bytes: int) -> bytes:
+    """The whole body of a streamed ``response``, or ``ResponseTooLarge`` (``iter_capped``)."""
+    return b"".join(iter_capped(response, max_bytes))
+
+
+@dataclass(frozen=True)
+class CappedResponse:
+    """What an adapter needs of one response whose body was read under a byte cap.
+
+    ``content`` raises ``ResponseTooLarge`` when the body passed the cap. The error waits there,
+    not in ``send_capped``, so the response still counts as one the vendor sent."""
+
+    status_code: int
+    headers: httpx.Headers = field(repr=False)
+    max_bytes: int
+    body: bytes | None = field(repr=False)  # None: over the cap
+
+    @property
+    def content(self) -> bytes:
+        if self.body is None:
+            raise ResponseTooLarge(self.max_bytes)
+        return self.body
+
+
+def send_capped(
+    client: httpx.Client, method: str, url: Any, *, max_bytes: int, **options: Any
+) -> CappedResponse:
+    """Send one request and read a 200 body under ``max_bytes``; ``options`` go to ``httpx``.
+
+    The body of any other status is not read (``content`` is empty): adapters answer those with
+    fixed text. A transport error while reading is raised as it is, so ``send_with_retry``
+    repeats the request."""
+    with client.stream(method, url, **options) as response:
+        body: bytes | None = b""
+        if response.status_code == 200:
+            try:
+                body = read_capped(response, max_bytes)
+            except ResponseTooLarge:
+                body = None
+        return CappedResponse(response.status_code, response.headers, max_bytes, body)
+
+
+ResponseT = TypeVar("ResponseT", httpx.Response, CappedResponse)
+
+
 def send_with_retry(
-    send: Callable[[], httpx.Response],
+    send: Callable[[], ResponseT],
     *,
     host: str,
     limiter: HostRateLimiter,
@@ -156,7 +236,7 @@ def send_with_retry(
     now: Callable[[], datetime] = _utc_now,
     draw: Callable[[], float] = random.random,
     on_response: Callable[[], None] | None = None,
-) -> httpx.Response:
+) -> ResponseT:
     """Call ``send`` with spacing, again after a transport error or a retryable status.
 
     Returns the last response whatever its status, or raises the last ``httpx.TransportError``
@@ -196,9 +276,14 @@ __all__ = [
     "PROCESS_LIMITER",
     "RETRYABLE_STATUS",
     "RETRY_AFTER_CAP_SECONDS",
+    "CappedResponse",
     "HostRateLimiter",
+    "ResponseTooLarge",
     "RetryPolicy",
+    "iter_capped",
     "limiter_for",
     "parse_retry_after",
+    "read_capped",
+    "send_capped",
     "send_with_retry",
 ]

@@ -17,6 +17,10 @@ from .workers import HEARTBEAT_MAX_AGE
 
 _LOG = logging.getLogger(__name__)
 BACKUP_STALE_AFTER = timedelta(hours=24)
+# A refused disk-pressure prune is critical from this many refusals in a row (one receipt folds
+# the repeats of 24 hours). The variable overrides it; an unusable value means the default.
+PRESSURE_REPEATS_ENV = "TESSERA_DISK_PRESSURE_CRITICAL_REPEATS"
+DEFAULT_PRESSURE_REPEATS = 6
 
 
 def _held_source_is_safe(state_dir: Path) -> bool:
@@ -203,6 +207,43 @@ def _held_backup_health(state_dir: Path) -> sqlite3.Row | None:
         connection.close()
 
 
+def _pressure_critical_repeats() -> int:
+    raw = os.environ.get(PRESSURE_REPEATS_ENV, "").strip()
+    if raw.isascii() and raw.isdigit() and len(raw) <= 6 and int(raw) >= 1:
+        return int(raw)
+    return DEFAULT_PRESSURE_REPEATS
+
+
+def _count(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _pressure_refused_alert(state_dir: Path, pressure: dict[str, Any]) -> dict[str, str]:
+    """``disk_pressure_prune_refused``: a warning, or critical (with a ``reason``) when free space
+    on the backup filesystem is below ``disk_warn_free_bytes`` or the refusal keeps repeating.
+    Free space is measured now; the receipt's own figure is used only when that fails."""
+    from . import disk_guard
+    from .storage_retention import free_space_reader, load_policy
+
+    try:
+        policy = load_policy(state_dir)
+    except Exception:
+        policy = None
+    warn_below = disk_guard.thresholds_from(policy).warn_free_bytes
+    free = _count(pressure.get("free_bytes"))
+    if policy is not None and policy.backup_root:
+        try:
+            free = free_space_reader(policy)()
+        except Exception:
+            _LOG.warning("Backup filesystem free space could not be read.", exc_info=True)
+    alert = {"code": "disk_pressure_prune_refused", "severity": "warning"}
+    if free is not None and free < warn_below:
+        return {**alert, "severity": "critical", "reason": "free_space_below_warn"}
+    if (_count(pressure.get("repeat_count")) or 0) >= _pressure_critical_repeats():
+        return {**alert, "severity": "critical", "reason": "repeated_refusals"}
+    return alert
+
+
 def _scheduled_backup_health(
     state_dir: Path, now: datetime
 ) -> tuple[dict[str, Any], list[dict[str, str]], bool]:
@@ -235,7 +276,7 @@ def _scheduled_backup_health(
             pass  # a stale receipt from before the knob was turned off raises nothing
         elif pressure.get("status") == "refused":
             # Free space is below the policy threshold and the platform did not prune (ADR 0289).
-            alerts.append({"code": "disk_pressure_prune_refused", "severity": "warning"})
+            alerts.append(_pressure_refused_alert(state_dir, pressure))
         elif pressure.get("status") == "failed":
             alerts.append({"code": "disk_pressure_prune_failed", "severity": "warning"})
         explains_stale = False
@@ -518,10 +559,16 @@ class OperatorObservabilityStore(Store):
                 # ADR 0312: Salad launches are held (fail closed, nothing consumed) until
                 # control restarts on the changed file(s) or the change is undone.
                 alerts.append({"code": "operator_config_stale", "severity": "warning"})
-            from . import guardian_health
+            from . import guardian_health, service_liveness
 
+            services = service_liveness.liveness(self.database_path.parent)
             guardian = guardian_health.guardian_status(self.database_path.parent)
-            alerts.extend(guardian_health.alerts(guardian))
+            alerts.extend(
+                guardian_health.alerts(
+                    guardian, warn_unconfigured=not services.get("guardian_not_deployed")
+                )
+            )
+            alerts.extend(service_liveness.alerts(services))
             from . import attempt_ledger_alerts
 
             # Platform patch 3: a completion the attempt ledger refused stays an alert until
@@ -536,6 +583,10 @@ class OperatorObservabilityStore(Store):
                 "projection_at": utc_now(),
                 "alerts": alerts,
                 "guardian": guardian,
+                # Present only once the operator wrote service-health.json.
+                **(
+                    {} if services["status"] == "not_configured" else {"service_liveness": services}
+                ),
                 "operator_config": operator_config,
                 "credentials": credentials,
                 "worker_enrollments": worker_enrollments,

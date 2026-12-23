@@ -1,0 +1,38 @@
+# Example unit; every path is a generic placeholder (see docs/operations/health-and-alerts.md).
+# Off by default: started only by tessera-alert-delivery.timer, which nothing enables; skipped
+# without the config file; and it sends nothing until that file says "enabled": true.
+# It reads GET /operator/health from the local control service and sends new, worsened and
+# cleared alerts to the operator's webhook or command. Control itself makes no outgoing call.
+# Contains no secret: the owner header is an owner-only file passed with LoadCredential=, and the
+# config names the webhook address by reference: a private file, or a variable set in the optional
+# root-only file /etc/tessera/alert-delivery.env.
+[Unit]
+Description=Tessera: deliver new and cleared health alerts once
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/tessera/alert-delivery.json
+
+[Service]
+Type=oneshot
+User=tessera
+Group=tessera
+UMask=0077
+StateDirectory=tessera/alert-delivery
+StateDirectoryMode=0700
+EnvironmentFile=-/etc/tessera/alert-delivery.env
+LoadCredential=owner-header:/etc/tessera/credentials/owner.header
+ExecStart=/opt/tessera/.venv/bin/python -m tessera_control.alert_delivery --config /etc/tessera/alert-delivery.json --owner-header %d/owner-header
+TimeoutStartSec=120
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

@@ -1,0 +1,26 @@
+# Started only by the optional self-heal.conf drop-in (see self-heal.conf.example); no [Install].
+# Runs as root, because it may restart a system service. The program holds the list of services it
+# may touch and always refuses the Salad guardian and executor.
+[Unit]
+Description=Tessera: reset the failed-probe count of %i
+
+[Service]
+Type=oneshot
+UMask=0077
+StateDirectory=tessera-probe-restart
+StateDirectoryMode=0700
+EnvironmentFile=-/etc/tessera/probe-restart.env
+ExecStart=/usr/bin/python3 -I /opt/tessera/deploy/systemd/tessera-probe-restart passed %i
+TimeoutStartSec=180
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX

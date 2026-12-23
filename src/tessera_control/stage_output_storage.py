@@ -1,20 +1,28 @@
 """Stage outputs placed on a storage backend as an additional verified copy (``artifact_large``).
 
 A succeeded campaign stage attempt indexes its outputs in ``campaign_stage_io``
-(``direction='output'``); the bytes stay in ``artifacts.content``. When the operator places
+(``direction='output'``); the bytes stay in ``artifacts.content``, or in the chunk store
+(``snapshot_chunks``) for a large output, which keeps an empty ``content``. When the operator places
 ``artifact_large`` on a private bucket profile (``storage-backends.json``), this module copies
 each output there through the platform publisher and reads it back hashed:
 
 1. **Configured?** No file, or no ``artifact_large`` placement: ``configured: false``, no
-   backend is opened, no secret is read, nothing touches the network.
+   backend is opened, no secret is read, nothing touches the network. A real bucket also needs
+   a recorded passing preflight (``storage_preflight``) for its current settings; without one
+   the run stops as ``preflight_required`` before any request.
+   Then stale uploads of earlier stage-output publishes are settled.
 2. **Discover** (read-only, scoped to the organization and project in the query): output rows
-   of succeeded attempts with no ``active`` reference at the requested verify level.
+   of succeeded attempts with no ``active`` reference at the requested verify level. With
+   ``skip_terminal_held``, rows whose recorded labels are licensed are left out in SQL and
+   only counted (``held_excluded``): recorded labels are add-only, so they stay held.
 3. **Classify** (G1): the recorded output labels united with the stage's licensed input
    labels through lineage. A licensed label, a missing label row or an unreadable lineage
    (``unknown-lineage``) holds the output local (``held_local``): licensed stage outputs have
    no remote lane.
 4. **Local bytes**: manifest entry, artifact row and content must match the index row's
    sha256 and size (``local_missing`` / ``local_corrupt`` otherwise; nothing is uploaded).
+   Chunked bytes are checked chunk by chunk and as a whole first, then streamed one chunk at
+   a time and checked again as they are sent.
 5. **Publish** through ``StoragePublisher`` with ``stage_output_admission`` (G2, run inside
    the reservation transaction): digest-addressed (``logical_name`` is the sha256), under an
    opaque key, ``private_derived``, no licence label. No campaign, stage or file name reaches
@@ -22,6 +30,10 @@ each output there through the platform publisher and reads it back hashed:
 6. **Read back** (``verify='sha256'``, the default): a full hashed GET; success records
    ``verify_level='sha256'`` (``verified``), an integrity failure marks the reference
    ``degraded`` (``readback_failed``).
+
+An upload an earlier run left open is continued after ``RESUME_LEASE_SECONDS`` without
+progress; until then it is ``in_progress``, and ``in_progress_aged`` (failing) once the publish
+is older than ``AGED_IN_PROGRESS_SECONDS``.
 
 One attempt per output per run; the run stops for the profile at the first transport or
 server error (no retry loop). Reports carry outcome, reference id, sha256 and the backend
@@ -35,8 +47,11 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -51,7 +66,7 @@ from .storage_backends import (
     load_backends_config,
 )
 from .storage_refs import StorageRef, StorageRefError
-from .store import DATABASE_NAME, LOCAL_ORG_ID, _connect
+from .store import DATABASE_NAME, LOCAL_ORG_ID, StoreError, _connect, _parse_utc
 
 SCOPE_PREFIX = "stage-output:"
 MAX_SCOPE = 300
@@ -65,6 +80,8 @@ OUTCOMES = (
     "local_missing",
     "local_corrupt",
     "in_progress",
+    # The publish in the way was reserved long ago and still has not ended: not a running upload.
+    "in_progress_aged",
     "refused",
     "readback_failed",
     "failed",
@@ -74,7 +91,13 @@ OUTCOMES = (
     "placed_licensed_violation",
 )
 FAILING_OUTCOMES = frozenset(
-    {"failed", "readback_failed", "local_corrupt", "placed_licensed_violation"}
+    {
+        "failed",
+        "in_progress_aged",
+        "local_corrupt",
+        "placed_licensed_violation",
+        "readback_failed",
+    }
 )
 STATUSES = (
     "local_only",
@@ -92,6 +115,14 @@ MAX_VIOLATIONS = MAX_LIMIT
 #: Placed outputs read per query while looking for violations (a page size, not a cap).
 VIOLATION_PAGE = 1000
 LICENSED_LOCAL_ONLY = "stage_output_licensed_local_only"
+#: An open upload without progress for this long is taken over (each sent part is progress).
+RESUME_LEASE_SECONDS = 15 * 60
+#: A publish still unfinished this long after its reservation fails the run.
+AGED_IN_PROGRESS_SECONDS = 6 * 3600
+#: ``stopped.error_kind`` when a real bucket has no recorded passing preflight.
+PREFLIGHT_REQUIRED = "preflight_required"
+#: ``<created_at>|<campaign_stage_io id>``: a position in the output index.
+CURSOR = re.compile(r"^[0-9TZ:.+-]{1,64}\|[A-Za-z0-9_.:-]{1,200}$")
 
 
 class StageOutputRefused(StorageRefError):
@@ -236,10 +267,24 @@ def _database(state_dir: Path) -> Path | None:
     return path if path.is_file() else None
 
 
+def _terminal_held(labels_json: str | None) -> int:
+    """1 when recorded output labels include a licensed one. ``campaign_output_license_labels``
+    is add-only (enforced by trigger), so such a stage can never become placeable. Anything
+    unclear is 0: the row is then scanned and classified as usual."""
+    try:
+        labels = json.loads(labels_json or "[]")
+    except ValueError:
+        return 0
+    if not isinstance(labels, list):
+        return 0
+    return int(any(isinstance(label, str) and is_licensed_label(label) for label in labels))
+
+
 def _connection(state_dir: Path) -> sqlite3.Connection:
     connection = _connect(Path(state_dir) / DATABASE_NAME)
     connection.row_factory = sqlite3.Row
     connection.create_function("tessera_stage_scope", 2, stage_scope, deterministic=True)
+    connection.create_function("tessera_terminal_held", 1, _terminal_held, deterministic=True)
     return connection
 
 
@@ -247,18 +292,24 @@ def _cursor_of(row: sqlite3.Row) -> str:
     return f"{row['created_at']}|{row['id']}"
 
 
-def _discover(
-    connection: sqlite3.Connection,
+#: The stage's recorded labels hold it for good (see ``_terminal_held``).
+_TERMINAL_HELD = """EXISTS (SELECT 1 FROM campaign_output_license_labels l
+    WHERE l.campaign_id = io.campaign_id AND l.stage_key = io.stage_key
+    AND l.org_id = io.org_id AND l.project_id = io.project_id
+    AND tessera_terminal_held(l.labels_json))"""
+
+
+def _unplaced(
     *,
     org_id: str,
     project_id: str | None,
     campaign_id: str | None,
     profile_id: str | None,
     levels: Iterable[str],
-    limit: int,
-    cursor: str | None,
-) -> list[sqlite3.Row]:
-    query = """SELECT io.* FROM campaign_stage_io io
+) -> tuple[str, list[Any]]:
+    """``FROM .. WHERE`` for the outputs of succeeded attempts in scope and, with a profile,
+    without an active reference on it at one of ``levels``."""
+    query = """ FROM campaign_stage_io io
         JOIN campaign_stage_attempts a ON a.id = io.attempt_id
         WHERE io.direction='output' AND a.status='succeeded' AND io.org_id=?"""
     params: list[Any] = [org_id]
@@ -268,11 +319,8 @@ def _discover(
     if campaign_id is not None:
         query += " AND io.campaign_id=?"
         params.append(campaign_id)
-    if cursor:
-        created, _, row_id = cursor.partition("|")
-        query += " AND (io.created_at > ? OR (io.created_at = ? AND io.id > ?))"
-        params += [created, created, row_id]
     if profile_id is not None:
+        levels = tuple(levels)
         marks = ",".join("?" for _ in levels)
         query += f""" AND NOT EXISTS (SELECT 1 FROM storage_object_refs r
             WHERE r.org_id = io.org_id AND r.project_id = io.project_id
@@ -280,14 +328,103 @@ def _discover(
             AND r.logical_name = io.sha256 AND r.sha256 = io.sha256 AND r.size = io.size_bytes
             AND r.profile_id = ? AND r.state = 'active' AND r.verify_level IN ({marks}))"""
         params += [profile_id, *levels]
-    query += " ORDER BY io.created_at, io.id LIMIT ?"
-    params.append(limit)
-    return connection.execute(query, params).fetchall()
+    return query, params
 
 
-def _local_bytes(connection: sqlite3.Connection, row: sqlite3.Row) -> tuple[str, Any]:
-    """``("ok", (artifact_id, content))``, ``("local_missing", None)`` or
-    ``("local_corrupt", None)``: the manifest entry and artifact must match the index row."""
+def _discover(
+    connection: sqlite3.Connection,
+    *,
+    limit: int,
+    cursor: str | None,
+    skip_terminal_held: bool = False,
+    **scope: Any,
+) -> list[sqlite3.Row]:
+    query, params = _unplaced(**scope)
+    if skip_terminal_held:
+        query += f" AND NOT {_TERMINAL_HELD}"
+    if cursor:
+        created, _, row_id = cursor.partition("|")
+        query += " AND (io.created_at > ? OR (io.created_at = ? AND io.id > ?))"
+        params += [created, created, row_id]
+    query = f"SELECT io.*{query} ORDER BY io.created_at, io.id LIMIT ?"
+    return connection.execute(query, [*params, limit]).fetchall()
+
+
+def _count_terminal_held(connection: sqlite3.Connection, **scope: Any) -> int:
+    query, params = _unplaced(**scope)
+    return connection.execute(f"SELECT COUNT(*){query} AND {_TERMINAL_HELD}", params).fetchone()[0]
+
+
+class LocalBytesCorrupt(Exception):
+    """Stored chunks stopped matching while they were being sent. Not a backend error: the
+    publisher aborts the upload, and the output reads as ``local_corrupt``."""
+
+
+class _ChunkReader(io.RawIOBase):
+    """A chunked artifact as a sequential stream. Holds one chunk at a time; each is checked
+    against its size, position and sha256 before any of its bytes are handed out."""
+
+    def __init__(self, connection: sqlite3.Connection, artifact_id: str, relative_path: str):
+        super().__init__()
+        self._connection, self._artifact_id, self._path = connection, artifact_id, relative_path
+        self._last = connection.execute(
+            "SELECT MAX(seq) FROM snapshot_chunks WHERE owner_id=?", (artifact_id,)
+        ).fetchone()[0]
+        self._seq = self._offset = 0
+        self._pending = memoryview(b"")
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        from .snapshot_chunks import read_chunk
+
+        if not self._pending:
+            if self._last is None or self._seq > self._last:
+                return 0
+            try:
+                meta, content = read_chunk(self._connection, self._artifact_id, self._seq)
+            except StoreError:
+                raise LocalBytesCorrupt("a stored chunk is missing or does not match") from None
+            if meta["relative_path"] != self._path or meta["offset"] != self._offset:
+                raise LocalBytesCorrupt("a stored chunk is out of place")
+            self._seq += 1
+            self._offset += len(content)
+            self._pending = memoryview(content)
+        count = min(len(buffer), len(self._pending))
+        buffer[:count] = self._pending[:count]
+        self._pending = self._pending[count:]
+        return count
+
+
+@dataclass(frozen=True)
+class _LocalCopy:
+    """Verified local bytes. ``open`` gives a fresh stream from the first byte."""
+
+    artifact_id: str
+    open: Callable[[], BinaryIO]
+
+
+def _chunked_copy(
+    connection: sqlite3.Connection, artifact: sqlite3.Row, row: sqlite3.Row
+) -> _LocalCopy | None:
+    """The chunk store's copy of a large output, or None when it does not hash to the index
+    row: the chunk layout, every chunk and the whole are checked, one chunk in memory."""
+    from .large_artifacts import verify_artifact_bytes
+
+    artifact_id, path = artifact["id"], artifact["relative_path"]
+    if artifact["size"] != row["size_bytes"] or artifact["sha256"] != row["sha256"]:
+        return None
+    try:
+        verify_artifact_bytes(connection, artifact_id, path, row["size_bytes"], row["sha256"])
+    except StoreError:
+        return None
+    return _LocalCopy(artifact_id, lambda: _ChunkReader(connection, artifact_id, path))
+
+
+def _local_bytes(connection: sqlite3.Connection, row: sqlite3.Row) -> tuple[str, _LocalCopy | None]:
+    """``("ok", copy)``, ``("local_missing", None)`` or ``("local_corrupt", None)``: the
+    manifest entry and the artifact's inline or chunked bytes must match the index row."""
     if not row["manifest_id"] or not row["path"]:
         return "local_missing", None
     manifest = connection.execute(
@@ -307,19 +444,23 @@ def _local_bytes(connection: sqlite3.Connection, row: sqlite3.Row) -> tuple[str,
     if entry is None or not isinstance(entry.get("id"), str):
         return "local_missing", None
     artifact = connection.execute(
-        "SELECT id, sha256, size, content FROM artifacts WHERE id=? AND project_id=?",
+        "SELECT id, relative_path, sha256, size, content FROM artifacts "
+        "WHERE id=? AND project_id=?",
         (entry["id"], row["project_id"]),
     ).fetchone()
     if artifact is None or artifact["content"] is None:
         return "local_missing", None
     content = bytes(artifact["content"])
+    if not content and row["size_bytes"]:  # a large artifact: its bytes are in the chunk store
+        copy = _chunked_copy(connection, artifact, row)
+        return ("local_corrupt", None) if copy is None else ("ok", copy)
     if (
         len(content) != row["size_bytes"]
         or hashlib.sha256(content).hexdigest() != row["sha256"]
         or artifact["sha256"] != row["sha256"]
     ):
         return "local_corrupt", None
-    return "ok", (artifact["id"], content)
+    return "ok", _LocalCopy(artifact["id"], lambda: io.BytesIO(content))
 
 
 # -- placement ---------------------------------------------------------------------------------
@@ -373,14 +514,25 @@ def place_stage_outputs(
     registry: BackendRegistry | None = None,
     dry_run: bool = False,
     cursor: str | None = None,
+    skip_terminal_held: bool = False,
+    require_preflight: bool | None = None,
 ) -> dict[str, Any]:
     """Place up to ``limit`` stage outputs (see the module docstring). Unconfigured is
     ``{"configured": False, "outcomes": []}`` with no backend opened. ``cursor`` continues
     after the last row a previous batch looked at (``next_cursor``). When a row stopped the
     batch, ``next_cursor`` is before that row and ``stopped_cursor`` is the row itself.
     ``violations_truncated`` (``True``) is present only when more than ``MAX_VIOLATIONS``
-    violations exist than are listed."""
+    violations exist than are listed. So are ``starved`` (the scan cap was reached with
+    nothing attempted and rows left behind it: ``report_failed``), ``settled``
+    (earlier uploads resolved first) and ``preflight_required`` (a dry run where a real one
+    would stop).
+
+    ``skip_terminal_held`` (the operator commands set it) leaves outputs that recorded labels
+    hold for good out of the scan and reports their number as ``held_excluded``.
+    ``require_preflight`` None asks for a recorded passing preflight unless the registry
+    points at a stand-in, which a configuration file cannot select."""
     from .licensed_admission import LicensedAdmissionRefused
+    from .storage_preflight import preflight_recorded, targets_stand_in
     from .storage_publish import StoragePublisher
 
     if verify not in VERIFY_LEVELS:
@@ -407,15 +559,38 @@ def place_stage_outputs(
     if _database(state) is None:
         report["counts"] = {}
         return report
+    registry = registry or BackendRegistry(state, config)
+    if require_preflight is None:
+        require_preflight = not targets_stand_in(registry, profile_id)
+    if require_preflight and not preflight_recorded(registry, profile_id):
+        if not dry_run:
+            report["stopped"] = {"profile_id": profile_id, "error_kind": PREFLIGHT_REQUIRED}
+            report["counts"] = {}
+            return report
+        report[PREFLIGHT_REQUIRED] = True
     publisher = None
     if not dry_run:
-        registry = registry or BackendRegistry(state, config)
         publisher = StoragePublisher(
             state, registry, admission=stage_output_admission(state, config), tenant_id=org_id
         )
     connection = _connection(state)  # autocommit reads; the publisher writes on its own
     try:
         try:
+            if publisher is not None:
+                settled = publisher.settle_stale_uploads(
+                    profile_id=profile_id, org_id=org_id, retention_class=STAGE_OUTPUT_CLASS
+                )
+                if settled:
+                    report["settled"] = settled
+            if skip_terminal_held:
+                report["held_excluded"] = _count_terminal_held(
+                    connection,
+                    org_id=org_id,
+                    project_id=project_id,
+                    campaign_id=campaign_id,
+                    profile_id=profile_id,
+                    levels=levels,
+                )
             _place_batch(
                 connection,
                 publisher,
@@ -428,6 +603,7 @@ def place_stage_outputs(
                 verify=verify,
                 limit=limit,
                 cursor=cursor,
+                skip_terminal_held=skip_terminal_held,
                 licensed_refused=LicensedAdmissionRefused,
             )
             violations, truncated = _licensed_violations(
@@ -459,6 +635,7 @@ def _place_batch(
     verify: str,
     limit: int,
     cursor: str | None,
+    skip_terminal_held: bool,
     licensed_refused,
 ) -> None:
     """Scan from ``cursor`` until ``limit`` outputs were attempted (or would be, in a dry run),
@@ -479,6 +656,7 @@ def _place_batch(
             levels=levels,
             limit=min(limit, scan_cap - report["scanned"]),
             cursor=previous,
+            skip_terminal_held=skip_terminal_held,
         )
         for index, row in enumerate(rows):
             report["scanned"] += 1
@@ -519,6 +697,23 @@ def _place_batch(
                 break
         if attempts >= limit or report["scanned"] >= scan_cap:
             report["next_cursor"] = previous if rows else None
+            if not attempts:
+                # Starved only when rows remain behind the scanned ones: the index may end
+                # exactly at the cap, and then nothing was left unlooked at.
+                if _discover(
+                    connection,
+                    org_id=org_id,
+                    project_id=project_id,
+                    campaign_id=campaign_id,
+                    profile_id=profile_id,
+                    levels=levels,
+                    limit=1,
+                    cursor=previous,
+                    skip_terminal_held=skip_terminal_held,
+                ):
+                    report["starved"] = True
+                else:
+                    report["next_cursor"] = None
             return
         if len(rows) < min(limit, scan_cap):
             return  # the index is exhausted
@@ -590,8 +785,22 @@ def _licensed_violations(
     return found, False
 
 
-def _place_one(publisher, row, local, profile_id, verify, report, licensed_refused):
-    artifact_id, content = local
+def _aged(reserved_at: str | None) -> bool:
+    if reserved_at is None:
+        return False
+    age = (datetime.now(UTC) - _parse_utc(reserved_at)).total_seconds()
+    return age >= AGED_IN_PROGRESS_SECONDS
+
+
+def _place_one(
+    publisher,
+    row: sqlite3.Row,
+    local: _LocalCopy,
+    profile_id: str,
+    verify: str,
+    report: dict[str, Any],
+    licensed_refused: type[Exception],
+) -> dict[str, Any]:
     scope = stage_scope(row["campaign_id"], row["stage_key"])
     existing = _live_ref(publisher, scope, row, profile_id)
     try:
@@ -599,7 +808,7 @@ def _place_one(publisher, row, local, profile_id, verify, report, licensed_refus
             ref, outcome = existing, "already_placed"
         else:
             ref = publisher.publish(
-                io.BytesIO(content),
+                local.open(),
                 sha256=row["sha256"],
                 size=row["size_bytes"],
                 project_id=row["project_id"],
@@ -610,9 +819,12 @@ def _place_one(publisher, row, local, profile_id, verify, report, licensed_refus
                 data_class=OUTPUT_DATA_CLASS,
                 licence_label=None,
                 profile_id=profile_id,
-                artifact_id=artifact_id,
+                artifact_id=local.artifact_id,
+                resume_after=RESUME_LEASE_SECONDS,
             )
             outcome = "placed"
+    except LocalBytesCorrupt:
+        return _outcome(row, "local_corrupt")
     except (StageOutputRefused, licensed_refused) as error:
         return _outcome(row, "refused", **_error_fields(error))
     except sqlite3.OperationalError:
@@ -626,7 +838,8 @@ def _place_one(publisher, row, local, profile_id, verify, report, licensed_refus
             report["stopped"] = {"profile_id": profile_id, "error_kind": "unconfirmed"}
             return _outcome(row, "failed", **_error_fields(error))
         if error.code == "storage_publish_in_progress":
-            return _outcome(row, "in_progress", code=error.code)
+            aged = _aged(getattr(error, "reserved_at", None))
+            return _outcome(row, "in_progress_aged" if aged else "in_progress", code=error.code)
         if error.code in ("licence_gate_required",):
             return _outcome(row, "refused", **_error_fields(error))
         return _outcome(row, "failed", **_error_fields(error))
@@ -656,8 +869,14 @@ def _counts(outcomes: list[dict[str, Any]]) -> dict[str, int]:
     return dict(sorted(counts.items()))
 
 
-def report_failed(report: dict[str, Any]) -> bool:
+def outcomes_failed(report: dict[str, Any]) -> bool:
+    """A failing outcome is in the report (whether or not the batch stopped or starved)."""
     return any(item["outcome"] in FAILING_OUTCOMES for item in report.get("outcomes", []))
+
+
+def report_failed(report: dict[str, Any]) -> bool:
+    """The batch needs attention: a failing outcome, a stop, or a scan that starved."""
+    return bool(outcomes_failed(report) or report.get("stopped") or report.get("starved"))
 
 
 # -- read back by digest and status ------------------------------------------------------------
@@ -721,12 +940,20 @@ def stage_output_status(
     project_id: str | None = None,
     campaign_id: str | None = None,
     limit: int = MAX_LIMIT,
+    cursor: str | None = None,
 ) -> dict[str, Any]:
     """Read-only status of each recorded output of a succeeded attempt: ``local_only``,
     ``held_local_licensed``, ``placed`` (active, HEAD-confirmed), ``verified`` (hashed read)
     ``degraded`` or ``placed_licensed_violation`` (an off-box copy exists but the stage is
     licensed now). Opens no backend and reads no secret; on a fresh state directory (no
-    database) it reports nothing and creates nothing."""
+    database) it reports nothing and creates nothing.
+
+    One page holds at most ``limit`` outputs, oldest first. When more follow, ``truncated`` is
+    True and ``next_cursor`` (absent on the last page) is the ``cursor`` of the next page."""
+    if type(limit) is not int or not 1 <= limit <= MAX_LIMIT:
+        raise ValueError(f"limit must be 1 to {MAX_LIMIT}")
+    if cursor is not None and not CURSOR.match(cursor):
+        raise ValueError("cursor is not a next_cursor value")
     if _database(Path(state_dir)) is None:
         return {"outputs": [], "truncated": False}
     connection = _connection(Path(state_dir))
@@ -738,9 +965,10 @@ def stage_output_status(
             campaign_id=campaign_id,
             profile_id=None,
             levels=(),
-            limit=limit,
-            cursor=None,
+            limit=limit + 1,  # one more row tells whether another page follows
+            cursor=cursor,
         )
+        more, rows = len(rows) > limit, rows[:limit]
         licensed: dict[tuple[str, str, str], list[str]] = {}
         outputs = []
         for row in rows:
@@ -781,7 +1009,10 @@ def stage_output_status(
             )
     finally:
         connection.close()
-    return {"outputs": outputs, "truncated": len(rows) == limit}
+    page: dict[str, Any] = {"outputs": outputs, "truncated": more}
+    if more:
+        page["next_cursor"] = _cursor_of(rows[-1])
+    return page
 
 
 def _status(refs: list[sqlite3.Row], licensed: bool) -> tuple[str, str | None]:
@@ -801,13 +1032,17 @@ def _status(refs: list[sqlite3.Row], licensed: bool) -> tuple[str, str | None]:
 
 
 __all__ = [
+    "AGED_IN_PROGRESS_SECONDS",
     "FAILING_OUTCOMES",
     "LICENSED_LOCAL_ONLY",
     "OUTCOMES",
+    "PREFLIGHT_REQUIRED",
+    "RESUME_LEASE_SECONDS",
     "STATUSES",
     "StageOutputRefused",
     "classify",
     "fetch_stage_output",
+    "outcomes_failed",
     "place_stage_outputs",
     "report_failed",
     "stage_output_admission",

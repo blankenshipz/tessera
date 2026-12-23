@@ -47,6 +47,8 @@ references, not claims of a supported production deployment.
 - [Deploy request](deploy-request.md): a gated release that deploys itself once nothing blocks it.
 - [Enablement runbook](operations/enablement-runbook.md): what to switch on after a deploy, with a
   check that each feature is in use.
+- [Service health and alerts](operations/health-and-alerts.md): service health probes, `tessera status`
+  liveness alerts, and alert delivery, which is off by default.
 - [Compatibility](compatibility-matrix.md): runtime requirements and protocol pins.
 - Service files: [systemd units](../deploy/systemd/README.md),
   [agent platform](../deploy/remote-agent-platform/README.md), [worker](../deploy/worker/README.md)
@@ -67,6 +69,8 @@ references, not claims of a supported production deployment.
 - [Backup and recovery](recovery.md): backups, permanently held restores, compaction, the WAL switch,
   [retention](recovery.md#retention-of-backups-and-unreferenced-artifacts) and
   [scheduled backups](recovery.md#scheduled-backups-retention-and-disk-guard).
+- [Database maintenance recovery](db-maintenance-recovery.md): what to expect after an interrupted
+  `tessera db compact`, `tessera db trim-idempotency` or `tessera restore`.
 - [Local control upgrade](local-control-upgrade.md): a bounded local upgrade procedure (candidate
   implementation).
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -91,7 +92,11 @@ class Recorder:
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        return httpx.Response(200, content=json.dumps(self.body).encode())
+        body = self.body
+        match = re.search(r"/companyfacts/CIK([0-9]{10})\.json$", request.url.path)
+        if match and isinstance(body, dict) and "cik" in body:
+            body = {**body, "cik": int(match.group(1))}
+        return httpx.Response(200, content=json.dumps(body).encode())
 
 
 def _connector(body, **options):

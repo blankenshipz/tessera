@@ -16,7 +16,9 @@ generic placeholder: `/etc/tessera` (configuration), `/var/lib/tessera` (state),
 | `tessera-research-review-runner.service` | `python -m tessera_control.research_review_runner`: runs queued research review jobs (plan, dataset and technique scouting, pre-gate review; never code review) through the model-spend ledger (manual start, admission marker required, not in the target) |
 | `tessera-salad-executor@.service`, `tessera-salad-guardian@.service` | one more executor/guardian pair per instance (see "Several executor/guardian pairs") |
 | `tessera.target` | groups the four services |
-| `tessera-health-check@.service` + `tessera-health-check-*.timer` | optional freshness probes |
+| `tessera-health-check@.service` + `tessera-health-check-*.timer` | optional report-only probes, one timer per service and one template timer each for guardian and executor pairs ([health and alerts](../../docs/operations/health-and-alerts.md)) |
+| `tessera-alert-delivery.service` + `tessera-alert-delivery.timer` | `python -m tessera_control.alert_delivery`: every 5 minutes, sends new and cleared health alerts to your webhook or command (off by default: needs a config file, not in the target) |
+| `tessera-probe-failed@.service`, `tessera-probe-passed@.service`, `self-heal.conf.example` | optional bounded restart after repeated failed probes; never the guardian or executor (not installed by default) |
 | `tessera-renew-agents.service` + `tessera-renew-agents.timer` | `tessera agent renew-host AGENT`: every 8 h, renews the agent credential of the principal bound to a live agent's name in place, at most 24 h ahead and never past seven days after issue ([ADR 0337](../../docs/decisions/0337-host-bound-agent-credential-renewal.md)); owner header via `LoadCredential=`, prints ids and the expiry only; references in `/etc/tessera/renew-agents.env` |
 | `tessera-stage-output-placement.service` + `tessera-stage-output-placement.timer` | `tessera storage placement-run`: hourly, one bounded run that copies succeeded stage outputs to the private `artifact_large` bucket profile and reads them back (admission marker `/etc/tessera/stage-output-placement.admitted` required, not in the target). Do not admit it on a live host before retention reads backup format 3 ([platform storage](../../docs/platform-storage.md#scheduled-stage-output-placement)) |
 
@@ -71,7 +73,15 @@ at most 1 GiB of RAM and 256 MiB of swap ([ADR 0282](../../docs/decisions/0282-e
 The cgroup holds the executor and every route's live-check child, because `KillMode=process`
 keeps children in the unit. The executor never needs more than one output file of at most
 16 MiB in memory for an upload. The default leaves headroom for four concurrent routes, but it
-is a judgment, not a measurement of your host. After a deploy, check what the unit really uses:
+is a judgment, not a measurement of your host.
+
+**More than four routes:** `MemoryMax=1G` was not sized for that, because every further route adds
+a live-check child to this cgroup. Raise the width in steps, read the peaks below after each step,
+and raise `MemoryMax` in a drop-in before they come near it. Above four, the control database must
+also be in WAL mode and the executor and guardian must share their request count: follow
+[Running more than four Salad routes](../../docs/operations/salad-width.md).
+
+After a deploy, check what the unit really uses:
 
 ```sh
 systemctl show -p MemoryCurrent,MemoryPeak,MemorySwapCurrent,MemorySwapPeak tessera-salad-executor.service
@@ -130,7 +140,10 @@ the rest of the unit running. What happens next depends on which process was kil
    The poller drives the host Docker daemon (root-equivalent); the unit adds the
    `docker` group, so keep the user dedicated.
 2. Install Tessera into `/opt/tessera/.venv` and copy `tessera-health-check`
-   to `/opt/tessera/deploy/systemd/` if you use the probes.
+   to `/opt/tessera/deploy/systemd/` if you use the probes. The probe runs on the system Python
+   (`/usr/bin/python3 -I`), not on the virtual environment. On an upgrade, copy the script
+   together with `tessera-health-check@.service`: the unit passes `--unit`, which an older
+   script refuses with exit 2.
 3. Create `/etc/tessera/*.json` configs and credential files, owner `tessera`,
    mode `0600` (the services refuse group/world-readable private files).
    Optional `/etc/tessera/<name>.env` files (`development-poll`,
@@ -138,6 +151,7 @@ the rest of the unit running. What happens next depends on which process was kil
    environment; the leading `-` in `EnvironmentFile=-` makes them optional.
    Prefer `LoadCredential=` over environment variables for anything sensitive.
 4. Copy the `.service`, `.timer` and `.target` files to `/etc/systemd/system/`,
+   and the directory `tessera-health-check@approver.service.d` if you probe the approver,
    then `systemctl daemon-reload`.
 5. `systemctl enable --now tessera.target`. To run only part of it, start the
    individual services instead.
@@ -148,14 +162,28 @@ the rest of the unit running. What happens next depends on which process was kil
 to `/var/lib/tessera/health/<name>.json` (schema `tessera.service-health.v1`,
 fields `state`, `last_loop_at`, `loops`, `consecutive_errors`). The file is
 written between steps, never during one, so a long Salad route step leaves it
-stale. The probe is therefore report-only: `tessera-health-check FILE MAX_AGE`
-exits 1 when the state is not `running` (for example `degraded`, with a
-`degraded_reason` such as `worker_credential_rejected`, ADR 0240) or the file is older than `MAX_AGE`
-(the unit uses 3600 seconds; set it above your longest step plus one poll
-interval). A failed probe appears in `systemctl --failed`; it never restarts a
-service. Enable with
-`systemctl enable --now tessera-health-check-development-poll.timer
-tessera-health-check-salad-executor.timer tessera-health-check-salad-guardian.timer`.
+stale. The probe is therefore report-only: it exits 1 when the state is not `running` (for
+example `degraded`, with a `degraded_reason` such as `worker_credential_rejected`, ADR 0240) or
+the file is too old. A failed probe appears in `systemctl --failed`; it never restarts a service.
+
+The accepted age is set per unit: 120 seconds for the guardian (single and pairs) and the
+approver, 3600 for the others. To change one, put `TESSERA_HEALTH_MAX_AGE_SECONDS=7200` in
+`/etc/tessera/health-check/<name>.env`; keep it above the service's longest step plus one poll
+interval. Enable the timers of the services you run, for example:
+
+```sh
+systemctl enable --now tessera-health-check-control.timer \
+  tessera-health-check-salad-guardian.timer tessera-health-check-salad-guardian@pair-a.timer
+```
+
+Not every service writes a health file; [health and alerts](../../docs/operations/health-and-alerts.md)
+lists what each probe really checks.
+
+**Hosts installed from `deploy/remote-agent-platform/`** have one user per service and no `tessera`
+user, but the probe and alert units run as `tessera`. Create that user or change it in a drop-in;
+only the approver's probe has a shipped drop-in (`User=tessera-approver`). The alert-delivery unit
+also needs that host's Python path, `/opt/tessera/venv`. See
+[users on a remote-agent-platform host](../../docs/operations/health-and-alerts.md#users-on-a-remote-agent-platform-host).
 
 The guardian must run with `--health-file` (both guardian units pass it and create
 `/var/lib/tessera/health` through `StateDirectory=`); without it nothing records its pass gaps.
@@ -164,8 +192,9 @@ Control reads that file for `GET /operator/health` (owner only): put
 `guardian-health.json` inside the control state directory. The `guardian` section then reports
 `status`, `max_pass_gap_seconds`, `passes_over_gap`, `frame_ticks_over_bound`, `open_frames` and
 the file age. A missing, stale, unreadable or malformed file is reported as such with a critical
-`guardian_health_unavailable` alert, never as healthy; with no config the status is
-`not_configured` and no alert is raised.
+`guardian_health_unavailable` alert, never as healthy. With no config the status is
+`not_configured` and health raises the warning `service_health_unconfigured`; a host that runs no
+guardian silences it with `"salad-guardian": false` in `service-health.json`.
 
 The guardian writes its file from its serve loop at most every 5 seconds, so a
 stale file means a stuck loop. Its authenticated endpoint (see

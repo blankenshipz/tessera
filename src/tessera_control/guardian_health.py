@@ -2,23 +2,23 @@
 
 The guardian writes ``tessera.service-health.v1`` only when started with ``--health-file``.
 Control reads that file; the path comes from the operator-owned ``guardian-health.json`` in the
-state directory (``{"path": ..., "max_age_seconds": ...}``). The read is bounded, never follows a
-symlink and never raises. Anything but a fresh, running, well-formed file is reported as such and
+state directory (``{"path": ..., "max_age_seconds": ...}``). Both reads are bounded, never follow
+a symlink and never raise. Anything but a fresh, running, well-formed file is reported as such and
 raises an alert; this view is never ``healthy`` on a missing, stale or malformed file."""
 
 from __future__ import annotations
 
-import json
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .deploy_services import HEALTH_SCHEMA, _read_health_file
+from .deploy_services import HEALTH_SCHEMA
+from .service_liveness import GUARDIAN, read_document, unconfigured_alert
+from .service_liveness import number as _number
 
 CONFIG_FILE = "guardian-health.json"  # operator-owned, inside the state directory
 DEFAULT_MAX_AGE_SECONDS = 120.0
-MAX_CONFIG_BYTES = 4096
 
 _PASS_FIELDS = {
     "max_pass_gap_seconds": "max_pass_gap_seconds",
@@ -32,22 +32,13 @@ _PASS_FIELDS = {
 }
 
 
-def _number(value: Any) -> float | int | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return value if value == value and abs(value) != float("inf") else None
-
-
 def _config(state_dir: Path) -> tuple[str, float] | None:
     """(path, max age), or ``None`` when the operator configured no guardian health file."""
-    path = state_dir / CONFIG_FILE
-    try:
-        raw = path.read_bytes()[: MAX_CONFIG_BYTES + 1]
-    except FileNotFoundError:
-        return None
-    if len(raw) > MAX_CONFIG_BYTES:
-        raise ValueError("oversized config")
-    doc = json.loads(raw)
+    doc, problem = read_document(state_dir / CONFIG_FILE)
+    if problem is not None:
+        if problem["status"] == "missing":
+            return None
+        raise ValueError("unusable config")
     target = doc["path"]
     if not isinstance(target, str) or not target or "\0" in target:
         raise ValueError("bad path")
@@ -72,13 +63,9 @@ def guardian_status(state_dir: Path, *, now: Callable[[], float] = time.time) ->
     if config is None:
         return _report("not_configured")
     path, max_age = config
-    try:
-        doc = _read_health_file(path)
-    except FileNotFoundError:
-        return _report("missing", max_age_seconds=max_age)
-    except Exception as error:  # noqa: BLE001
-        kind = "malformed" if isinstance(error, ValueError) else "unreadable"
-        return _report(kind, max_age_seconds=max_age, error_class=type(error).__name__)
+    doc, problem = read_document(path)
+    if problem is not None:
+        return {**problem, "max_age_seconds": max_age}
     if not isinstance(doc, dict) or doc.get("schema") != HEALTH_SCHEMA:
         return _report("malformed", max_age_seconds=max_age, reason="unexpected_schema")
     written = _number(doc.get("last_loop_at"))
@@ -114,11 +101,12 @@ def guardian_status(state_dir: Path, *, now: Callable[[], float] = time.time) ->
     )
 
 
-def alerts(report: dict[str, Any]) -> list[dict[str, str]]:
-    """Alerts for one report; nothing when the operator configured no guardian health file."""
+def alerts(report: dict[str, Any], *, warn_unconfigured: bool = False) -> list[dict[str, str]]:
+    """Alerts for one report. With ``warn_unconfigured`` (what ``/operator/health`` passes unless
+    the operator declared that no guardian runs here) a missing config is itself an alert."""
     status = report["status"]
     if status == "not_configured":
-        return []
+        return [unconfigured_alert(GUARDIAN)] if warn_unconfigured else []
     if status != "healthy":
         return [{"code": "guardian_health_unavailable", "severity": "critical"}]
     found: list[dict[str, str]] = []

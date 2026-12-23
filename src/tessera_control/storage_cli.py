@@ -13,15 +13,24 @@
   stale open uploads, deleting what they left behind (never a published object).
 * ``place-stage-outputs``: copy succeeded stage outputs to the ``artifact_large`` profile and
   read each back hashed (``stage_output_storage``). Unconfigured prints ``configured: false``
-  and exits 0 with no request; exit 1 on any ``failed``, ``readback_failed`` or
-  ``local_corrupt`` outcome. Licensed outputs stay local (``held_local``).
+  and exits 0 with no request; exit 1 on a failing outcome (``failed``, ``readback_failed``,
+  ``local_corrupt``, ``in_progress_aged``), a stopped batch, or one that hit the scan cap and
+  attempted nothing (``starved``). Licensed outputs stay local (``held_local``); the ones their
+  recorded labels hold for good are only counted (``held_excluded``).
 * ``placement-run``: the same placement as one bounded, locked run for a timer, with a
   persisted cursor and a private receipt (``storage_placement_run``). Unconfigured exits 0
-  with ``configured: false``; exit 1 on a failing outcome or a stopped run.
+  with ``configured: false``; exit 1 on a failing outcome or a stopped or starved run.
 * ``stage-outputs``: read-only status per output (``local_only``, ``held_local_licensed``,
-  ``placed``, ``verified``, ``degraded``); opens no backend.
+  ``placed``, ``verified``, ``degraded``); opens no backend. One page of at most 1000;
+  ``--cursor`` takes the previous page's ``next_cursor``.
 * ``preflight --profile ID [--presign]``: the opt-in bounded probe of one bucket profile
-  (``storage_preflight``) with a synthetic canary it always deletes; exit 1 when a step fails.
+  (``storage_preflight``) with synthetic canaries it always deletes; exit 1 when a step fails.
+  A pass is recorded; the placement commands need that record for a real bucket.
+* ``reverify-degraded [--profile ID]``: reads every ``degraded`` reference again, hashed, and
+  makes the good ones ``active``; exit 1 while any stays degraded.
+* ``replica-audit [--max-heads N]``: lists the remote copies of the ``research-data.json``
+  storage provider and checks each by HEAD against the local copy and the connector's licence
+  label now. Changes nothing; exit 1 on a finding or when the provider cannot list.
 
 Only ``place-stage-outputs``, ``placement-run``, ``preflight`` and ``reconcile
 --settle-uncertain`` change a bucket, and only when run. Nothing here schedules anything: a
@@ -40,7 +49,7 @@ from pathlib import Path
 from .project_artifacts import ProjectArtifactStorageError
 from .storage_backends import BackendRegistry, StorageBackendConfigError, describe_backends
 from .storage_refs import StorageRefError, require_references_restorable, verify_remote_references
-from .store import DATABASE_NAME, LOCAL_ORG_ID, _connect
+from .store import DATABASE_NAME, LOCAL_ORG_ID, StoreError, _connect
 
 
 def add_parser(subcommands) -> None:
@@ -87,12 +96,49 @@ def add_parser(subcommands) -> None:
     status.add_argument("--org", default=LOCAL_ORG_ID)
     status.add_argument("--project")
     status.add_argument("--campaign")
+    status.add_argument("--cursor", help="next_cursor of the previous page")
     preflight = actions.add_parser(
         "preflight", help="opt-in network probe of one bucket profile (synthetic canary)"
     )
     preflight.add_argument("--state-dir", required=True, type=Path)
     preflight.add_argument("--profile", required=True)
     preflight.add_argument("--presign", action="store_true")
+    reverify = actions.add_parser(
+        "reverify-degraded", help="read degraded references again; restore the good ones"
+    )
+    reverify.add_argument("--state-dir", required=True, type=Path)
+    reverify.add_argument("--profile")
+    audit = actions.add_parser(
+        "replica-audit", help="read-only audit of a research-data provider's remote copies"
+    )
+    audit.add_argument("--state-dir", required=True, type=Path)
+    audit.add_argument("--max-heads", type=int, default=10_000)
+
+
+def _preflight_hint(stopped: dict | None) -> None:
+    if stopped and stopped.get("error_kind") == "preflight_required":
+        print(
+            "no passing preflight is recorded for this profile's settings: run "
+            f"tessera storage preflight --profile {stopped['profile_id']}",
+            file=sys.stderr,
+        )
+
+
+def _replica_audit(state: Path, max_heads: int) -> int:
+    from .storage_jobs import run_replica_audit
+
+    try:
+        report = run_replica_audit(state, max_heads=max_heads)
+    except StorageRefError:
+        raise
+    except StoreError as error:  # the provider's own error: its type only, never its text
+        print(f"storage: the replica audit failed ({type(error).__name__})", file=sys.stderr)
+        return 1
+    except ValueError as error:
+        print(str(error)[:200], file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report["ok"] else 1
 
 
 def run(arguments: argparse.Namespace, *, registry: BackendRegistry | None = None) -> int:
@@ -101,12 +147,17 @@ def run(arguments: argparse.Namespace, *, registry: BackendRegistry | None = Non
         if arguments.storage_action == "stage-outputs":
             from .stage_output_storage import stage_output_status
 
-            report = stage_output_status(
-                state,
-                org_id=arguments.org,
-                project_id=arguments.project,
-                campaign_id=arguments.campaign,
-            )
+            try:
+                report = stage_output_status(
+                    state,
+                    org_id=arguments.org,
+                    project_id=arguments.project,
+                    campaign_id=arguments.campaign,
+                    cursor=arguments.cursor,
+                )
+            except ValueError as error:
+                print(str(error)[:200], file=sys.stderr)
+                return 2
             print(json.dumps(report, indent=2, sort_keys=True))
             return 0
         if arguments.storage_action == "place-stage-outputs":
@@ -123,11 +174,13 @@ def run(arguments: argparse.Namespace, *, registry: BackendRegistry | None = Non
                     registry=registry,
                     dry_run=arguments.dry_run,
                     cursor=arguments.cursor,
+                    skip_terminal_held=True,
                 )
             except ValueError as error:
                 print(str(error)[:200], file=sys.stderr)
                 return 2
             print(json.dumps(result, indent=2, sort_keys=True))
+            _preflight_hint(result.get("stopped"))
             return 1 if report_failed(result) else 0
         if arguments.storage_action == "placement-run":
             from .storage_placement_run import placement_run
@@ -139,17 +192,36 @@ def run(arguments: argparse.Namespace, *, registry: BackendRegistry | None = Non
                     limit=arguments.limit,
                     max_batches=arguments.max_batches,
                     registry=registry,
+                    skip_terminal_held=True,
                 )
             except ValueError as error:
                 print(str(error)[:200], file=sys.stderr)
                 return 2
             print(json.dumps(receipt, indent=2, sort_keys=True))
+            if receipt.get("reason") == "preflight_required":
+                _preflight_hint(
+                    {"error_kind": receipt["reason"], "profile_id": receipt["profile_id"]}
+                )
             return receipt["exit_code"]
+        if arguments.storage_action == "replica-audit":
+            return _replica_audit(state, arguments.max_heads)
         registry = registry or BackendRegistry(state)
         if arguments.storage_action == "preflight":
             from .storage_preflight import run_preflight
 
-            result = run_preflight(registry, arguments.profile, presign=arguments.presign)
+            result = run_preflight(
+                registry, arguments.profile, presign=arguments.presign, extended=True
+            )
+            print(json.dumps(result, indent=2, sort_keys=True))
+            if result["ok"] and not result["recorded"]:
+                print("the passing preflight could not be recorded", file=sys.stderr)
+            return 0 if result["ok"] and result["recorded"] else 1
+        if arguments.storage_action == "reverify-degraded":
+            from .storage_jobs import reverify_degraded
+
+            if arguments.profile is not None:
+                registry.profile(arguments.profile)  # an unknown one is refused
+            result = reverify_degraded(state, registry, arguments.profile)
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0 if result["ok"] else 1
         if arguments.storage_action == "backends":

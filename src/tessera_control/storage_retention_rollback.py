@@ -20,7 +20,9 @@ semantics. It passes only a bundle that:
   (``recovery._defensive``: no trusted schema, no extensions, bounded lengths, the deadline)
   with ``PRAGMA integrity_check`` "ok" and no ``PRAGMA foreign_key_check`` row, whose
   ``schema_meta`` and event watermark match the manifest;
-* and, in format 2, every present project artifact object matches its declared size and digest.
+* in formats 2 and 3, every present project artifact object matches its declared size and digest;
+* and, in format 3, the ``remote_refs`` declaration has restore's shape and equals the
+  aggregates of the snapshot's own storage references (read from SQLite only, no network).
 
 What it cannot check is the older release's own table shape, nor that the manifest's
 ``objects`` list matches the database's artifact placements (restore derives that query from
@@ -39,6 +41,7 @@ from typing import Any
 
 from tessera_control import recovery
 from tessera_control.migrations import LATEST_SCHEMA_VERSION
+from tessera_control.storage_refs import validate_aggregate_declaration
 
 
 def is_older_bundle(manifest: dict[str, Any], latest: int | None = None) -> bool:
@@ -60,20 +63,15 @@ def verify_older_schema(directory: Path, manifest: dict[str, Any], latest: int) 
         BackupRetentionError,
         _manifest_keys,
         _restore_refusal,
+        _unknown_format,
         _why,
+        readable_formats,
     )
 
     format_version = manifest.get("format_version")
-    if type(format_version) is not int or format_version not in (  # ``True == 1``: no bool
-        recovery.LEGACY_BACKUP_FORMAT_VERSION,
-        recovery.BACKUP_FORMAT_VERSION,
-    ):
-        shown = format_version if type(format_version) is int else type(format_version).__name__
-        raise BackupRetentionError(
-            f"schema mismatch (not corruption): backup format {shown}, this release reads "
-            f"{recovery.LEGACY_BACKUP_FORMAT_VERSION} and {recovery.BACKUP_FORMAT_VERSION}",
-            SCHEMA,
-        )
+    # ``True == 1``: no bool
+    if type(format_version) is not int or format_version not in readable_formats():
+        raise _unknown_format(format_version)
     if set(manifest) != _manifest_keys(format_version):
         raise BackupRetentionError(
             "schema mismatch (not corruption): manifest fields differ from this release's "
@@ -128,7 +126,10 @@ def verify_older_schema(directory: Path, manifest: dict[str, Any], latest: int) 
 def _check(directory: Path, manifest: dict[str, Any], schema: int, watermark: int) -> None:
     start = time.monotonic()
     objects: list[dict[str, Any]] = []
-    if manifest["format_version"] == recovery.BACKUP_FORMAT_VERSION:
+    refs = manifest["format_version"] == recovery.BACKUP_REFS_FORMAT_VERSION
+    if refs and not validate_aggregate_declaration(manifest["remote_refs"]):
+        raise recovery.StoreError("Backup storage reference declaration is invalid.")
+    if manifest["format_version"] in recovery._OBJECT_FORMATS:
         objects = manifest["objects"]
         if (
             not isinstance(objects, list)
@@ -163,6 +164,8 @@ def _check(directory: Path, manifest: dict[str, Any], schema: int, watermark: in
         connection.close()
     if rows != [(schema,)] or mark != watermark:
         raise recovery.StoreError("Backup metadata does not match its manifest.")
+    if refs:
+        recovery._validate_remote_refs(database, manifest, start, immutable=True)
     source = directory / recovery.BACKUP_OBJECTS_DIRECTORY
     for entry in objects:
         recovery._deadline(start)

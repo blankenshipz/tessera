@@ -146,13 +146,48 @@ reasoning service) declares `"venv": "/abs/path/to/venv"`. Then the plan also ne
 `install_source` (a checkout or built wheel path; default `repo_root`) and may set
 `venv_install_timeout_seconds` (30 to 1800, default 600). Under `--execute`, after the services
 stop, the backup, the migration and the config fixes, and before any restart, the release is
-`pip install`ed with each distinct venv's own `bin/python`, and the version it reports is read
-back (and must equal the control plane's, when known). The receipt gets `service_venvs`: per venv
-the path, services, release (`source_revision`), installed version, `ok` and `error_class`
-(`pip_failed`, `timeout`, `version_unreadable`, `version_mismatch`, `not_attempted`, or an OS
-error name). A failed install stops the run before any restart and leaves the services stopped.
+`pip install`ed with each distinct venv's own `bin/python`, and the version it reports for the
+`tessera-control` distribution is read back (and must equal the control plane's, when known). The
+receipt gets `service_venvs`: per venv the path, services, release (`source_revision`), installed
+version, `ok` and `error_class` (`pip_failed`, `timeout`, `version_unreadable`, `version_mismatch`,
+`content_mismatch`, `source_unreadable`, `source_copy_failed`, `not_attempted`, or an OS error
+name). A failed install stops the run before any restart and leaves the services stopped.
 A venv without an executable `bin/python` blocks preflight, and the dry run lists each planned
 install. Details: [ADR 0161](decisions/0161-deploy-upgrade-service-venvs.md).
+
+When `install_source` is a checkout, pip installs from a temporary copy of it, made once per run in
+the system temporary directory (`TMPDIR`) and removed afterwards. pip builds in the directory it is
+given, and a `build/` left there by an earlier release would put modules deleted since then into the
+install. The checkout is never built in or changed, and a stale `build/` in it needs no cleanup.
+
+- Not copied: top-level `build/`, `dist/`, `experiments/` and hidden entries; `desktop/out/` and
+  `desktop/release/`; and anywhere `*.egg-info`, `__pycache__`, `node_modules`, virtualenvs,
+  symlinks and special files. Symlinks are never followed.
+- `source_copy_failed`: the copy could not be completed, for example because the temporary directory
+  is full, a file in the checkout cannot be read, or the copy would exceed 100,000 entries or 2 GiB.
+  Nothing was installed into any venv. Fix the cause and resume.
+- A run that is killed can leave a `tessera-install-*` directory in the temporary directory; it is
+  safe to delete once no upgrade is running.
+- A wheel is installed directly, without a copy.
+
+The version does not change between releases, so it cannot show a stale install. The upgrade
+therefore also compares the sha256 of every installed `tessera_*` package file in the venv's
+site-packages with the same file in `install_source` (a checkout's `src/`, or the wheel):
+
+- `content_mismatch`: a file differs, is missing or is extra, a package is absent, or an installed
+  file is a symlink or cannot be read. A checkout is compared itself, not its temporary copy, so
+  changing it during the upgrade also ends here.
+- `source_unreadable`: `install_source` exists but is not a readable checkout or wheel (an sdist,
+  a tree without `tessera_control`, a symlink inside a package). The install cannot be verified, so
+  it is not reported as good.
+- An `install_source` that does not exist is not compared: pip fails on it first (`pip_failed`).
+- pip skips a wheel whose version is already installed, whatever it contains. A wheel that does not
+  match after the normal install is installed once more with `--force-reinstall --no-deps` and
+  compared again. Each of the two installs may take `venv_install_timeout_seconds`, so allow twice
+  that per venv.
+- Bytecode and hidden files are ignored. From a checkout, a data file that the build did not install
+  is not an error; one that is installed must match. Only the packages the source has are compared,
+  so a separately installed `tessera_*` package (a connector) does not count.
 
 **Focused tests (optional).** Four more plan fields add a test gate before anything stops
 ([ADR 0117](decisions/0117-focused-test-selection.md)). All are optional and the step is
@@ -242,3 +277,37 @@ quiescent during the backup and migrate. Distinctness is checked after normaliza
 slashes and, for paths that exist, symlinks), so two spellings of one directory are rejected. When the plan has
 extra directories and at most one service with a `stop_argv`, the preflight and the receipt carry a warning per
 directory (never a blocker). A backup without a recorded digest must contain a non-empty `snapshot.sqlite3`.
+
+## Receipts and records across a crash or power loss
+
+Every record and receipt the deploy commands write (deploy receipts, fix receipts, rewritten
+configs, [deploy request](deploy-request.md) records) is written to a temporary file, synced,
+renamed into place, and then its directory is synced too. If that last sync fails the command
+reports an error: the file is in place, but it might not survive a power loss. When the file was a
+config rewritten by a fix, the command stops before it writes the fix receipt, so the config can be
+changed with no receipt for it. Compare the config with your copy of it before you run the command
+again: the fix may find nothing left to do and then writes no receipt either. A filesystem that does
+not support syncing a directory fails the same way; keep these directories on one that does.
+
+A deploy request upgrades **at most once**. It writes the `fire` receipt, then marks the record
+`firing`, and only then starts the upgrade. Each receipt is written before its record is saved, so a
+crash between the two leaves receipts the record does not count. The next `tick`, `cancel` or
+`create` that reads the open request first adopts them, so no sequence number is used twice and the
+next receipt chains to the last one on disk:
+
+| Receipts found ahead of the record | What happens |
+|---|---|
+| `waiting` | The record takes its blockers and the request continues. |
+| `fire` while the record is still `pending` | It is never fired. The next tick ends it as `failed` (`fire_interrupted`), even though the upgrade may not have started. Check the services and the deploy receipts, then make a new request. |
+| `cancelled`, `refused`, `fired` or `fire_failed` | The request had already ended: the record takes that status and reason, and no second receipt is written. |
+| Damaged, forked or with a gap | The chain cannot be continued. The request ends as `failed`: `fire_interrupted` if any of its receipts is a `fire`, else `receipt_chain_broken`. The final receipt chains to the last good one and is numbered above every receipt on disk. |
+
+A crash while a request is being created can leave a `requested` receipt with no record. No request
+exists then, and a new one gets a new id.
+
+## Provider trust file in the deploy check
+
+`tessera deploy-check --providers-file FILE --trust-file FILE` also validates the provider trust
+file and reports it as `providers.trust`. The path must be absolute, and `--trust-file` without
+`--providers-file` is refused with status 2 before any fix is applied. Without the flag nothing about
+trust is reported. `deploy-upgrade` does not check a trust file.

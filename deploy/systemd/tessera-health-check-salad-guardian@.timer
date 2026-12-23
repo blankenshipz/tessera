@@ -1,0 +1,12 @@
+# The instance is the pair name, as in tessera-salad-guardian@PAIR.service. The probe instance is
+# salad-guardian-PAIR, which is also the name of the pair's health file.
+[Unit]
+Description=Periodic Tessera health probe for salad-guardian of pair %i
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=5min
+Unit=tessera-health-check@salad-guardian-%i.service
+
+[Install]
+WantedBy=timers.target

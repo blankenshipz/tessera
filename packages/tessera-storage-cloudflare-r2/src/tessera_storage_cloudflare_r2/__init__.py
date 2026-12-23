@@ -31,19 +31,23 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from tessera_control.storage_providers import StorageProviderManifest, StorageUnavailable
 
-from .client import R2Client, R2Credentials, R2StorageError
+from .audit import ReplicaAuditEntry, ReplicaAuditReport
+from .client import R2Client, R2Conflict, R2Credentials, R2StorageError
 from .storage import R2DatedDataStorage
 
 __all__ = [
     "CloudflareR2StorageProvider",
     "R2Client",
+    "R2Conflict",
     "R2Credentials",
     "R2DatedDataStorage",
     "R2Settings",
     "R2StorageError",
+    "ReplicaAuditEntry",
+    "ReplicaAuditReport",
 ]
 
-PROVIDER_VERSION = "0.1.1"
+PROVIDER_VERSION = "0.2.0"
 SECRET_NAMES = ("account_id", "access_key_id", "secret_access_key")
 
 # Test seam: a transport (``httpx.MockTransport``) every client opened by the provider uses.
@@ -83,7 +87,7 @@ class CloudflareR2StorageProvider:
         settings_model=R2Settings,
         secret_names=SECRET_NAMES,
         # Bucket locks are an R2 bucket setting this plugin neither configures nor verifies,
-        # and logs/journals are replaced (prefix-checked) as they grow: claim neither.
+        # and the manifests of logs and journals are replaced as they grow: claim neither.
         supports_object_lock=False,
         immutable_custody=False,
         capabilities=frozenset(

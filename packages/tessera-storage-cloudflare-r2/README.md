@@ -7,9 +7,32 @@ Tessera core never imports it; uninstalling it leaves the built-in `local` provi
 - Entry point: `tessera.storage_providers` → `cloudflare.r2`
 - Transport: R2's S3 API (`https://<account_id>.r2.cloudflarestorage.com/<bucket>/<key>`),
   SigV4 (`region=auto`, `service=s3`), pure Python over `httpx`. No boto3.
-- Raw blobs and cut files are created write-once (`If-None-Match: *`); logs and journals are
-  pushed append-only (the remote must be a byte prefix of the local file, replaced with
-  `If-Match`). Every read is checked against the sha256 recorded at write time.
+- Raw blobs and cut files are created write-once (`If-None-Match: *`). Every read is checked
+  against the sha256 recorded at write time.
+- **Logs and journals grow by write-once segments.** A sync uploads only the new bytes. The first
+  segment is `<file>`, later ones `<file>.segments/<offset>-<sha256>`, and the small
+  `<file>.manifest.json` that lists them is the only object ever replaced, under `If-Match`. The
+  remote must be a byte prefix of the local file; one that is ahead or diverged is refused. A sync
+  that loses a race plans again, at most three times.
+- **Upgrading from 0.1.** A single object without a manifest is read as before and becomes the first
+  segment. Upgrade every writer of a bucket together: 0.1 replaces that first object, and
+  0.2 then refuses to read or sync the log. 0.1 readers see only the first segment.
+- A sync reads the local index, journals and log once, under the log's lock, and uploads that. Part
+  of a batch that a killed ingest left in the log is rolled back first, so it is never uploaded. It
+  asks for every payload the remote index already names (one HEAD each) and sends a missing one
+  again.
+- **A short or damaged local log is fetched again** when it is opened, if R2 has the rest. The
+  bytes of a damaged one are kept as `rows.jsonl.damaged-<sha256>`. A valid local log that differs
+  from the remote is never replaced. R2 is asked at most once a minute, in one attempt, and an
+  outage does not stop reads of a local log.
+- Malformed remote or local metadata (raw index, cut index, manifest) is an `R2StorageError`
+  that says `malformed ...`.
+- **Audit and delete.** `audit_replicas(connector_id=None)` lists the objects and reads their
+  headers, never a body. It reports copies whose connector is licensed now, damaged objects and
+  missing payloads. `delete(key, audit=report)` is the only deletion: it needs such a report of
+  the same storage that names the key, and refuses an object that changed since. Local files are
+  never deleted. `list(prefix)` returns `(key, size)` pairs. The token needs list and delete
+  permission for these two only.
 - `supports_object_lock` and `immutable_custody` are **false**: this plugin does not set or
   verify R2 bucket locks. The platform's `s3-compatible-v1` backend owns that.
 - **Licensed data stays local.** A connector whose declared licence label is licensed (any
@@ -35,8 +58,8 @@ Tessera core never imports it; uninstalling it leaves the built-in `local` provi
   with `tessera data resync <connector_id>` (owner only); never pay for a second ingest. A cut
   is recorded the same way: publish its local files again with
   `tessera data resync <connector_id> --cut <cut_id>`.
-- Requires a `tessera-control` that ships `tessera_control.s3_errors` (Tessera 0.151.1 or
-  later). The core distribution version is not bumped per release, so pip cannot enforce
+- Requires a `tessera-control` whose `connector_kit` has `write_durably` (the release after
+  Tessera 0.153.0). The core distribution version is not bumped per release, so pip cannot enforce
   this; on an older core the plugin fails to import and `deploy-check` reports it as
   installed but not loadable.
 - Errors carry the operation, the opaque key and the HTTP status with an allowlisted S3 error
